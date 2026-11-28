@@ -5684,14 +5684,15 @@ pub(crate) use retained::{live_path, remove_lineage};
 #[cfg(test)]
 mod tests;
 
-/// The registry mode that applies to this node: `shadow` and `on` act only with
-/// fleet durability, and a node with bucket durability logs once that it
-/// ignores the flag.
+/// The registry mode that applies to this node: unset means `shadow`; `shadow`
+/// and `on` act only with fleet durability, and a node with bucket durability
+/// that set the flag logs once that it ignores it.
 fn birth_registry_mode() -> anyhow::Result<Option<crate::registry::Mode>> {
     use crate::registry::Mode;
-    let mode = match crate::env_vars::value("CELLD_BIRTH_REGISTRY")?.as_deref() {
-        None | Some("off") => return Ok(None),
-        Some("shadow") => Mode::Shadow,
+    let set = crate::env_vars::value("CELLD_BIRTH_REGISTRY")?;
+    let mode = match set.as_deref() {
+        Some("off") => return Ok(None),
+        None | Some("shadow") => Mode::Shadow,
         Some("on") => Mode::On,
         Some(other) => {
             anyhow::bail!("CELLD_BIRTH_REGISTRY must be `off`, `shadow` or `on`, not {other:?}")
@@ -5701,10 +5702,12 @@ fn birth_registry_mode() -> anyhow::Result<Option<crate::registry::Mode>> {
     if durability == "fleet" {
         Ok(Some(mode))
     } else {
-        tracing::warn!(
-            "CELLD_BIRTH_REGISTRY={} is ignored: this node does not use fleet durability",
-            mode.name()
-        );
+        if set.is_some() {
+            tracing::warn!(
+                "CELLD_BIRTH_REGISTRY={} is ignored: this node does not use fleet durability",
+                mode.name()
+            );
+        }
         Ok(None)
     }
 }

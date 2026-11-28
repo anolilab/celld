@@ -365,12 +365,14 @@ pub fn validate() -> anyhow::Result<()> {
         }
     }
 
-    if let Some(value) = value("CELLD_BIRTH_REGISTRY")? {
+    {
+        // Unset means `shadow`.
+        let value = value("CELLD_BIRTH_REGISTRY")?.unwrap_or_else(|| "shadow".to_owned());
         if !matches!(value.as_str(), "off" | "shadow" | "on") {
             bail!("CELLD_BIRTH_REGISTRY must be off, shadow or on, not {value:?}");
         }
-        // The registry's own settings are read only when it runs: shadow, with
-        // fleet durability (a node with bucket durability ignores the flag).
+        // The registry's own settings are read only when it runs: shadow or on,
+        // with fleet durability (a node with bucket durability ignores the flag).
         let fleet =
             std::env::var("CELLD_DURABILITY").map_or(true, |durability| durability == "fleet");
         if value != "off" && fleet {
