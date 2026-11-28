@@ -6052,7 +6052,18 @@ impl NodeLogManager {
                 }
             },
         };
-        let recovery = self.recover_serial(dead, mode);
+        // Boxed: this future is part of the start-up chain, and a larger frame
+        // there leaves the Worker's script compile too little stack in debug builds.
+        let recovery = Box::pin(self.recover_serial(dead, mode));
+        // A boot's recovery (its own predecessor or another node's log) is waited
+        // on, so its uploads never wait for the registry's compactor.
+        let recovery = async {
+            if mode == RecoverMode::Sweep {
+                recovery.await
+            } else {
+                crate::registry_writer::recovering(recovery).await
+            }
+        };
         if mode.passes_gate() {
             crate::registry_seed::repairing_predecessor(recovery).await
         } else {
@@ -8911,6 +8922,7 @@ mod seal_absent_log_tests {
             rebalance_paused: false,
             draining,
             ingress_only: false,
+            registry_enforced: false,
             generation: generation.into(),
         }
     }

@@ -440,10 +440,40 @@ impl Registry {
 
     pub(crate) async fn guard_for(&self, location: &Path) -> object_store::Result<()> {
         match cell_of_ltx_key(&self.prefix, location.as_ref()) {
+            Some(cell) if RECOVERING.try_with(|()| ()).is_ok() => {
+                self.cover_recovered(cell);
+                Ok(())
+            }
             Some(cell) => self.ensure_covered(cell).await,
             None => Ok(()),
         }
     }
+
+    /// A recovery uploads rows a dead node acknowledged, so it must not wait on a
+    /// compactor that may be gone with the fleet: the upload goes ahead, and the
+    /// cell is queued so the next pass covers it. Until then the cell has stored
+    /// state the registry does not know, which matters only if its record is also
+    /// lost.
+    fn cover_recovered(&self, cell: &str) {
+        let key = objects::key_of(cell);
+        if !self.covered_now(&key) {
+            self.queue_for_coverage(&key);
+            self.counters
+                .recovery_uncovered
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+tokio::task_local! {
+    static RECOVERING: ();
+}
+
+/// Run `future` as the recovery of a dead node's log at a boot: its per-cell
+/// uploads do not wait for the registry's coverage (see `cover_recovered`). A
+/// sweep is not run this way, since nothing waits on it.
+pub(crate) async fn recovering<F: std::future::Future>(future: F) -> F::Output {
+    RECOVERING.scope((), future).await
 }
 
 /// The entries of a segment whose PUT has not returned: put back in the queue

@@ -324,12 +324,19 @@ impl Ownership {
         // runs only as an audit of a `New` answer or when the registry cannot tell.
         let mut audited = false;
         if let Some(registry) = bucket.deciding_registry() {
-            use celld_logic::lost_record::{after_reread, decide, Decision, Packs};
+            use celld_logic::lost_record::{after_reread, decide, Answer, Decision, Packs};
             let counters = &registry.counters;
-            let answer = registry
-                .lookup(&crate::registry_objects::key_of(cell))
-                .await
-                .answer;
+            // While a live node does not enforce the writer rule (`shadow`, or
+            // a binary that predates the lease field) the registry can miss a
+            // cell it wrote, so its answer is not asked for.
+            let answer = if registry.fleet_enforces() {
+                registry
+                    .lookup(&crate::registry_objects::key_of(cell))
+                    .await
+                    .answer
+            } else {
+                Answer::Unknown(celld_logic::lost_record::Doubt::GateClosed)
+            };
             match decide(false, Some(answer), Packs::Absent, 0) {
                 Decision::ClaimNew if !registry.audit_due() => {
                     counters.guard_decided.fetch_add(1, Ordering::Relaxed);

@@ -1430,6 +1430,9 @@ impl LtxRepl {
                 );
                 registry.install();
                 crate::registry_seed::mark_follows_rule();
+                if mode == crate::registry::Mode::On {
+                    crate::registry_seed::mark_enforces_rule();
+                }
                 registry.set_lister(lease.clone());
                 let wrapped: Arc<dyn ObjectStore> = Arc::new(
                     crate::registry_writer::RegistryStore::new(store, registry.clone()),

@@ -205,6 +205,7 @@ mod tests {
             rebalance_paused: false,
             draining: false,
             ingress_only,
+            registry_enforced: false,
             generation: String::new(),
         }
     }

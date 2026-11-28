@@ -179,6 +179,33 @@ async fn a_delta_that_no_root_names_is_never_loaded_and_never_counts_as_coverage
 }
 
 #[tokio::test]
+async fn a_boots_recovery_uploads_at_once_and_queues_the_cell_for_coverage() {
+    let store = memory();
+    let node = registry_on(&store, "node-a");
+    let _holding = holder_of(&node).await;
+    let name = cell(4);
+    let location = object_store::path::Path::from(format!(
+        "{}cells/{name}/ltx/e1/0000/0000000000000001-0000000000000001.ltx",
+        node.prefix
+    ));
+    let began = crate::asyncrt::mono_ms();
+    crate::registry_writer::recovering(node.guard_for(&location))
+        .await
+        .expect("a recovery's upload does not wait for the registry");
+    assert!(crate::asyncrt::mono_ms() - began < 500, "it waited");
+    assert_eq!(node.counters.recovery_uncovered.load(Ordering::Relaxed), 1);
+    assert!(node
+        .queue
+        .lock()
+        .unwrap()
+        .created
+        .contains_key(&objects::key_of(&name)));
+    // The same write outside a recovery still waits, and fails at its bound.
+    let error = node.guard_for(&location).await.expect_err("no pass runs");
+    assert!(error.to_string().contains("not covered"));
+}
+
+#[tokio::test]
 async fn a_first_write_waits_for_coverage_and_fails_at_its_bound_when_nothing_folds() {
     let store = memory();
     let node = registry_on(&store, "node-a");

@@ -5103,6 +5103,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 // at this node's clock a view a few seconds old shows every
                 // lease dead at once: on the 2026-09-05 fleet that closed the
                 // gate and skipped balancing on a third of the ticks.
+                let mut sampled = true;
                 let (view_ms, peers) = match ownership.read_shared_capacity_peers(sample_ms).await {
                     Ok(view) => view,
                     Err(error) => {
@@ -5111,10 +5112,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         tracing::info!(event = "fleet_sample_failed", error = format!("{error:#}"));
                         // A missing or in-flight refresh cannot keep granting
                         // format permission from an earlier fleet membership.
+                        sampled = false;
                         (now_ms, Vec::new())
                     }
                 };
                 if let Some(registry) = celld::registry::global() {
+                    // An `on` node trusts `New` only while every live lease says
+                    // its node enforces the writer rule.
+                    registry.set_fleet_enforcing(
+                        sampled
+                            && peers
+                                .iter()
+                                .filter(|peer| peer.expires_ms > view_ms)
+                                .all(|peer| peer.registry_enforced),
+                    );
                     registry.set_fleet(
                         peers
                             .iter()

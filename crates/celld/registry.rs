@@ -87,6 +87,10 @@ impl Mode {
     }
 }
 
+/// How old a fleet sample may be and still show that every node enforces: a few
+/// sample intervals, so a stopped sampler leaves the claims on the listing.
+pub(crate) const FLEET_VIEW_MAX_MS: u64 = 20_000;
+
 /// In `on`, the listing runs beside one `New` answer in this many, to catch a
 /// registry that lost keys.
 pub(crate) const AUDIT_ONE_IN: u32 = 256;
@@ -315,6 +319,8 @@ pub(crate) struct Counters {
     pub guard_audits: AtomicU64,
     pub guard_fallbacks: AtomicU64,
     pub guard_refused: AtomicU64,
+    /// Cells a boot's recovery uploaded before the registry covered them.
+    pub recovery_uncovered: AtomicU64,
     /// Cells that were not queued because the queue was full.
     pub queue_dropped: AtomicU64,
     /// Rechecks that could not tell (a failed read, a closed gate).
@@ -404,6 +410,9 @@ pub struct Registry {
     pub(crate) last_drop_log_ms: AtomicU64,
     /// Shadow lookups beside claims in flight at once.
     shadow_slots: Arc<tokio::sync::Semaphore>,
+    /// When a fleet sample last showed every live node enforcing (monotonic
+    /// ms plus one), or 0.
+    fleet_enforced_at: AtomicU64,
     /// Holders (node and session) whose node log this process recovered, and
     /// when: such a holder is dead, so the role can be taken at once. A later
     /// session of the same node is not one of them.
@@ -475,6 +484,7 @@ impl Registry {
             last_peer_pass_ms: AtomicU64::new(0),
             last_drop_log_ms: AtomicU64::new(0),
             shadow_slots: Arc::new(tokio::sync::Semaphore::new(SHADOW_LOOKUPS)),
+            fleet_enforced_at: AtomicU64::new(0),
             recovered: Mutex::new(HashMap::new()),
         })
     }
@@ -495,6 +505,26 @@ impl Registry {
     pub(crate) fn audit_due(&self) -> bool {
         rand::RngCore::next_u32(&mut crate::asyncrt::rng("registry_audit"))
             .is_multiple_of(AUDIT_ONE_IN)
+    }
+
+    /// What the latest fleet sample said: every live lease enforces the writer
+    /// rule (`true`), or one does not or the sample failed (`false`).
+    pub fn set_fleet_enforcing(&self, all_enforce: bool) {
+        let at = if all_enforce {
+            crate::asyncrt::mono_ms() + 1
+        } else {
+            0
+        };
+        self.fleet_enforced_at.store(at, Ordering::Relaxed);
+    }
+
+    /// Whether a fleet sample taken within [`FLEET_VIEW_MAX_MS`] found every live
+    /// node enforcing the writer rule. A `shadow` node, or a node that predates
+    /// the lease field, can write an object the registry does not cover, so
+    /// while one is live `New` cannot be trusted and the listing decides.
+    pub(crate) fn fleet_enforces(&self) -> bool {
+        let at = self.fleet_enforced_at.load(Ordering::Relaxed);
+        at != 0 && crate::asyncrt::mono_ms().saturating_sub(at) < FLEET_VIEW_MAX_MS
     }
 
     /// A slot for one shadow lookup beside a claim, or `None` (counted) when the
@@ -1052,6 +1082,7 @@ impl Registry {
             ("guard_audits", &counters.guard_audits),
             ("guard_fallbacks", &counters.guard_fallbacks),
             ("guard_refused", &counters.guard_refused),
+            ("recovery_uncovered", &counters.recovery_uncovered),
             ("queue_dropped", &counters.queue_dropped),
             ("sampler_unknown", &counters.sampler_unknown),
             ("mismatches", &counters.mismatches),

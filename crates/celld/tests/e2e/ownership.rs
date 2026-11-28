@@ -98,10 +98,10 @@ async fn lost_record_beside_ltx_is_refused_not_reclaimed() {
         .await;
 
     // The Worker's call to the cell is refused, which the Worker does not catch:
-    // the client gets the refusal as a 503, not an internal error. The registry
-    // decides it: the cell reads `Exists` and no listing runs for the claim. The
-    // node refuses the cell once, when it resumes at start, and the request is
-    // held without asking again.
+    // the client gets the refusal as a 503, not an internal error. The node
+    // refuses the cell once, when it resumes at start, and the request is held
+    // without asking again. That first claim comes before the node's first
+    // fleet sample, so the listing decides it.
     assert_eq!(
         server.get_status("/agent/kept").await,
         reqwest::StatusCode::SERVICE_UNAVAILABLE,
@@ -110,23 +110,6 @@ async fn lost_record_beside_ltx_is_refused_not_reclaimed() {
     assert!(
         server.log_text().contains("celld ownership record lost"),
         "the refusal was not logged"
-    );
-    assert_eq!(
-        guard_counter(&server, "guard_refused").await,
-        1,
-        "the registry did not refuse the claim"
-    );
-    assert!(
-        guard_counter(&server, "exists").await >= 1,
-        "the registry did not answer `exists` for the cell"
-    );
-    assert_eq!(
-        (
-            guard_counter(&server, "guard_audits").await,
-            guard_counter(&server, "guard_fallbacks").await
-        ),
-        (0, 0),
-        "a listing ran for the claim: the registry did not decide it"
     );
     // The refusal is held, so a retry inside the hold is refused without
     // checking the bucket again. Here the record stays missing and the store
@@ -158,6 +141,36 @@ async fn lost_record_beside_ltx_is_refused_not_reclaimed() {
     assert!(
         !server.log_text().contains("registry_mismatch"),
         "the registry disagreed with the listing"
+    );
+    // Once the hold has lapsed and the node has sampled the fleet, the registry
+    // decides the claim: the cell reads `Exists` and no listing runs for it. The
+    // claims before that sample ran the listing, which refused the same way.
+    let probe = &server;
+    let (audits, fallbacks) = wait_until(
+        "the registry to refuse the cell",
+        Duration::from_secs(60),
+        || async {
+            let refused = guard_counter(probe, "guard_refused").await;
+            let before = (
+                guard_counter(probe, "guard_audits").await,
+                guard_counter(probe, "guard_fallbacks").await,
+            );
+            probe.get_status("/agent/kept").await;
+            (guard_counter(probe, "guard_refused").await > refused).then_some(before)
+        },
+    )
+    .await;
+    assert!(
+        guard_counter(&server, "exists").await >= 1,
+        "the registry did not answer `exists` for the cell"
+    );
+    assert_eq!(
+        (
+            guard_counter(&server, "guard_audits").await,
+            guard_counter(&server, "guard_fallbacks").await
+        ),
+        (audits, fallbacks),
+        "a listing ran for the claim: the registry did not decide it"
     );
 }
 

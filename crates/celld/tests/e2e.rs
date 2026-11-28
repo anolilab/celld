@@ -46,6 +46,7 @@ mod e2e {
     pub mod ownership;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
+    pub mod registry_fleet;
     pub mod retire;
     pub mod rpc_streams;
     pub mod runtime_pool;

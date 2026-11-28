@@ -266,6 +266,10 @@ pub struct CapacityPeer {
     pub draining: bool,
     /// This node hosts no cells (`max_resident = 0`), so it can adopt none.
     pub ingress_only: bool,
+    /// This node enforces the birth registry's writer rule
+    /// (`CELLD_BIRTH_REGISTRY=on`). `false` from a `shadow` node, one with the
+    /// registry off and a peer that predates the field.
+    pub registry_enforced: bool,
     /// The process generation that published this lease. A restarted node
     /// keeps its name and publishes a new one.
     pub generation: String,
