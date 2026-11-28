@@ -114,6 +114,8 @@ pub(crate) struct LeaseSessionWire {
 struct MemberCap {
     generation: String,
     capable: bool,
+    /// The session format its lease advertises.
+    format: u32,
     read_ms: u64,
     expires_ms: u64,
 }
@@ -134,6 +136,12 @@ pub(crate) const SESSION_FORMAT: u32 = 1;
 /// node of format 1 ignores `birth` and runs no P3, so it could claim an id
 /// whose record was lost.
 pub(crate) const BIRTH_FORMAT: u32 = 2;
+
+/// The format that adds the `Leaving` and `Left` marks (K3) to the log and the
+/// bundles, with the K1 holds on them. A leave mark rides a round only to members
+/// that advertise it. An older build reads such a mark as the name of a cell that
+/// no id matches, and skips it.
+pub(crate) const LEAVE_FORMAT: u32 = 3;
 
 /// Whether a lease read from the bucket is live and advertises the session
 /// format.
@@ -1662,6 +1670,11 @@ impl BucketOwnership {
     /// another process holds its name now. Reads nothing: the answers come from
     /// [`Self::refresh_member_capability`], which runs off the ship path.
     pub fn members_cached_capable(&self, members: &[(String, String)]) -> Option<bool> {
+        self.members_cached_at(members, SESSION_FORMAT)
+    }
+
+    /// [`Self::members_cached_capable`] for marks that need at least `min_format`.
+    pub fn members_cached_at(&self, members: &[(String, String)], min_format: u32) -> Option<bool> {
         {
             let mut wanted = self.wanted_members.lock().unwrap();
             wanted.extend(members.iter().map(|(node, _)| node.clone()));
@@ -1678,7 +1691,7 @@ impl BucketOwnership {
             {
                 return None;
             }
-            all_capable &= cap.capable;
+            all_capable &= cap.format >= min_format && cap.capable;
         }
         Some(all_capable)
     }
@@ -1714,6 +1727,7 @@ impl BucketOwnership {
                         MemberCap {
                             generation: lease.generation.clone(),
                             capable: lease_capable(&lease, wall),
+                            format: lease_format(&lease, wall),
                             read_ms: crate::asyncrt::mono_ms(),
                             expires_ms: lease.expires_ms,
                         },
@@ -1889,6 +1903,14 @@ impl BucketOwnership {
                 )),
             }
         };
+        // The test knob: announce and confirm a leave for the id that was just
+        // granted, so that the marks of K3 travel the log, the bundles and the
+        // recovery.
+        if granted.is_ok() && session.is_granted(counter) && crate::session::test_leave_marks() {
+            if let Ok((nonce, _proof)) = session.queue_leaving(cell, 1) {
+                let _ = session.queue_left(cell, &nonce);
+            }
+        }
         crate::session::tolerate(session, "grant", granted)
     }
 
@@ -2246,7 +2268,7 @@ impl BucketOwnership {
                     tag: session.tag(),
                     carried: record.tags.iter().skip(1).cloned().collect(),
                     mode: session.mode(),
-                    format: BIRTH_FORMAT,
+                    format: LEAVE_FORMAT,
                 }
             }),
         })

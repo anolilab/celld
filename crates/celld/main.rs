@@ -4785,8 +4785,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 probe.upgrade().is_some_and(|manager| manager.proving())
             });
             let gate = bucket_ownership.clone();
-            celld::session::set_mark_gate(Box::new(move |members| {
-                gate.members_cached_capable(members)
+            celld::session::set_mark_gate(Box::new(move |members, min_format| {
+                gate.members_cached_at(members, min_format)
             }));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             // Recovery-before-install is fatal for every posture: the

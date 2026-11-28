@@ -20,7 +20,8 @@ use crate::engine_api::{
 use crate::ownership_store::RecordReader;
 use crate::session_store::{self as store, Chunk, Header, CHUNK};
 use anyhow::Context;
-use celld_logic::session::SessionTags;
+use celld_logic::session::{LeftEntry, SessionTags};
+use celld_logic::session_leave::{apply_leave_mark, leave_mark_cell, need_met, LeaveMark, Need};
 use celld_logic::OwnerRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,10 +38,25 @@ const SHADOW_RELOAD_TRACES: std::time::Duration = std::time::Duration::from_secs
 /// Turns tagged minting on in a debug build, for tests only.
 const TEST_TAGGED_IDS: &str = "CELLD_TEST_TAGGED_IDS";
 
+/// Makes a session announce and confirm a leave for each id it grants, in a debug
+/// build, for tests only: nothing else sends a `Leaving` or a `Left` before a cell
+/// can be lazy, and the wire, the holds and the recovery of those marks need
+/// traffic.
+const TEST_LEAVE_MARKS: &str = "CELLD_TEST_LEAVE_MARKS";
+
+pub(crate) fn test_leave_marks() -> bool {
+    cfg!(debug_assertions) && std::env::var(TEST_LEAVE_MARKS).is_ok_and(|value| value == "1")
+}
+
 /// A release build refuses to start with the test knob set, so that no
 /// deployment mints tagged ids by accident.
 pub fn refuse_test_knobs() -> anyhow::Result<()> {
-    refuse_knob(cfg!(debug_assertions), std::env::var(TEST_TAGGED_IDS).ok())
+    refuse_knob(cfg!(debug_assertions), std::env::var(TEST_TAGGED_IDS).ok())?;
+    anyhow::ensure!(
+        cfg!(debug_assertions) || std::env::var(TEST_LEAVE_MARKS).is_err(),
+        "{TEST_LEAVE_MARKS} is for tests of a debug build and is refused here"
+    );
+    Ok(())
 }
 
 fn refuse_knob(debug_build: bool, value: Option<String>) -> anyhow::Result<()> {
@@ -95,6 +111,44 @@ pub(crate) enum IdRefusal {
     Unissued,
 }
 
+/// The left entry of a chunk as the logic crate reads it.
+pub(crate) fn entry_of(left: &store::Left) -> LeftEntry {
+    LeftEntry {
+        epoch: left.epoch,
+        nonces: left.nonces.clone(),
+        done: left.done.clone(),
+    }
+}
+
+/// The left entry of a chunk after the leave of the session is merged into it: every
+/// nonce the session announced, and its confirmation if the chunk has none.
+pub(crate) fn merge_left(held: Option<&store::Left>, entry: &LeftEntry) -> store::Left {
+    let mut merged = held.map(entry_of);
+    for nonce in &entry.nonces {
+        merged = Some(apply_leave_mark(
+            merged,
+            &LeaveMark::Leaving {
+                epoch: entry.epoch,
+                nonce: nonce.clone(),
+            },
+        ));
+    }
+    if let Some(done) = &entry.done {
+        merged = Some(apply_leave_mark(
+            merged,
+            &LeaveMark::Left {
+                nonce: done.clone(),
+            },
+        ));
+    }
+    let merged = merged.unwrap_or_else(|| entry.clone());
+    store::Left {
+        epoch: merged.epoch,
+        nonces: merged.nonces,
+        done: merged.done,
+    }
+}
+
 /// A change to the left entry of one cell.
 enum LeftChange {
     Announce { epoch: u64, nonce: String },
@@ -129,6 +183,12 @@ pub struct Session {
     left: Mutex<BTreeSet<u64>>,
     /// The cell of each granted counter, for the marks that ride a bundle.
     granted_scopes: Mutex<BTreeMap<u64, String>>,
+    /// The leaves this session announced or confirmed, by counter: what its
+    /// `Leaving` and `Left` marks say, merged. A checkpoint writes them into the
+    /// chunks, and a bundle carries the marks until it has.
+    leaves: Mutex<BTreeMap<u64, LeftEntry>>,
+    /// The left entries that the chunks in the bucket hold, by counter.
+    left_written: Mutex<BTreeMap<u64, LeftEntry>>,
     /// A write that waits for a bit asks for a checkpoint now.
     nudge: tokio::sync::Notify,
     /// The session stopped granting: its header closed, or its seal began.
@@ -201,6 +261,8 @@ impl Session {
             dirty: Mutex::default(),
             checkpointed: Mutex::default(),
             granted_scopes: Mutex::default(),
+            leaves: Mutex::default(),
+            left_written: Mutex::default(),
             claimed: Mutex::default(),
             left: Mutex::default(),
             pending: Mutex::default(),
@@ -760,7 +822,52 @@ async fn hold_for_bit(
 pub(crate) struct PendingMark {
     pub scope: String,
     pub counter: u64,
+    pub kind: MarkKind,
     pub done: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// What a mark of the session says.
+pub(crate) enum MarkKind {
+    Grant,
+    Leave(LeaveMark),
+}
+
+/// What a mark waits for in the chunks before a bundle that carries it may be
+/// deleted, or the leader may let a follower truncate it (K1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hold {
+    pub counter: u64,
+    pub need: Need,
+}
+
+impl PendingMark {
+    /// The name the mark carries on the wire and in a bundle: the cell for a
+    /// `Grant`, the cell with a suffix for a leave mark.
+    pub(crate) fn wire_cell(&self) -> String {
+        match &self.kind {
+            MarkKind::Grant => self.scope.clone(),
+            MarkKind::Leave(mark) => leave_mark_cell(&self.scope, mark),
+        }
+    }
+
+    /// The byte of the entry that says what kind of mark it is.
+    pub(crate) fn wire_kind(&self) -> u8 {
+        match self.kind {
+            MarkKind::Grant => b'G',
+            MarkKind::Leave(_) => b'L',
+        }
+    }
+
+    pub(crate) fn hold(&self) -> Hold {
+        Hold {
+            counter: self.counter,
+            need: match &self.kind {
+                MarkKind::Grant => Need::Bit,
+                MarkKind::Leave(LeaveMark::Leaving { nonce, .. }) => Need::Nonce(nonce.clone()),
+                MarkKind::Leave(LeaveMark::Left { nonce }) => Need::Done(nonce.clone()),
+            },
+        }
+    }
 }
 
 static MARKS: Mutex<Vec<PendingMark>> = Mutex::new(Vec::new());
@@ -773,6 +880,26 @@ pub(crate) fn enqueue_mark(scope: &str, counter: u64) -> tokio::sync::oneshot::R
     MARKS.lock().expect("marks poisoned").push(PendingMark {
         scope: scope.to_string(),
         counter,
+        kind: MarkKind::Grant,
+        done,
+    });
+    if let Some(wake) = SHIP_WAKE.get() {
+        wake.notify_one();
+    }
+    wait
+}
+
+/// Queue a `Leaving` or `Left` mark of `scope` for the next ship round.
+pub(crate) fn enqueue_leave_mark(
+    scope: &str,
+    counter: u64,
+    mark: LeaveMark,
+) -> tokio::sync::oneshot::Receiver<bool> {
+    let (done, wait) = tokio::sync::oneshot::channel();
+    MARKS.lock().expect("marks poisoned").push(PendingMark {
+        scope: scope.to_string(),
+        counter,
+        kind: MarkKind::Leave(mark),
         done,
     });
     if let Some(wake) = SHIP_WAKE.get() {
@@ -796,7 +923,7 @@ pub(crate) fn take_marks() -> Vec<PendingMark> {
 /// Tells, from what was read off the ship path, whether every one of the given
 /// members (node and process generation) can read marks: `Some` when a fresh
 /// answer holds for all of them, `None` when it does not.
-pub type MarkGate = Box<dyn Fn(&[(String, String)]) -> Option<bool> + Send + Sync>;
+pub type MarkGate = Box<dyn Fn(&[(String, String)], u32) -> Option<bool> + Send + Sync>;
 
 static MARK_GATE: OnceLock<MarkGate> = OnceLock::new();
 
@@ -821,11 +948,38 @@ pub(crate) fn marks_for_round(members: &[(String, String)]) -> Vec<PendingMark> 
         return Vec::new();
     }
     let pending = take_marks();
-    let capable = MARK_GATE
-        .get()
-        .is_none_or(|gate| gate(members) == Some(true));
+    let capable = |min_format| {
+        MARK_GATE
+            .get()
+            .is_none_or(|gate| gate(members, min_format) == Some(true))
+    };
     let shadow = current().is_some_and(|session| !session.fails_closed());
-    marks_to_ship(pending, capable, shadow)
+    marks_by_format(pending, capable, shadow)
+}
+
+/// The marks of a grant need members that read them; the leave marks need members
+/// of the format that adds them. A member of an older format would take the body,
+/// but nothing there would hold the mark for the checkpoint, so a leave mark is not
+/// shipped to it: its waiter is told, and the leave is announced another way.
+fn marks_by_format(
+    pending: Vec<PendingMark>,
+    capable: impl Fn(u32) -> bool,
+    shadow: bool,
+) -> Vec<PendingMark> {
+    let (grants, leaves): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .partition(|mark| matches!(mark.kind, MarkKind::Grant));
+    let mut ship = marks_to_ship(
+        grants,
+        capable(crate::ownership_store::SESSION_FORMAT),
+        shadow,
+    );
+    ship.extend(marks_to_ship(
+        leaves,
+        capable(crate::ownership_store::LEAVE_FORMAT),
+        shadow,
+    ));
+    ship
 }
 
 fn marks_to_ship(pending: Vec<PendingMark>, capable: bool, shadow: bool) -> Vec<PendingMark> {
@@ -849,14 +1003,29 @@ fn marks_to_ship(pending: Vec<PendingMark>, capable: bool, shadow: bool) -> Vec<
 
 static STRICT_MARK_DROPS: AtomicU64 = AtomicU64::new(0);
 
+/// What a mark name read from a bundle waits for, for a cell of this session:
+/// `None` for a name that is no cell of it.
+pub(crate) fn hold_of_mark_cell(session: &Session, name: &str) -> Option<Hold> {
+    let (scope, leave) = celld_logic::session_leave::split_mark_cell(name);
+    let counter = session.own_counter_of_scope(scope)?;
+    Some(Hold {
+        counter,
+        need: match leave {
+            None => Need::Bit,
+            Some(LeaveMark::Leaving { nonce, .. }) => Need::Nonce(nonce),
+            Some(LeaveMark::Left { nonce }) => Need::Done(nonce),
+        },
+    })
+}
+
 pub(crate) fn marks_pending() -> bool {
     !MARKS.lock().expect("marks poisoned").is_empty()
 }
 
 /// Whether the bit of every counter is in a chunk in the bucket. A follower
 /// may truncate a batch with marks only then.
-pub(crate) fn marks_checkpointed(counters: &[u64]) -> bool {
-    counters.is_empty() || current().is_none_or(|session| marks_satisfied(session, counters))
+pub(crate) fn marks_checkpointed(holds: &[Hold]) -> bool {
+    holds.is_empty() || current().is_none_or(|session| marks_satisfied(session, holds))
 }
 
 /// Whether the marks of `counters` no longer hold back a bundle or a follower's
@@ -864,12 +1033,19 @@ pub(crate) fn marks_checkpointed(counters: &[u64]) -> bool {
 /// without sealing (a chunk or header lost under it, a rival's seal) and nothing
 /// will ever write them. In `shadow` that is enough; `read` and `on` rest on the
 /// bits and keep holding.
-fn marks_satisfied(session: &Session, counters: &[u64]) -> bool {
+fn marks_satisfied(session: &Session, holds: &[Hold]) -> bool {
     if !session.fails_closed() && session.is_closed() && !session.sealing.load(Ordering::SeqCst) {
         return true;
     }
-    let written = session.checkpointed.lock().expect("checkpointed poisoned");
-    counters.iter().all(|counter| written.contains(counter))
+    let bits = session.checkpointed.lock().expect("checkpointed poisoned");
+    let left = session.left_written.lock().expect("left written poisoned");
+    holds.iter().all(|hold| {
+        need_met(
+            &hold.need,
+            bits.contains(&hold.counter),
+            left.get(&hold.counter),
+        )
+    })
 }
 
 /// How often the session writes the chunks that changed.
@@ -1011,6 +1187,137 @@ impl Session {
             .filter(|(counter, _)| !written.contains(counter))
             .map(|(counter, scope)| (*counter, scope.clone()))
             .collect()
+    }
+
+    /// The leave marks whose entry no chunk holds yet, as the name they carry and
+    /// what they wait for. A bundle carries them with its rows, so a recoverer that
+    /// finds the bundle finds the mark.
+    pub(crate) fn unchecked_leave_marks(&self) -> Vec<(String, Hold)> {
+        let scopes = self.granted_scopes.lock().expect("granted scopes poisoned");
+        let written = self.left_written.lock().expect("left written poisoned");
+        let mut out = Vec::new();
+        for (counter, entry) in self.leaves.lock().expect("leaves poisoned").iter() {
+            let Some(scope) = scopes.get(counter) else {
+                continue;
+            };
+            let held = written.get(counter);
+            for nonce in &entry.nonces {
+                if held.is_none_or(|held| !held.nonces.contains(nonce)) {
+                    out.push((
+                        leave_mark_cell(
+                            scope,
+                            &LeaveMark::Leaving {
+                                epoch: entry.epoch,
+                                nonce: nonce.clone(),
+                            },
+                        ),
+                        Hold {
+                            counter: *counter,
+                            need: Need::Nonce(nonce.clone()),
+                        },
+                    ));
+                }
+            }
+            if let Some(done) = &entry.done {
+                if held.is_none_or(|held| held.done.as_ref() != Some(done)) {
+                    out.push((
+                        leave_mark_cell(
+                            scope,
+                            &LeaveMark::Left {
+                                nonce: done.clone(),
+                            },
+                        ),
+                        Hold {
+                            counter: *counter,
+                            need: Need::Done(done.clone()),
+                        },
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// K3, step 1 with an ensemble: announce the leave of `scope` at `epoch` under a
+    /// new nonce. The `Leaving` mark rides the next ship round, and the receiver
+    /// answers `true` when every member confirmed it. A left entry implies the
+    /// granted bit, so the cell is granted here too.
+    pub fn queue_leaving(
+        &self,
+        scope: &str,
+        epoch: u64,
+    ) -> anyhow::Result<(String, tokio::sync::oneshot::Receiver<bool>)> {
+        let counter = self
+            .own_counter_of_scope(scope)
+            .with_context(|| format!("{scope} is not an id of this session"))?;
+        anyhow::ensure!(self.grant_scope(scope), "the session closed");
+        let mut nonce = [0_u8; 8];
+        getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("nonce: {error}"))?;
+        let nonce = hex(&nonce);
+        let mark = LeaveMark::Leaving {
+            epoch,
+            nonce: nonce.clone(),
+        };
+        self.note_leave(counter, &mark)?;
+        Ok((nonce, enqueue_leave_mark(scope, counter, mark)))
+    }
+
+    /// K3, step 3 with an ensemble: confirm the leave under `nonce`, which must be
+    /// one that this session announced.
+    pub fn queue_left(
+        &self,
+        scope: &str,
+        nonce: &str,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<bool>> {
+        let counter = self
+            .own_counter_of_scope(scope)
+            .with_context(|| format!("{scope} is not an id of this session"))?;
+        let mark = LeaveMark::Left {
+            nonce: nonce.to_string(),
+        };
+        self.note_leave(counter, &mark)?;
+        Ok(enqueue_leave_mark(scope, counter, mark))
+    }
+
+    /// Record a mark in the leaves of the session, and ask the chunk to be written.
+    fn note_leave(&self, counter: u64, mark: &LeaveMark) -> anyhow::Result<()> {
+        let mut leaves = self.leaves.lock().expect("leaves poisoned");
+        let held = leaves.get(&counter).cloned();
+        match (mark, &held) {
+            (LeaveMark::Leaving { nonce, .. }, Some(entry)) => {
+                anyhow::ensure!(
+                    entry.done.is_none(),
+                    "the leave of counter {counter} is confirmed already"
+                );
+                anyhow::ensure!(
+                    entry.nonces.contains(nonce)
+                        || entry.nonces.len() < celld_logic::session_leave::MAX_NONCES,
+                    "the leave of counter {counter} used its nonces"
+                );
+            }
+            (LeaveMark::Left { nonce }, entry) => {
+                anyhow::ensure!(
+                    entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.nonces.contains(nonce)),
+                    "the nonce of counter {counter} was never announced"
+                );
+                anyhow::ensure!(
+                    entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.done.as_ref().is_none_or(|done| done == nonce)),
+                    "the leave of counter {counter} is confirmed under another nonce"
+                );
+            }
+            (LeaveMark::Leaving { .. }, None) => {}
+        }
+        leaves.insert(counter, apply_leave_mark(held, mark));
+        drop(leaves);
+        self.dirty
+            .lock()
+            .expect("dirty poisoned")
+            .insert(counter / CHUNK);
+        Ok(())
     }
 
     /// This session wrote the standard-path record of the waived id.
@@ -1253,6 +1560,12 @@ impl Session {
                             if matches!(change, LeftChange::Confirm { .. }) {
                                 self.left.lock().expect("left poisoned").insert(*counter);
                             }
+                            if let Some(held) = next.left.get(counter) {
+                                self.left_written
+                                    .lock()
+                                    .expect("left written poisoned")
+                                    .insert(*counter, entry_of(held));
+                            }
                         }
                         self.held.lock().await.chunks.insert(chunk, (next, token));
                         done = true;
@@ -1424,12 +1737,25 @@ impl Session {
     /// [`Self::grant_scope`] takes them, so the two cannot deadlock, and a grant
     /// cannot slip between the check and the removal.
     fn settle_dirty(&self, chunk: u64, written: &Chunk) {
+        // A leave that the written chunk does not hold yet keeps the chunk dirty.
+        let leave_missing = self
+            .leaves
+            .lock()
+            .expect("leaves poisoned")
+            .range(chunk * CHUNK..(chunk + 1) * CHUNK)
+            .any(|(counter, entry)| {
+                written.left.get(counter).is_none_or(|held| {
+                    !entry.nonces.iter().all(|nonce| held.nonces.contains(nonce))
+                        || (entry.done.is_some() && held.done != entry.done)
+                })
+            });
         let granted = self.granted.lock().expect("granted poisoned");
         let mut dirty = self.dirty.lock().expect("dirty poisoned");
         dirty.remove(&chunk);
-        if granted
-            .range(chunk * CHUNK..(chunk + 1) * CHUNK)
-            .any(|counter| !written.granted.contains(counter))
+        if leave_missing
+            || granted
+                .range(chunk * CHUNK..(chunk + 1) * CHUNK)
+                .any(|counter| !written.granted.contains(counter))
         {
             dirty.insert(chunk);
         }
@@ -1465,6 +1791,20 @@ impl Session {
                 .collect();
             let mut next = current.clone();
             next.granted.extend(range);
+            // The leaves of this chunk's range join its left entries, and imply the
+            // granted bit.
+            let leaves: Vec<(u64, LeftEntry)> = self
+                .leaves
+                .lock()
+                .expect("leaves poisoned")
+                .range(chunk * CHUNK..(chunk + 1) * CHUNK)
+                .map(|(counter, entry)| (*counter, entry.clone()))
+                .collect();
+            for (counter, entry) in &leaves {
+                let merged = merge_left(next.left.get(counter), entry);
+                next.left.insert(*counter, merged);
+                next.granted.insert(*counter);
+            }
             if next == current {
                 self.settle_dirty(chunk, &current);
                 continue;
@@ -1476,6 +1816,16 @@ impl Session {
                         .lock()
                         .expect("checkpointed poisoned")
                         .extend(next.granted.iter().copied());
+                    {
+                        let mut written = self.left_written.lock().expect("left written poisoned");
+                        let mut left = self.left.lock().expect("left poisoned");
+                        for (counter, held) in &next.left {
+                            written.insert(*counter, entry_of(held));
+                            if held.done.is_some() {
+                                left.insert(*counter);
+                            }
+                        }
+                    }
                     self.settle_dirty(chunk, &next);
                     self.held.lock().await.chunks.insert(chunk, (next, token));
                 }
@@ -2625,6 +2975,183 @@ mod tests {
         settling.join().unwrap();
     }
 
+    /// A leave mark rides a round only to members of the format that adds it; a
+    /// grant needs the older one only. A round to a member of the older format
+    /// keeps its grants and drops the leave marks, telling their waiters.
+    #[test]
+    fn a_leave_mark_is_shipped_only_to_members_of_its_format() {
+        use crate::ownership_store::SESSION_FORMAT;
+        let marks = || {
+            let mut waiters = Vec::new();
+            let mut pending = Vec::new();
+            for (counter, kind) in [
+                (0, MarkKind::Grant),
+                (
+                    1,
+                    MarkKind::Leave(LeaveMark::Leaving {
+                        epoch: 1,
+                        nonce: "n".into(),
+                    }),
+                ),
+                (1, MarkKind::Leave(LeaveMark::Left { nonce: "n".into() })),
+            ] {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                pending.push(PendingMark {
+                    scope: "Agent:00".into(),
+                    counter,
+                    kind,
+                    done,
+                });
+                waiters.push(wait);
+            }
+            (pending, waiters)
+        };
+        // Every member has the new format: all three ship.
+        let (pending, _waiters) = marks();
+        assert_eq!(marks_by_format(pending, |_| true, true).len(), 3);
+        // A member of the older format: the grant ships, the leave marks do not.
+        let (pending, mut waiters) = marks();
+        let shipped = marks_by_format(pending, |format| format <= SESSION_FORMAT, true);
+        assert_eq!(shipped.len(), 1);
+        assert!(matches!(shipped[0].kind, MarkKind::Grant));
+        assert_eq!(waiters[1].try_recv(), Ok(false), "told: not shipped");
+        assert_eq!(waiters[2].try_recv(), Ok(false));
+        // A member that cannot read marks at all: nothing ships.
+        let (pending, _waiters) = marks();
+        assert!(marks_by_format(pending, |_| false, true).is_empty());
+    }
+
+    /// The name of a leave mark carries the cell, and an older build that finds no
+    /// id in it skips it: it is no counter of this session.
+    #[test]
+    fn a_leave_mark_is_no_cell_to_a_reader_that_does_not_know_it() {
+        let session = established([3; 8]);
+        let scope = scope_for(&session, 5);
+        let leaving = leave_mark_cell(
+            &scope,
+            &LeaveMark::Leaving {
+                epoch: 2,
+                nonce: "ab".into(),
+            },
+        );
+        // The reader from before the leave marks asks for the counter of the name.
+        assert_eq!(session.own_counter_of_scope(&leaving), None);
+        assert_eq!(session.own_counter_of_scope(&scope), Some(5));
+        // This build reads both.
+        let hold = hold_of_mark_cell(&session, &leaving).unwrap();
+        assert_eq!(
+            hold,
+            Hold {
+                counter: 5,
+                need: Need::Nonce("ab".into())
+            }
+        );
+        assert_eq!(hold_of_mark_cell(&session, &scope).unwrap().need, Need::Bit);
+        assert!(hold_of_mark_cell(&session, "Agent:nothex").is_none());
+    }
+
+    /// K3 with an ensemble, at the session: the marks announce and confirm, the
+    /// bundle carries them until a checkpoint wrote the chunk, and the chunk then
+    /// holds the left entry and the granted bit.
+    #[tokio::test]
+    async fn the_leave_marks_are_held_until_a_checkpoint_writes_the_chunk() {
+        crate::asyncrt::install_test_host_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = crate::bucket::Bucket::open_dev(&dir.path().join("bucket.db")).unwrap();
+        let session = Session::with_tag(Mode::Shadow, [9; 8], &[]);
+        session.open(&bucket, "n", "g").await.unwrap();
+        session.issued.store(10, Ordering::SeqCst);
+        let scope = scope_for(&session, 4);
+        // A nonce that was never announced confirms nothing.
+        assert!(session.queue_left(&scope, "nope").is_err());
+        let (nonce, _wait) = session.queue_leaving(&scope, 2).unwrap();
+        assert!(session.is_granted(4), "a leave implies the grant");
+        // The announcement waits for the chunk; so does its confirmation.
+        let waiting: Vec<Hold> = session
+            .unchecked_leave_marks()
+            .into_iter()
+            .map(|(_, hold)| hold)
+            .collect();
+        assert_eq!(
+            waiting,
+            [Hold {
+                counter: 4,
+                need: Need::Nonce(nonce.clone())
+            }]
+        );
+        assert!(!marks_satisfied(&session, &waiting));
+        let _wait = session.queue_left(&scope, &nonce).unwrap();
+        let waiting: Vec<Hold> = session
+            .unchecked_leave_marks()
+            .into_iter()
+            .map(|(_, hold)| hold)
+            .collect();
+        assert_eq!(waiting.len(), 2, "the announcement and the confirmation");
+        // A second announcement after the confirmation is refused.
+        assert!(session.queue_leaving(&scope, 3).is_err());
+        session.checkpoint(&bucket).await.unwrap();
+        let chunk = match store::read_chunk(&bucket, &session.tag(), 0).await.unwrap() {
+            store::Read::Found(found, _) => found,
+            _ => panic!("a chunk"),
+        };
+        assert!(chunk.granted.contains(&4));
+        assert_eq!(chunk.left[&4].epoch, 2);
+        assert_eq!(chunk.left[&4].nonces, std::slice::from_ref(&nonce));
+        assert_eq!(chunk.left[&4].done, Some(nonce));
+        // Written: nothing is carried any more, and nothing is held.
+        assert!(session.unchecked_leave_marks().is_empty());
+        assert!(marks_satisfied(&session, &waiting));
+        assert!(session.has_left(4));
+        assert!(session.dirty.lock().unwrap().is_empty());
+    }
+
+    /// A recoverer that gathers the leave marks from the followers or a bundle
+    /// seals them into the chunk: the left entry with its confirmation, and the
+    /// granted bit that it implies.
+    #[tokio::test]
+    async fn a_seal_writes_the_leave_marks_it_gathered_into_the_chunk() {
+        crate::asyncrt::install_test_host_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = crate::bucket::Bucket::open_dev(&dir.path().join("bucket.db")).unwrap();
+        let session = Session::with_tag(Mode::Shadow, [10; 8], &[]);
+        session.open(&bucket, "n", "g").await.unwrap();
+        session.issued.store(10, Ordering::SeqCst);
+        let scope = scope_for(&session, 6);
+        let marks: BTreeSet<String> = [
+            leave_mark_cell(
+                &scope,
+                &LeaveMark::Leaving {
+                    epoch: 2,
+                    nonce: "aa".into(),
+                },
+            ),
+            leave_mark_cell(&scope, &LeaveMark::Left { nonce: "aa".into() }),
+            // A name that is no mark of a cell of this session.
+            "Agent:nothex#left#zz".to_string(),
+        ]
+        .into();
+        store::seal_session(&bucket, &session.tag(), &BTreeSet::new(), &marks)
+            .await
+            .unwrap();
+        let chunk = match store::read_chunk(&bucket, &session.tag(), 0).await.unwrap() {
+            store::Read::Found(found, _) => found,
+            _ => panic!("a chunk"),
+        };
+        assert_eq!(chunk.state, store::State::Sealed);
+        assert!(chunk.granted.contains(&6), "a left entry implies the bit");
+        assert_eq!(chunk.left.len(), 1);
+        assert_eq!(chunk.left[&6].epoch, 2);
+        assert_eq!(chunk.left[&6].nonces, ["aa".to_string()]);
+        assert_eq!(chunk.left[&6].done, Some("aa".into()));
+    }
+
+    fn bit(counter: u64) -> Hold {
+        Hold {
+            counter,
+            need: Need::Bit,
+        }
+    }
+
     /// A session that ended its grants without sealing leaves nothing to wait
     /// for in `shadow`, so a shipped batch whose marks were never checkpointed
     /// is not held for ever; `read` and `on` keep the hold.
@@ -2633,16 +3160,22 @@ mod tests {
         let shadow = established([1; 8]);
         let strict = Session::with_tag(Mode::On, [2; 8], &[]);
         for session in [&shadow, &strict] {
-            assert!(!marks_satisfied(session, &[0]), "open and unwritten");
+            assert!(!marks_satisfied(session, &[bit(0)]), "open and unwritten");
             session.closed.store(true, Ordering::SeqCst);
         }
-        assert!(marks_satisfied(&shadow, &[0]), "closed under it, in shadow");
-        assert!(!marks_satisfied(&strict, &[0]), "read and on keep holding");
+        assert!(
+            marks_satisfied(&shadow, &[bit(0)]),
+            "closed under it, in shadow"
+        );
+        assert!(
+            !marks_satisfied(&strict, &[bit(0)]),
+            "read and on keep holding"
+        );
         // A close that is a seal in progress still waits for its bits.
         shadow.sealing.store(true, Ordering::SeqCst);
-        assert!(!marks_satisfied(&shadow, &[0]));
+        assert!(!marks_satisfied(&shadow, &[bit(0)]));
         shadow.checkpointed.lock().unwrap().insert(0);
-        assert!(marks_satisfied(&shadow, &[0]));
+        assert!(marks_satisfied(&shadow, &[bit(0)]));
     }
 
     /// A session that is given up stops counting: nothing is advertised, written
@@ -2696,6 +3229,7 @@ mod tests {
                 PendingMark {
                     scope: scope.to_string(),
                     counter: 0,
+                    kind: MarkKind::Grant,
                     done,
                 },
                 wait,

@@ -860,6 +860,208 @@ async fn a_node_with_the_flag_off_recovers_the_marks_that_shadow_wrote() {
     .await;
 }
 
+/// `shadow` with the test knob that announces and confirms a leave for every
+/// granted id, and no checkpoint for an hour: the only trace of a leave is the
+/// marks in the bundles and on the followers.
+const LEAVES: &[(&str, &str)] = &[
+    ("CELLD_LAZY_BIRTH", "shadow"),
+    ("CELLD_TEST_TAGGED_IDS", "1"),
+    ("CELLD_TEST_LEAVE_MARKS", "1"),
+    ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "3600000"),
+];
+
+/// Wait for a bundle that carries a `Left` mark, and for the mark in a bundle to be
+/// held: the bundle is not deleted while no checkpoint wrote the chunk.
+async fn wait_for_a_left_mark(fleet: &Fleet) {
+    wait_until(
+        "a bundle with a Left mark",
+        Duration::from_secs(60),
+        || async {
+            for key in fleet.keys("log/").await {
+                if !key.ends_with(".ltxb") {
+                    continue;
+                }
+                let (bytes, _) = fleet.bucket.get(&key).await.ok()??;
+                if celld_ltx::bundle::decode_marks(&bytes)
+                    .ok()?
+                    .iter()
+                    .any(|name| name.contains("#left#"))
+                {
+                    return Some(());
+                }
+            }
+            None
+        },
+    )
+    .await;
+}
+
+/// K3's marks travel the log: a `Leaving` and a `Left` for each id that a node
+/// granted, with no checkpoint. When the minting node is killed, the recoverer
+/// reads them from the followers' tails and the bundles, and the sealed chunk
+/// holds the left entry of each id, confirmed, and its granted bit.
+#[tokio::test]
+async fn leave_marks_that_no_checkpoint_wrote_survive_the_loss_of_the_minting_node() {
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 4).await;
+        let tag = ids[0][..16].to_string();
+        wait_for_a_left_mark(&fleet).await;
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        assert!(
+            chunk["left"].as_object().is_none_or(|left| left.is_empty()),
+            "no checkpoint ran: {chunk}"
+        );
+        fleet.nodes[0].kill();
+        wait_until(
+            "another node to serve the id",
+            Duration::from_secs(180),
+            || async {
+                for node in [1, 2] {
+                    if let Some(out) = fleet.get_json(node, &format!("/bump?id={}", ids[0])).await {
+                        return Some(out);
+                    }
+                }
+                None
+            },
+        )
+        .await;
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        assert_eq!(chunk["state"], "sealed", "{chunk}");
+        for id in &ids {
+            let counter = counter_of(&header, id);
+            let entry = &chunk["left"][counter.to_string()];
+            assert!(
+                chunk["granted"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(counter)),
+                "a left entry implies the bit: {chunk}"
+            );
+            assert_eq!(entry["epoch"], 1, "{chunk}");
+            assert_eq!(entry["nonces"].as_array().map(Vec::len), Some(1), "{chunk}");
+            assert_eq!(entry["done"], entry["nonces"][0], "{chunk}");
+        }
+        let losses: Vec<String> = fleet
+            .keys("log/")
+            .await
+            .into_iter()
+            .filter(|key| key.ends_with(".loss.json"))
+            .collect();
+        assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        assert_taker_agrees(&fleet, true).await;
+        fleet
+    })
+    .await;
+}
+
+/// Rolling back to `off` after leave marks were written: the node that comes back
+/// with the flag off recovers the log that holds them cleanly (it skips marks it
+/// does not act on), declares no loss, and every agent still answers with its last
+/// write.
+#[tokio::test]
+async fn a_node_with_the_flag_off_recovers_the_leave_marks_that_shadow_wrote() {
+    let off: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", "off")];
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 6).await;
+        wait_for_a_left_mark(&fleet).await;
+        fleet.nodes[0].kill();
+        fleet.respawn(0, off).await;
+        wait_until(
+            "the predecessor log to be recovered and sealed",
+            Duration::from_secs(120),
+            || async {
+                fleet.nodes[0]
+                    .log()
+                    .contains("node log recovered and sealed")
+                    .then_some(())
+            },
+        )
+        .await;
+        let losses: Vec<String> = fleet
+            .keys("log/")
+            .await
+            .into_iter()
+            .filter(|key| key.ends_with(".loss.json"))
+            .collect();
+        assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
+                fleet.get_json(1, &format!("/bump?id={id}")).await
+            })
+            .await;
+            assert_eq!(n["n"], 2, "a write was lost");
+        }
+        fleet
+    })
+    .await;
+}
+
+/// A node restarted in the same mode finds its own marks again: the node that
+/// comes back with the flag on and the knob on recovers the log with the marks,
+/// starts a new session, and the old one is sealed with its left entries.
+#[tokio::test]
+async fn a_restart_in_the_same_mode_recovers_its_leave_marks() {
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 4).await;
+        let tag = ids[0][..16].to_string();
+        wait_for_a_left_mark(&fleet).await;
+        fleet.nodes[0].kill();
+        fleet.respawn(0, LEAVES).await;
+        wait_until(
+            "the predecessor session to be sealed",
+            Duration::from_secs(120),
+            || async {
+                let header = fleet.object(&format!("fleet/sessions/{tag}.json")).await?;
+                (header["state"] == "sealed").then_some(())
+            },
+        )
+        .await;
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        for id in &ids {
+            let entry = &chunk["left"][counter_of(&header, id).to_string()];
+            assert!(entry["done"].is_string(), "a confirmed leave: {chunk}");
+        }
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
+                fleet.get_json(1, &format!("/bump?id={id}")).await
+            })
+            .await;
+            assert_eq!(n["n"], 2, "a write was lost");
+        }
+        fleet
+    })
+    .await;
+}
+
 /// In `shadow` nothing rests on a grant: a request that gives up waiting for the
 /// fleet proof of its `Grant` does not fail, the cell is not left pending, and
 /// every later request for it is answered. The failure is logged and the id is
@@ -2182,7 +2384,7 @@ async fn a_node_with_the_flag_off_forwards_an_undecided_minted_id_to_its_minter(
         // A build with these rules says so in its lease: a session grants without a
         // read only while every live lease advertises this format.
         let lease = fleet.object("nodes/lazy-0.json").await.expect("a lease");
-        assert_eq!(lease["session"]["format"], 2, "{lease}");
+        assert_eq!(lease["session"]["format"], 3, "{lease}");
     };
     let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
     fleet.nodes.clear();

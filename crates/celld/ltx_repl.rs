@@ -943,7 +943,7 @@ fn credit_percell_upload(handle: &Cell, txid: u64) {
 #[derive(Default)]
 struct ShipBatch {
     cells: Vec<(CellHandle, u64)>,
-    marks: Vec<u64>,
+    marks: Vec<crate::session::Hold>,
 }
 
 /// Whether the bucket covers every cell row in one shipped batch, so that
@@ -5252,15 +5252,16 @@ async fn ship_loop(
         if credits.is_empty() && marks.is_empty() {
             continue;
         }
-        let mut mark_waiters: Vec<(u64, tokio::sync::oneshot::Sender<bool>)> = Vec::new();
+        let mut mark_waiters: Vec<(crate::session::Hold, tokio::sync::oneshot::Sender<bool>)> =
+            Vec::new();
         for mark in marks {
             entries.push(ShipEntry {
-                cell: mark.scope,
+                cell: mark.wire_cell(),
                 epoch: 1,
                 txid: crate::node_log::MARK_TXID,
-                bytes: vec![b'G'],
+                bytes: vec![mark.wire_kind()],
             });
-            mark_waiters.push((mark.counter, mark.done));
+            mark_waiters.push((mark.hold(), mark.done));
         }
         ledger.advance(|batch| {
             ship_batch_covered(&batch.cells) && crate::session::marks_checkpointed(&batch.marks)
@@ -5330,7 +5331,7 @@ enum ShipRoundCompletion {
 /// One pipelined round's completion, applied strictly in submission order.
 struct ShipRound {
     /// The marks of this round and who waits for their fleet proof.
-    marks: Vec<(u64, tokio::sync::oneshot::Sender<bool>)>,
+    marks: Vec<(crate::session::Hold, tokio::sync::oneshot::Sender<bool>)>,
     completion: ShipRoundCompletion,
     credits: Vec<(CellHandle, u64, u64)>,
     covered_seq: u64,
@@ -5384,7 +5385,7 @@ fn apply_round(
                             .iter()
                             .map(|(handle, _, position)| (handle.clone(), *position))
                             .collect(),
-                        marks: marks.iter().map(|(counter, _)| *counter).collect(),
+                        marks: marks.iter().map(|(hold, _)| hold.clone()).collect(),
                     },
                 );
             }
