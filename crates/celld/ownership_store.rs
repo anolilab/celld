@@ -1669,11 +1669,8 @@ impl BucketOwnership {
     /// generation is the member's), `None` when any member has no fresh answer or
     /// another process holds its name now. Reads nothing: the answers come from
     /// [`Self::refresh_member_capability`], which runs off the ship path.
-    pub fn members_cached_capable(&self, members: &[(String, String)]) -> Option<bool> {
-        self.members_cached_at(members, SESSION_FORMAT)
-    }
-
-    /// [`Self::members_cached_capable`] for marks that need at least `min_format`.
+    ///
+    /// The members must advertise at least `min_format`.
     pub fn members_cached_at(&self, members: &[(String, String)], min_format: u32) -> Option<bool> {
         {
             let mut wanted = self.wanted_members.lock().unwrap();
@@ -2821,6 +2818,39 @@ mod grant_tests {
         assert!(
             !ownership.may_grant().await,
             "an answer older than a second"
+        );
+    }
+
+    /// A member that advertises the older format reads grants and not leave marks:
+    /// the answer for the format of the leave marks is no, and for the grants yes.
+    #[tokio::test]
+    async fn a_member_of_the_older_format_gets_no_leave_marks() {
+        let (_dir, bucket, ownership) = world();
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(LEAVE_FORMAT))).await;
+        put_lease(&bucket, "old", &lease(future, Some(BIRTH_FORMAT))).await;
+        let members = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), "k".to_string()))
+                .collect()
+        };
+        let both = members(&["m", "old"]);
+        // The first call names the members to read; the refresh reads them.
+        let _ = ownership.members_cached_at(&both, SESSION_FORMAT);
+        ownership.refresh_member_capability().await;
+        assert_eq!(
+            ownership.members_cached_at(&both, SESSION_FORMAT),
+            Some(true)
+        );
+        assert_eq!(
+            ownership.members_cached_at(&both, LEAVE_FORMAT),
+            Some(false),
+            "a format-2 member gets no leave marks"
+        );
+        assert_eq!(
+            ownership.members_cached_at(&members(&["m"]), LEAVE_FORMAT),
+            Some(true)
         );
     }
 

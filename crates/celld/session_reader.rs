@@ -74,6 +74,8 @@ impl Expected {
     /// Compare the claim that is about to be written with what the rules said. A
     /// claim over another record than the one judged is not compared.
     pub(crate) fn check(&self, cell: &str, guard: &CasGuard, epoch: u64) -> Option<bool> {
+        // An id with no tag was never judged here: no lock on the flag-off path.
+        session::id_tag_of_scope(cell)?;
         let (etag, expected) = self.0.lock().unwrap().remove(cell)?;
         let same_record = match (guard, &etag) {
             (CasGuard::Absent, None) => true,
@@ -445,23 +447,36 @@ mod tests {
     /// record they judged, and a difference is counted, not hidden.
     #[test]
     fn a_claim_is_compared_with_the_epoch_of_the_rules() {
+        crate::session::register_class("script", "Agent");
+        let key = crate::engine_api::durable_object_id_key(&crate::engine_api::namespace_key(
+            "script", "Agent",
+        ));
+        let tagged = |tag: u8| {
+            let id = crate::engine_api::tagged_object_id(&key, [tag; 8], [2; 8]);
+            format!("Agent:{}", crate::engine_api::durable_object_id_hex(&id))
+        };
+        let (a_cell, b_cell) = (tagged(1), tagged(2));
         let expected = Expected::default();
-        expected.set("a-cell", Some("e1".into()), 3);
+        expected.set(&a_cell, Some("e1".into()), 3);
         assert_eq!(
-            expected.check("a-cell", &CasGuard::Match("e1".into()), 3),
+            expected.check(&a_cell, &CasGuard::Match("e1".into()), 3),
             Some(true)
         );
         // A claim over another record than the one judged is not compared.
-        expected.set("a-cell", Some("e1".into()), 3);
+        expected.set(&a_cell, Some("e1".into()), 3);
         assert_eq!(
-            expected.check("a-cell", &CasGuard::Match("e2".into()), 9),
+            expected.check(&a_cell, &CasGuard::Match("e2".into()), 9),
             None
         );
         // The same record at another epoch is a mismatch.
-        expected.set("b-cell", None, 2);
-        assert_eq!(expected.check("b-cell", &CasGuard::Absent, 1), Some(false));
+        expected.set(&b_cell, None, 2);
+        assert_eq!(expected.check(&b_cell, &CasGuard::Absent, 1), Some(false));
         // An expectation is used once.
-        assert_eq!(expected.check("b-cell", &CasGuard::Absent, 1), None);
+        assert_eq!(expected.check(&b_cell, &CasGuard::Absent, 1), None);
+        // A cell with no tag takes no lock and is never compared: the flag-off path.
+        expected.set("Agent:plain", None, 2);
+        assert_eq!(expected.check("Agent:plain", &CasGuard::Absent, 1), None);
+        assert_eq!(expected.0.lock().unwrap().len(), 1, "left where it was");
     }
 
     #[test]

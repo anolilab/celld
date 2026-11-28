@@ -137,14 +137,11 @@ pub struct Captured {
     /// chunk or its confirmed left entry; for an id that was never claimed here,
     /// nothing is needed.
     pub confirmed_leave: bool,
-    /// The successor's lease will carry the tag of the cell's record.
-    pub record_tag_carried: bool,
 }
 
 /// The capture fails if a cell it captures has the process's own tag and was
 /// granted with no confirmed leave, or has the process's own tag, was never
-/// granted and has no confirmed left entry, or has a record whose tag the
-/// successor's lease will not carry. The reload marker is written only if every
+/// granted and has no confirmed left entry. The reload marker is written only if every
 /// cell passes.
 pub fn capture_check(cells: &[Captured]) -> Result<(), &'static str> {
     for cell in cells {
@@ -154,9 +151,6 @@ pub fn capture_check(cells: &[Captured]) -> Result<(), &'static str> {
             } else {
                 "a cell of this process that was never granted has no confirmed left entry"
             });
-        }
-        if !cell.record_tag_carried {
-            return Err("a record whose tag the successor's lease will not carry");
         }
     }
     Ok(())
@@ -249,8 +243,10 @@ pub fn split_mark_cell(name: &str) -> (&str, Option<LeaveMark>) {
     (name, None)
 }
 
-/// The left entry after a mark: a `Leaving` adds its nonce (at most
-/// [`MAX_NONCES`]) and sets the epoch, a `Left` confirms its nonce, which it adds
+/// The left entry after a mark: a `Leaving` adds its nonce and sets the epoch. The
+/// bound of [`MAX_NONCES`] is kept where a nonce is announced (the session refuses
+/// a fifth); here a nonce is never dropped, because a hold that waits for a dropped
+/// nonce could never be met, a `Left` confirms its nonce, which it adds
 /// if the announcement was lost. A confirmed entry keeps its `done`: the first
 /// confirmation stands.
 pub fn apply_leave_mark(entry: Option<LeftEntry>, mark: &LeaveMark) -> LeftEntry {
@@ -261,16 +257,16 @@ pub fn apply_leave_mark(entry: Option<LeftEntry>, mark: &LeaveMark) -> LeftEntry
     });
     match mark {
         LeaveMark::Leaving { epoch, nonce } => {
-            if !entry.nonces.contains(nonce) && entry.nonces.len() < MAX_NONCES {
+            if !entry.nonces.contains(nonce) {
                 entry.nonces.push(nonce.clone());
             }
             entry.epoch = entry.epoch.max(*epoch);
         }
         LeaveMark::Left { nonce } => {
-            if !entry.nonces.contains(nonce) && entry.nonces.len() < MAX_NONCES {
+            if !entry.nonces.contains(nonce) {
                 entry.nonces.push(nonce.clone());
             }
-            if entry.done.is_none() && entry.nonces.contains(nonce) {
+            if entry.done.is_none() {
                 entry.done = Some(nonce.clone());
             }
         }

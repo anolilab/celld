@@ -8196,13 +8196,8 @@ impl NodeLogManager {
         let mut entries = entries;
         let mark_counters: Vec<crate::session::Hold> = match crate::session::current() {
             Some(session) => {
-                let marks = session.unchecked_mark_scopes();
-                let leaves = session.unchecked_leave_marks();
-                for cell in marks
-                    .iter()
-                    .map(|(_, scope)| scope.clone())
-                    .chain(leaves.iter().map(|(name, _)| name.clone()))
-                {
+                let (names, holds) = crate::session::bundle_marks(session);
+                for cell in names {
                     entries.push(celld_ltx::bundle::BundleEntry {
                         cell,
                         cell_epoch: 1,
@@ -8210,14 +8205,7 @@ impl NodeLogManager {
                         bytes: Vec::new(),
                     });
                 }
-                marks
-                    .into_iter()
-                    .map(|(counter, _)| crate::session::Hold {
-                        counter,
-                        need: celld_logic::session_leave::Need::Bit,
-                    })
-                    .chain(leaves.into_iter().map(|(_, hold)| hold))
-                    .collect()
+                holds
             }
             None => Vec::new(),
         };

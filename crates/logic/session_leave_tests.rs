@@ -119,12 +119,11 @@ fn a_waive_is_decided_only_before_the_append() {
     assert_eq!(PENDING_WAKE_EPOCH, 2);
 }
 
-fn cell(own_tag: bool, granted: bool, confirmed_leave: bool, carried: bool) -> Captured {
+fn cell(own_tag: bool, granted: bool, confirmed_leave: bool) -> Captured {
     Captured {
         own_tag,
         granted,
         confirmed_leave,
-        record_tag_carried: carried,
     }
 }
 
@@ -132,28 +131,16 @@ fn cell(own_tag: bool, granted: bool, confirmed_leave: bool, carried: bool) -> C
 fn the_capture_needs_a_confirmed_leave_for_every_cell_of_the_own_tag() {
     assert_eq!(capture_check(&[]), Ok(()));
     assert_eq!(
-        capture_check(&[
-            cell(true, true, true, true),
-            cell(false, false, false, true)
-        ]),
+        capture_check(&[cell(true, true, true), cell(false, false, false)]),
         Ok(())
     );
-    assert!(capture_check(&[cell(true, true, false, true)])
+    assert!(capture_check(&[cell(true, true, false)])
         .unwrap_err()
         .contains("granted"));
-    assert!(capture_check(&[cell(true, false, false, true)])
+    assert!(capture_check(&[cell(true, false, false)])
         .unwrap_err()
         .contains("never granted"));
-    // One failing cell fails the capture, whatever the others are.
-    assert!(capture_check(&[cell(true, true, true, true), cell(true, true, false, true)]).is_err());
-}
-
-#[test]
-fn the_capture_needs_the_tag_of_every_record_in_the_successors_set() {
-    assert!(capture_check(&[cell(false, false, false, false)])
-        .unwrap_err()
-        .contains("lease will not carry"));
-    assert!(capture_check(&[cell(true, true, true, false)]).is_err());
+    assert!(capture_check(&[cell(true, true, true), cell(true, true, false)]).is_err());
 }
 
 #[test]
@@ -256,12 +243,17 @@ fn a_leaving_adds_a_nonce_and_a_left_confirms_the_first_one_that_comes() {
         (entry.nonces, entry.done),
         (names(&["z"]), Some("z".into()))
     );
-    // Nonces stop at the bound.
+    // A fifth nonce is kept, not dropped: a hold that waits for it could never be
+    // met otherwise. The bound is the session's to enforce when it announces.
     let mut entry = None;
     for n in ["a", "b", "c", "d", "e"] {
         entry = Some(apply_leave_mark(entry, &leaving(n)));
     }
-    assert_eq!(entry.unwrap().nonces.len(), MAX_NONCES);
+    let entry = entry.unwrap();
+    assert_eq!(entry.nonces.len(), MAX_NONCES + 1);
+    let confirmed = apply_leave_mark(Some(entry), &left("e"));
+    assert_eq!(confirmed.done, Some("e".into()));
+    assert!(need_met(&Need::Done("e".into()), true, Some(&confirmed)));
 }
 
 #[test]
