@@ -192,3 +192,107 @@ pub fn restart_may_run(step: RestartStep, done: &[RestartStep]) -> bool {
         && !done.contains(&step)
         && !(step == RestartStep::Leave && done.contains(&RestartStep::LogSeal))
 }
+
+/// A mark of the session about the leave of a cell, as it rides the log and the
+/// bundles beside the `Grant` marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaveMark {
+    /// `Leaving(c, e, n)`: the leave is announced at epoch `e` under nonce `n`.
+    Leaving { epoch: u64, nonce: String },
+    /// `Left(c, n)`: the leave under `n` is confirmed.
+    Left { nonce: String },
+}
+
+const LEAVING: &str = "#leaving#";
+const LEFT: &str = "#left#";
+
+/// The name that a leave mark carries where a `Grant` carries the cell: the cell,
+/// then a suffix. A build from before the leave marks reads the part after the last
+/// `:` of the name as the hex of the id, which the suffix makes invalid, so it
+/// skips the mark: it neither takes it for a grant nor fails on it. The cell names
+/// of a runtime hold no `#`.
+pub fn leave_mark_cell(scope: &str, mark: &LeaveMark) -> String {
+    match mark {
+        LeaveMark::Leaving { epoch, nonce } => format!("{scope}{LEAVING}{epoch}#{nonce}"),
+        LeaveMark::Left { nonce } => format!("{scope}{LEFT}{nonce}"),
+    }
+}
+
+/// The cell of a mark and its kind: `None` for a `Grant`, whose name is the cell.
+/// A name with a suffix that does not parse is a `Grant` of itself, which no cell
+/// matches, so it is ignored by every reader.
+pub fn split_mark_cell(name: &str) -> (&str, Option<LeaveMark>) {
+    if let Some((scope, rest)) = name.split_once(LEAVING) {
+        if let Some((epoch, nonce)) = rest.split_once('#') {
+            if let Ok(epoch) = epoch.parse() {
+                if !nonce.is_empty() {
+                    return (
+                        scope,
+                        Some(LeaveMark::Leaving {
+                            epoch,
+                            nonce: nonce.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+    } else if let Some((scope, nonce)) = name.split_once(LEFT) {
+        if !nonce.is_empty() {
+            return (
+                scope,
+                Some(LeaveMark::Left {
+                    nonce: nonce.to_string(),
+                }),
+            );
+        }
+    }
+    (name, None)
+}
+
+/// The left entry after a mark: a `Leaving` adds its nonce (at most
+/// [`MAX_NONCES`]) and sets the epoch, a `Left` confirms its nonce, which it adds
+/// if the announcement was lost. A confirmed entry keeps its `done`: the first
+/// confirmation stands.
+pub fn apply_leave_mark(entry: Option<LeftEntry>, mark: &LeaveMark) -> LeftEntry {
+    let mut entry = entry.unwrap_or(LeftEntry {
+        epoch: 1,
+        nonces: Vec::new(),
+        done: None,
+    });
+    match mark {
+        LeaveMark::Leaving { epoch, nonce } => {
+            if !entry.nonces.contains(nonce) && entry.nonces.len() < MAX_NONCES {
+                entry.nonces.push(nonce.clone());
+            }
+            entry.epoch = entry.epoch.max(*epoch);
+        }
+        LeaveMark::Left { nonce } => {
+            if !entry.nonces.contains(nonce) && entry.nonces.len() < MAX_NONCES {
+                entry.nonces.push(nonce.clone());
+            }
+            if entry.done.is_none() && entry.nonces.contains(nonce) {
+                entry.done = Some(nonce.clone());
+            }
+        }
+    }
+    entry
+}
+
+/// What a mark waits for before a bundle that carries it may be deleted or a
+/// follower may truncate it (K1): the bit of the grant, the nonce in the left
+/// entry of the chunk, or the confirmation of the nonce there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Need {
+    Bit,
+    Nonce(String),
+    Done(String),
+}
+
+/// Whether the chunk's entry `written` meets `need`.
+pub fn need_met(need: &Need, bit_written: bool, written: Option<&LeftEntry>) -> bool {
+    match need {
+        Need::Bit => bit_written,
+        Need::Nonce(nonce) => written.is_some_and(|entry| entry.nonces.contains(nonce)),
+        Need::Done(nonce) => written.is_some_and(|entry| entry.done.as_ref() == Some(nonce)),
+    }
+}

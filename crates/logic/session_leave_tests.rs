@@ -178,3 +178,104 @@ fn the_restart_runs_in_the_order_of_b5_and_the_leave_cannot_follow_the_log_seal(
     // A step runs once.
     assert!(!restart_may_run(Leave, &[Leave]));
 }
+
+#[test]
+fn a_leave_mark_names_its_cell_and_reads_back() {
+    let leaving = LeaveMark::Leaving {
+        epoch: 2,
+        nonce: "ab12".into(),
+    };
+    let left = LeaveMark::Left {
+        nonce: "ab12".into(),
+    };
+    for mark in [leaving, left] {
+        let name = leave_mark_cell("Agent:0a0b", &mark);
+        assert_eq!(split_mark_cell(&name), ("Agent:0a0b", Some(mark)), "{name}");
+    }
+    // A grant is the cell itself.
+    assert_eq!(split_mark_cell("Agent:0a0b"), ("Agent:0a0b", None));
+    // A suffix that does not parse is no mark: the name is read as a cell that no
+    // id matches.
+    for bad in [
+        "Agent:0a0b#leaving#x#n",
+        "Agent:0a0b#leaving#2#",
+        "Agent:0a0b#left#",
+    ] {
+        assert_eq!(split_mark_cell(bad), (bad, None), "{bad}");
+    }
+}
+
+/// A build from before the leave marks takes the part after the last `:` for the
+/// hex of an id. The suffix makes it invalid for every kind of mark.
+#[test]
+fn an_older_reader_finds_no_id_in_a_leave_mark() {
+    for mark in [
+        LeaveMark::Leaving {
+            epoch: 1,
+            nonce: "00ff".into(),
+        },
+        LeaveMark::Left {
+            nonce: "00ff".into(),
+        },
+    ] {
+        let name = leave_mark_cell("Agent:00ff00ff00ff00ff00ff00ff00ff00ff", &mark);
+        let id = name.rsplit_once(':').unwrap().1;
+        assert!(
+            id.len() % 2 == 1 || id.bytes().any(|byte| !byte.is_ascii_hexdigit()),
+            "{id} reads as hex"
+        );
+    }
+}
+
+#[test]
+fn a_leaving_adds_a_nonce_and_a_left_confirms_the_first_one_that_comes() {
+    let leaving = |n: &str| LeaveMark::Leaving {
+        epoch: 2,
+        nonce: n.into(),
+    };
+    let left = |n: &str| LeaveMark::Left { nonce: n.into() };
+    let entry = apply_leave_mark(None, &leaving("a"));
+    assert_eq!(
+        (entry.epoch, entry.nonces.clone(), entry.done.clone()),
+        (2, names(&["a"]), None)
+    );
+    // The same announcement twice changes nothing.
+    assert_eq!(apply_leave_mark(Some(entry.clone()), &leaving("a")), entry);
+    let entry = apply_leave_mark(Some(entry), &leaving("b"));
+    assert_eq!(entry.nonces, names(&["a", "b"]));
+    let entry = apply_leave_mark(Some(entry), &left("b"));
+    assert_eq!(entry.done, Some("b".into()));
+    // The first confirmation stands.
+    assert_eq!(
+        apply_leave_mark(Some(entry), &left("a")).done,
+        Some("b".into())
+    );
+    // A confirmation whose announcement was lost adds its nonce.
+    let entry = apply_leave_mark(None, &left("z"));
+    assert_eq!(
+        (entry.nonces, entry.done),
+        (names(&["z"]), Some("z".into()))
+    );
+    // Nonces stop at the bound.
+    let mut entry = None;
+    for n in ["a", "b", "c", "d", "e"] {
+        entry = Some(apply_leave_mark(entry, &leaving(n)));
+    }
+    assert_eq!(entry.unwrap().nonces.len(), MAX_NONCES);
+}
+
+#[test]
+fn a_mark_is_met_when_the_chunk_holds_what_it_waits_for() {
+    let written = LeftEntry {
+        epoch: 1,
+        nonces: names(&["a", "b"]),
+        done: Some("b".into()),
+    };
+    assert!(need_met(&Need::Bit, true, None));
+    assert!(!need_met(&Need::Bit, false, Some(&written)));
+    assert!(need_met(&Need::Nonce("a".into()), true, Some(&written)));
+    assert!(!need_met(&Need::Nonce("c".into()), true, Some(&written)));
+    assert!(!need_met(&Need::Nonce("a".into()), true, None));
+    assert!(need_met(&Need::Done("b".into()), true, Some(&written)));
+    assert!(!need_met(&Need::Done("a".into()), true, Some(&written)));
+}
