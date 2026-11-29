@@ -384,7 +384,11 @@ impl Registry {
             self.counters
                 .backstop_lookups
                 .fetch_add(1, Ordering::Relaxed);
-            if let Answer::Exists(_) = self.lookup(key).await.answer {
+            if let Answer::Exists(_) = self
+                .lookup_as(key, crate::registry::LookupKind::Backstop)
+                .await
+                .answer
+            {
                 self.counters
                     .backstop_exists
                     .fetch_add(1, Ordering::Relaxed);
@@ -423,7 +427,14 @@ impl Registry {
             // Its segment is written but no delta the root names lists it (the
             // delta may have been spilled into a run before this node saw it), or
             // the cell is not tracked: only a lookup can still show the cell.
-            if folded_away && matches!(self.lookup(key).await.answer, Answer::Exists(_)) {
+            if folded_away
+                && matches!(
+                    self.lookup_as(key, crate::registry::LookupKind::Backstop)
+                        .await
+                        .answer,
+                    Answer::Exists(_)
+                )
+            {
                 self.add_evidence(key);
                 return;
             }
