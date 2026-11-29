@@ -2676,7 +2676,7 @@ mod grant_tests {
         let future = now_ms() + 60_000;
         put_lease(&bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
         // The test clock starts at the process: let it pass the refresh age.
-        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
         let stale = crate::asyncrt::mono_ms().saturating_sub(GRANT_LEASES_MAX_AGE_MS + 500);
         assert!(stale > 0);
         // Never asked: the refresh reads nothing.
@@ -2719,7 +2719,7 @@ mod grant_tests {
         );
         let future = now_ms() + 60_000;
         put_lease(&_bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
-        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
         // The first ask after an idle spell reads the leases itself.
         assert!(ownership.may_grant().await);
         // Now grants are being asked, and every read of the store is slow: the
@@ -2745,7 +2745,7 @@ mod grant_tests {
     async fn a_live_lease_below_the_birth_format_closes_the_grant_gate() {
         let (_dir, bucket, ownership) = world();
         // The test clock starts at the process: let it pass the bound.
-        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
         let future = now_ms() + 60_000;
         *ownership.own_log.lock().unwrap() = (
             1,
