@@ -36,6 +36,15 @@ impl Tally {
         for index in 0..rig.fleet.nodes.len() {
             if let Some(state) = rig.fleet.registry_state(index).await {
                 if state["counters"].is_object() {
+                    // The Unknown answers by doubt sit beside the counters, under
+                    // `doubt:<name>`; a node built without them reports none.
+                    let doubts = state["unknown_by_doubt"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, count)| {
+                            (format!("doubt:{name}"), count.as_u64().unwrap_or(0))
+                        });
                     self.last[index] = Some(
                         COUNTERS
                             .iter()
@@ -45,6 +54,7 @@ impl Tally {
                                     state["counters"][name].as_u64().unwrap_or(0),
                                 )
                             })
+                            .chain(doubts)
                             .collect(),
                     );
                 }
@@ -82,6 +92,18 @@ fn answered_between(from: &BTreeMap<String, u64>, to: &BTreeMap<String, u64>) ->
         delta("new") + delta("exists") + delta("unknown"),
         delta("unknown"),
     )
+}
+
+/// The Unknown answers by doubt that the nodes counted between two totals.
+fn doubts_between(from: &BTreeMap<String, u64>, to: &BTreeMap<String, u64>) -> Value {
+    to.iter()
+        .filter_map(|(name, count)| {
+            let doubt = name.strip_prefix("doubt:")?;
+            let before = from.get(name).copied().unwrap_or(0);
+            Some((doubt.to_owned(), json!(count.saturating_sub(before))))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 fn pct(part: u64, whole: u64) -> f64 {
@@ -266,6 +288,9 @@ pub async fn soak() {
     let mut misses = 0_u64;
     let mut unknowns = 0_u64;
     let mut checked = 0_u64;
+    // The first look at each aged claimed key, before any recheck: with the
+    // absent-key lookups of the quiet windows, the soak's G-b measure.
+    let (mut aged_total, mut aged_unknown) = (0_u64, 0_u64);
     let mut record_loss_served = 0_u64;
     // (answers, unknown) of the windows with a fault and of the quiet ones.
     let mut window_drill = (0_u64, 0_u64);
@@ -411,6 +436,8 @@ pub async fn soak() {
         // a restart is a node that is not yet covered: ask again after another
         // settle, and only an answer that is still not `Exists` counts.
         new_claimed += check.new;
+        aged_total += check.total;
+        aged_unknown += check.unknown;
         let mut recheck = Value::Null;
         if check.misses > check.new {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -474,6 +501,8 @@ pub async fn soak() {
             "unknown_drill": { "answers": drill_answers, "unknown": drill_unknown, "pct": pct(drill_unknown, drill_answers) },
             "unknown_steady_quarters": quarters.iter().map(|(a, u)| json!({ "answers": a, "unknown": u, "pct": pct(*u, *a) })).collect::<Vec<_>>(),
             "unknown_steady": { "answers": steady_answers, "unknown": steady_unknown, "pct": pct(steady_unknown, steady_answers) },
+            "unknown_by_doubt": doubts_between(&totals_before_drill, &totals_steady_to),
+            "unknown_by_doubt_steady": doubts_between(&totals_steady_from, &totals_steady_to),
             "guard_mismatches": guard["mismatches"],
             "mismatch_events": log_events(&rig, "registry_mismatch"),
             "incomplete_events": log_events(&rig, "registry_incomplete"),
@@ -546,6 +575,8 @@ pub async fn soak() {
             *final_check.doubts.entry(doubt).or_default() += n;
         }
     }
+    aged_total += final_check.total;
+    aged_unknown += final_check.unknown;
     new_claimed += final_check.new;
     misses += final_check.misses - final_check.new;
     unknowns += final_check.unknown;
@@ -579,7 +610,21 @@ pub async fn soak() {
             by
         }),
         "counters": totals,
+        // G-b as the gate defines it: lookups made by the probe, of keys no
+        // claim is in flight for (absent keys in the quiet windows, claimed
+        // keys older than 20 s), not the nodes' counter below, which also holds
+        // every claim's lookup during a drill.
+        "g_b": {
+            "lookups": absent_total + aged_total,
+            "unknown": absent_unknown + aged_unknown,
+            "unknown_pct": pct(absent_unknown + aged_unknown, absent_total + aged_total),
+            "absent_in_quiet_windows": { "lookups": absent_total, "unknown": absent_unknown },
+            "aged_claimed_first_look": { "lookups": aged_total, "unknown": aged_unknown },
+        },
+        "unknown_by_doubt": doubts_between(&BTreeMap::new(), &totals),
         "answers": {
+            // The nodes' cumulative counter, for information: it includes the
+            // lookups of every claim, drills and restarts.
             "answered": answered, "unknown_pct": unknown_pct,
             "steady": { "answers": window_steady.0, "unknown": window_steady.1, "pct": pct(window_steady.1, window_steady.0) },
             "steady_last_two_quarters": { "answers": window_late.0, "unknown": window_late.1, "pct": pct(window_late.1, window_late.0) },
