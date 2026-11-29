@@ -249,6 +249,42 @@ fn fstrim() {
         .output();
 }
 
+/// Open descriptors of each node's process, and the host's count against its
+/// limit: whether a node's count only goes up, and whether the host is the limit.
+/// The node is found by the port it listens on, so a restarted node is followed.
+fn fd_sample(rig: &Rig) -> Value {
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let sysctl = |name: &str| run("sysctl", &["-n", name]).trim().parse::<u64>().ok();
+    let nodes: Vec<Value> = rig
+        .nodes()
+        .into_iter()
+        .map(|index| {
+            let port = rig.fleet.ep.public(index);
+            let port = port.rsplit(':').next().unwrap_or_default().to_owned();
+            let pid = run("lsof", &["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
+                .lines()
+                .next()
+                .map(str::to_owned);
+            let fds = pid
+                .as_ref()
+                .map(|pid| run("lsof", &["-p", pid]).lines().count().saturating_sub(1));
+            json!({ "node": index, "pid": pid, "fds": fds })
+        })
+        .collect();
+    json!({
+        "nodes": nodes,
+        "host_num_files": sysctl("kern.num_files"),
+        "host_maxfiles": sysctl("kern.maxfiles"),
+        "host_maxfilesperproc": sysctl("kern.maxfilesperproc"),
+    })
+}
+
 fn free_gb() -> u64 {
     let output = std::process::Command::new("df")
         .args(["-k", "/System/Volumes/Data"])
@@ -300,6 +336,8 @@ pub async fn soak() {
     // read `Unknown`, and why.
     let (mut absent_new, mut absent_unknown, mut absent_total) = (0_u64, 0_u64, 0_u64);
     let mut absent_doubts: BTreeMap<String, u64> = BTreeMap::new();
+    // The descriptor samples taken in the quiet windows, four a round.
+    let mut fd_series: Vec<Value> = Vec::new();
     let mut round = 0_u64;
     let mut stopped_for = None;
     let mut revived = 0_u64;
@@ -470,6 +508,7 @@ pub async fn soak() {
                 &rig.nodes(),
             )
             .await;
+            fd_series.push(fd_sample(&rig));
             absent_new += probe.new;
             absent_unknown += probe.unknown;
             for (doubt, n) in &probe.doubts {
@@ -508,6 +547,7 @@ pub async fn soak() {
             "incomplete_events": log_events(&rig, "registry_incomplete"),
             "sampler_misses": totals.get("sampler_misses"),
             "free_gb": free_gb(),
+            "fds": fd_sample(&rig),
             "detail": detail,
         });
         say!("soak: {progress}");
@@ -622,6 +662,7 @@ pub async fn soak() {
             "aged_claimed_first_look": { "lookups": aged_total, "unknown": aged_unknown },
         },
         "unknown_by_doubt": doubts_between(&BTreeMap::new(), &totals),
+        "fd_series": fd_series,
         "answers": {
             // The nodes' cumulative counter, for information: it includes the
             // lookups of every claim, drills and restarts.
