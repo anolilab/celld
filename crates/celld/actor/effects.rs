@@ -66,7 +66,7 @@ impl StepOutput {
         future: impl Future<Output = CompletedEffect> + Send + 'static,
     ) {
         let task = crate::asyncrt::spawn(future);
-        self.spawn_scoped(async move { task.await.expect("actor effect task panicked") });
+        self.spawn_scoped(join_effect(task));
     }
 
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
@@ -260,6 +260,15 @@ mod tests {
     #[test]
     fn a_cancelled_effect_never_completes_and_does_not_panic_the_core() {
         assert!(join_effect(async { failed(true) }).now_or_never().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_detached_inner_task_leaves_the_wrapper_pending() {
+        // `spawn_detached` wraps its inner task in `join_effect`: the wrapper is
+        // what the core polls, so it must stay pending, not panic.
+        let inner = async { failed(true) };
+        let wrapper = join_effect(inner);
+        assert!(wrapper.now_or_never().is_none());
     }
 
     #[test]
