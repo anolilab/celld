@@ -539,6 +539,12 @@ const MARKS_GATE_MS: u64 = 5_000;
 /// in that second.
 const GRANT_LEASES_MAX_AGE_MS: u64 = 1_000;
 
+/// The answer is read again in the background when it is this old, so that a grant
+/// finds one younger than [`GRANT_LEASES_MAX_AGE_MS`]; and for this long after the
+/// last grant was asked.
+const GRANT_GATE_REFRESH_AFTER_MS: u64 = 300;
+const GRANT_GATE_KEEP_WARM_MS: u64 = 2_000;
+
 /// How long a record waits for the fleet proof of its `Grant`
 /// (`CELLD_LAZY_BIRTH_PROOF_WAIT_MS`, 10 s by default).
 /// The longest a request in `shadow` waits for the proof of a grant.
@@ -622,6 +628,9 @@ pub struct BucketOwnership {
     /// older build would misread.
     /// The lowest session format among the live leases, with the time it was read.
     records_gate: std::sync::Mutex<(u64, u32)>,
+    /// When a session last asked whether it may grant, for the refresh that keeps
+    /// the answer warm. 0: never.
+    last_grant_ask: std::sync::atomic::AtomicU64,
 }
 
 /// How often the fleet directory answered a claim guard, by its answer and by
@@ -881,6 +890,7 @@ impl BucketOwnership {
             #[cfg(test)]
             chunk_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
             records_gate: std::sync::Mutex::new((0, 0)),
+            last_grant_ask: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1569,11 +1579,52 @@ impl BucketOwnership {
     /// moment a request first asks for it: the ensemble is open and proves marks,
     /// and every live lease advertises the format, so the record about to be
     /// written is read by every live node.
+    ///
+    /// The answer about the leases is at most [`GRANT_LEASES_MAX_AGE_MS`] old (one
+    /// second). While grants are being asked it is kept that fresh in the
+    /// background ([`Self::refresh_grant_gate`]), and the grant reads only that
+    /// answer: if it is older than the bound the grant is not made (the id takes
+    /// the standard path), and never waits on the store. After an idle spell, when
+    /// nothing keeps the answer warm, the first grant reads the leases itself, once.
     pub(crate) async fn may_grant(&self) -> bool {
-        self.marks_allowed().await
-            && self
-                .all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS)
-                .await
+        let now = crate::asyncrt::mono_ms().max(1);
+        let before = self
+            .last_grant_ask
+            .swap(now, std::sync::atomic::Ordering::Relaxed);
+        if !self.marks_allowed().await {
+            return false;
+        }
+        let warm = before != 0 && now.saturating_sub(before) <= GRANT_GATE_KEEP_WARM_MS;
+        if warm {
+            let gate = *self.records_gate.lock().unwrap();
+            return gate.0 != 0
+                && now.saturating_sub(gate.0) < GRANT_LEASES_MAX_AGE_MS
+                && gate.1 >= BIRTH_FORMAT;
+        }
+        self.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS)
+            .await
+    }
+
+    /// Keep the answer that a grant reads fresh while grants are being asked: a
+    /// request that finds it older than [`GRANT_LEASES_MAX_AGE_MS`] reads the
+    /// leases itself, a list and one read for each node, which is two round trips
+    /// on the first response of a minted agent. Run every few hundred milliseconds
+    /// by the task that refreshes the members, off the request path. It reads
+    /// nothing when no grant was asked for in the last two seconds, so an idle node
+    /// pays nothing, and the bound of the answer does not change.
+    pub async fn refresh_grant_gate(&self) {
+        let now = crate::asyncrt::mono_ms();
+        let asked = self
+            .last_grant_ask
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if asked == 0 || now.saturating_sub(asked) > GRANT_GATE_KEEP_WARM_MS {
+            return;
+        }
+        let read_at = self.records_gate.lock().unwrap().0;
+        if read_at != 0 && now.saturating_sub(read_at) < GRANT_GATE_REFRESH_AFTER_MS {
+            return;
+        }
+        let _ = self.all_leases_at(BIRTH_FORMAT, 0).await;
     }
 
     /// Whether a `Grant` may be appended now: the node log is open with an
@@ -1732,11 +1783,6 @@ impl BucketOwnership {
     /// be read counts as format 0. A kept answer older than `max_age_ms` is read
     /// again (0 always reads).
     pub(crate) async fn all_leases_at(&self, format: u32, max_age_ms: u64) -> bool {
-        #[cfg(test)]
-        {
-            let delay = *self.lease_read_delay.lock().unwrap();
-            crate::asyncrt::sleep(delay).await;
-        }
         let now = crate::asyncrt::mono_ms();
         {
             let gate = self.records_gate.lock().unwrap();
@@ -1744,20 +1790,33 @@ impl BucketOwnership {
                 return gate.1 >= format;
             }
         }
+        // A read of the leases: a test makes it slow here, so that an answer that is
+        // kept never pays it.
+        #[cfg(test)]
+        {
+            let delay = *self.lease_read_delay.lock().unwrap();
+            crate::asyncrt::sleep(delay).await;
+        }
         let wall = now_ms();
         let mut lowest = u32::MAX;
         match self.bucket.list("nodes/").await {
             Ok(listed) => {
-                for meta in listed {
-                    let key = meta.location.as_ref();
-                    let Some(node) = key
-                        .rsplit('/')
-                        .next()
-                        .and_then(|name| name.strip_suffix(".json"))
-                    else {
-                        continue;
-                    };
-                    match load_lease_wire(&self.bucket, node).await {
+                // The leases are read together, not one after the other: each read
+                // is a round trip.
+                let nodes: Vec<String> = listed
+                    .iter()
+                    .filter_map(|meta| {
+                        meta.location
+                            .as_ref()
+                            .rsplit('/')
+                            .next()
+                            .and_then(|name| name.strip_suffix(".json"))
+                            .map(str::to_string)
+                    })
+                    .collect();
+                let reads = nodes.iter().map(|node| load_lease_wire(&self.bucket, node));
+                for lease in futures_util::future::join_all(reads).await {
+                    match lease {
                         Ok(Some(lease)) if lease.expires_ms > wall => {
                             lowest = lowest.min(lease_format(&lease, wall));
                         }
@@ -2608,9 +2667,85 @@ mod grant_tests {
     /// it must not stand beside a session that grants without a read: a live lease
     /// that advertises the marks format only closes the grant gate, though it
     /// still reads marks and first-form records.
+    /// While grants are being asked, the answer about the leases is kept fresh off
+    /// the request path, so a grant does not read the leases itself; with no grant
+    /// asked for a while nothing is read.
+    #[tokio::test]
+    async fn the_grant_gate_is_kept_warm_only_while_grants_are_asked() {
+        let (_dir, bucket, ownership) = world();
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        // The test clock starts at the process: let it pass the refresh age.
+        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+        let stale = crate::asyncrt::mono_ms().saturating_sub(GRANT_LEASES_MAX_AGE_MS + 500);
+        assert!(stale > 0);
+        // Never asked: the refresh reads nothing.
+        *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
+        ownership.refresh_grant_gate().await;
+        assert_eq!(ownership.records_gate.lock().unwrap().0, stale.max(1));
+        // A grant was asked: the refresh reads, and the answer is young again.
+        let _ = ownership.may_grant().await;
+        *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
+        ownership.refresh_grant_gate().await;
+        let read_at = ownership.records_gate.lock().unwrap().0;
+        assert!(read_at > stale.max(1), "refreshed");
+        // A young answer is not read again.
+        ownership.refresh_grant_gate().await;
+        assert_eq!(ownership.records_gate.lock().unwrap().0, read_at);
+        // The refresh sees an older build that appeared: the gate closes.
+        put_lease(&bucket, "a4", &lease(future, Some(SESSION_FORMAT))).await;
+        *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
+        ownership.refresh_grant_gate().await;
+        assert_eq!(ownership.records_gate.lock().unwrap().1, SESSION_FORMAT);
+    }
+
+    /// The grant path reads only the answer it holds: while grants are being asked,
+    /// a fresh answer is used with no read of the store (a slow store changes
+    /// nothing), and one older than the bound fails closed, also without a read.
+    #[tokio::test]
+    async fn a_warm_grant_gate_reads_nothing_and_a_stale_one_fails_closed() {
+        let (_dir, _bucket, ownership) = world();
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        let future = now_ms() + 60_000;
+        put_lease(&_bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+        // The first ask after an idle spell reads the leases itself.
+        assert!(ownership.may_grant().await);
+        // Now grants are being asked, and every read of the store is slow: the
+        // answer that is held is used, and nothing waits.
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        let began = crate::asyncrt::mono_ms();
+        assert!(ownership.may_grant().await, "a fresh answer");
+        assert!(crate::asyncrt::mono_ms() - began < 2_000, "no read");
+        // The answer ages past the bound with nothing refreshing it: the grant is
+        // not made, again without a read.
+        let aged = crate::asyncrt::mono_ms().saturating_sub(GRANT_LEASES_MAX_AGE_MS + 100);
+        *ownership.records_gate.lock().unwrap() = (aged.max(1), BIRTH_FORMAT);
+        let began = crate::asyncrt::mono_ms();
+        assert!(!ownership.may_grant().await, "a stale answer fails closed");
+        assert!(crate::asyncrt::mono_ms() - began < 2_000, "no read");
+        // A fresh answer that says an older build is live also closes it.
+        *ownership.records_gate.lock().unwrap() =
+            (crate::asyncrt::mono_ms().max(1), SESSION_FORMAT);
+        assert!(!ownership.may_grant().await);
+    }
+
     #[tokio::test]
     async fn a_live_lease_below_the_birth_format_closes_the_grant_gate() {
         let (_dir, bucket, ownership) = world();
+        // The test clock starts at the process: let it pass the bound.
+        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
         let future = now_ms() + 60_000;
         *ownership.own_log.lock().unwrap() = (
             1,
@@ -2629,6 +2764,9 @@ mod grant_tests {
         // A node that reads marks and nonces but not the birth form.
         put_lease(&bucket, "a4", &lease(future, Some(SESSION_FORMAT))).await;
         *ownership.records_gate.lock().unwrap() = (0, 0);
+        ownership
+            .last_grant_ask
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(!ownership.may_grant().await, "a format-1 member");
         assert!(
             ownership.all_leases_capable(true).await,
@@ -2637,6 +2775,9 @@ mod grant_tests {
         // Its lease ending reopens the gate.
         bucket.delete("nodes/a4.json").await.unwrap();
         *ownership.records_gate.lock().unwrap() = (0, 0);
+        ownership
+            .last_grant_ask
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(ownership.may_grant().await);
         // An older node that starts after the last read closes the gate within
         // `GRANT_LEASES_MAX_AGE_MS`, not after the five seconds of the judging cache.
