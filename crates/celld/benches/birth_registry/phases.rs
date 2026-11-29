@@ -885,7 +885,10 @@ async fn deleted_records(rig: &Rig, cells: &[(String, String)]) -> Value {
     let mut with_ltx = 0;
     let mut deleted = 0;
     let mut keys = Vec::new();
-    for (_, scope) in &evicted {
+    // Only a cell whose record was really deleted is a lost record: a delete the
+    // store failed leaves the record, and serving that cell is right.
+    let mut lost: Vec<String> = Vec::new();
+    for (name, scope) in &evicted {
         let cell = format!("Agent:{scope}");
         let listing = rig
             .store
@@ -904,17 +907,13 @@ async fn deleted_records(rig: &Rig, cells: &[(String, String)]) -> Value {
             .is_ok()
         {
             deleted += 1;
+            lost.push(name.clone());
         }
         keys.push((hex(&celld::registry_api::key_of(&cell)), Expect::Exists));
     }
     let check = probe::check_keys(&rig.fleet.ep, keys, 32, &rig.nodes()).await;
     let ep = rig.fleet.ep.clone();
-    let queue = Arc::new(Mutex::new(
-        evicted
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>(),
-    ));
+    let queue = Arc::new(Mutex::new(lost));
     // What the claims after the record's loss got back: the count of each
     // status, and of connection errors.
     let statuses: Arc<Mutex<BTreeMap<String, u64>>> = Arc::default();
