@@ -993,10 +993,18 @@ impl BucketOwnership {
         let slot = registry.shadow_slot()?;
         let (verdict, arrived) = tokio::sync::oneshot::channel::<ShadowVerdict>();
         let (this, cell) = (self.clone(), cell.to_owned());
+        let spawned = crate::asyncrt::mono_us();
         crate::asyncrt::spawn(async move {
             let _slot = slot;
+            registry
+                .counters
+                .shadow_start_delay_us
+                .record(crate::asyncrt::mono_us().saturating_sub(spawned));
             let result = registry
-                .lookup(&crate::registry_objects::key_of(&cell))
+                .lookup_as(
+                    &crate::registry_objects::key_of(&cell),
+                    crate::registry::LookupKind::Shadow,
+                )
                 .await;
             tracing::debug!(
                 gets = result.gets,
