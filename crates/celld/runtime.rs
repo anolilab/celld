@@ -1880,7 +1880,15 @@ impl RuntimeManager {
                 // final isolate turn. The event reply is itself held behind
                 // every wake-entry arm, so waiting for the drive makes that
                 // final cache authoritative before the core sees completion.
-                let final_write = drive.await.expect("cell alarm drive task panicked")?;
+                let final_write = match drive.await {
+                    Ok(result) => result?,
+                    // The runtime ended under the drive: the alarm is not
+                    // settled, so it fails and is retried, not a core panic.
+                    Err(error) if error.cancelled => {
+                        return Err(anyhow::anyhow!("the cell alarm drive was cancelled"))
+                    }
+                    Err(error) => panic!("cell alarm drive task panicked: {error:?}"),
+                };
                 // The drive completed its final isolate turn before this
                 // branch. Its alarm cache is therefore authoritative even
                 // when the handler failed: `Some` is the automatic retry or

@@ -66,7 +66,7 @@ impl StepOutput {
         future: impl Future<Output = CompletedEffect> + Send + 'static,
     ) {
         let task = crate::asyncrt::spawn(future);
-        self.spawn_scoped(async move { task.await.expect("actor effect task panicked") });
+        self.spawn_scoped(join_effect(task));
     }
 
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
@@ -194,6 +194,20 @@ impl StepOutput {
     }
 }
 
+/// The completion of one spawned effect. A task that panicked is a bug and takes
+/// the core with it. A task that was cancelled has no completion to report: the
+/// runtime that ran it is going away, so it never completes, and the core is
+/// left to the process's own exit instead of panicking on the way out.
+pub(crate) async fn join_effect<T>(
+    task: impl Future<Output = Result<T, crate::asyncrt::TaskPanic>>,
+) -> T {
+    match task.await {
+        Ok(completed) => completed,
+        Err(error) if error.cancelled => std::future::pending().await,
+        Err(error) => panic!("actor effect task panicked: {error:?}"),
+    }
+}
+
 pub(crate) fn drain_step_output(
     out: &mut StepOutput,
     effects: &mut FuturesUnordered<EffectFuture>,
@@ -206,9 +220,7 @@ pub(crate) fn drain_step_output(
                 // Spawn only at the production drain so deterministic drivers
                 // can take the futures and retain their existing schedule.
                 let task = crate::asyncrt::spawn(future);
-                effects.push(Box::pin(async move {
-                    task.await.expect("actor effect task panicked")
-                }));
+                effects.push(Box::pin(join_effect(task)));
             }
             EffectJob::Lease(future) => effects.push(future),
         }
@@ -221,5 +233,47 @@ pub(crate) fn drain_step_output(
         if let Some(displaced) = timers.install(&arm, key) {
             delays.remove(&displaced);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join_effect;
+    use crate::asyncrt::TaskPanic;
+    use futures_util::FutureExt;
+
+    fn failed(cancelled: bool) -> Result<u8, TaskPanic> {
+        Err(TaskPanic {
+            message: "task failed".to_owned(),
+            cancelled,
+        })
+    }
+
+    #[test]
+    fn a_completed_effect_is_returned() {
+        assert_eq!(
+            join_effect(async { Ok::<_, TaskPanic>(7_u8) }).now_or_never(),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_effect_never_completes_and_does_not_panic_the_core() {
+        assert!(join_effect(async { failed(true) }).now_or_never().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_detached_inner_task_leaves_the_wrapper_pending() {
+        // `spawn_detached` wraps its inner task in `join_effect`: the wrapper is
+        // what the core polls, so it must stay pending, not panic.
+        let inner = async { failed(true) };
+        let wrapper = join_effect(inner);
+        assert!(wrapper.now_or_never().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "actor effect task panicked")]
+    fn a_panicked_effect_still_panics_the_core() {
+        let _ = join_effect(async { failed(false) }).now_or_never();
     }
 }

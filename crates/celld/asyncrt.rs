@@ -150,6 +150,8 @@ impl DomainToken {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskPanic {
     pub message: String,
+    /// The task did not panic: its runtime was dropped or it was aborted.
+    pub cancelled: bool,
 }
 
 impl fmt::Display for TaskPanic {
@@ -181,6 +183,7 @@ impl<T> Future for TaskHandle<T> {
             .map(|result| {
                 result.map_err(|error| TaskPanic {
                     message: error.to_string(),
+                    cancelled: error.is_cancelled(),
                 })
             })
     }
@@ -618,4 +621,32 @@ pub mod rng {
     }
 
     impl CryptoRng for Stream {}
+}
+
+#[cfg(test)]
+mod task_handle_tests {
+    use super::*;
+
+    #[test]
+    fn a_task_whose_runtime_is_dropped_reports_cancelled_and_a_panic_does_not() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let panicked = TaskHandle {
+            inner: runtime.spawn(async { panic!("boom") }),
+        };
+        let waiting = TaskHandle {
+            inner: runtime.spawn(std::future::pending::<()>()),
+        };
+        let checker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let error = checker.block_on(panicked).unwrap_err();
+        assert!(!error.cancelled, "{error:?}");
+        drop(runtime);
+        let error = checker.block_on(waiting).unwrap_err();
+        assert!(error.cancelled, "{error:?}");
+    }
 }
