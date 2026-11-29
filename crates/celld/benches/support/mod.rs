@@ -1345,6 +1345,11 @@ impl Node {
         self.reaped = true;
     }
 
+    /// Whether the node's process is gone: killed and reaped, drained, or exited.
+    pub fn stopped(&mut self) -> bool {
+        self.reaped || matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     /// Ask the node to drain and hand its cells off, then wait for it to exit.
     pub async fn drain(&mut self, client: &reqwest::Client, within: Duration) -> bool {
         let _ = client

@@ -101,11 +101,38 @@ fn log_events(rig: &Rig, needle: &str) -> u64 {
     count
 }
 
+/// Delete the local state of node `index` while it is stopped: its cell
+/// databases and clean-reload marker, which the restarted node restores from the
+/// bucket as it does after a crash. Kept: `celld.log`, the node's config and
+/// `state/peerlog`, the disk other nodes' recovery reads. The soak adds about a
+/// gigabyte of this a round; the node logs are what a later diagnosis needs.
+fn clear_local_state(rig: &mut Rig, index: usize) {
+    if !rig.fleet.nodes[index].stopped() {
+        return;
+    }
+    let state = rig.fleet.dir.path().join(format!("node-{index}/state"));
+    let Ok(entries) = std::fs::read_dir(&state) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() == "peerlog" {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+    }
+}
+
 /// Start node `index` again, up to three times: on a loaded host a node can
 /// halt itself on its lease watchdog before it is ready, which is a fault of its
 /// own and not the end of the soak. False when it would not come up.
 async fn bring_up(rig: &mut Rig, index: usize) -> bool {
     for attempt in 1..=3 {
+        clear_local_state(rig, index);
         rig.fleet.spawn_node(index);
         if await_ready(rig, index).await {
             return true;
@@ -143,6 +170,7 @@ async fn await_ready(rig: &Rig, index: usize) -> bool {
 /// host, say) is started again by itself; the nodes that are up are left alone.
 async fn bring_up_all(rig: &mut Rig) -> bool {
     for index in rig.nodes() {
+        clear_local_state(rig, index);
         rig.fleet.spawn_node(index);
     }
     for round in 1..=8 {
