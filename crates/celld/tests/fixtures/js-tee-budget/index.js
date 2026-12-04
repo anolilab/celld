@@ -156,6 +156,39 @@ const checks = {
     equal(await drain(first.getReader()), 40 * MIB, "bytes the read branch saw");
     equal(await failure(second.getReader().read()), MESSAGE, "the lagging branch's read");
   },
+  // One-byte chunks are not free: each queued chunk costs the floor, so a
+  // branch nobody reads fails at about 32 MiB / 64 chunks, not at 33 million.
+  async tiny_byte_chunks_are_charged_the_floor() {
+    let produced = 0;
+    const bytes = new ReadableStream({
+      type: "bytes",
+      pull(controller) {
+        if (produced++ >= 700000) controller.close();
+        else controller.enqueue(new Uint8Array(1));
+      },
+    });
+    const [first, second] = bytes.tee();
+    equal(await drain(first.getReader()), 700000, "bytes the read branch saw");
+    equal(await failure(second.getReader().read()), MESSAGE, "the lagging branch's read");
+  },
+  // Bytes already copied into a pending BYOB read are held too: a branch whose
+  // read waits for far more than it has still fails when its sibling runs
+  // past the budget.
+  async bytes_in_a_pending_byob_read_are_held() {
+    let produced = 0;
+    const bytes = new ReadableStream({
+      type: "bytes",
+      pull(controller) {
+        if (produced++ >= 48) controller.close();
+        else controller.enqueue(new Uint8Array(MIB));
+      },
+    });
+    const [first, second] = bytes.tee();
+    const lagging = second.getReader({ mode: "byob" });
+    const pending = failure(lagging.read(new Uint8Array(48 * MIB), { min: 48 * MIB }));
+    equal(await drain(first.getReader()), 48 * MIB, "bytes the read branch saw");
+    equal(await pending, MESSAGE, "the pending byob read");
+  },
   async a_source_error_reaches_both_branches() {
     const failing = new ReadableStream({
       pull(controller) {

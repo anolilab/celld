@@ -608,12 +608,18 @@ class ReadableStream {
       branch1._controller,
       branch2._controller,
     ];
-    // Bytes a branch holds queued and unconsumed: a byte branch keeps the
-    // total on its controller, a default branch on the stream.
-    const held = (branch) =>
-      branch._byteCtl !== undefined
-        ? branch._byteCtl._queueTotalSize
-        : branch._queueTotalSize;
+    // What a branch holds queued and unconsumed, in the budget's units. A
+    // default branch's strategy already charges each chunk at least the
+    // floor. A byte branch keeps raw bytes, so each queued slice is charged
+    // the floor on top of its bytes, and what a pending read has already
+    // copied into its buffer counts too: it is held until the read settles.
+    const held = (branch) => {
+      const c = branch._byteCtl;
+      if (c === undefined) return branch._queueTotalSize;
+      let total = c._queueTotalSize + _TEE_OBJECT_BYTES * c._queue.length;
+      for (const d of c._pendingPullIntos) total += d.bytesFilled;
+      return total;
+    };
 
     function failBranch(first) {
       if (first) { failed1 = true; reason1 = _TEE_SKEW_MESSAGE; }
