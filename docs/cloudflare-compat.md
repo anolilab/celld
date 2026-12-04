@@ -205,6 +205,11 @@ unavailable.
   `SyntaxError` otherwise), and `generateKey()` and `deriveKey()` require a
   `length` of 128, 192 or 256 (a `TypeError` when missing, an `OperationError`
   otherwise).
+- A `CryptoKey` keeps its raw material in a slot no script can read. `new
+  CryptoKey()` throws `TypeError: Illegal constructor`, an object that only
+  looks like a key is refused with a `TypeError`, and `key.algorithm` is frozen,
+  so changing what it reports cannot change what `sign()` uses. `structuredClone()`
+  refuses a key with a `DataCloneError`.
 - A secret key cannot use `jwk` with `exportKey()` or `wrapKey()`.
 - An EC public key uses its uncompressed point (`0x04 || X || Y`) for the
   `raw` format, for ECDSA and ECDH on P-256, P-384 and P-521. `importKey()`
