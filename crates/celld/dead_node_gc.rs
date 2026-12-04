@@ -392,12 +392,13 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
         return Ok(false);
     }
     // A record with no log is deleted outright, and a session whose lease is
-    // missing is judged by what it left under `log/<node>/`: bundles or
-    // checkpoints an earlier generation's cleanup has not finished removing
-    // would read as a lost session. Remove those leftovers first (they
-    // belong to recovered sessions), and keep the record while the pass
-    // cannot, or while its own generation holds objects.
-    if !crate::node_log::retire_leftover_generations(bucket, node, record.generation()).await? {
+    // missing is judged by what it left under `log/<node>/`. Leftovers of
+    // earlier generations are declared (never deleted: nothing here proves
+    // they were recovered) so the retired lease does not turn them into a
+    // silent seal; the record parks while its own generation holds objects.
+    if !crate::node_log::settle_leftover_generations(bucket, node, record.generation(), &etag)
+        .await?
+    {
         return Ok(false);
     }
     // No conditional delete in object_store: fence with a CAS tombstone
@@ -496,9 +497,9 @@ mod boot_address_retirement_tests {
         });
     }
 
-    // A record with no log is not deleted while its own generation holds
-    // objects, but an earlier generation's leftovers do not pin it: they are
-    // removed and the record retires, so a dead node does not stay listed.
+    // A record with no log parks while its own generation holds objects, but
+    // an earlier generation's leftovers do not pin it: they are declared and
+    // kept, and the record retires, so a dead node does not stay listed.
     #[test]
     fn leftovers_of_an_earlier_generation_do_not_pin_a_logless_lease() {
         crate::asyncrt::install_test_host_runtime().block_on(async {
@@ -521,11 +522,13 @@ mod boot_address_retirement_tests {
             gc.run_pass(&bucket, 1_000_000).await;
             gc.run_pass(&bucket, 1_000_000).await;
             assert!(bucket.get("nodes/dead.json").await.unwrap().is_none());
+            // Never deleted without proof, and the loss is on record.
             assert!(bucket
                 .get("log/dead/g2/bundle/e1-1.ltxb")
                 .await
                 .unwrap()
-                .is_none());
+                .is_some());
+            assert!(bucket.get("log/dead/g2.loss.json").await.unwrap().is_some());
         });
     }
 
