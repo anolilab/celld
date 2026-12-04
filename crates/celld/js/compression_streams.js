@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // CompressionStream / DecompressionStream -- WHATWG Compression Streams,
 // each a TransformStream over one stateful native zlib stream
 // (__zlib_stream_new / push / end / drop). Output streams chunk by chunk
