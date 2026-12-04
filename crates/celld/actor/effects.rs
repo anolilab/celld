@@ -311,7 +311,7 @@ mod tests {
         let Some(super::EffectJob::Lease(read)) = out.effects.pop() else {
             panic!("the readback is a lease effect");
         };
-        let completed = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        let completed = crate::asyncrt::timeout(std::time::Duration::from_secs(5), read)
             .await
             .expect("the readback ends while authority remains");
         assert!(matches!(
