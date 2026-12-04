@@ -1973,8 +1973,15 @@ class DurableObjectStorage {
     // The tail orders transactions one event starts concurrently, which the
     // gate does not separate. Its slot is taken here, in call order: taken
     // inside the block it would be taken in the order the gate woke the
-    // callers, which is not theirs to keep. It is released inside the block,
-    // when the callback has settled, and not when the block has: a second
+    // callers, which is not theirs to keep. The slot is also waited for here,
+    // before the block takes the gate. The gate wakes its waiters
+    // asynchronously, so a transaction started after an `await` on an earlier
+    // one could take the gate ahead of the earlier one still queued for it,
+    // then wait inside the block for a slot the queued one holds, while that
+    // one waits outside for the gate: a cycle only the 30 s block limit
+    // ended. Waiting first keeps gate order and slot order the same. The slot
+    // is released inside the block, when the callback has settled, and not
+    // when the block has: a second
     // transaction the same event starts while the first runs rides the
     // outer hold as a nested block, and the outer block waits for nested
     // ones before it releases, so a slot held until the block's end would
@@ -1982,6 +1989,7 @@ class DurableObjectStorage {
     const previous = root._transactionTail;
     let release;
     root._transactionTail = new Promise((resolve) => { release = resolve; });
+    await previous;
     let control = null;
     let started = false;
     let abandoned = null;
@@ -1989,8 +1997,7 @@ class DurableObjectStorage {
       started = true;
       let ownsTransaction = false;
       try {
-        await previous;
-        // The block ended while this waited for its slot, or the object was
+        // The block ended while this waited for the gate, or the object was
         // reset under it by an enclosing block that failed: the caller has
         // its rejection and the gate is open again, so starting the
         // transaction now would run it beside whatever the object serves.
