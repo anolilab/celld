@@ -289,6 +289,53 @@ async fn an_answered_durable_object_event_with_a_leftover_timer_does_not_pin_a_s
     assert_eq!(server.get_text("/version").await, "v2");
 }
 
+/// `AbortSignal.timeout` is not work an answered event waits for. An object
+/// that answers and leaves one armed for an hour must not pin a superseded
+/// generation until the retire deadline ends it.
+#[tokio::test]
+async fn an_answered_durable_object_event_with_a_leftover_abort_timeout_does_not_pin_a_superseded_generation(
+) {
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            // Far past the time the generation is given to free, so only the
+            // event retiring can free it.
+            ("CELLD_RETIRE_DEADLINE_S", "300"),
+            ("CELLD_DEPLOY_MAX_AGE_S", MAX_AGE_S),
+            ("CELLD_HANDLER_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/do-abort-timeout").await, "armed");
+
+    redeploy(&server).await;
+
+    wait_until(
+        "the generation held by the object's abort timeout to be freed",
+        Duration::from_secs(30),
+        || async {
+            let state = state(&server).await;
+            state["deployment"]["draining"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !server.log_text().contains("retire_deadline_forced"),
+        "the deadline, not the event leaving, freed the generation"
+    );
+}
+
+/// The timeout still fires for a handler that waits on it alone.
+#[tokio::test]
+async fn an_abort_timeout_a_handler_waits_on_alone_still_fires() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    assert_eq!(server.get_text("/do-abort-timeout-fires").await, "aborted");
+}
+
 /// A request running when its object is moved to the new deployment by force
 /// is ended, though its client is still connected: the node answers 503 with
 /// `Retry-After` and says why, and asking again is served.

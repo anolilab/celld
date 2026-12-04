@@ -164,6 +164,20 @@ export class Pinned extends DurableObject {
         .one().n;
       return new Response(JSON.stringify({ ...this.orphan, rows }));
     }
+    // Answers at once and leaves an `AbortSignal.timeout` behind it. Nothing
+    // waits on that timer, so it must not keep the answered event alive.
+    if (url.pathname === "/abort-timeout") {
+      AbortSignal.timeout(HOUR);
+      return new Response("armed");
+    }
+    // A handler that waits on an `AbortSignal.timeout` and nothing else still
+    // sees it fire.
+    if (url.pathname === "/abort-timeout-fires") {
+      await new Promise((resolve) => {
+        AbortSignal.timeout(100).addEventListener("abort", resolve);
+      });
+      return new Response("aborted");
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -308,6 +322,14 @@ export default {
       case "/do-stay":
         return env.PIN.get(env.PIN.idFromName("stay")).fetch(
           new Request("http://do/stay"),
+        );
+      case "/do-abort-timeout":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout"),
+        );
+      case "/do-abort-timeout-fires":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout-fires"),
         );
       case "/do-ticks":
         return env.PIN.get(env.PIN.idFromName("a")).fetch(
