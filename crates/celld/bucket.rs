@@ -306,26 +306,24 @@ async fn put_with_conflict_retry(
     body: PutPayload,
     options: Option<PutOptions>,
 ) -> object_store::Result<()> {
-    match options {
-        Some(options) => put_opts_retrying(store.as_ref(), location, body, options)
-            .await
-            .map(|_| ()),
-        None => {
-            // `PutPayload` is `Arc`-backed, so retrying reuses it.
-            let mut attempt = 0;
-            loop {
-                match store.put(location, body.clone()).await {
-                    Ok(_) => return Ok(()),
-                    Err(error)
-                        if is_transient_write_conflict(&error)
-                            && attempt < PUT_CONFLICT_RETRIES =>
-                    {
-                        attempt += 1;
-                        crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
-                    }
-                    Err(error) => return Err(error),
-                }
+    // `PutPayload` is `Arc`-backed and `PutOptions` is `Clone`, so retrying
+    // reuses both without re-encoding.
+    let mut attempt = 0;
+    loop {
+        let outcome = match &options {
+            Some(options) => store
+                .put_opts(location, body.clone(), options.clone())
+                .await
+                .map(|_| ()),
+            None => store.put(location, body.clone()).await.map(|_| ()),
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES => {
+                attempt += 1;
+                crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
             }
+            Err(error) => return Err(error),
         }
     }
 }
