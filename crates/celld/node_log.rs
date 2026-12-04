@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! v0 of the in-fleet replicated log tier (`CELLD_DURABILITY=fleet`).
@@ -1350,26 +1351,44 @@ pub(crate) async fn read_record(
     bucket: &Bucket,
     session: &str,
 ) -> anyhow::Result<Option<FoldedRead>> {
+    Ok(match read_record_full(bucket, session).await? {
+        RecordRead::Present(folded) => Some(*folded),
+        RecordRead::Superseded | RecordRead::Absent => None,
+    })
+}
+
+/// What `read_record_full` found: the folded log, or why there is none.
+/// Fragment GC acts on the one terminal absence.
+pub(crate) enum RecordRead {
+    Present(Box<FoldedRead>),
+    /// The lease carries a different generation: the session was recovered
+    /// and replaced, so no new epoch will ever adopt its leftovers.
+    Superseded,
+    /// No lease, or a lease that names the session with no log yet.
+    Absent,
+}
+
+pub(crate) async fn read_record_full(bucket: &Bucket, session: &str) -> anyhow::Result<RecordRead> {
     let (node, generation) = session.split_once('/').unwrap_or((session, ""));
     let Some((bytes, token)) = bucket.get(&lease_key(node)).await? else {
-        return Ok(None);
+        return Ok(RecordRead::Absent);
     };
     let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
     // A bare node name reads whatever session the record carries; a full
     // <node>/<generation> pins it, and a superseded generation is a
     // recovered-then-replaced session whose absence means complete.
     if !generation.is_empty() && wire.generation != generation {
-        return Ok(None);
+        return Ok(RecordRead::Superseded);
     }
     let Some(log) = wire.log.as_ref() else {
-        return Ok(None);
+        return Ok(RecordRead::Absent);
     };
-    Ok(Some(FoldedRead {
+    Ok(RecordRead::Present(Box::new(FoldedRead {
         record: log_from_wire(log)?,
         may_have_fleet_acks: log.may_have_fleet_acks,
         token,
         wire,
-    }))
+    })))
 }
 
 /// CAS a DEAD session's folded log fields. Authority fields ride through
@@ -2941,10 +2960,19 @@ impl FollowerStore {
         let Some(bucket) = &self.bucket else { return };
         let leaders = self.followed_sessions();
         for leader in leaders {
-            let Ok(Some(folded)) = read_record(bucket, &leader).await else {
-                continue;
+            // A read error retries next pass. A lease that moved to another
+            // generation means the session was recovered and replaced (a
+            // successor installs only after the predecessor is sealed), so
+            // its fragments are garbage no new epoch will ever adopt. A
+            // missing lease or one that names the session without a folded
+            // log yet is not terminal: an unconditional lease delete can land
+            // late, and the session may still open its log, so those stay.
+            let record = match read_record_full(bucket, &leader).await {
+                Err(_) => continue,
+                Ok(RecordRead::Present(folded)) => Some(folded.record),
+                Ok(RecordRead::Superseded) => None,
+                Ok(RecordRead::Absent) => continue,
             };
-            let record = folded.record;
             let guard = self.guard(&leader);
             let _held = guard.lock().await;
             let Ok(state) = self.load(&leader) else {
@@ -2953,7 +2981,9 @@ impl FollowerStore {
             if state.fragment_epoch == 0 {
                 continue;
             }
-            let closed = log_tier::fragment_closed(&record, state.fragment_epoch);
+            let closed = record.as_ref().map_or(true, |record| {
+                log_tier::fragment_closed(record, state.fragment_epoch)
+            });
             if !closed {
                 continue;
             }
@@ -10032,5 +10062,112 @@ mod boot_addr_recovery_tests {
         );
         assert!(parse_declared_gone("").unwrap().is_empty());
         assert!(parse_declared_gone("not a node/name").is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Test tempdirs live outside the injected filesystem.
+mod fragment_gc_tests {
+    use super::*;
+
+    fn test_bucket(dir: &std::path::Path) -> Arc<Bucket> {
+        Arc::new(Bucket::open_dev(&dir.join("objects.sqlite3")).expect("dev bucket"))
+    }
+
+    async fn write_lease(bucket: &Bucket, node: &str, generation: &str, log: bool) {
+        let record = log_tier::LogRecord {
+            epoch: 4,
+            ensemble: ["f1".to_string(), node.to_string()].into_iter().collect(),
+            tiered: 0,
+            state: LogState::Sealed,
+            claimant: None,
+            claimed_ms: None,
+        };
+        let mut wire: crate::ownership_store::NodeLeaseWire =
+            serde_json::from_value(serde_json::json!({
+                "node": node,
+                "expires_ms": crate::ownership_store::now_ms() + 3_600_000,
+                "ownership_index_generation": generation,
+            }))
+            .expect("lease wire");
+        if log {
+            wire.log = Some(log_to_wire(&record, false));
+        }
+        bucket
+            .put(
+                &lease_key(node),
+                serde_json::to_vec(&wire).expect("encodes"),
+            )
+            .await
+            .expect("lease puts");
+    }
+
+    fn write_fragment(dir: &std::path::Path, epoch: u64, end: u64) {
+        std::fs::create_dir_all(dir).expect("fragment dir");
+        let state = FollowerState {
+            fragment_epoch: epoch,
+            base: 0,
+            end,
+            sealed_to: 0,
+        };
+        std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        for seq in 1..=end {
+            std::fs::write(dir.join(format!("{seq}.entry")), b"x").unwrap();
+        }
+    }
+
+    fn entries(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|item| item.ok())
+            .filter(|item| {
+                item.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".entry"))
+            })
+            .count()
+    }
+
+    fn sealed_to(dir: &std::path::Path) -> u64 {
+        let state: FollowerState =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        state.sealed_to
+    }
+
+    /// A restarted leader moves its lease to the new generation and a dead
+    /// session never opens another epoch: the old generation's record reads
+    /// back absent, and the sweep skipped it forever.
+    #[test]
+    fn a_superseded_generations_fragments_are_collected() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = test_bucket(dir.path());
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            write_lease(&bucket, "dead", "gen9", true).await;
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            write_fragment(&fragment, 6, 3);
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 0, "orphaned entries are removed");
+            assert!(sealed_to(&fragment) >= 6, "a straggling append is refused");
+        });
+    }
+
+    /// A lease that names the session but carries no log yet, and a lease
+    /// that is gone, are not proof the session is dead: their fragments stay.
+    #[test]
+    fn a_logless_or_missing_lease_keeps_its_fragments() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = test_bucket(dir.path());
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            write_fragment(&fragment, 6, 3);
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 3, "no lease: kept");
+            write_lease(&bucket, "dead", "gen2", false).await;
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 3, "live logless lease: kept");
+            assert_eq!(sealed_to(&fragment), 0);
+        });
     }
 }
