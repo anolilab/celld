@@ -2588,7 +2588,21 @@ async fn a_record_read_under_an_open_header_is_judged_again_after_the_gate() {
 /// standard path does. A cell that no node ever claimed (no LTX) is still taken.
 #[tokio::test]
 async fn a_birth_form_record_without_a_grant_is_refused_over_a_lost_claim() {
-    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+    // Under a healthy log ensemble the claim's writes are acknowledged by the
+    // ensemble and tiered in a node bundle, and the cell's own prefix stays
+    // empty until a drain point (the eviction of the idle cell is one). Only
+    // while the ensemble is degraded, for a moment after the minting node
+    // dies, are they acknowledged through the bucket and uploaded per cell, so
+    // waiting for the first object without an eviction races the repair of the
+    // ensemble. A cell that idles for two seconds is evicted, which uploads
+    // its objects on every run.
+    let env: &[(&str, &str)] = &[
+        ("CELLD_LAZY_BIRTH", "read"),
+        ("CELLD_TEST_TAGGED_IDS", "1"),
+        ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+        ("CELLD_IDLE_EVICT_S", "2"),
+    ];
+    let Some(mut fleet) = Fleet::start("do-ids", 3, env).await else {
         return;
     };
     let body = async {
