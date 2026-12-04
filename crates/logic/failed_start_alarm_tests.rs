@@ -192,3 +192,45 @@ fn a_failed_start_rearms_an_uncovered_restored_alarm_at_scan_pace() {
         "the re-armed timer must reactivate the cell: {effects:?}"
     );
 }
+
+/// The production loop starts from a wake hint, not from a request. After a
+/// covered alarm is disarmed by a failed start, its wake entry still reaches
+/// the cell: a later hint reactivates it, and a second failed start stays as
+/// quiet as the first.
+#[test]
+fn a_wake_hint_still_reaches_a_cell_whose_covered_alarm_was_disarmed() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(true);
+    let effects = run.fail_start(&held);
+    assert!(request_failed(&effects), "{effects:?}");
+
+    let held = run.feed(Event::WakeHint {
+        cell: CELL.into(),
+        entry_ms: NOW_MS as i64 - 1_000,
+        scope: WakeHintScope::Owned,
+    });
+    let op = held
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Restore { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("the hint reactivates the dormant cell");
+    let held = run.feed(Event::RestoreCompleted {
+        op,
+        result: Ok(RestoreOutcome {
+            restored: true,
+            alarm: Some(RestoredAlarm {
+                at_ms: NOW_MS as i64 - 1_000,
+                covered: true,
+            }),
+        }),
+    });
+    run.fail_start(&held);
+    let (timer, _) = run.timers.last().cloned().expect("a timer");
+    let effects = run.fire(timer);
+    assert!(
+        !reactivates(&effects),
+        "a second failed start must stay quiet: {effects:?}"
+    );
+}
