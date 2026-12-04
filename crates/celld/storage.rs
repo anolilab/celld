@@ -2398,6 +2398,20 @@ pub fn sql_cursor_close(cursor_id: u64) {
     });
 }
 
+/// Whether this cursor's statement writes, as opposed to only reading.
+///
+/// Call it **before** [`sql_cursor_close`]: a live cursor that already yielded a
+/// row from a write statement (`INSERT`/`UPDATE`/`DELETE ... RETURNING`) has run
+/// that write. `false` for an unknown or already closed cursor.
+pub fn sql_cursor_is_write(cursor_id: u64) -> bool {
+    sql_cursors(|cursors| {
+        cursors
+            .borrow()
+            .get(&cursor_id)
+            .is_some_and(|cursor| !cursor.readonly)
+    })
+}
+
 /// `(last_insert_rowid, changes)` for the cell's connection. D1 reports both in
 /// a statement's `meta`; the DO `SqlStorage` surface exposes neither, so this
 /// is a separate read rather than a new field on the cursor result.

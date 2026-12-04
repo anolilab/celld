@@ -425,6 +425,8 @@ TUNING:
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
+  CELLD_V8_EXTERNAL_LIMIT_MB      Per-isolate ArrayBuffer memory limit
+                                  (default: 4 x the heap limit)
   CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_RETIRE_DEADLINE_S         Lifetime of a superseded deployment's isolates

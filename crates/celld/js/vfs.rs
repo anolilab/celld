@@ -578,7 +578,13 @@ pub(super) fn op_vfs_read_file(
 ) {
     let path = args.get(0).to_rust_string_lossy(scope);
     if let Some(bytes) = read_vfs(scope, |vfs| vfs.read(&path).map(<[u8]>::to_vec)) {
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+        let store = match host_backing_store(scope, bytes) {
+            Ok(store) => store,
+            // A read whose bytes do not fit throws and answers nothing: `null`
+            // would be indistinguishable from ENOENT, and an empty buffer would
+            // hand the guest wrong bytes.
+            Err(refusal) => return throw_host_store_refusal(scope, &refusal),
+        };
         rv.set(v8::ArrayBuffer::with_backing_store(scope, &store).into());
         return;
     }
@@ -591,7 +597,10 @@ pub(super) fn op_vfs_read_file(
     };
     // One copy into the V8 heap. The projected `Bytes` stays shared, so a
     // second read of the same module does not re-copy the config's source.
-    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()).make_shared();
+    let store = match host_backing_store(scope, bytes.to_vec()) {
+        Ok(store) => store,
+        Err(refusal) => return throw_host_store_refusal(scope, &refusal),
+    };
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
     rv.set(buffer.into());
 }
