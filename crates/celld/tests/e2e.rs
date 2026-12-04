@@ -63,4 +63,5 @@ mod e2e {
     pub mod webcrypto;
     pub mod workflow_budget;
     pub mod writer_release;
+    pub mod ws_backlog;
 }
