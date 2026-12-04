@@ -1375,24 +1375,13 @@ fn recovered_marker_key(session: &str) -> String {
     format!("log/{session}.recovered.json")
 }
 
-/// Whether recovery finished for `session` (`<node>/<generation>`), or its
-/// loss was declared: the two cases in which a follower's copy is redundant
-/// after the lease moved on.
+/// Whether recovery finished for `session` (`<node>/<generation>`): the one
+/// case in which a follower's copy is redundant after the lease moved on. A
+/// recovery that declares a loss still runs to the end and writes the marker;
+/// a loss record on its own, above all a bundle-level one, proves nothing
+/// about the session's other rows.
 async fn session_settled(bucket: &Bucket, session: &str) -> anyhow::Result<bool> {
-    if bucket.head(&recovered_marker_key(session)).await?.is_some() {
-        return Ok(true);
-    }
-    let Some((node, generation)) = session.split_once('/') else {
-        return Ok(false);
-    };
-    let prefix = format!("log/{node}/");
-    let stem = format!("{generation}.");
-    Ok(bucket.list(&prefix).await?.iter().any(|meta| {
-        meta.location
-            .as_ref()
-            .strip_prefix(&prefix)
-            .is_some_and(|name| name.starts_with(&stem) && name.ends_with(".loss.json"))
-    }))
+    Ok(bucket.head(&recovered_marker_key(session)).await?.is_some())
 }
 
 pub(crate) async fn read_record_full(bucket: &Bucket, session: &str) -> anyhow::Result<RecordRead> {
@@ -10233,8 +10222,8 @@ mod fragment_gc_tests {
     /// The recovered marker is written before the lease is marked sealed, so
     /// it is the proof that survives the successor's lease. Recovery that
     /// sealed this follower and then stopped before its upload left none: a
-    /// seal mark alone keeps the fragments. A declared loss settles the
-    /// session too.
+    /// seal mark alone keeps the fragments, and so does a loss record for one
+    /// bundle of the session.
     #[test]
     fn a_seal_mark_without_a_finished_recovery_keeps_the_fragments() {
         crate::asyncrt::install_test_host_runtime().block_on(async {
@@ -10248,11 +10237,18 @@ mod fragment_gc_tests {
             assert_eq!(entries(&fragment), 3, "sealed but never uploaded: kept");
 
             bucket
-                .put("log/dead/gen2.e6.loss.json", b"{}".to_vec())
+                .put("log/dead/gen2.bundle-x.loss.json", b"{}".to_vec())
                 .await
                 .unwrap();
             store.gc_fragments().await;
-            assert_eq!(entries(&fragment), 0, "a declared loss settles it");
+            assert_eq!(entries(&fragment), 3, "one lost bundle proves nothing");
+
+            bucket
+                .put("log/dead/gen2.recovered.json", b"{}".to_vec())
+                .await
+                .unwrap();
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 0, "a finished recovery settles it");
         });
     }
 
