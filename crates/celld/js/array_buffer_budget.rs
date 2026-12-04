@@ -341,9 +341,106 @@ pub(super) fn host_store(
     })
 }
 
+/// The shortest wait between two collections bought by the budget.
+const NUDGE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait: an isolate that keeps most of its budget alive pays about
+/// one collection a minute.
+const NUDGE_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// When a turn that begins over the budget's recovery share may pay for a full
+/// collection.
+///
+/// A collection that frees little (under an eighth of what was held) says the
+/// bytes are live, so the next one waits twice as long, up to
+/// [`NUDGE_MAX_INTERVAL`]. A collection that frees more, or a budget that has
+/// drained, starts the wait over.
+#[derive(Debug)]
+pub(super) struct NudgeBackoff {
+    interval: std::time::Duration,
+    last: Option<std::time::Instant>,
+}
+
+impl Default for NudgeBackoff {
+    fn default() -> Self {
+        Self {
+            interval: NUDGE_MIN_INTERVAL,
+            last: None,
+        }
+    }
+}
+
+impl NudgeBackoff {
+    /// Whether a collection may run at `now`; when it may, `now` is its start.
+    pub(super) fn due(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < self.interval)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// Record what a collection did: the bytes held before and after it.
+    pub(super) fn collected(&mut self, before: usize, after: usize) {
+        if after > before - before / 8 {
+            self.interval = (self.interval * 2).min(NUDGE_MAX_INTERVAL);
+        } else {
+            self.interval = NUDGE_MIN_INTERVAL;
+        }
+    }
+
+    /// The budget fell back under its recovery share.
+    pub(super) fn drained(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A collection that frees little doubles the wait for the next, to a cap;
+    /// one that frees most of what was held, or a drained budget, starts over.
+    #[test]
+    fn collections_that_free_little_back_off_and_a_drain_resets() {
+        let mut backoff = NudgeBackoff::default();
+        let start = Instant::now();
+        let mut now = start;
+        assert!(backoff.due(now), "the first collection is not delayed");
+        backoff.collected(400, 400);
+
+        // Nothing freed: 2, 4, 8 ... seconds between collections.
+        let mut wait = Duration::from_secs(2);
+        for _ in 0..5 {
+            assert!(!backoff.due(now + wait - Duration::from_millis(1)));
+            now += wait;
+            assert!(backoff.due(now), "due after {wait:?}");
+            backoff.collected(400, 399);
+            wait *= 2;
+        }
+        // The wait stops at the cap.
+        for _ in 0..4 {
+            now += NUDGE_MAX_INTERVAL;
+            assert!(backoff.due(now));
+            backoff.collected(400, 400);
+        }
+        assert!(!backoff.due(now + NUDGE_MAX_INTERVAL - Duration::from_millis(1)));
+
+        // A collection that freed most of the bytes starts the wait over.
+        now += NUDGE_MAX_INTERVAL;
+        assert!(backoff.due(now));
+        backoff.collected(400, 50);
+        assert!(!backoff.due(now + NUDGE_MIN_INTERVAL - Duration::from_millis(1)));
+        assert!(backoff.due(now + NUDGE_MIN_INTERVAL));
+
+        // So does a drained budget, at once.
+        backoff.collected(400, 400);
+        backoff.drained();
+        assert!(backoff.due(now + NUDGE_MIN_INTERVAL));
+    }
 
     /// The cap is the hard line: a reservation that would cross it is refused
     /// before any memory is taken, and `used` does not move.
@@ -969,6 +1066,83 @@ export default {
             assert!(closed, "the native cursor is closed");
             // The connection is not wedged: a later query runs on the same cell.
             run_sql(&mut worker, &scope, "SELECT count(*) FROM b");
+        });
+    }
+
+    /// A write that returns rows commits when its cursor closes. When that close
+    /// fails the write did not stand, so the guest is told the statement failed,
+    /// not that it was applied.
+    #[test]
+    fn refused_returning_blob_whose_commit_fails_reports_the_failure() {
+        on_engine_thread(|| {
+            let (mut worker, _dir, scope) = cell_with_blobs("commit");
+            worker.set_external_limit_for_test(BLOB / 2);
+            for sql in [
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+                "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+                   p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED, blob BLOB)",
+            ] {
+                run_sql(&mut worker, &scope, sql);
+            }
+            // The foreign key is checked when the autocommit transaction ends,
+            // which is when the refused row's cursor is closed.
+            let (text, closed) = refused_row(
+                &mut worker,
+                &scope,
+                &format!("INSERT INTO child(p, blob) VALUES (7, zeroblob({BLOB})) RETURNING blob"),
+            );
+            assert!(closed);
+            assert!(
+                text.contains("FOREIGN KEY"),
+                "the guest sees why the statement failed: {text:?}"
+            );
+            assert!(
+                !text.contains("do not retry"),
+                "a write that did not stand is not reported as applied: {text:?}"
+            );
+            let inner = worker.inner.as_mut().expect("live worker");
+            let (_locker, _cells) = inner.lock();
+            let (cursor, _columns, row, _written, _reused) =
+                crate::storage::sql_cursor_start_values(&scope, "SELECT count(*) FROM child", &[])
+                    .expect("count runs");
+            let count = match row.expect("a row").first() {
+                Some(crate::storage::SqlValue::Integer(count)) => *count,
+                other => panic!("count(*) answered {other:?}"),
+            };
+            crate::storage::sql_cursor_close(cursor);
+            assert_eq!(count, 0, "the failed commit rolled the write back");
+        });
+    }
+
+    /// An isolate that keeps most of its budget alive does not pay a full
+    /// collection on every turn, and a drained budget starts the count over.
+    #[test]
+    fn a_live_set_over_the_share_does_not_buy_a_collection_every_turn() {
+        on_engine_thread(|| {
+            let (mut worker, _) = load_with_test_cap();
+            let report = fetch(&mut worker, "/grow?step=4194304&target=58720256");
+            assert_eq!(report["grown"], 56 * MIB, "{report}");
+            // The first turn that begins over the share collects, and finds
+            // nothing to free.
+            fetch(&mut worker, "/alloc?mib=1");
+            assert_eq!(worker.external_nudges_for_test(), Some(1));
+            // The turns after it wait out the backoff.
+            for _ in 0..5 {
+                fetch(&mut worker, "/alloc?mib=1");
+            }
+            assert_eq!(worker.external_nudges_for_test(), Some(1));
+
+            // Draining resets the wait: the next climb over the share
+            // collects at once, which the doubled wait would not allow.
+            fetch(&mut worker, "/free");
+            collect(&mut worker);
+            fetch(&mut worker, "/alloc?mib=1");
+            fetch(&mut worker, "/free");
+            collect(&mut worker);
+            fetch(&mut worker, "/grow?step=4194304&target=58720256");
+            fetch(&mut worker, "/alloc?mib=1");
+            assert_eq!(worker.external_nudges_for_test(), Some(2));
         });
     }
 

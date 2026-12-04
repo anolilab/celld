@@ -2243,10 +2243,26 @@ impl WorkerIsolate {
         };
         // A host store has no V8 collect-and-retry behind it, so buffers the
         // guest dropped but the collector has not freed would refuse the next
-        // request body. Collect once (rate limited) before the turn when the
-        // budget is past its recovery share.
-        if state.external.used_share() >= HEAP_RECOVERY_SHARE && state.due_for_gc_nudge() {
-            locker.low_memory_notification();
+        // request body. Collect before the turn when the budget is past its
+        // recovery share. An isolate that legitimately keeps that much alive
+        // would pay a full collection every time, so each collection that frees
+        // little doubles the wait for the next one, and the wait starts over
+        // once the budget drains.
+        if state.external.used_share() >= HEAP_RECOVERY_SHARE {
+            let due = state
+                .external_nudge
+                .lock()
+                .is_ok_and(|mut backoff| backoff.due(Instant::now()));
+            if due {
+                let before = state.external.used();
+                locker.low_memory_notification();
+                state.external_nudges.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut backoff) = state.external_nudge.lock() {
+                    backoff.collected(before, state.external.used());
+                }
+            }
+        } else if let Ok(mut backoff) = state.external_nudge.lock() {
+            backoff.drained();
         }
         if !state.excessively_exceeded.load(Ordering::Relaxed) {
             return;
@@ -2335,6 +2351,9 @@ struct HeapLimitState {
     /// Backing-store memory this isolate's ArrayBuffer allocator handed out plus
     /// the host's own stores, and the ceiling both enforce.
     external: Arc<array_buffer_budget::BackingStoreBudget>,
+    /// When the budget may buy another collection before a turn.
+    external_nudge: Mutex<array_buffer_budget::NudgeBackoff>,
+    external_nudges: AtomicUsize,
     /// The limit V8 gave this isolate, before any emergency extension.
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
@@ -6165,6 +6184,8 @@ impl Worker {
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
             external: backing_stores,
+            external_nudge: Mutex::new(array_buffer_budget::NudgeBackoff::default()),
+            external_nudges: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
         });
@@ -6503,9 +6524,6 @@ impl Worker {
         Ok(observe_alarm(cell, alarm))
     }
 
-    /// Collect objects left by cell adoption after an isolate becomes full.
-    /// The pool calls this when completed adoptions reach the resident limit,
-    /// because collecting after every adoption slows activation.
     /// The backing-store budget as `(charged bytes, ceiling)`, for a test that
     /// measures the allocator rather than the guest.
     #[cfg(test)]
@@ -6531,6 +6549,19 @@ impl Worker {
         }
     }
 
+    /// How many collections the backing-store budget has bought, for a test.
+    #[cfg(test)]
+    pub(crate) fn external_nudges_for_test(&self) -> Option<usize> {
+        let inner = self.inner.as_ref()?;
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<Arc<HeapLimitState>>()
+            .map(|state| state.external_nudges.load(Ordering::Relaxed))
+    }
+
+    /// Collect objects left by cell adoption after an isolate becomes full.
+    /// The pool calls this when completed adoptions reach the resident limit,
+    /// because collecting after every adoption slows activation.
     pub(crate) fn settle_heap(&mut self) {
         let (mut locker, _cells) = self.lock();
         settle_isolate_heap(&mut locker);

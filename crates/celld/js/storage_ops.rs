@@ -661,11 +661,13 @@ pub(super) fn cursor_row<'s>(
             // came from already ran, and the guest has to learn that or a retry
             // duplicates it.
             let wrote = storage::sql_cursor_is_write(cursor);
-            storage::sql_cursor_close(cursor);
-            if wrote {
-                super::throw_host_store_refusal_after_write(scope, &refusal);
-            } else {
-                super::throw_host_store_refusal(scope, &refusal);
+            match (wrote, storage::sql_cursor_close_checked(cursor)) {
+                // A write that returns rows commits when its cursor closes, so
+                // a close that fails means the write did not stand: it is a
+                // failed statement, and a retry is safe.
+                (true, Err(message)) => throw_sql_error(scope, message),
+                (true, Ok(())) => super::throw_host_store_refusal_after_write(scope, &refusal),
+                (false, _) => super::throw_host_store_refusal(scope, &refusal),
             }
             None
         }
