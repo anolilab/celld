@@ -1,3 +1,12 @@
+import { DurableObject } from "cloudflare:workers";
+
+// A Durable Object that answers with the body it was sent.
+export class Echo extends DurableObject {
+  fetch(request) {
+    return new Response(request.body);
+  }
+}
+
 // Tee of a request body. The body is a platform stream, so the tee runs in the
 // host: the Worker reads one branch to the end before it touches the other.
 async function count(stream) {
@@ -20,7 +29,7 @@ async function message(promise) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
     if (pathname === "/__ready") return new Response("ready");
     if (pathname === "/sequential") {
@@ -32,6 +41,20 @@ export default {
     }
     if (pathname === "/concurrent") {
       const [first, second] = request.body.tee();
+      const [a, b] = await Promise.all([count(first), count(second)]);
+      return Response.json({ a, b });
+    }
+    if (pathname === "/pause") {
+      // One copy goes to the client, the other is drained in the background.
+      const [first, second] = request.body.tee();
+      ctx.waitUntil(count(second).catch(() => {}));
+      return new Response(first);
+    }
+    if (pathname === "/do-tee") {
+      // A body that went through a Durable Object, then teed here.
+      const stub = env.ECHO.get(env.ECHO.idFromName("echo"));
+      const res = await stub.fetch("http://echo/", { method: "POST", body: request.body });
+      const [first, second] = res.body.tee();
       const [a, b] = await Promise.all([count(first), count(second)]);
       return Response.json({ a, b });
     }

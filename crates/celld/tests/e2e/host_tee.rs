@@ -2,6 +2,10 @@
 //! RPC, Durable Object and R2 bodies). The branches are independent: a Worker
 //! may read one to the end before it touches the other.
 
+// The tests drive a child process and local TCP peers from the outside, so
+// they are not part of the execution boundary that the policy protects.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -14,6 +18,10 @@ const MESSAGE: &str =
 /// The size of each piece the client sends. Small pieces make the Worker see
 /// many chunks, which is what a tee's per-branch queue is counted in.
 const PIECE: usize = 16 << 10;
+
+/// The window after which a copy nobody reads is failed, short for the tests
+/// that want to see it.
+const SHORT_STALL: &[(&str, &str)] = &[("CELLD_TEE_STALL_MS", "500")];
 
 async fn post(server: &Server, path: &str, bytes: usize) -> Value {
     let pieces = (0..bytes / PIECE).map(|_| Ok::<_, std::io::Error>(vec![7_u8; PIECE]));
@@ -84,13 +92,13 @@ async fn a_body_tee_read_in_lockstep_passes_a_body_far_past_the_budget() {
     );
 }
 
-/// Each request has its own budget. The budget counts the bytes both branches
-/// hold, so one request teeing 12 MiB holds up to 24 MiB at once; two of them
-/// would pass 32 MiB between them if they shared a budget, and neither may
-/// fail for the other's bytes.
+/// Requests in one isolate share the isolate's budget, which counts the bytes
+/// both branches hold: two requests teeing 12 MiB hold up to 24 MiB each, more
+/// than the cap between them, so the pumps wait for each other's readers and
+/// both bodies still arrive whole.
 #[tokio::test]
-async fn two_requests_do_not_share_a_tee_budget() {
-    let server = Server::start("host-tee", &[]).await;
+async fn two_requests_in_one_isolate_share_the_budget_and_both_finish() {
+    let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
     let size = 12 << 20;
     let (first, second) = tokio::join!(
         post(&server, "/sequential", size),
@@ -104,7 +112,7 @@ async fn two_requests_do_not_share_a_tee_budget() {
 /// behind; the branch that was read still sees every byte.
 #[tokio::test]
 async fn a_body_tee_branch_that_falls_32_mib_behind_fails_loudly() {
-    let server = Server::start("host-tee", &[]).await;
+    let server = Server::start("host-tee", SHORT_STALL).await;
     let size = 40 << 20;
     assert_eq!(
         post(&server, "/skew", size).await,
@@ -118,7 +126,7 @@ async fn a_body_tee_branch_that_falls_32_mib_behind_fails_loudly() {
 /// that was read still sees every byte.
 #[tokio::test]
 async fn tees_of_one_request_share_one_budget() {
-    let server = Server::start("host-tee", &[]).await;
+    let server = Server::start("host-tee", SHORT_STALL).await;
     let size = 24 << 20;
     let result = post(&server, "/chain", size).await;
     assert_eq!(result["a"], json!(size), "{result}");
@@ -145,6 +153,43 @@ async fn a_fetch_response_can_be_teed_in_a_reaction() {
     let size: u64 = 1 << 20;
     assert_eq!(
         server.get_json::<Value>("/fetch-tee").await,
+        json!({ "a": size, "b": size })
+    );
+}
+
+/// A client that stops reading for 5 s and then goes on receives the whole
+/// body: while the budget is full the pump waits, and the faster copy waits
+/// with it, instead of failing the client's copy after a short stall.
+#[tokio::test]
+async fn a_client_that_pauses_for_five_seconds_receives_the_whole_body() {
+    let server = Server::start("host-tee", &[]).await;
+    let size = 96 << 20;
+    let pieces = (0..size / PIECE).map(|_| Ok::<_, std::io::Error>(vec![7_u8; PIECE]));
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("client")
+        .post(server.url("/pause"))
+        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+            pieces,
+        )))
+        .send()
+        .await
+        .expect("read the response head");
+    assert!(response.status().is_success());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let body = response.bytes().await.expect("read the whole body");
+    assert_eq!(body.len(), size);
+}
+
+/// A body that went through a Durable Object (a stream no request of this
+/// isolate registered) can be teed here.
+#[tokio::test]
+async fn a_body_that_came_back_from_a_durable_object_can_be_teed() {
+    let server = Server::start("host-tee", &[]).await;
+    let size = 4 << 20;
+    assert_eq!(
+        post(&server, "/do-tee", size).await,
         json!({ "a": size, "b": size })
     );
 }

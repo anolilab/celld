@@ -267,6 +267,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_PLACEMENT_WEIGHT",
         "CELLD_RELEASES",
         "CELLD_RETIRE_DEADLINE_S",
+        "CELLD_TEE_STALL_MS",
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",
         "CELLD_WAKER_TICK_MS",

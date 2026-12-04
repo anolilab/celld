@@ -92,7 +92,6 @@ pub(super) fn op_r2_get(
     let request = serde_json::from_str::<GetRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 get options: {error}"));
     let stream_service = http_stream_service();
-    let tee_budget = crate::js::ambient_tee_budget();
     let id = asyncrt::enqueue(async move {
         let request = request?;
         let range = request
@@ -112,9 +111,6 @@ pub(super) fn op_r2_get(
                 let stream_id = stream_service
                     .register_source(HttpStreamSource::Stream(blob.body))
                     .ok_or_else(|| format!("R2 get: {HTTP_STREAM_REGISTRATION_CLOSED}"))?;
-                if let Some(budget) = tee_budget {
-                    stream_service.bind_tee_budget(stream_id, budget, false);
-                }
                 serde_json::json!({
                     "state": "hit",
                     "object": object_json(&key, &blob.meta, Some(blob.range)),
