@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The compacted tiers of the cell directory: partition heads, run objects, the
 //! compactor's ledger and its freshness marker, under [`ROOT`].
@@ -327,13 +328,13 @@ pub(crate) async fn put_if(
         Some(version) => PutMode::Update(version),
         None => PutMode::Create,
     };
-    match store
-        .put_opts(
-            &Path::from(key),
-            PutPayload::from_bytes(Bytes::from(body)),
-            PutOptions::from(mode),
-        )
-        .await
+    match crate::bucket::put_opts_retrying(
+        store,
+        &Path::from(key),
+        PutPayload::from_bytes(Bytes::from(body)),
+        PutOptions::from(mode),
+    )
+    .await
     {
         Ok(_) => Ok(Cas::Applied),
         Err(error)
