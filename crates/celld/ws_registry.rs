@@ -735,12 +735,18 @@ impl WsRegistry {
         let backlog = self.backlogs.get(&id);
         if let Some(meta) = self.metadata.get_mut(&id) {
             for pending in meta.pending.drain(..) {
-                // The connector releases every frame it takes, so a frame it
-                // is given here is counted like one emitted later.
-                if let Some(backlog) = backlog {
-                    backlog.add(ws_out_bytes(&pending));
+                // What a Worker sent before the connector registered is
+                // counted and capped like what it sends later: the connector
+                // releases every frame it takes.
+                match backlog.map(|backlog| backlog.admit(&pending)) {
+                    None | Some(WsAdmit::Send) => {
+                        let _ = tx.send(pending);
+                    }
+                    Some(WsAdmit::Overflow) => {
+                        let _ = tx.send(WsOut::Close(1011, WS_BACKLOG_FULL.into()));
+                    }
+                    Some(WsAdmit::Drop) => {}
                 }
-                let _ = tx.send(pending);
             }
         }
         self.outputs.insert(id, tx);
@@ -1750,6 +1756,9 @@ enum WsAdmit {
 pub struct WsBacklog {
     queued: std::sync::atomic::AtomicUsize,
     overflowed: std::sync::atomic::AtomicBool,
+    /// Wakes whoever waits for the backlog to fill, so a write already in
+    /// progress can be bounded from that moment.
+    filled: tokio::sync::Notify,
 }
 
 impl WsBacklog {
@@ -1758,15 +1767,25 @@ impl WsBacklog {
             return WsAdmit::Drop;
         }
         let bytes = ws_out_bytes(out);
-        let queued = self.queued.load(Ordering::SeqCst);
-        if queued > 0 && queued + bytes > WS_BACKLOG_MAX_BYTES {
-            self.overflowed.store(true, Ordering::SeqCst);
-            // The close that replaces the frame is released like any other.
-            self.add(ws_out_bytes(&WsOut::Close(1011, WS_BACKLOG_FULL.into())));
-            return WsAdmit::Overflow;
+        // The check and the add are one atomic step, so a release between
+        // them cannot turn an empty queue into an overflow: the frame is
+        // refused only against the total it was compared with.
+        let admitted = self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                (queued == 0 || queued + bytes <= WS_BACKLOG_MAX_BYTES).then(|| queued + bytes)
+            })
+            .is_ok();
+        if admitted {
+            return WsAdmit::Send;
         }
-        self.add(bytes);
-        WsAdmit::Send
+        if self.overflowed.swap(true, Ordering::SeqCst) {
+            return WsAdmit::Drop;
+        }
+        // The close that replaces the frame is released like any other.
+        self.add(ws_out_bytes(&WsOut::Close(1011, WS_BACKLOG_FULL.into())));
+        self.filled.notify_waiters();
+        WsAdmit::Overflow
     }
 
     fn add(&self, bytes: usize) {
@@ -1790,6 +1809,20 @@ impl WsBacklog {
 
     pub fn queued(&self) -> usize {
         self.queued.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the backlog has filled, however long a write that was
+    /// already under way has been going.
+    pub async fn wait_overflowed(&self) {
+        loop {
+            let filled = self.filled.notified();
+            tokio::pin!(filled);
+            filled.as_mut().enable();
+            if self.is_overflowed() {
+                return;
+            }
+            filled.await;
+        }
     }
 }
 
@@ -2137,5 +2170,72 @@ mod parked_worker_tests {
         }
         assert_eq!(count, 24);
         ws_unregister(id);
+    }
+
+    /// What a Worker sends before its connector registers is capped like what
+    /// it sends later: 17 MiB queued early ends in a 1011, not in 17 MiB
+    /// handed to the connector.
+    #[test]
+    fn frames_sent_before_the_connector_registers_are_capped_too() {
+        let id = 9_100_033;
+        ws_register_outbound(id, "", None);
+        let registry = ws_registry();
+        for _ in 0..17 {
+            registry
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Binary(vec![0; 1024 * 1024]));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let mut data = 0;
+        let mut close = None;
+        while let Ok(out) = rx.try_recv() {
+            match out {
+                WsOut::Close(code, _) => close = Some(code),
+                _ => data += 1,
+            }
+        }
+        assert_eq!(close, Some(1011), "{data} frames came through");
+        assert!(data < 17, "{data} frames came through");
+        assert!(backlog.is_overflowed());
+        ws_unregister(id);
+    }
+
+    /// A release racing an admission is never read as an overflow: with the
+    /// consumer taking each frame the producer queues, and never more than
+    /// two outstanding, the backlog cannot fill however the two interleave.
+    #[test]
+    fn a_release_racing_an_admission_never_overflows_a_draining_backlog() {
+        let backlog = Arc::new(WsBacklog::default());
+        let frame = WsOut::Binary(vec![0; 4 * 1024 * 1024]);
+        let bytes = ws_out_bytes(&frame);
+        let outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let consumer = {
+            let (backlog, outstanding) = (backlog.clone(), outstanding.clone());
+            std::thread::spawn(move || {
+                let mut released = 0;
+                while released < 20_000 {
+                    if outstanding
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        backlog.release(bytes);
+                        released += 1;
+                    }
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            while outstanding.load(Ordering::SeqCst) >= 2 {
+                std::hint::spin_loop();
+            }
+            assert!(matches!(backlog.admit(&frame), WsAdmit::Send));
+            outstanding.fetch_add(1, Ordering::SeqCst);
+        }
+        consumer.join().unwrap();
+        assert!(!backlog.is_overflowed());
+        assert_eq!(backlog.queued(), 0);
     }
 }

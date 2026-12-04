@@ -1182,6 +1182,13 @@ trait Outputs {
         None
     }
 
+    /// Resolves when a write in progress should be given up: the peer took
+    /// nothing for long enough after the backlog of what the Worker sent it
+    /// filled. Never, by default.
+    fn stalled(&self) -> impl std::future::Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     /// How long the pump goes on reading the peer after it wrote the close the
     /// application sent. Closing a TCP socket that still has unread receive
     /// data makes the kernel send a reset, and the reset discards celld's own
@@ -1207,6 +1214,8 @@ const BACKLOGGED_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 struct Backlogged {
     frames: mpsc::UnboundedReceiver<celld::js::WsOut>,
     backlog: std::sync::Arc<celld::js::WsBacklog>,
+    /// How long a write may go on once the backlog filled.
+    stall: std::time::Duration,
 }
 
 impl Backlogged {
@@ -1215,6 +1224,7 @@ impl Backlogged {
         Self {
             frames,
             backlog: celld::js::ws_backlog(id),
+            stall: BACKLOGGED_WRITE_TIMEOUT,
         }
     }
 
@@ -1233,10 +1243,9 @@ impl Outputs for Backlogged {
         Some(out)
     }
 
-    fn write_timeout(&self) -> Option<std::time::Duration> {
-        self.backlog
-            .is_overflowed()
-            .then_some(BACKLOGGED_WRITE_TIMEOUT)
+    async fn stalled(&self) {
+        self.backlog.wait_overflowed().await;
+        tokio::time::sleep(self.stall).await;
     }
 }
 
@@ -1259,7 +1268,12 @@ impl Outputs for Accounted {
     }
 
     fn write_timeout(&self) -> Option<std::time::Duration> {
-        (self.room.is_counting() || self.backlog.is_overflowed()).then_some(UPSTREAM_WRITE_TIMEOUT)
+        self.room.is_counting().then_some(UPSTREAM_WRITE_TIMEOUT)
+    }
+
+    async fn stalled(&self) {
+        self.backlog.wait_overflowed().await;
+        tokio::time::sleep(BACKLOGGED_WRITE_TIMEOUT).await;
     }
 }
 
@@ -1427,11 +1441,22 @@ where
                             }),
                             _ => None,
                         };
-                        let written = match outputs.write_timeout() {
-                            Some(limit) => tokio::time::timeout(limit, write_ws_out(&writer, output))
-                                .await
-                                .unwrap_or(Written::Failed),
-                            None => write_ws_out(&writer, output).await,
+                        let bounded = async {
+                            match outputs.write_timeout() {
+                                Some(limit) => {
+                                    tokio::time::timeout(limit, write_ws_out(&writer, output))
+                                        .await
+                                        .unwrap_or(Written::Failed)
+                                }
+                                None => write_ws_out(&writer, output).await,
+                            }
+                        };
+                        // The backlog can fill while this very write is stuck
+                        // on a peer that stopped reading, so the write is
+                        // raced against that too.
+                        let written = celld::asyncrt::select! {
+                            written = bounded => written,
+                            _ = outputs.stalled() => Written::Failed,
                         };
                         if written != Written::Data {
                             close_written.store(written == Written::Close, std::sync::atomic::Ordering::Relaxed);
@@ -2475,5 +2500,40 @@ mod pipe_tests {
             .expect("the pump did not consume the close of the peer")
             .unwrap();
         assert_eq!(close.state, (4002, "done".to_string(), true));
+    }
+
+    /// The backlog of what a Worker sent can fill while a write to the peer is
+    /// already stuck, because the peer stopped reading mid-frame. That write
+    /// is given up once the stall time passes from the moment the backlog
+    /// fills, so the connection and its queue are not held for good.
+    #[tokio::test]
+    async fn a_write_stuck_before_the_backlog_fills_is_given_up_after_it_fills() {
+        let id = 9_310_001;
+        let (near, _far) = tokio::io::duplex(1024);
+        let socket = fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.stall = Duration::from_millis(300);
+        celld::js::ws_register(id, tx);
+        // The first frame is far larger than the pipe, so its write blocks.
+        celld::js::ws_emit_batch(vec![(id, celld::js::WsOut::Binary(vec![0; 256 * 1024]))]);
+        let filler = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for _ in 0..18 {
+                celld::js::ws_emit_batch(vec![(
+                    id,
+                    celld::js::WsOut::Binary(vec![0; 1024 * 1024]),
+                )]);
+            }
+        });
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            pump_cell_socket(socket, &mut outputs, true, |_| async { Ok(()) }),
+        )
+        .await;
+        let (close, _writer) = ended.expect("the pump held a write the peer never took");
+        assert_eq!(close.state.0, 1006);
+        filler.await.unwrap();
+        celld::js::ws_unregister(id);
     }
 }
