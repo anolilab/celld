@@ -98,7 +98,7 @@ fn an_acquisition_conflict_reads_back() {
         },
     });
     let read = shell.expect("a self lease read", |effect| match effect {
-        Effect::ReadSelfNodeLease { op } => Some(*op),
+        Effect::ReadSelfNodeLease { op, .. } => Some(*op),
         _ => None,
     });
     shell.send(Event::SelfNodeLeaseRead {
