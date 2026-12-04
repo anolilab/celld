@@ -71,6 +71,11 @@ struct TeeBudgetInner {
 struct TeeBranchCounters {
     /// Charged-but-unreceived bytes of this branch.
     buffered: AtomicU64,
+    /// Whether the branch's consumer has taken at least one byte. A copy the
+    /// budget fails first is one nobody has drained; a copy that is being
+    /// drained must not be failed even between two pulls, and a pull-mode
+    /// consumer's registry slot is idle between them.
+    drained: std::sync::atomic::AtomicBool,
     /// Set when the branch was failed or dropped and its bytes were returned
     /// to the budget: later sends are refused and later receives return
     /// nothing, so a byte is never released twice.
@@ -110,6 +115,29 @@ impl TeeSkewBudget {
             }),
         }
     }
+
+    /// One snapshot of every live branch (id, buffered bytes, drained) and of
+    /// the bytes the request has to give back to fit a send of `bytes` under
+    /// the cap again.
+    fn snapshot(&self, bytes: u64) -> (Vec<(u64, u64, bool)>, u64) {
+        let inner = self.inner.lock().unwrap();
+        let excess = inner
+            .used
+            .saturating_add(bytes)
+            .saturating_sub(HTTP_TEE_MAX_SKEW_BYTES);
+        let branches = inner
+            .branches
+            .iter()
+            .map(|(stream_id, counters)| {
+                (
+                    *stream_id,
+                    counters.buffered.load(Ordering::Acquire),
+                    counters.drained.load(Ordering::Acquire),
+                )
+            })
+            .collect();
+        (branches, excess)
+    }
 }
 /// Receive-side state for one tee branch. `buffered` counts this branch's
 /// sent-but-unreceived bytes; `budget` is the request-shared skew budget
@@ -130,6 +158,9 @@ impl TeeBranchState {
     /// underflow: only the pump adds, and this receive follows its send.
     fn received(&self, item: &Result<Vec<u8>, String>) {
         let cost = tee_item_cost(item);
+        if matches!(item, Ok(bytes) if !bytes.is_empty()) {
+            self.counters.drained.store(true, Ordering::Release);
+        }
         let mut inner = self.budget.inner.lock().unwrap();
         if self.counters.revoked.load(Ordering::Acquire) {
             return;
@@ -1135,6 +1166,33 @@ impl HttpStreamService {
         drain.dispose_propagating();
     }
 
+    /// The live tee branch a send past the request's skew cap fails: `bytes`
+    /// is the item the send could not fit.
+    ///
+    /// The byte counters and drain flags live in the request's
+    /// [`TeeSkewBudget`] and the pull state lives in this registry, so they
+    /// are read one after the other into a snapshot: the budget's lock is
+    /// never held across this registry's, which is only held for the
+    /// classification.
+    fn pick_tee_victim(&self, budget: &TeeSkewBudget, bytes: u64) -> Option<u64> {
+        let (branches, excess) = budget.snapshot(bytes);
+        let state = self.state.lock().unwrap();
+        let candidates = branches
+            .into_iter()
+            .map(|(stream_id, buffered, drained)| {
+                let leased = state.sources.get(&stream_id).is_some_and(|entry| {
+                    matches!(entry.source, HttpStreamSourceSlot::Leased { .. })
+                });
+                TeeVictimCandidate {
+                    stream_id,
+                    buffered,
+                    undrained: copy_is_undrained(drained, leased),
+                }
+            })
+            .collect();
+        choose_tee_victim(candidates, excess)
+    }
+
     pub(crate) fn begin_activity(
         self: &Arc<Self>,
         stream_id: u64,
@@ -1584,6 +1642,10 @@ impl HttpTransferredStream {
         self.lease.inner.as_ref().unwrap().termination.clone()
     }
 
+    fn stream_id(&self) -> u64 {
+        self.lease.stream_id()
+    }
+
     /// Poll the transferred source without committing a natural terminal
     /// event. A direct consumer commits immediately in `poll_next`. The tee
     /// pump keeps the lease live until it publishes an error to each live
@@ -1956,15 +2018,63 @@ struct HttpTeeBranch {
     budget: Arc<TeeSkewBudget>,
 }
 
-/// The most-lagging live branch of an owner: the one holding the most
-/// unreceived bytes. Failing it frees the most budget and never punishes a
-/// drained branch for another's skew.
-fn most_lagging_branch(inner: &TeeBudgetInner) -> Option<u64> {
-    inner
-        .branches
+/// Whether a copy counts as undrained, so the budget may fail it for a
+/// sibling's skew. Nobody has taken a byte from it (`drained`), and no pull is
+/// in flight on it (`leased`). The two are separate because a consumer's
+/// registry slot says "pull in flight" only for the length of one pull: a
+/// subrequest body takes a chunk per pull and is idle in between, while an
+/// inner tee's source holds a transfer lease for its whole life -- even while
+/// its pump has been descheduled and taken nothing.
+fn copy_is_undrained(drained: bool, leased: bool) -> bool {
+    !drained && !leased
+}
+
+/// One candidate for the request's next skew victim: what one branch holds
+/// and whether anybody has drained it.
+struct TeeVictimCandidate {
+    stream_id: u64,
+    /// Bytes this branch holds sent-but-unreceived.
+    buffered: u64,
+    /// Whether its consumer has taken no byte at all yet, so failing it fails
+    /// a read nobody made rather than one that is making progress.
+    undrained: bool,
+}
+
+/// The branch a send past the request's skew cap fails, given the bytes the
+/// request has to give back (`excess`) to fit under the cap again.
+///
+/// A copy nobody has drained is failed first, and the one holding the most is
+/// chosen among those that free enough on their own: its next read rejects
+/// with [`HTTP_TEE_SKEW_MESSAGE`] exactly as promised, and every copy a
+/// consumer is draining keeps flowing. That is what a tee of a tee needs: the
+/// inner tee's source and a copy it feeds hold overlapping bytes, so buffered
+/// bytes alone would pick the source, and failing a copy a consumer is still
+/// taking bytes from truncates the whole chain. A drained copy is failed only
+/// when no undrained one frees enough (it holds almost nothing, or there is
+/// none), because dropping its bytes is still better than buffering past the
+/// cap without bound.
+///
+/// The stream id breaks a remaining tie, so the choice never depends on map
+/// iteration order.
+fn choose_tee_victim(candidates: Vec<TeeVictimCandidate>, excess: u64) -> Option<u64> {
+    let undrained = candidates
         .iter()
-        .max_by_key(|(_, counters)| counters.buffered.load(Ordering::Acquire))
-        .map(|(stream_id, _)| *stream_id)
+        .filter(|candidate| candidate.undrained && candidate.buffered >= excess)
+        .max_by_key(|candidate| (candidate.buffered, u64::MAX - candidate.stream_id))
+        .map(|candidate| candidate.stream_id);
+    if undrained.is_some() {
+        return undrained;
+    }
+    candidates
+        .into_iter()
+        .max_by_key(|candidate| {
+            (
+                candidate.buffered,
+                candidate.undrained,
+                u64::MAX - candidate.stream_id,
+            )
+        })
+        .map(|candidate| candidate.stream_id)
 }
 
 async fn send_http_tee_item(
@@ -1991,20 +2101,19 @@ async fn send_http_tee_item(
     // released before any kill and is never held across an await or another
     // lock.
     //
-    // Past the cap the most-lagging branch of the owner is failed — which may
-    // be this one — because killing a drained branch for another's skew would
-    // stall the only flowing copy. A kill returns the victim's bytes to the
-    // total under the same lock that chose it, so the re-check never waits for
-    // an in-flight pull of the victim to settle, and a branch that is gone is
-    // no longer a candidate. Each iteration sends, gives up on this branch, or
-    // removes a branch from the budget, so the loop runs at most once per
-    // branch the budget holds.
+    // Past the cap a branch of the owner is failed — which may be this one —
+    // preferring a copy nobody has drained, because ending a copy a consumer is
+    // draining for another copy's skew stalls a live path. A kill returns the
+    // victim's bytes to the total under the budget lock, so the re-check never
+    // waits for an in-flight pull of the victim to settle, and a branch that is
+    // gone is no longer a candidate. The cap is rechecked after the pick, since
+    // a receive may have made room meanwhile. Each iteration sends, gives up on
+    // this branch, or removes a branch from the budget.
     loop {
         enum Outcome {
             Sent,
             Closed,
-            Kill(u64),
-            KillSelf,
+            Over,
         }
         // One critical section per attempt: the check, the adds and the send
         // are atomic, so a revocation can never interleave the add with a
@@ -2016,16 +2125,7 @@ async fn send_http_tee_item(
                 // Failed or dropped already: nothing may be charged to it.
                 Outcome::Closed
             } else if inner.used.saturating_add(bytes) > HTTP_TEE_MAX_SKEW_BYTES {
-                match most_lagging_branch(&inner) {
-                    Some(victim) if victim != branch.stream_id => {
-                        inner.revoke(victim);
-                        Outcome::Kill(victim)
-                    }
-                    _ => {
-                        inner.revoke(branch.stream_id);
-                        Outcome::KillSelf
-                    }
-                }
+                Outcome::Over
             } else {
                 inner.used += bytes;
                 branch.counters.buffered.fetch_add(bytes, Ordering::AcqRel);
@@ -2048,12 +2148,28 @@ async fn send_http_tee_item(
         match outcome {
             Outcome::Sent => return HttpTeeSendOutcome::Sent,
             Outcome::Closed => return HttpTeeSendOutcome::BranchClosed,
-            Outcome::Kill(victim) => {
-                service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
-            }
-            Outcome::KillSelf => {
-                service.fail_tee_branch(branch.stream_id, HTTP_TEE_SKEW_MESSAGE.to_string());
-                return HttpTeeSendOutcome::BranchClosed;
+            Outcome::Over => {
+                let victim = service.pick_tee_victim(&branch.budget, bytes);
+                let mut inner = branch.budget.inner.lock().unwrap();
+                // The pick was made outside the critical section: only fail a
+                // branch while the request is still over the cap.
+                if inner.used.saturating_add(bytes) <= HTTP_TEE_MAX_SKEW_BYTES {
+                    continue;
+                }
+                match victim {
+                    Some(victim) if victim != branch.stream_id => {
+                        inner.revoke(victim);
+                        drop(inner);
+                        service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
+                    }
+                    _ => {
+                        inner.revoke(branch.stream_id);
+                        drop(inner);
+                        service
+                            .fail_tee_branch(branch.stream_id, HTTP_TEE_SKEW_MESSAGE.to_string());
+                        return HttpTeeSendOutcome::BranchClosed;
+                    }
+                }
             }
         }
     }
@@ -2083,6 +2199,25 @@ async fn fan_out_http_tee_item(
 async fn both_http_tee_receivers_closed(first: &HttpTeeBranch, second: &HttpTeeBranch) {
     first.sender.closed().await;
     second.sender.closed().await;
+}
+
+/// Queue `error` after what a live branch already holds, charged like any
+/// item so the receive that takes it gives back what was added. It is one
+/// terminal item per branch, so it may pass the cap; a revoked branch is
+/// already failed and gets nothing.
+fn send_tee_terminal_error(branch: &HttpTeeBranch, error: &str) {
+    let item: Result<Vec<u8>, String> = Err(error.to_string());
+    let cost = tee_item_cost(&item);
+    let mut inner = branch.budget.inner.lock().unwrap();
+    if branch.counters.revoked.load(Ordering::Acquire) {
+        return;
+    }
+    inner.used += cost;
+    branch.counters.buffered.fetch_add(cost, Ordering::AcqRel);
+    if branch.sender.send(item).is_err() {
+        inner.used = inner.used.saturating_sub(cost);
+        branch.counters.buffered.fetch_sub(cost, Ordering::AcqRel);
+    }
 }
 
 /// A one-shot error stream that replaces a skew-killed tee branch, so the
@@ -2147,6 +2282,7 @@ pub(crate) fn prepare_http_stream_tee(
         budget,
     };
     let termination = source.termination_handle();
+    let source_id = source.stream_id();
     let service = Arc::clone(service);
     let pump = Box::pin(async move {
         loop {
@@ -2186,7 +2322,20 @@ pub(crate) fn prepare_http_stream_tee(
                     source.finish(HttpStreamTerminationReason::Finished);
                     break;
                 }
-                HttpTransferredEvent::Terminated(_) => break,
+                HttpTransferredEvent::Terminated(reason) => {
+                    // A source that ends without a natural end must not look
+                    // finished to the branches: each live one fails with the
+                    // termination's error after the bytes it already holds, so
+                    // no consumer mistakes dropped bytes for the end of the
+                    // body. `Finished` and `Cancelled` are a clean end (the
+                    // source was closed deliberately), so they stay one.
+                    if let Err(error) = HttpStreamService::termination_result(source_id, reason) {
+                        for branch in [&first, &second] {
+                            send_tee_terminal_error(branch, &error);
+                        }
+                    }
+                    break;
+                }
             }
         }
     });
@@ -2358,5 +2507,109 @@ mod tee_budget_tests {
         }
         assert_eq!(used(&first), 30 * MIB as u64);
         assert_eq!(used(&second), 30 * MIB as u64);
+    }
+
+    fn candidate(stream_id: u64, buffered: u64, undrained: bool) -> TeeVictimCandidate {
+        TeeVictimCandidate {
+            stream_id,
+            buffered,
+            undrained,
+        }
+    }
+
+    /// The standings a tee of a tee reaches: the inner tee's source is mid-pull
+    /// with 16 MiB, the subrequest's body has taken bytes already, and the
+    /// copy nobody has read holds 8 MiB. The unread copy is the one to fail.
+    #[test]
+    fn the_copy_nobody_drained_is_failed_first() {
+        let victim = choose_tee_victim(
+            vec![
+                candidate(2, 16 << 20, false),
+                candidate(4, 8 << 20, false),
+                candidate(5, 8 << 20, true),
+            ],
+            40 << 10,
+        );
+        assert_eq!(victim, Some(5));
+    }
+
+    /// The inner tee's source and the unread copy hold the same bytes until
+    /// the inner pump runs; whatever order the map lists them in, the unread
+    /// copy is the one to fail.
+    #[test]
+    fn equal_holdings_fail_the_branch_nobody_reads() {
+        for order in [[2, 3], [3, 2]] {
+            let candidates = order
+                .into_iter()
+                .map(|stream_id| candidate(stream_id, 16 << 20, stream_id == 3))
+                .collect();
+            assert_eq!(choose_tee_victim(candidates, 1), Some(3), "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn equal_undrained_holdings_are_broken_by_stream_id() {
+        for order in [[3, 5], [5, 3]] {
+            let candidates = order
+                .into_iter()
+                .map(|stream_id| candidate(stream_id, 4096, true))
+                .collect();
+            assert_eq!(choose_tee_victim(candidates, 1), Some(3), "order {order:?}");
+        }
+    }
+
+    /// An undrained copy that cannot give back the overrun on its own is
+    /// passed over for one that can; with none, the largest holder fails, as
+    /// buffering past the cap is worse than dropping a drained copy's bytes.
+    #[test]
+    fn a_drained_copy_fails_only_when_no_undrained_one_frees_enough() {
+        let enough = choose_tee_victim(
+            vec![candidate(1, 30 << 20, false), candidate(2, 1 << 20, true)],
+            512 << 10,
+        );
+        assert_eq!(enough, Some(2));
+        let too_little = choose_tee_victim(
+            vec![candidate(1, 30 << 20, false), candidate(2, 1 << 10, true)],
+            512 << 10,
+        );
+        assert_eq!(too_little, Some(1));
+        assert_eq!(choose_tee_victim(Vec::new(), 1), None);
+    }
+
+    /// A copy is undrained only while nobody took a byte and no pull is in
+    /// flight: an inner tee's source is leased for its whole life.
+    #[test]
+    fn a_leased_or_drained_copy_is_not_undrained() {
+        assert!(copy_is_undrained(false, false));
+        assert!(!copy_is_undrained(true, false));
+        assert!(!copy_is_undrained(false, true));
+    }
+
+    /// When a tee's own source is cut off, a live branch gets the error after
+    /// the bytes it holds, and taking it gives back exactly what was charged.
+    #[tokio::test]
+    async fn a_terminal_error_is_charged_and_released_like_any_item() {
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (live, mut live_state) = branch(&budget, 1);
+        let (revoked, _revoked_state) = branch(&budget, 2);
+        budget.inner.lock().unwrap().revoke(2);
+        assert_eq!(
+            send(&live, Ok(vec![0; 4096])).await,
+            HttpTeeSendOutcome::Sent
+        );
+        send_tee_terminal_error(&live, HTTP_TEE_SKEW_MESSAGE);
+        send_tee_terminal_error(&revoked, HTTP_TEE_SKEW_MESSAGE);
+        assert_eq!(
+            used(&budget),
+            4096 + HTTP_TEE_ITEM_FLOOR_BYTES.max(HTTP_TEE_SKEW_MESSAGE.len() as u64)
+        );
+        assert!(matches!(live_state.recv().await, Some(Ok(bytes)) if bytes.len() == 4096));
+        assert_eq!(
+            live_state.recv().await,
+            Some(Err(HTTP_TEE_SKEW_MESSAGE.to_string()))
+        );
+        assert_eq!(used(&budget), 0);
+        assert!(revoked.sender.send(Ok(Vec::new())).is_ok());
+        assert_eq!(used(&budget), 0, "a revoked branch is charged nothing");
     }
 }
