@@ -7195,6 +7195,7 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__op_timer_unrefed" => op_timer_unrefed,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -10016,6 +10017,25 @@ fn op_timer(
     });
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// Timer op behind `AbortSignal.timeout`: a promise resolving after `ms`
+/// that cannot keep its event alive.
+///
+/// Nothing waits on the timer and nothing can cancel it, so a referenced one
+/// would hold the event, and its admission slot, until it fired. It runs while
+/// the handler or `waitUntil` work does and is dropped with the event.
+fn op_timer_unrefed(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let id = asyncrt::enqueue_unrefed(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.

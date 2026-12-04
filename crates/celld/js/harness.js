@@ -10663,9 +10663,18 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
-      setTimeout(() => c.abort(new DOMException(
-        "The operation was aborted due to timeout", "TimeoutError",
-      )), ms);
+      // Unreferenced: nobody waits on this timer and nothing can cancel it,
+      // so a referenced `setTimeout` would hold the event, and the admission
+      // slot of a cell, until it fired. The timeout lives and dies with the
+      // request, as it does in workerd. A rejection means the event ended;
+      // there is nothing left to abort.
+      __op_timer_unrefed(Number(ms) || 0).then(() => {
+        try {
+          c.abort(new DOMException(
+            "The operation was aborted due to timeout", "TimeoutError",
+          ));
+        } catch {}
+      }, () => {});
       return c.signal;
     }
     static any(signals) {
