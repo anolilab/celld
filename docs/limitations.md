@@ -37,7 +37,12 @@ APIs, and Wrangler configuration.
   client that hung up), the operations it still had pending are rejected with
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
-  rejects, not waits for ever. A write the ended event had not committed is
+  rejects, not waits for ever. A `setTimeout` or `setInterval` callback of the
+  ended event runs at once, not at its deadline, so a promise built on the
+  timer settles for whoever else awaits it; a timer started after the event
+  ended never fires. An operation that cannot keep an event alive, such as a
+  retained container read, is dropped with the event and not rejected, since
+  its holder subscribes again in a later event. A write the ended event had not committed is
   not acknowledged. The handlers that rejection runs cannot write: a storage
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing

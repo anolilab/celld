@@ -3969,16 +3969,39 @@ impl InFlight {
     /// The event ends without driving them, and a promise another event holds
     /// for that work would otherwise stay pending for ever. Rejections nobody
     /// handles are silent, so the ones nobody awaits cost nothing.
+    ///
+    /// Unreferenced operations are dropped instead. They run only while the
+    /// event does, and whoever retains their promise subscribes again in a
+    /// later event, so rejecting one would settle that holder for good (a
+    /// retained exec read errors its stream). Their resolvers are purged, and
+    /// the next event's subscription replaces them.
     fn reject_ops(&mut self, tc: &mut v8::PinScope, message: &str) {
         self.context.end(message);
         let handed = self.context.close_handed_ops();
-        let ids: Vec<u64> = self
-            .ops
-            .drain()
-            .chain(handed.into_iter().map(|(id, _, _)| id))
-            .collect();
-        for id in ids {
+        let mut rejected = Vec::new();
+        let mut dropped = Vec::new();
+        for id in self.ops.drain() {
+            if self.unrefed_ops.contains(&id) {
+                dropped.push(id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        for (id, _, lifetime) in handed {
+            if lifetime == asyncrt::OpLifetime::Unrefed {
+                dropped.push(id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        for id in rejected {
             resolve_res(tc, id, Err(message.to_string()));
+        }
+        if !dropped.is_empty() {
+            let mut promises = self.runtime_state.promises.lock().unwrap();
+            for id in dropped {
+                promises.remove(&id);
+            }
         }
     }
 
@@ -10002,6 +10025,19 @@ fn op_timer(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    // A continuation of an event that has ended arms a timer nothing will
+    // drive. The timer of a pending wait fires early when its event ends, so
+    // the promises built on it settle; one armed afterwards must not fire too,
+    // or a loop that sleeps on a timer would wake once per turn of the
+    // isolate for as long as it lives. It stays pending, as it always did.
+    if current_reaction_or_untracked_io_context(scope)
+        .is_some_and(|context| context.ended().is_some())
+    {
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            rv.set(resolver.get_promise(scope).into());
+        }
+        return;
+    }
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
@@ -10728,6 +10764,8 @@ fn op_heap_over_admission_share(
 // of the object record.
 mod ai_ops;
 mod array_buffer_budget;
+#[cfg(test)]
+mod event_settlement_tests;
 pub(crate) mod r2_ops;
 mod storage_ops;
 mod vfs;

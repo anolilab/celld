@@ -164,6 +164,23 @@ export class Pinned extends DurableObject {
         .one().n;
       return new Response(JSON.stringify({ ...this.orphan, rows }));
     }
+    // Starts its readiness timer once, in whichever request comes first, and
+    // every request waits on it. An hour is far past any budget here, so a
+    // request answers only when the timer fires early.
+    if (url.pathname === "/lazy-init") {
+      request.signal.addEventListener("abort", () => {
+        this.lazyAborted = true;
+      });
+      this.lazyStarted = true;
+      this.ready ??= new Promise((resolve) => setTimeout(resolve, HOUR));
+      await this.ready;
+      return new Response("ready");
+    }
+    if (url.pathname === "/lazy-state") {
+      return new Response(
+        this.lazyAborted ? "aborted" : this.lazyStarted ? "waiting" : "none",
+      );
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -308,6 +325,11 @@ export default {
       case "/do-stay":
         return env.PIN.get(env.PIN.idFromName("stay")).fetch(
           new Request("http://do/stay"),
+        );
+      case "/do-lazy-init":
+      case "/do-lazy-state":
+        return env.PIN.get(env.PIN.idFromName("lazy")).fetch(
+          new Request(`http://do/${url.pathname.slice("/do-".length)}`),
         );
       case "/do-ticks":
         return env.PIN.get(env.PIN.idFromName("a")).fetch(

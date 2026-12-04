@@ -1297,10 +1297,16 @@ const __clearTimer = (id) => {
 globalThis.setTimeout = (cb, ms, ...a) => {
   const id = __timer_alloc();
   __timers.set(id, id);
-  __op_timer(id, ms | 0).then(() => {
+  const fire = () => {
     if (!__timers.delete(id)) return;
     cb(...a);
-  });
+  };
+  // A rejected op died with its event: the deadline will never arrive, but
+  // the callback still runs, so a promise built on the timer settles for
+  // whoever else awaits it instead of staying pending for ever. The value the
+  // callback computes is the one a firing would produce; only the timing is
+  // early, and a timing guarantee is void for a dead event.
+  __op_timer(id, ms | 0).then(fire, fire);
   return id;
 };
 globalThis.setInterval = (cb, ms, ...a) => {
@@ -1318,6 +1324,12 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // inside the callback must end the interval, and arming after the
       // callback would undo it.
       arm(__timer_alloc());
+      cb(...a);
+    }, () => {
+      // The op died with its event (see `setTimeout`): run this round so
+      // waiters settle, then stop without arming one more under a dead event.
+      if (__timers.get(id) !== armed) return;
+      __timers.delete(id);
       cb(...a);
     });
   };

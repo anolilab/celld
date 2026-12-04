@@ -504,6 +504,41 @@ async fn a_promise_for_work_of_an_ended_event_rejects_instead_of_staying_pending
     assert_eq!(body, "rejected: The client has disconnected");
 }
 
+/// An object starts a readiness timer in its first request and every request
+/// waits on it. When that request's client hangs up, the event ends and its
+/// timer is rejected. The timer's callback still runs, so the next request
+/// stops waiting instead of waiting for its whole budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lazily_started_timer_settles_when_the_request_that_started_it_is_ended() {
+    let mut vars = vec![
+        ("CELLD_OPERATOR_TOKEN", TOKEN),
+        ("CELLD_HANDLER_BUDGET_S", "3"),
+    ];
+    vars.extend_from_slice(ONE_ISOLATE);
+    let server = Server::start("retire", &vars).await;
+    let waiting = start_waiting(&server, "/do-lazy-init");
+    wait_for_text(
+        &server,
+        "the first request to start the timer",
+        "/do-lazy-state",
+        "waiting",
+    )
+    .await;
+    hang_up(waiting).await;
+    wait_for_text(
+        &server,
+        "the hang-up to end the first request",
+        "/do-lazy-state",
+        "aborted",
+    )
+    .await;
+
+    let (status, body) =
+        get_within_budget(&reqwest::Client::new(), &server.url("/do-lazy-init")).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body, "ready");
+}
+
 /// The handlers a rejected wait runs, when the client hangs up, run inside
 /// the turn that ends the event. They must not write storage or start work.
 #[tokio::test(flavor = "multi_thread")]
