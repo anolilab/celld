@@ -2981,9 +2981,9 @@ impl FollowerStore {
             if state.fragment_epoch == 0 {
                 continue;
             }
-            let closed = record.as_ref().map_or(true, |record| {
-                log_tier::fragment_closed(record, state.fragment_epoch)
-            });
+            let closed = record
+                .as_ref()
+                .is_none_or(|record| log_tier::fragment_closed(record, state.fragment_epoch));
             if !closed {
                 continue;
             }
