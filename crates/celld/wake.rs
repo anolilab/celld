@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Immutable alarm discovery publications and restart-safe reclamation.
 //!
@@ -31,6 +32,33 @@ pub fn resident_ms() -> i64 {
     })
 }
 
+/// Split armed minutes into the due set and the next not-yet-due minute.
+/// The periodic scan opens only due minutes but must wake for the next
+/// upcoming one, or a restarted node's persisted alarm fires only at the
+/// next tick.
+fn partition_minutes(minutes: Vec<String>, now_ms: i64) -> (Vec<String>, Option<i64>) {
+    let mut upcoming_ms: Option<i64> = None;
+    let mut due = Vec::new();
+    for minute in minutes {
+        match celld_logic::wake::parse_minute_prefix(&minute) {
+            Some(ms) if ms <= now_ms => due.push(minute),
+            Some(ms) => upcoming_ms = Some(upcoming_ms.map_or(ms, |known| known.min(ms))),
+            None => {}
+        }
+    }
+    (due, upcoming_ms)
+}
+
+/// How long the scanner sleeps after a pass: a tick, or less when the next
+/// not-yet-due alarm minute lands sooner (never zero, so a clock that is
+/// already past it cannot spin).
+fn scan_wait_ms(tick_ms: u64, upcoming_ms: Option<i64>, now_ms: i64) -> u64 {
+    match upcoming_ms {
+        Some(upcoming_ms) => tick_ms.min(upcoming_ms.saturating_sub(now_ms).max(1) as u64),
+        None => tick_ms,
+    }
+}
+
 /// Scan the due wake buckets: used by the boot-time orphan scan and the
 /// periodic waker tick.
 ///
@@ -41,7 +69,11 @@ pub fn resident_ms() -> i64 {
 /// The returned minute bounds an Actor wake hint; SQLite supplies the actual
 /// deadline and delivery authority. Malformed entries cannot reach ownership
 /// or cleanup, because deleting an unclassified name could destroy live work.
-pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
+///
+/// The second return is the next not-yet-due minute, if any: the periodic
+/// scanner sleeps until it instead of the next tick, so a persisted alarm of
+/// a cell that is not resident fires on time.
+pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> (Vec<(String, i64)>, Option<i64>) {
     /// Bounded like every other fan-out against the store: a long outage can
     /// leave one due bucket per minute of backlog, and opening them all at
     /// once is the thundering herd the eviction bound exists to prevent.
@@ -52,15 +84,10 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
         Ok(minutes) => minutes,
         Err(e) => {
             warn!(error = %e, "wake due scan bucket listing failed");
-            return due;
+            return (due, None);
         }
     };
-    let overdue: Vec<String> = minutes
-        .into_iter()
-        .filter(|minute| {
-            celld_logic::wake::parse_minute_prefix(minute).is_some_and(|ms| ms <= now_ms)
-        })
-        .collect();
+    let (overdue, upcoming_ms) = partition_minutes(minutes, now_ms);
 
     let mut listings = futures_util::stream::iter(
         overdue
@@ -86,7 +113,7 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
     }
     due.sort();
     due.dedup_by(|a, b| a.0 == b.0);
-    due
+    (due, upcoming_ms)
 }
 
 /// Owner records the elected waker reads at once while it sorts the fleet's
@@ -265,16 +292,12 @@ async fn run_due_scans(
     tick_ms: u64,
     hosts_cells: bool,
 ) {
-    let mut tick = crate::asyncrt::interval(Duration::from_millis(tick_ms));
-    tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
-    tick.tick().await;
     let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::default();
     loop {
-        tick.tick().await;
         let elected = dead_node_gc
             .run_elected_pass(&bucket, &node, hosts_cells, tick_ms)
             .await;
-        let due = due_scan(&bucket, crate::asyncrt::wall_ms()).await;
+        let (due, upcoming_ms) = due_scan(&bucket, crate::asyncrt::wall_ms()).await;
         let (scope, due) = match elected {
             Some(live) => (
                 celld_logic::WakeHintScope::Fleet,
@@ -294,6 +317,12 @@ async fn run_due_scans(
                 return;
             }
         }
+        // Sleep until the next tick, or the next not-yet-due alarm minute if
+        // it lands sooner. An early scan is the same idempotent pass as a
+        // tick scan; a slow scan pushes the next pass out rather than
+        // stacking them, as the old delayed tick did.
+        let wait_ms = scan_wait_ms(tick_ms, upcoming_ms, crate::asyncrt::wall_ms());
+        crate::asyncrt::sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 
@@ -819,5 +848,48 @@ mod tests {
             release_waker(&bucket, "node-a").await;
             assert!(try_hold_waker(&bucket, "node-b", true, now + 2, 60_000).await);
         });
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    fn id(sequence: u64) -> celld_logic::wake::PublicationId {
+        celld_logic::wake::PublicationId { epoch: 1, sequence }
+    }
+
+    /// A restarted node's persisted alarm sits in a future minute bucket. The
+    /// scan must report that minute so the scanner wakes for it; before, it
+    /// returned only the due set and the alarm waited out the 60 s tick.
+    #[test]
+    fn the_due_scan_reports_the_earliest_upcoming_minute() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = Bucket::open_dev(&dir.path().join("bucket.db")).unwrap();
+            let now = 1_800_000_000_000 / MINUTE * MINUTE + 5_000;
+            let past = now - 3 * MINUTE;
+            let soon = now / MINUTE * MINUTE + 2 * MINUTE;
+            let later = soon + 7 * MINUTE;
+            for (due_ms, cell, seq) in [(past, "old", 1), (later, "far", 2), (soon, "near", 3)] {
+                let key = celld_logic::wake::entry_key(due_ms, cell, id(seq));
+                bucket.put(&key, bytes::Bytes::new()).await.unwrap();
+            }
+            let (due, upcoming) = due_scan(&bucket, now).await;
+            assert_eq!(due, vec![("old".to_string(), past / MINUTE * MINUTE)]);
+            assert_eq!(upcoming, Some(soon));
+
+            let (due, upcoming) = due_scan(&bucket, later + 1).await;
+            assert_eq!(due.len(), 3);
+            assert_eq!(upcoming, None);
+        });
+    }
+
+    #[test]
+    fn the_scanner_sleeps_until_the_upcoming_minute_when_it_is_sooner_than_a_tick() {
+        let now = 1_000_000;
+        assert_eq!(scan_wait_ms(60_000, None, now), 60_000);
+        assert_eq!(scan_wait_ms(60_000, Some(now + 25_000), now), 25_000);
+        assert_eq!(scan_wait_ms(60_000, Some(now + 600_000), now), 60_000);
+        // A minute that already passed must not spin or underflow.
+        assert_eq!(scan_wait_ms(60_000, Some(now - 5), now), 1);
+        assert_eq!(scan_wait_ms(60_000, Some(i64::MIN), now), 1);
     }
 }
