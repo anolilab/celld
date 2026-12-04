@@ -585,28 +585,20 @@ pub fn gated(measured: &Measured) -> (u64, u64) {
 }
 
 /// Whether `pr` is within the margin of `main`: a rise fails only when it is
-/// more than [`MARGIN_PCT`] **and** more than [`MARGIN_REQUESTS`] requests. A
+/// more than [`MARGIN_PCT`] **and** more than `requests` requests (the
+/// workload's floor, [`margin_requests`]). A
 /// zero `main` gives no ratio, so it is not evaluated rather than passed or
 /// failed. Integer maths: a count never rounds into the margin.
-pub fn within_margin(pr: u64, main: u64) -> Tri {
-    within_margin_of(pr, main, MARGIN_REQUESTS)
-}
-
-/// [`within_margin`] with the request floor `requests`.
-pub fn within_margin_of(pr: u64, main: u64, requests: u64) -> Tri {
+pub fn within_margin(pr: u64, main: u64, requests: u64) -> Tri {
     if main == 0 {
         return None;
     }
-    Some(pr <= margin_limit_of(main, requests))
+    Some(pr <= margin_limit(main, requests))
 }
 
-/// The largest count of `pr` that still passes against `main`.
-pub fn margin_limit(main: u64) -> u64 {
-    margin_limit_of(main, MARGIN_REQUESTS)
-}
-
-/// [`margin_limit`] with the request floor `requests`.
-pub fn margin_limit_of(main: u64, requests: u64) -> u64 {
+/// The largest count of `pr` that still passes against `main` with the
+/// request floor `requests` (see [`margin_requests`]).
+pub fn margin_limit(main: u64, requests: u64) -> u64 {
     let by_percent = u128::from(main) * u128::from(100 + MARGIN_PCT) / 100;
     let by_requests = u128::from(main) + u128::from(requests);
     u64::try_from(by_percent.max(by_requests)).unwrap_or(u64::MAX)
@@ -654,7 +646,7 @@ pub fn gate(rows: &[Row], subject: &str, base: &str) -> Vec<GateLine> {
                 pr,
                 main,
                 verdict: match (pr, main) {
-                    (Some(pr), Some(main)) => within_margin_of(pr, main, margin_requests(workload)),
+                    (Some(pr), Some(main)) => within_margin(pr, main, margin_requests(workload)),
                     _ => None,
                 },
             });
@@ -781,7 +773,7 @@ pub fn gate_table(lines: &[GateLine]) -> String {
         };
         let limit = line.main.map_or_else(
             || "n/a".to_owned(),
-            |m| thousands(margin_limit_of(m, margin_requests(&line.workload))),
+            |m| thousands(margin_limit(m, margin_requests(&line.workload))),
         );
         text.push_str(&format!(
             "| {} | {} | {} | {} | {change} | {limit} | {} |\n",
@@ -1203,32 +1195,29 @@ mod tests {
 
     #[test]
     fn a_rise_fails_only_above_five_percent_and_above_two_requests() {
-        assert_eq!(within_margin(105, 100), Some(true));
-        assert_eq!(within_margin(106, 100), Some(false));
-        assert_eq!(within_margin(0, 100), Some(true));
-        assert_eq!(within_margin(19, 19), Some(true));
+        assert_eq!(within_margin(105, 100, MARGIN_REQUESTS), Some(true));
+        assert_eq!(within_margin(106, 100, MARGIN_REQUESTS), Some(false));
+        assert_eq!(within_margin(0, 100, MARGIN_REQUESTS), Some(true));
+        assert_eq!(within_margin(19, 19, MARGIN_REQUESTS), Some(true));
         // A small count: up to 2 more requests always pass, a third fails.
-        assert_eq!(within_margin(21, 19), Some(true));
-        assert_eq!(within_margin(22, 19), Some(false));
-        assert_eq!(within_margin(32, 30), Some(true));
-        assert_eq!(within_margin(33, 30), Some(false));
+        assert_eq!(within_margin(21, 19, MARGIN_REQUESTS), Some(true));
+        assert_eq!(within_margin(22, 19, MARGIN_REQUESTS), Some(false));
+        assert_eq!(within_margin(32, 30, MARGIN_REQUESTS), Some(true));
+        assert_eq!(within_margin(33, 30, MARGIN_REQUESTS), Some(false));
         // A large count: the percentage decides.
-        assert_eq!(within_margin(5_250, 5_000), Some(true));
-        assert_eq!(within_margin(5_251, 5_000), Some(false));
-        assert_eq!(within_margin(1_000_000, 0), None);
+        assert_eq!(within_margin(5_250, 5_000, MARGIN_REQUESTS), Some(true));
+        assert_eq!(within_margin(5_251, 5_000, MARGIN_REQUESTS), Some(false));
+        assert_eq!(within_margin(1_000_000, 0, MARGIN_REQUESTS), None);
         // `hot` has a floor of 5 requests: 49 passes up to 54, not 51.
-        assert_eq!(within_margin_of(53, 49, margin_requests("hot")), Some(true));
-        assert_eq!(within_margin_of(54, 49, margin_requests("hot")), Some(true));
+        assert_eq!(within_margin(53, 49, margin_requests("hot")), Some(true));
+        assert_eq!(within_margin(54, 49, margin_requests("hot")), Some(true));
+        assert_eq!(within_margin(55, 49, margin_requests("hot")), Some(false));
+        assert_eq!(within_margin(53, 49, margin_requests("churn")), Some(false));
+        assert_eq!(within_margin(0, 0, MARGIN_REQUESTS), None);
         assert_eq!(
-            within_margin_of(55, 49, margin_requests("hot")),
-            Some(false)
+            within_margin(u64::MAX, u64::MAX, MARGIN_REQUESTS),
+            Some(true)
         );
-        assert_eq!(
-            within_margin_of(53, 49, margin_requests("churn")),
-            Some(false)
-        );
-        assert_eq!(within_margin(0, 0), None);
-        assert_eq!(within_margin(u64::MAX, u64::MAX), Some(true));
     }
 
     #[test]
