@@ -1132,8 +1132,8 @@ impl PumpClose {
     }
 }
 
-/// How long the pump waits to write the 1009 close to a peer that stopped
-/// reading.
+/// How long the pump waits for the write in flight, and then for the 1009 close
+/// itself, with a peer that stopped reading.
 const MESSAGE_TOO_BIG_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What writing one frame did.
@@ -1429,19 +1429,32 @@ where
                 // Stop the writer between frames rather than dropping it, so a
                 // frame it started reaches the socket whole.
                 let _ = stop_writer.send(());
-                let _ = write.await;
                 if close.is_message_too_big() {
-                    // The reader dropped its partial message and the stream is
-                    // out of step, so this is the last frame on the socket.
-                    let frame = WsFrame::close(
-                        celld::ws_message::WS_MESSAGE_TOO_BIG_CODE,
-                        celld::ws_message::WS_MESSAGE_TOO_BIG_REASON.as_bytes(),
-                    );
-                    let _ = tokio::time::timeout(
-                        MESSAGE_TOO_BIG_CLOSE_TIMEOUT,
-                        async { writer.lock().await.write_frame(frame).await },
-                    )
-                    .await;
+                    // The write in flight gets the same bound as the 1009: a
+                    // peer that stopped reading must not hold the pump, and a
+                    // write that does not settle may have left half a frame on
+                    // the wire, so nothing follows it and the connection is
+                    // dropped.
+                    let settled = tokio::time::timeout(MESSAGE_TOO_BIG_CLOSE_TIMEOUT, &mut write)
+                        .await
+                        .is_ok();
+                    // A close the cell already sent is the last frame on the
+                    // socket; the reader dropped its partial message and the
+                    // stream is out of step, so the 1009 is the last one
+                    // otherwise.
+                    if settled && !close_written.load(std::sync::atomic::Ordering::Relaxed) {
+                        let frame = WsFrame::close(
+                            celld::ws_message::WS_MESSAGE_TOO_BIG_CODE,
+                            celld::ws_message::WS_MESSAGE_TOO_BIG_REASON.as_bytes(),
+                        );
+                        let _ = tokio::time::timeout(
+                            MESSAGE_TOO_BIG_CLOSE_TIMEOUT,
+                            async { writer.lock().await.write_frame(frame).await },
+                        )
+                        .await;
+                    }
+                } else {
+                    let _ = write.await;
                 }
             }
             result = &mut write => {
@@ -2689,5 +2702,101 @@ mod pipe_tests {
         sender.abort();
         let close = server.await.unwrap();
         assert_eq!(close, PumpClose::message_too_big());
+    }
+
+    /// A write the peer never takes must not hold the 1009 back for good: the
+    /// pump waits a bounded time for the write in flight, then drops the
+    /// connection without writing anything after a half-written frame.
+    #[tokio::test]
+    async fn a_stalled_write_does_not_hold_the_1009_forever() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A one-kilobyte pipe the peer never reads: the first frame fills it.
+        let (far, near) = tokio::io::duplex(1024);
+        let mut near =
+            fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        near.set_auto_close(false);
+        let (frames, mut outputs) = mpsc::unbounded_channel();
+        frames
+            .send(celld::js::WsOut::Binary(vec![0; 256 * 1024]))
+            .unwrap();
+        let pump = tokio::spawn(async move {
+            pump_cell_socket(near, &mut outputs, false, |_| async { Ok(()) })
+                .await
+                .0
+        });
+        let (mut reader, mut writer) = tokio::io::split(far);
+        // Let the pump reach the write that no one reads.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer
+            .write_all(&masked_header(
+                true,
+                0x2,
+                celld::ws_message::WS_MAX_MESSAGE_BYTES + 1,
+            ))
+            .await
+            .unwrap();
+        let close = tokio::time::timeout(Duration::from_secs(30), pump)
+            .await
+            .expect("a stalled write held the pump for good")
+            .unwrap();
+        assert_eq!(close, PumpClose::message_too_big());
+        // Only the prefix of the stalled frame crossed: no 1009 followed it.
+        drop(writer);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.len() <= 1024, "{} bytes crossed", rest.len());
+    }
+
+    /// A close the cell already sent is the last frame on the socket: when the
+    /// cap trips while that close is still being written, the pump finishes the
+    /// close and writes no 1009 behind it.
+    #[tokio::test]
+    async fn no_1009_follows_a_close_the_cell_already_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (far, near) = tokio::io::duplex(1024);
+        let mut near =
+            fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        near.set_auto_close(false);
+        let (frames, mut outputs) = mpsc::unbounded_channel();
+        // A 1020-byte frame leaves four bytes of the pipe, so the close behind
+        // it is half written when the peer's oversize frame arrives.
+        frames
+            .send(celld::js::WsOut::Text("x".repeat(1016)))
+            .unwrap();
+        frames
+            .send(celld::js::WsOut::Close(4002, "closing!".into()))
+            .unwrap();
+        let pump = tokio::spawn(async move {
+            pump_cell_socket(near, &mut outputs, false, |_| async { Ok(()) })
+                .await
+                .0
+        });
+        let (mut reader, mut writer) = tokio::io::split(far);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer
+            .write_all(&masked_header(
+                true,
+                0x2,
+                celld::ws_message::WS_MAX_MESSAGE_BYTES + 1,
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The peer reads at last: the pending close completes.
+        let mut first = vec![0u8; 1020];
+        reader.read_exact(&mut first).await.unwrap();
+        let (code, reason) = read_close(&mut reader).await;
+        assert_eq!((code, reason.as_str()), (4002, "closing!"));
+        tokio::time::timeout(Duration::from_secs(30), pump)
+            .await
+            .expect("the pump ended")
+            .unwrap();
+        drop(writer);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "a frame followed the close the cell sent: {rest:?}"
+        );
     }
 }
