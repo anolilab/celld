@@ -712,11 +712,26 @@ fn rows(raw: &Raw, settings: &Settings) -> Vec<Row> {
     rows
 }
 
+/// How many rounds each value is the median of, as the report states it.
+fn rounds_text(settings: &Settings) -> String {
+    if settings.h2h {
+        return "One round of each runtime".to_owned();
+    }
+    let hot = settings.workloads.contains(&Workload::Hot);
+    if hot && settings.hot_rounds != settings.rounds {
+        format!(
+            "Median of {} round(s), {} for `hot`",
+            settings.rounds, settings.hot_rounds
+        )
+    } else {
+        format!("Median of {} round(s)", settings.rounds)
+    }
+}
+
 fn settings_note(settings: &Settings) -> String {
-    let rounds = settings.rounds;
-    let hot_rounds = settings.hot_rounds;
+    let rounds = rounds_text(settings);
     format!(
-        "Median of {rounds} round(s), {hot_rounds} for `hot`; the order of the runtimes alternates each round. \
+        "{rounds}; the order of the runtimes alternates each round. \
          `churn`: {AGENTS} objects x {TURNS} staggered writes, {}s idle with eviction at {}s, then \
          one return write each, {} ms added per bucket request. `hot`: {CLIENTS} writers x \
          {PER_CLIENT} writes to one primed object, {} ms added per request. celld runs with \
@@ -832,10 +847,17 @@ fn noise_report(raw: &Raw, rows: &[Row], settings: &Settings, timing: &str) -> (
         }
     }
     let mut text = format!(
-        "## main against main: {} round(s), both copies interleaved\n\nEach value is one trial \
+        "## main against main: {}, both copies interleaved\n\nEach value is one trial \
          of the same main build. Spread is (max - min) / median over every trial of the workload. \
          The gate allows +{MARGIN_PCT}%.\n\n",
-        settings.rounds
+        if settings.workloads.contains(&Workload::Hot) && settings.hot_rounds != settings.rounds {
+            format!(
+                "{} round(s), {} for `hot`",
+                settings.rounds, settings.hot_rounds
+            )
+        } else {
+            format!("{} round(s)", settings.rounds)
+        }
     );
     text.push_str(&noise_table(&sets));
     text.push_str("\n### Median of each copy\n\n");
