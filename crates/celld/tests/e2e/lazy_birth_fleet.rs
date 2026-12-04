@@ -1608,10 +1608,10 @@ fn requests_on(tally: &support::Tally, kind: &str, needle: &str) -> u64 {
 
 /// The requests a minted agent costs, measured at the bucket through the counting
 /// proxy: the window of the run minus an idle window of the same length, divided
-/// by the agents. Returns, in order: net class A per agent, net class B per
-/// agent, the requests on `own.json` (all), the GETs of `own.json`, and the
-/// class B requests on keys that belong to one agent (a total over the run, not
-/// net of the idle window, which has no agent traffic).
+/// by the agents. Returns the class A and class B per agent, and the requests on
+/// `own.json` (all, and the GETs).
+/// Per agent: net class A, net class B, requests on `own.json`, GETs of
+/// `own.json`, and class B on keys that belong to one agent (no background).
 async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64, u64) {
     // The checkpoint interval is the default of 30 s, as in production.
     let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", mode), ("CELLD_TEST_TAGGED_IDS", "1")];
