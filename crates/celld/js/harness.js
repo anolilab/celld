@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -11590,8 +11591,6 @@ if (!globalThis.structuredClone) {
       type: data.mimeType,
       lastModified: data.lastModified,
     }),
-    CryptoKey: (data) => new CryptoKey(
-      data.keyType, data.algorithm, data.extractable, data.usages, data.material),
     DOMException: (data) => {
       const exception = new DOMException(data.message, data.name);
       if (data.stack !== undefined)
@@ -11656,13 +11655,13 @@ if (!globalThis.structuredClone) {
     // later bootstrap script. Register every late type before V8 traverses the
     // graph. The delegate then sees host objects at any depth without a second
     // JavaScript traversal, which follows Deno's structured-clone design.
+    // A key is never cloned: a copy would be a second handle to the same
+    // material. Workerd words the refusal the same way.
     if (typeof CryptoKey === "function")
       defineHostType(CryptoKey.prototype, function() {
-        return {
-          type: "CryptoKey", keyType: this.type,
-          algorithm: this.algorithm, extractable: this.extractable,
-          usages: this.usages, material: this.__celldMaterial,
-        };
+        throw new DOMException(
+          'Could not serialize object of type "CryptoKey". This type does ' +
+            "not support serialization.", "DataCloneError");
       });
     for (const constructor of [
       URL, URLSearchParams, Headers, FormData, Request, Response,

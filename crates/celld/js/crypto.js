@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Web Crypto implementation for the embedded runtime.
 //
 // The common WebCrypto paths use typed-array host ops.
@@ -132,21 +133,75 @@
     return Array.from(_toBuf(algorithm?.label ?? new Uint8Array()));
   }
 
+  // A key's state lives only in these slots: its type, algorithm, usages and
+  // the raw material. The properties a guest can read are frozen copies built
+  // from them, so code holding a non-extractable key cannot read its bytes, and
+  // changing what `key.algorithm` reports cannot change what an operation uses
+  // (`sign` takes the hash from the slot, not from the property).
+  //
+  // The map methods are captured here, before any guest code runs: a guest may
+  // replace `WeakMap.prototype.get` and would otherwise see every slot.
+  const _KEY_SLOTS = new WeakMap();
+  const _KEY_SLOTS_GET = WeakMap.prototype.get;
+  const _KEY_SLOTS_SET = WeakMap.prototype.set;
+  const _KEY_SLOTS_HAS = WeakMap.prototype.has;
+  const _APPLY = Reflect.apply;
+  const _KEY_CONSTRUCTION = Symbol("CryptoKey construction");
+
+  // The slots of a genuine key, or undefined for anything else: a plain
+  // object, `Object.create(CryptoKey.prototype)` or a guest subclass instance
+  // is not a key however its properties read.
+  const _peekKey = (key) => _APPLY(_KEY_SLOTS_GET, _KEY_SLOTS, [key]);
+  function _keySlots(key) {
+    const slots = _peekKey(key);
+    if (slots === undefined) {
+      throw new TypeError("Illegal invocation");
+    }
+    return slots;
+  }
+
+  // A detached, frozen copy of a key algorithm dictionary. Typed arrays (the
+  // RSA public exponent) cannot be frozen, so they are copied only.
+  function _frozenCopy(value) {
+    if (ArrayBuffer.isView(value)) return value.slice();
+    if (Array.isArray(value)) return Object.freeze(value.map(_frozenCopy));
+    if (value !== null && typeof value === "object") {
+      const copy = {};
+      for (const [name, member] of Object.entries(value)) {
+        copy[name] = _frozenCopy(member);
+      }
+      return Object.freeze(copy);
+    }
+    return value;
+  }
+
   class CryptoKey {
-    constructor(type, algorithm, extractable, usages, material) {
+    constructor(token, type, algorithm, extractable, usages, material) {
+      // Only `_makeKey` holds the token, so a guest cannot construct a key.
+      if (token !== _KEY_CONSTRUCTION) {
+        throw new TypeError("Illegal constructor");
+      }
+      const slots = {
+        type,
+        algorithm,
+        extractable: Boolean(extractable),
+        usages: Object.freeze(Array.from(usages || [])),
+        material,
+      };
+      _APPLY(_KEY_SLOTS_SET, _KEY_SLOTS, [this, slots]);
       Object.defineProperties(this, {
-        type: { value: type, enumerable: true },
-        algorithm: { value: algorithm, enumerable: true },
-        extractable: { value: Boolean(extractable), enumerable: true },
-        usages: { value: Object.freeze(Array.from(usages || [])), enumerable: true },
-        __celldMaterial: { value: material },
+        type: { value: slots.type, enumerable: true },
+        algorithm: { value: _frozenCopy(slots.algorithm), enumerable: true },
+        extractable: { value: slots.extractable, enumerable: true },
+        usages: { value: slots.usages, enumerable: true },
       });
     }
     get [Symbol.toStringTag]() { return "CryptoKey"; }
   }
 
   function _makeKey(type, algorithm, extractable, usages, material) {
-    return new CryptoKey(type, algorithm, extractable, usages, material);
+    return new CryptoKey(
+      _KEY_CONSTRUCTION, type, algorithm, extractable, usages, material);
   }
 
   // Web Crypto reports a key's algorithm as its *KeyAlgorithm dictionary,
@@ -219,23 +274,26 @@
   // is only used with those. `usage` is the one the operation needs:
   // `encrypt` and `decrypt` for the operations of that name, `wrapKey` and
   // `unwrapKey` when the same cipher runs under them.
+  // Answers the key's slots, which the caller reads from here on.
   function _checkKeyUse(name, key, usage) {
-    const keyName = _algorithmName(key?.algorithm);
+    const slots = _keySlots(key);
+    const keyName = _algorithmName(slots.algorithm);
     if (keyName !== name &&
         !(_ED25519_ALGS.has(keyName) && _ED25519_ALGS.has(name))) {
       throw new DOMException(
         `key is not a ${name} key`, "InvalidAccessError");
     }
-    if (!key.usages.includes(usage)) {
+    if (!slots.usages.includes(usage)) {
       throw new DOMException(
         `key does not permit ${usage}`, "InvalidAccessError");
     }
+    return slots;
   }
 
   // The derivation shared by `deriveBits` and `deriveKey`. Each asks for its
   // own usage, so a key granted only one of them cannot be used for the other.
   function _derive(algorithm, baseKey, length, usage) {
-    _checkKeyUse(_algorithmName(algorithm), baseKey, usage);
+    const base = _checkKeyUse(_algorithmName(algorithm), baseKey, usage);
     const name = _algorithmName(algorithm);
     if (name === "HKDF" || name === "PBKDF2") {
       const bits = Number(length);
@@ -247,7 +305,7 @@
       if (!_DIGEST_ALGS.has(hash)) {
         throw _notSupported("unsupported " + name + " hash: " + hash);
       }
-      const ikm = baseKey.__celldMaterial.bytes;
+      const ikm = base.material.bytes;
       const salt = _toBuf(algorithm?.salt ?? new Uint8Array());
       let out;
       if (name === "HKDF") {
@@ -271,8 +329,8 @@
     if (name !== "ECDH" && name !== "X25519") {
       throw _notSupported("unsupported derive algorithm: " + name);
     }
-    const publicKey = algorithm?.public;
-    if (!publicKey || publicKey.type !== "public") {
+    const peer = _peekKey(algorithm?.public);
+    if (peer === undefined || peer.type !== "public") {
       throw new TypeError(name + " requires a public key in algorithm.public");
     }
     // X25519 carries no `namedCurve`, so it cannot ride the curve match
@@ -280,8 +338,8 @@
     // answer the raw shared secret, so everything below is shared.
     const shared = Uint8Array.from(_extra(
       name === "X25519" ? "x25519-derive" : "ecdh-derive", {
-        private: Array.from(_toBuf(baseKey.__celldMaterial.bytes)),
-        public: Array.from(_toBuf(publicKey.__celldMaterial.bytes)),
+        private: Array.from(_toBuf(base.material.bytes)),
+        public: Array.from(_toBuf(peer.material.bytes)),
       }).bytes);
     if (length === null || length === undefined) return shared.buffer;
     const bytes = Number(length) / 8;
@@ -323,7 +381,7 @@
   }
 
   function _aes(name, algorithm, key, data, encrypting, usage) {
-    _checkKeyUse(name, key, usage);
+    const slots = _checkKeyUse(name, key, usage);
     if (name === "AES-GCM" && _toBuf(algorithm.iv).byteLength === 0) {
       throw new DOMException("AES-GCM IV must not be empty.", "OperationError");
     }
@@ -336,7 +394,7 @@
     const run = encrypting ? _aesEncrypt : _aesDecrypt;
     const out = run(
       name,
-      key.__celldMaterial.bytes,
+      slots.material.bytes,
       _toBuf(name === "AES-CTR" ? algorithm.counter : algorithm.iv),
       _toBuf(data),
       name === "AES-GCM"
@@ -355,19 +413,20 @@
   // RFC 3394 key wrap. `wrapKey` and `unwrapKey` are the only operations
   // Web Crypto defines for AES-KW.
   function _aesKw(key, data, wrapping) {
-    if (_algorithmName(key?.algorithm) !== "AES-KW") {
+    const slots = _keySlots(key);
+    if (_algorithmName(slots.algorithm) !== "AES-KW") {
       throw new DOMException(
         "key is not an AES-KW key", "InvalidAccessError");
     }
     const usage = wrapping ? "wrapKey" : "unwrapKey";
-    if (!key.usages.includes(usage)) {
+    if (!slots.usages.includes(usage)) {
       throw new DOMException(
         `key does not permit ${usage}`, "InvalidAccessError");
     }
     let out;
     try {
       out = (wrapping ? _aesEncrypt : _aesDecrypt)(
-        "AES-KW", key.__celldMaterial.bytes, new Uint8Array(),
+        "AES-KW", slots.material.bytes, new Uint8Array(),
         _toBuf(data), new Uint8Array(), 0);
     } catch (error) {
       throw _operationError(String(error?.message ?? error));
@@ -509,14 +568,16 @@
     }
 
     async exportKey(format, key) {
+      // Anything that is not a genuine key has no slots and exports nothing.
+      const slots = _peekKey(key);
       // Extractability is checked before the format is considered.
-      if (key?.__celldMaterial && !key.extractable) {
+      if (slots?.material && !slots.extractable) {
         throw new DOMException("key is not extractable", "InvalidAccessError");
       }
       // Only a public EC or Secure Curves key has a `raw` form.
-      if (format === "raw" && key?.type === "private" &&
-          key.__celldMaterial?.keyType !== undefined &&
-          key.__celldMaterial.keyType !== "rsa") {
+      if (format === "raw" && slots?.type === "private" &&
+          slots.material?.keyType !== undefined &&
+          slots.material.keyType !== "rsa") {
         throw new DOMException(
           "a private key has no raw form", "InvalidAccessError");
       }
@@ -526,39 +587,39 @@
       // asymmetric key are its SPKI document -- so without this arm an X25519
       // peer key exports as 44 bytes that no counterpart can read, and
       // nothing reports an error.
-      if (format === "raw" && key?.type === "public" &&
-          ["ed25519", "x25519", "ec"].includes(key.__celldMaterial?.keyType)) {
-        if (!key.extractable) {
+      if (format === "raw" && slots?.type === "public" &&
+          ["ed25519", "x25519", "ec"].includes(slots.material?.keyType)) {
+        if (!slots.extractable) {
           throw new DOMException("key is not extractable", "InvalidAccessError");
         }
         return Uint8Array.from(_extra("asym-key-raw-public", {
-          der: Array.from(key.__celldMaterial.bytes),
+          der: Array.from(slots.material.bytes),
         }).bytes).buffer;
       }
       // Only a secret key's stored bytes are its `raw` form. An asymmetric
       // key's are a DER document, and an RSA key has no `raw` form at all.
-      if (format === "raw" && key?.__celldMaterial?.bytes &&
-          key.__celldMaterial.keyType === undefined) {
-        if (!key.extractable) {
+      if (format === "raw" && slots?.material?.bytes &&
+          slots.material.keyType === undefined) {
+        if (!slots.extractable) {
           throw new DOMException("key is not extractable", "InvalidAccessError");
         }
-        const raw = key.__celldMaterial.bytes;
+        const raw = slots.material.bytes;
         return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
       }
-      if (format === "jwk" && key?.__celldMaterial?.jwk) {
-        if (!key.extractable) {
+      if (format === "jwk" && slots?.material?.jwk) {
+        if (!slots.extractable) {
           throw new DOMException("key is not extractable", "InvalidAccessError");
         }
-        return structuredClone(key.__celldMaterial.jwk);
+        return structuredClone(slots.material.jwk);
       }
       // Asymmetric keys export from their normalized DER: spki and pkcs8 as
       // they are stored, jwk through the host.
-      const material = key?.__celldMaterial;
+      const material = slots?.material;
       if (material?.keyType !== undefined) {
-        if (!key.extractable) {
+        if (!slots.extractable) {
           throw new DOMException("key is not extractable", "InvalidAccessError");
         }
-        const visibility = key.type;
+        const visibility = slots.type;
         if (format === "jwk") {
           const jwk = _extra("asym-key-export", {
             der: Array.from(material.bytes),
@@ -741,12 +802,12 @@
     }
 
     async sign(algorithm, key, data) {
-      const name = _algorithmName(algorithm || key?.algorithm);
-      _checkKeyUse(name, key, "sign");
+      const name = _algorithmName(algorithm || _peekKey(key)?.algorithm);
+      const slots = _checkKeyUse(name, key, "sign");
       const bytes = _toBuf(data);
       if (name === "HMAC") {
-        const hash = _hashName(key?.algorithm?.hash);
-        const sig = _hmacSign(hash, key.__celldMaterial.bytes, bytes);
+        const hash = _hashName(slots.algorithm?.hash);
+        const sig = _hmacSign(hash, slots.material.bytes, bytes);
         if (!sig) throw _operationError("HMAC sign failed");
         return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
       }
@@ -767,11 +828,11 @@
       let result;
       try {
         result = _extra(operation, {
-          key: Array.from(key?.__celldMaterial?.bytes || []),
+          key: Array.from(slots.material?.bytes || []),
           data: Array.from(bytes),
           // ECDSA carries its hash on the call, RSA on the key; Ed25519
           // ignores the field.
-          hash: _hashName(name === "ECDSA" ? algorithm?.hash : key?.algorithm?.hash),
+          hash: _hashName(name === "ECDSA" ? algorithm?.hash : slots.algorithm?.hash),
           saltLength,
         });
       } catch (error) {
@@ -781,12 +842,12 @@
     }
 
     async verify(algorithm, key, signature, data) {
-      const name = _algorithmName(algorithm || key?.algorithm);
-      _checkKeyUse(name, key, "verify");
+      const name = _algorithmName(algorithm || _peekKey(key)?.algorithm);
+      const slots = _checkKeyUse(name, key, "verify");
       if (name === "HMAC") {
         return _hmacVerify(
-          _hashName(key?.algorithm?.hash),
-          key.__celldMaterial.bytes,
+          _hashName(slots.algorithm?.hash),
+          slots.material.bytes,
           _toBuf(signature),
           _toBuf(data),
         );
@@ -807,7 +868,7 @@
       if (!operation) {
         throw _notSupported("unsupported verify algorithm: " + name);
       }
-      const material = key?.__celldMaterial?.bytes;
+      const material = slots.material?.bytes;
       if (!material) throw _notSupported("verify needs an spki public key");
       if (name === "ECDSA" && algorithm?.hash == null) {
         throw new TypeError("EcdsaParams requires a hash");
@@ -820,7 +881,7 @@
         saltLength: name === "RSA-PSS" ? _saltLength(algorithm) : null,
         // ECDSA carries its hash on the call, RSASSA on the key.
         hash: _hashName(
-          name === "ECDSA" ? algorithm?.hash : key?.algorithm?.hash,
+          name === "ECDSA" ? algorithm?.hash : slots.algorithm?.hash,
         ),
       }).ok;
     }
@@ -875,13 +936,13 @@
       return _aes(name, algorithm, key, data, true, usage);
     }
     if (name === "RSA-OAEP") {
-      _checkKeyUse(name, key, usage);
-      const hash = _hashName(key?.algorithm?.hash);
+      const slots = _checkKeyUse(name, key, usage);
+      const hash = _hashName(slots.algorithm?.hash);
       if (!_RSA_OAEP_HASHES.has(hash)) {
         throw _notSupported("unsupported RSA-OAEP hash: " + hash);
       }
       const result = _extra("rsa-oaep-encrypt", {
-        key: Array.from(key?.__celldMaterial?.bytes || []),
+        key: Array.from(slots.material?.bytes || []),
         data: Array.from(_toBuf(data)),
         hash,
         label: _rsaOaepLabel(algorithm),
@@ -897,13 +958,13 @@
       return _aes(name, algorithm, key, data, false, usage);
     }
     if (name === "RSA-OAEP") {
-      _checkKeyUse(name, key, usage);
-      const hash = _hashName(key?.algorithm?.hash);
+      const slots = _checkKeyUse(name, key, usage);
+      const hash = _hashName(slots.algorithm?.hash);
       if (!_RSA_OAEP_HASHES.has(hash)) {
         throw _notSupported("unsupported RSA-OAEP hash: " + hash);
       }
       const result = _extra("rsa-oaep-decrypt", {
-        key: Array.from(key?.__celldMaterial?.bytes || []),
+        key: Array.from(slots.material?.bytes || []),
         data: Array.from(_toBuf(data)),
         hash,
         label: _rsaOaepLabel(algorithm),
@@ -1046,4 +1107,8 @@
   // the module is lazy, so it always resolves after this script runs.
   __celld.$$keyAlgorithm = _keyAlgorithm;
   __celld.$$canonicalEcCurve = _canonicalEcCurve;
+  // node:crypto builds and reads keys through these. Guest modules cannot reach
+  // `__celld`, and the slots never leave this file.
+  __celld.$$makeCryptoKey = _makeKey;
+  __celld.$$cryptoKeyMaterial = (key) => _peekKey(key)?.material;
 })();

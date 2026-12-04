@@ -118,6 +118,7 @@ pub mod wake_entry;
 pub mod wake_format;
 pub mod workerd_flags;
 pub mod ws_client;
+pub mod ws_message;
 pub mod ws_registry;
 
 /// Completion token for a resident-isolate reservation made by the decision
