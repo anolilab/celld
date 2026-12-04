@@ -2636,4 +2636,58 @@ mod pipe_tests {
             vec![b"firstsecondthird".to_vec()]
         );
     }
+
+    /// Over a real TCP connection, a peer that floods past the cap while the pump
+    /// stops reading still receives the 1009: closing a socket that holds unread
+    /// inbound bytes makes the kernel send a reset, which can discard the close
+    /// frame the peer has not read yet.
+    #[tokio::test]
+    async fn a_flooding_peer_over_tcp_reads_the_1009_and_then_a_clean_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket =
+                fastwebsockets::WebSocket::after_handshake(stream, fastwebsockets::Role::Server);
+            socket.set_auto_close(false);
+            let (_frames, mut outputs) = mpsc::unbounded_channel();
+            let (close, writer) =
+                pump_cell_socket(socket, &mut outputs, false, |_| async { Ok(()) }).await;
+            // What `websocket_task` does after the pump: nothing more is written
+            // for this close, and the transport is dropped.
+            drop(writer);
+            close
+        });
+        let client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let sender = tokio::spawn(async move {
+            let chunk = vec![0u8; 1024 * 1024];
+            for index in 0..256 {
+                let opcode = if index == 0 { 0x2 } else { 0x0 };
+                if write_masked_fragment(&mut writer, false, opcode, &chunk)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = writer.shutdown().await;
+        });
+        let mut head = [0u8; 2];
+        let read = tokio::time::timeout(Duration::from_secs(30), reader.read_exact(&mut head))
+            .await
+            .expect("the peer waited for a close that never came");
+        read.expect("the connection was reset before the peer read the 1009");
+        assert_eq!(head[0], 0x88, "a close frame");
+        let mut payload = vec![0u8; head[1] as usize];
+        reader.read_exact(&mut payload).await.unwrap();
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            celld::ws_message::WS_MESSAGE_TOO_BIG_CODE
+        );
+        sender.abort();
+        let close = server.await.unwrap();
+        assert_eq!(close, PumpClose::message_too_big());
+    }
 }
