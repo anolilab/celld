@@ -11880,8 +11880,10 @@ impl IoContext {
         let Some(claim) = claim_http_stream(stream_id) else {
             return;
         };
-        // The request that takes the stream owns the budget its tees draw on.
-        http_stream_service().bind_tee_budget(stream_id, self.tee_skew_budget(), false);
+        // The request that takes the stream owns the budget its tees draw on,
+        // whichever request bound one before: a stream handed on is charged to
+        // its new owner.
+        http_stream_service().bind_tee_budget(stream_id, self.tee_skew_budget(), true);
         let replaced = self.body_streams.lock().unwrap().insert(stream_id, claim);
         // Releasing a claim can drop an arbitrary source. Keep that work out
         // of the request-ownership lock.
@@ -13077,6 +13079,32 @@ mod current_context_tests {
         drop(_guard);
         assert!(same(of(orphan), &a.tee_skew_budget()));
         let _ = HttpStreamService::default();
+    }
+
+    /// Request A opens a stream and hands it to request B: B's tees count
+    /// against B's budget, and A's budget is untouched.
+    #[test]
+    fn a_stream_handed_to_another_request_is_charged_to_its_new_owner() {
+        use crate::http_streams::HttpStreamSource;
+        crate::asyncrt::install_test_host_runtime();
+        let service = super::http_stream_service();
+        let (a, b) = (IoContext::new(), IoContext::new());
+        let id = {
+            let _guard = CurrentGuard::enter(a.clone());
+            service
+                .register_source(HttpStreamSource::Stream(Box::pin(
+                    futures_util::stream::pending::<Result<Vec<u8>, String>>(),
+                )))
+                .expect("register")
+        };
+        let owner = |id| super::tee_budget_for(&service, id).expect("a budget");
+        assert!(std::sync::Arc::ptr_eq(&owner(id), &a.tee_skew_budget()));
+        {
+            let _guard = CurrentGuard::enter(b.clone());
+            b.own_body_stream(id);
+        }
+        assert!(std::sync::Arc::ptr_eq(&owner(id), &b.tee_skew_budget()));
+        assert!(!std::sync::Arc::ptr_eq(&owner(id), &a.tee_skew_budget()));
     }
 }
 
