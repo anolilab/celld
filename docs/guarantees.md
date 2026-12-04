@@ -323,7 +323,8 @@ this residency uploaded, so it lists nothing. The maintenance pass deletes them
 only when the retention grace has passed since the snapshot, measured on the
 monotonic clock, and the ownership record then shows that the cell has not
 moved: it still names this node at that epoch, or it is the released form this
-node wrote for that epoch (no node, the same epoch, this node's session tag). The
+node wrote for that epoch (no node, the same epoch, this node's session tag or one
+it carries for the cell; without a session, no node at that epoch). The
 ownership reads run eight at a time, ten seconds each. A
 record that names another node or another epoch drops the delete, and a failed
 read keeps it and tries it again after a back-off. A cell evicted again during the read keeps its

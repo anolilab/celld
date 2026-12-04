@@ -646,10 +646,13 @@ pub(crate) fn owns_epoch(
 }
 
 /// Whether `record` is the form this process's own release of `epoch` writes:
-/// no node, the same epoch, and the tag of this session (or a carried one). A
-/// release is a compare-and-swap by the owner of the epoch, and an epoch is
-/// owned once, so a released record at `epoch` is the owner's own act. A record
-/// at another epoch is not: the cell moved on.
+/// no node, the same epoch, and the tag of this session or one it carries for
+/// the cell. A record with no tag does not count when there is a session: an
+/// epoch minted from a lost record can be owned a second time, and the tag is
+/// what tells that owner's release from this one's. Without a session no tag
+/// exists to compare, and epochs come from the record, so a node-less record
+/// at the epoch counts. A record at another epoch is not ours: the cell moved
+/// on.
 pub(crate) fn released_epoch(
     session: Option<&Session>,
     cell: &str,
@@ -659,11 +662,11 @@ pub(crate) fn released_epoch(
     record.is_some_and(|record| {
         record.node.is_none()
             && record.epoch == epoch
-            && match (session, record.by.as_deref()) {
-                (Some(session), Some(tag)) => {
+            && match session {
+                Some(session) => record.by.as_deref().is_some_and(|tag| {
                     tag == session.tags.own() || session.resumed_at(cell, tag, epoch)
-                }
-                _ => true,
+                }),
+                None => true,
             }
     })
 }
@@ -2872,7 +2875,16 @@ mod tests {
         // Our release: no node, the same epoch, our tag or a carried one.
         assert!(may(3, Some(&released(3, Some(&hex(&[1; 8]))))));
         assert!(may(3, Some(&released(3, Some("old")))));
-        assert!(may(3, Some(&released(3, None))));
+        assert!(
+            !may(3, Some(&released(3, None))),
+            "a release with no tag is not this session's"
+        );
+        let sessionless = |record: &OwnerRecord| may_trim_epoch(None, "n", "c", 3, Some(record));
+        assert!(
+            sessionless(&released(3, None)),
+            "without a session no tag exists"
+        );
+        assert!(!sessionless(&released(4, None)));
         // Not ours: another process's tag, another epoch, another node, no record.
         assert!(!may(3, Some(&released(3, Some("stranger")))));
         assert!(

@@ -1025,6 +1025,13 @@ struct PendingTrim {
     /// Bumped whenever an eviction adds files or restarts the grace, so a pass
     /// that read the ownership record can tell that the entry changed under it.
     generation: u64,
+    /// The end of the newest snapshot an eviction published while the trim was
+    /// on. The snapshot that supersedes the older ones is pruned from this
+    /// entry, with the trim's grace and ownership check: with the objects
+    /// below an older snapshot trimmed, pruning it on the strength of a newer
+    /// snapshot a node that lost the cell published late could leave its
+    /// successor's chain without a base.
+    prune_end: Option<u64>,
     /// Where uploads that completed after the newest eviction drained its
     /// journal put their keys, with the end of the snapshot that eviction
     /// published. Only the keys that snapshot covers are deleted. An entry
@@ -1051,6 +1058,10 @@ const TRIM_RETRY_MS: u64 = 30_000;
 
 /// The ownership reads one pass has in flight at once.
 const TRIM_OWNER_READS_IN_FLIGHT: usize = 8;
+
+/// How long one pass of the trim may take in all. A pass that reaches it stops
+/// where it is: the entries it did not settle are examined by the next.
+const TRIM_PASS_BUDGET: Duration = Duration::from_secs(20);
 
 /// How long one ownership read may take before the pass gives up on it and
 /// backs the entry off, so a slow store cannot hold the maintenance tick.
@@ -3744,7 +3755,14 @@ impl LtxRepl {
             _ => retained,
         };
         if let Some(end) = snapshot_end {
-            self.prune_superseded_snapshots(cell, epoch, end);
+            // With the trim on, the objects below an older snapshot go, so
+            // pruning that snapshot is as unsafe as the trim for a node that
+            // lost the cell: it waits for the grace and the ownership check
+            // too. Without it, every older object is still there and the prune
+            // runs at once.
+            if !handle.journal_uploads {
+                self.prune_superseded_snapshots(cell, epoch, end);
+            }
             // The snapshot covers the whole closed database, so the journaled
             // per-cell objects at or below its end are garbage once nothing
             // restores the epoch below the snapshot. That holds only while
@@ -3816,6 +3834,28 @@ impl LtxRepl {
             files,
             Some((late, snapshot_max)),
         );
+        self.park_prune(cell, epoch, handle.client.clone(), snapshot_max);
+    }
+
+    /// Park the prune of the snapshots `end` supersedes with the trim of the
+    /// same epoch, to run when the trim does.
+    fn park_prune(&self, cell: &str, epoch: u64, client: SharedObjectStoreClient, end: u64) {
+        let mut pending = self.pending_trims.lock().unwrap();
+        let evicted_ms = asyncrt::mono_ms();
+        let trim = pending
+            .by_stream
+            .entry((cell.to_string(), epoch))
+            .or_insert_with(|| PendingTrim {
+                files: Vec::new(),
+                client,
+                evicted_ms,
+                generation: 0,
+                late: None,
+                prune_end: None,
+                retry_at_ms: 0,
+            });
+        trim.prune_end = Some(trim.prune_end.map_or(end, |held| held.max(end)));
+        trim.generation += 1;
     }
 
     fn park_trim(
@@ -3848,6 +3888,7 @@ impl LtxRepl {
                 evicted_ms,
                 generation: 0,
                 late: None,
+                prune_end: None,
                 retry_at_ms: 0,
             });
         // Another eviction of the same epoch (a cell that woke at its own
@@ -3917,11 +3958,43 @@ impl LtxRepl {
         F: Fn(String, u64) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<bool>>,
     {
-        self.trim_superseded_with(now_mono_ms, grace_ms, TRIM_OWNER_READ_TIMEOUT, owns)
-            .await;
+        self.trim_superseded_with(
+            now_mono_ms,
+            grace_ms,
+            TRIM_OWNER_READ_TIMEOUT,
+            TRIM_PASS_BUDGET,
+            owns,
+        )
+        .await;
     }
 
     async fn trim_superseded_with<F, Fut>(
+        &self,
+        now_mono_ms: u64,
+        grace_ms: u64,
+        read_timeout: Duration,
+        budget: Duration,
+        owns: F,
+    ) where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        if asyncrt::timeout(
+            budget,
+            self.trim_pass(now_mono_ms, grace_ms, read_timeout, owns),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                event = "eviction_epoch_trim",
+                budget_ms = budget.as_millis() as u64,
+                "the trim pass ran out of time; the entries it did not settle wait for the next"
+            );
+        }
+    }
+
+    async fn trim_pass<F, Fut>(
         &self,
         now_mono_ms: u64,
         grace_ms: u64,
@@ -4038,7 +4111,12 @@ impl LtxRepl {
                     },
                 ));
             }
-            self.spawn_epoch_trim(&cell, epoch, trim.client, files);
+            if !files.is_empty() {
+                self.spawn_epoch_trim(&cell, epoch, trim.client, files);
+            }
+            if let Some(end) = trim.prune_end {
+                self.prune_superseded_snapshots(&cell, epoch, end);
+            }
         }
     }
 
