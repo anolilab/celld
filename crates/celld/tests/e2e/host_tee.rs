@@ -35,11 +35,13 @@ async fn post(server: &Server, path: &str, bytes: usize) -> Value {
 }
 
 /// Reading one branch whole before the other used to stall after 16 chunks:
-/// the pump waited for room in the branch nobody was reading.
+/// the pump waited for room in the branch nobody was reading. 24 MiB is more
+/// than both branches may hold at once (the budget counts both), so the pump
+/// has to wait for the reader and not fail the other branch.
 #[tokio::test]
 async fn a_body_tee_read_one_branch_at_a_time_does_not_stall() {
     let server = Server::start("host-tee", &[]).await;
-    let size = 4 << 20;
+    let size = 24 << 20;
     assert_eq!(
         post(&server, "/sequential", size).await,
         json!({ "a": size, "b": size })
@@ -52,6 +54,32 @@ async fn a_body_tee_read_concurrently_delivers_both_branches() {
     let size = 4 << 20;
     assert_eq!(
         post(&server, "/concurrent", size).await,
+        json!({ "a": size, "b": size })
+    );
+}
+
+/// A body far larger than the budget, read by both branches at once: neither
+/// may fail, because the pump waits for room instead of failing a branch that
+/// is being read. Main passes this; a budget that failed a branch here would
+/// break a large `clone()` that both copies consume.
+#[tokio::test]
+async fn a_body_tee_read_concurrently_passes_a_body_far_past_the_budget() {
+    let server = Server::start("host-tee", &[]).await;
+    let size = 128 << 20;
+    assert_eq!(
+        post(&server, "/concurrent", size).await,
+        json!({ "a": size, "b": size })
+    );
+}
+
+/// The same body read in turn, branch by branch, in 8 MiB steps: the leader
+/// never runs more than the budget ahead of the other.
+#[tokio::test]
+async fn a_body_tee_read_in_lockstep_passes_a_body_far_past_the_budget() {
+    let server = Server::start("host-tee", &[]).await;
+    let size = 128 << 20;
+    assert_eq!(
+        post(&server, "/lockstep", size).await,
         json!({ "a": size, "b": size })
     );
 }

@@ -35,6 +35,22 @@ export default {
       const [a, b] = await Promise.all([count(first), count(second)]);
       return Response.json({ a, b });
     }
+    if (pathname === "/lockstep") {
+      // One chunk from each branch in turn.
+      const [first, second] = request.body.tee();
+      const ra = first.getReader();
+      const rb = second.getReader();
+      let a = 0;
+      let b = 0;
+      for (;;) {
+        const x = await ra.read();
+        const y = await rb.read();
+        if (!x.done) a += x.value.byteLength;
+        if (!y.done) b += y.value.byteLength;
+        if (x.done && y.done) break;
+      }
+      return Response.json({ a, b });
+    }
     if (pathname === "/skew") {
       // The first branch is read whole; the second is not touched until it
       // is far past the budget.
