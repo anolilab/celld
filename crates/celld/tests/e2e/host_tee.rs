@@ -136,3 +136,15 @@ async fn tees_of_one_request_share_one_budget() {
         .count();
     assert!(failed >= 1, "no unread copy failed: {result}");
 }
+
+/// A fetch response is teed inside a reaction, after the request's turn: the
+/// tee must work, as it does on main, drawing on the request that fetched.
+#[tokio::test]
+async fn a_fetch_response_can_be_teed_in_a_reaction() {
+    let server = Server::start("host-tee", &[]).await;
+    let size: u64 = 1 << 20;
+    assert_eq!(
+        server.get_json::<Value>("/fetch-tee").await,
+        json!({ "a": size, "b": size })
+    );
+}

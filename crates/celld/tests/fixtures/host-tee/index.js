@@ -35,6 +35,15 @@ export default {
       const [a, b] = await Promise.all([count(first), count(second)]);
       return Response.json({ a, b });
     }
+    if (pathname === "/payload") return new Response(new Uint8Array(1 << 20));
+    if (pathname === "/fetch-tee") {
+      // The response body is teed inside a reaction, after the fetch settled.
+      return fetch(new URL("/payload", request.url)).then(async (res) => {
+        const [first, second] = res.body.tee();
+        const [a, b] = await Promise.all([count(first), count(second)]);
+        return Response.json({ a, b });
+      });
+    }
     if (pathname === "/lockstep") {
       // One chunk from each branch in turn.
       const [first, second] = request.body.tee();

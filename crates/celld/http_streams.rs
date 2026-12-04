@@ -92,12 +92,17 @@ struct TeeBranchCounters {
 /// What one queued item costs the budget. An empty chunk and an error still
 /// occupy a queue slot and an allocation, so no item is free; a stream of
 /// empty chunks cannot queue without end.
+///
+/// No item costs more than half the budget: both branches hold a copy, so a
+/// chunk larger than the budget would otherwise never fit, and the pump would
+/// wait for room that cannot come. Such a chunk goes through once the queues
+/// are otherwise empty, and what is held stays bounded by one chunk.
 fn tee_item_cost(item: &Result<Vec<u8>, String>) -> u64 {
     let length = match item {
         Ok(bytes) => bytes.len(),
         Err(error) => error.len(),
     } as u64;
-    length.max(HTTP_TEE_ITEM_FLOOR_BYTES)
+    length.clamp(HTTP_TEE_ITEM_FLOOR_BYTES, HTTP_TEE_MAX_SKEW_BYTES / 2)
 }
 
 impl TeeBudgetInner {
@@ -217,8 +222,17 @@ impl TeeBranchState {
     }
 }
 
+/// Test hook: called as a tee branch's state starts to drop, so a test can
+/// observe which locks the dropping thread holds.
+#[cfg(test)]
+static TEE_DROP_PROBE: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
 impl Drop for TeeBranchState {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(probe) = TEE_DROP_PROBE.lock().unwrap().as_ref() {
+            probe();
+        }
         // Serialized against pump sends (which hold `inner` across
         // check-add-send), so no add can interleave the revoke below: the
         // total stays exact and never underflows. A branch a kill already
@@ -1218,9 +1232,18 @@ impl HttpStreamService {
             };
             match &mut entry.source {
                 HttpStreamSourceSlot::Available(HttpStreamSource::TeeBranch(_)) => {
-                    entry.source = HttpStreamSourceSlot::Available(HttpStreamSource::Stream(
+                    // The branch's queue can hold the whole budget, and its
+                    // drop takes the budget lock: free it after this lock is
+                    // released, like the leased branch below, not while every
+                    // other stream operation waits.
+                    let poisoned = HttpStreamSourceSlot::Available(HttpStreamSource::Stream(
                         poisoned_tee_branch(message),
                     ));
+                    if let HttpStreamSourceSlot::Available(old) =
+                        std::mem::replace(&mut entry.source, poisoned)
+                    {
+                        drain.detached_sources.push((stream_id, old));
+                    }
                 }
                 HttpStreamSourceSlot::Available(_) => return,
                 HttpStreamSourceSlot::Leased { .. } => {
@@ -2596,6 +2619,34 @@ mod tee_budget_tests {
         assert_eq!(waiting.await, HttpTeeSendOutcome::Sent);
     }
 
+    /// One chunk larger than the whole budget reaches both branches: it is
+    /// charged half the budget per branch, so it fits once the queues are
+    /// otherwise empty instead of making the pump wait for room that cannot come.
+    #[tokio::test]
+    async fn one_chunk_over_the_budget_reaches_both_branches() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (a, mut a_state) = branch(&budget, 1);
+        let (b, mut b_state) = branch(&budget, 2);
+        let item = || Ok(vec![0; 40 * MIB]);
+        assert_eq!(
+            tee_item_cost(&item()),
+            HTTP_TEE_MAX_SKEW_BYTES / 2,
+            "an oversize chunk is charged half the budget"
+        );
+        assert_eq!(
+            send(&a, item()).now_or_never(),
+            Some(HttpTeeSendOutcome::Sent)
+        );
+        assert_eq!(
+            send(&b, item()).now_or_never(),
+            Some(HttpTeeSendOutcome::Sent)
+        );
+        assert!(matches!(a_state.recv().await, Some(Ok(bytes)) if bytes.len() == 40 * MIB));
+        assert!(matches!(b_state.recv().await, Some(Ok(bytes)) if bytes.len() == 40 * MIB));
+        assert_eq!(used(&budget), 0);
+    }
+
     #[test]
     fn an_item_costs_at_least_the_floor() {
         assert_eq!(tee_item_cost(&Ok(Vec::new())), HTTP_TEE_ITEM_FLOOR_BYTES);
@@ -2920,5 +2971,56 @@ mod tee_budget_tests {
         assert!(!a.counters.drained.load(Ordering::Acquire));
         assert!(matches!(a_state.recv().await, Some(Ok(bytes)) if bytes.is_empty()));
         assert!(a.counters.drained.load(Ordering::Acquire));
+    }
+
+    /// Failing an available branch frees its queue after the registry lock is
+    /// released: a queue of up to the whole budget is not dropped while every
+    /// other stream operation waits on that lock.
+    #[tokio::test]
+    async fn failing_an_available_branch_frees_its_queue_outside_the_registry_lock() {
+        crate::asyncrt::install_test_host_runtime();
+        let service = Arc::new(HttpStreamService::default());
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let counters = Arc::new(TeeBranchCounters::default());
+        let id = 9_999_001;
+        {
+            let mut state = service.state.lock().unwrap();
+            state.sources.insert(
+                id,
+                HttpStreamEntry::new(
+                    1,
+                    u64::MAX,
+                    HttpStreamSource::TeeBranch(TeeBranchState {
+                        receiver,
+                        stream_id: id,
+                        counters: Arc::clone(&counters),
+                        budget: Arc::clone(&budget),
+                    }),
+                ),
+            );
+        }
+        budget.inner.lock().unwrap().branches.insert(id, counters);
+        sender.send(Ok(vec![0; MIB])).unwrap();
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (service, held, seen) = (service.clone(), held.clone(), probe_seen.clone());
+            *TEE_DROP_PROBE.lock().unwrap() = Some(Box::new(move || {
+                seen.store(true, Ordering::SeqCst);
+                // The registry lock is free iff the drop runs outside it.
+                held.store(service.state.try_lock().is_err(), Ordering::SeqCst);
+            }));
+        }
+        service.fail_tee_branch(id, HTTP_TEE_SKEW_MESSAGE.to_string());
+        *TEE_DROP_PROBE.lock().unwrap() = None;
+        assert!(
+            probe_seen.load(Ordering::SeqCst),
+            "the branch was not dropped"
+        );
+        assert!(
+            !held.load(Ordering::SeqCst),
+            "the branch's queue was freed under the registry lock"
+        );
     }
 }

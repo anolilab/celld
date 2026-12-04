@@ -9645,6 +9645,9 @@ fn op_fetch(
         (None, None, None)
     };
     let stream_service = http_stream_service();
+    // The response belongs to the request that issued the fetch, whose context
+    // is installed now and not when the response arrives.
+    let tee_budget = ambient_tee_budget();
     let id = asyncrt::enqueue(async move {
         // Held, not disarmed: this op has several early returns, and the guard
         // removes its registry entry on every one of them when it drops. The
@@ -9768,6 +9771,9 @@ fn op_fetch(
                     finish(false, Some(status), Some(error.clone()));
                     return Err(error);
                 };
+                if let Some(budget) = tee_budget {
+                    stream_service.bind_tee_budget(stream_id, budget, false);
+                }
                 finish(true, Some(status), None);
                 Ok(serde_json::json!({
                     "status": status, "streamId": stream_id, "headers": headers,
@@ -9848,10 +9854,19 @@ pub(crate) fn ambient_tee_budget() -> Option<Arc<TeeSkewBudget>> {
 
 /// The budget a tee of stream `stream_id` draws on: the one of the request that
 /// owns the stream, which the stream carries, and otherwise the running
-/// request's. Never a budget of its own: a tee that has no request to charge
-/// is refused.
-fn tee_budget_for(service: &HttpStreamService, stream_id: u64) -> Option<Arc<TeeSkewBudget>> {
-    service.tee_budget_of(stream_id).or_else(ambient_tee_budget)
+/// request's. A stream that has neither (one registered by a host task that
+/// carries no request) gets a budget of its own, so the tee still works and is
+/// still bounded.
+fn tee_budget_for(service: &HttpStreamService, stream_id: u64) -> Arc<TeeSkewBudget> {
+    service
+        .tee_budget_of(stream_id)
+        .or_else(ambient_tee_budget)
+        .unwrap_or_else(|| {
+            let budget = Arc::new(TeeSkewBudget::new());
+            // Later tees of the same stream draw on the same one.
+            service.bind_tee_budget(stream_id, Arc::clone(&budget), false);
+            budget
+        })
 }
 
 fn tee_http_stream(
@@ -9890,12 +9905,7 @@ fn op_http_stream_tee(
     let service = http_stream_service();
     // Every tee of a request's streams draws on that request's skew budget,
     // so a tee-of-a-tee chain cannot amplify memory per tee.
-    let Some(budget) = tee_budget_for(&service, stream_id) else {
-        let message = v8::String::new(scope, "response stream has no request to charge").unwrap();
-        let exception = v8::Exception::type_error(scope, message);
-        scope.throw_exception(exception);
-        return;
-    };
+    let budget = tee_budget_for(&service, stream_id);
     let source = service.checkout_transfer(stream_id, None).ok();
     let Some(source) = source else {
         let message = v8::String::new(scope, "response stream is no longer available").unwrap();
@@ -13059,25 +13069,27 @@ mod current_context_tests {
             x.is_some_and(|x| std::sync::Arc::ptr_eq(&x, y))
         };
         // No request installed, as in a reaction after `deliver` dropped it.
-        assert!(same(of(id_a), &a.tee_skew_budget()));
-        assert!(same(of(id_b), &b.tee_skew_budget()));
+        assert!(same(Some(of(id_a)), &a.tee_skew_budget()));
+        assert!(same(Some(of(id_b)), &b.tee_skew_budget()));
         // Request B's turn is installed while A's reaction runs.
         {
             let _guard = CurrentGuard::enter(b.clone());
-            assert!(same(of(id_a), &a.tee_skew_budget()));
-            assert!(!same(of(id_a), &b.tee_skew_budget()));
+            assert!(same(Some(of(id_a)), &a.tee_skew_budget()));
+            assert!(!same(Some(of(id_a)), &b.tee_skew_budget()));
             // A stream nobody owns falls back to the request that is running.
-            assert!(same(of(orphan), &b.tee_skew_budget()));
+            assert!(same(Some(of(orphan)), &b.tee_skew_budget()));
         }
-        assert!(
-            of(orphan).is_none(),
-            "a tee with no request to charge was allowed"
-        );
+        // With no request at all the stream gets a budget of its own, and the
+        // same one for every later tee of it.
+        let own = of(orphan);
+        assert!(!same(Some(own.clone()), &a.tee_skew_budget()));
+        assert!(!same(Some(own.clone()), &b.tee_skew_budget()));
+        assert!(same(Some(of(orphan)), &own));
         // A request that is handed a stream becomes its owner.
         let _guard = CurrentGuard::enter(a.clone());
         a.own_body_stream(orphan);
         drop(_guard);
-        assert!(same(of(orphan), &a.tee_skew_budget()));
+        assert!(same(Some(of(orphan)), &a.tee_skew_budget()));
         let _ = HttpStreamService::default();
     }
 
@@ -13097,7 +13109,7 @@ mod current_context_tests {
                 )))
                 .expect("register")
         };
-        let owner = |id| super::tee_budget_for(&service, id).expect("a budget");
+        let owner = |id| super::tee_budget_for(&service, id);
         assert!(std::sync::Arc::ptr_eq(&owner(id), &a.tee_skew_budget()));
         {
             let _guard = CurrentGuard::enter(b.clone());
