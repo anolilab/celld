@@ -181,7 +181,11 @@ async fn synced(rig: &Rig) {
 /// needs no sleep and no polling.
 async fn trim_idle(rig: &Rig) {
     loop {
+        // Register as a waiter before looking at the count, so a trim that
+        // finishes in between is not missed.
         let changed = rig.ltx.trim_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         if rig.ltx.trim_inflight.load(Ordering::SeqCst) == 0 {
             return;
         }
