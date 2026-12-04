@@ -582,10 +582,11 @@ beside them for reference. A runtime that cannot be downloaded or started is a r
 evaluated" and never fails the job. The job fails when the build under test cannot be measured,
 or when its class A or class B (requests under the workload's key prefixes: `cells/`, `log/`,
 `wake/`, `v1/do/`, `v1/alarms/`) exceeds main's by more than 5 % **and** by more than 2 requests
-for any workload; identical builds vary by up to 2 requests on the smallest count. Each count is
-the median of `S3BENCH_ROUNDS` rounds (3), and of `S3BENCH_HOT_ROUNDS` (9) for `hot`: its counts
-depend on how many concurrent writes share one ownership read, and a median of three still
-moved by up to 5 requests between identical builds. Counts are
+(5 for `hot`) for any workload; identical builds vary by up to 2 requests on the smallest count.
+Each count is the median of `S3BENCH_ROUNDS` rounds (3), and of `S3BENCH_HOT_ROUNDS` (9) for
+`hot`. Hot's counts depend on how many concurrent writes share one ownership read, and its class B
+still moved by about 4 requests between identical builds as a median of nine, hence its wider
+floor. Counts are
 compared as integers; a missing or zero count for main is "not evaluated", not a pass. Latency is
 shown, never gated. Requests to shared keys (leases, the capacity record) are listed as "All A"
 and "All B" and are not gated.

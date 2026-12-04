@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use accounting::{
     aggregate, failed_workloads, gate, gate_table, latency, measured_json, noise_table, schedule,
     score_hold, summarize, sustained_table, table, verdict, Measured, Record, Row, Summary,
-    Sustained, Tri, MARGIN_PCT, MARGIN_REQUESTS,
+    Sustained, Tri, HOT_MARGIN_REQUESTS, MARGIN_PCT, MARGIN_REQUESTS,
 };
 use runtimes::{create_bucket, launch, list_objects, Creds, Kind, Spec};
 use serde_json::{json, Value};
@@ -793,7 +793,7 @@ fn compare_report(rows: &[Row], settings: &Settings, timing: &str) -> (String, b
     let sha = |var: &str| env_text(var).map(|s| s.chars().take(9).collect::<String>());
     let mut text = format!(
         "{MARKER}\n## Bucket requests: this PR against main\n\nPR build `{}` against main `{}`. \
-         The gate is class A and class B of `celld-pr` against `celld-main` (at most +{MARGIN_PCT}% or +{MARGIN_REQUESTS} requests, whichever is more); \
+         The gate is class A and class B of `celld-pr` against `celld-main` (at most +{MARGIN_PCT}% or +{MARGIN_REQUESTS} requests, +{HOT_MARGIN_REQUESTS} for `hot`, whichever is more); \
          Cello and Workerd are for reference only and never fail the job; latency is not gated.\n\n",
         sha("S3BENCH_PR_SHA").unwrap_or_else(|| "?".into()),
         sha("S3BENCH_MAIN_SHA").unwrap_or_else(|| "?".into()),
@@ -1057,6 +1057,8 @@ fn main() {
         "rounds": settings.rounds,
         "hot_rounds": settings.hot_rounds,
         "margin_pct": MARGIN_PCT,
+        "margin_requests": MARGIN_REQUESTS,
+        "hot_margin_requests": HOT_MARGIN_REQUESTS,
         "rows": rows.iter().map(|r| json!({
             "workload": r.workload,
             "runtime": r.runtime,
