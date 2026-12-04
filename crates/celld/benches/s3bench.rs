@@ -41,7 +41,7 @@
 //! The build under test is the `celld` built beside this bench, or
 //! `CELLD_BENCH_BIN`. The job fails when it cannot be measured or when its
 //! class A or class B exceeds main's by more than 5 % and by more than 2
-//! requests; no other row can fail
+//! requests (5 for `hot`); no other row can fail
 //! it, and latency is only reported.
 
 // The load generator drives other processes from the outside, so it is not
