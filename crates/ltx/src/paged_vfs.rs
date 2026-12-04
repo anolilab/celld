@@ -74,8 +74,8 @@ impl PageReader for PageSource {
 }
 
 /// The hydration set with an exact cut-relative count, so `hydration()` is
-/// O(1) (upstream #270): a full walk of the cut per faulted read made a
-/// whale's fill quadratic in its size (111 min for 8.9 GB) and stalled
+/// O(1): a full walk of the cut per faulted read made a
+/// whale's fill quadratic in its size and stalled
 /// foreground reads behind the walk's mutex hold. The count tracks only
 /// pages inside the cut (`1..=commit`, never the lock page); the commit is
 /// fixed for the registration, so inserts and truncations keep it exact.
@@ -689,7 +689,7 @@ impl Hydrator {
         let start = hydration(&self.name).ok_or_else(gone)?.hydrated;
         // The count is exact and O(1): every mutation keeps it, so a
         // faulted read costs one set lookup and a whale's step is linear
-        // in its faults, not quadratic in its pages (upstream #270).
+        // in its faults, not quadratic in its pages.
         while self.cursor <= commit {
             let pgno = self.cursor;
             self.cursor += 1;
