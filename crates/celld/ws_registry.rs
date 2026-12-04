@@ -746,7 +746,15 @@ impl WsRegistry {
                         let _ = tx.send(WsOut::Close(1011, WS_BACKLOG_FULL.into()));
                         tracing::warn!(ws_id = id, "closed a WebSocket whose send backlog filled");
                     }
-                    Some(WsAdmit::Drop) => {}
+                    Some(WsAdmit::Drop) => {
+                        if let WsOut::Close(code, _) = &pending {
+                            tracing::warn!(
+                                ws_id = id,
+                                code,
+                                "dropped a close for a WebSocket already closed for its send backlog"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -832,7 +840,17 @@ impl WsRegistry {
                     let _ = tx.send(WsOut::Close(1011, WS_BACKLOG_FULL.into()));
                     tracing::warn!(ws_id = id, "closed a WebSocket whose send backlog filled");
                 }
-                Some(WsAdmit::Drop) => {}
+                Some(WsAdmit::Drop) => {
+                    // The socket is already closed for its backlog, so the
+                    // frame has nowhere to go; a close is worth a line.
+                    if let WsOut::Close(code, _) = &out {
+                        tracing::warn!(
+                            ws_id = id,
+                            code,
+                            "dropped a close for a WebSocket already closed for its send backlog"
+                        );
+                    }
+                }
             }
         } else if let Some(first) = self.park_overflow(id, &out) {
             // Nobody holds the other end and the Worker sent more than a
@@ -1732,7 +1750,8 @@ impl WsRoom {
 /// reading before the socket is closed with 1011. One frame larger than this
 /// still goes, into an empty queue.
 pub const WS_BACKLOG_MAX_BYTES: usize = 16 * 1024 * 1024;
-const WS_BACKLOG_FULL: &str = "WebSocket send backlog is full";
+/// The reason of the 1011 close a socket gets when its send backlog fills.
+pub const WS_BACKLOG_FULL: &str = "WebSocket send backlog is full";
 
 /// What `WsBacklog::admit` decided for one frame.
 enum WsAdmit {
@@ -1768,6 +1787,14 @@ impl WsBacklog {
             return WsAdmit::Drop;
         }
         let bytes = ws_out_bytes(out);
+        // A close is tiny and terminal, and the host issues some itself (a
+        // generation swap, an output gate that could not prove a write
+        // durable, a stopped facet): it keeps its code and reason however full
+        // the queue is, and is counted so the connector's release balances.
+        if matches!(out, WsOut::Close(..)) {
+            self.add(bytes);
+            return WsAdmit::Send;
+        }
         // The check and the add are one atomic step, so a release between
         // them cannot turn an empty queue into an overflow: the frame is
         // refused only against the total it was compared with.
@@ -2266,6 +2293,77 @@ mod parked_worker_tests {
             .count();
         assert_eq!(closes, 1, "{} frames", frames.len());
         assert!(matches!(frames.last(), Some(WsOut::Close(1011, _))));
+        ws_unregister(id);
+    }
+
+    /// The host's own closes keep their code near a full queue: a stopped
+    /// facet's 1001 is not turned into the generic 1011 of the backlog, and a
+    /// close issued after the backlog filled is dropped, not queued behind it.
+    #[test]
+    fn a_host_close_keeps_its_code_near_a_full_queue() {
+        let id = 9_100_035;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let registry = ws_registry();
+        for _ in 0..15 {
+            registry
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Binary(vec![0; 1024 * 1024]));
+        }
+        // One more frame takes the queue to one byte short of the cap, so no
+        // close could be admitted by size.
+        let room = WS_BACKLOG_MAX_BYTES - backlog.queued() - size_of::<WsOut>() - 1;
+        registry
+            .lock()
+            .unwrap()
+            .emit(id, WsOut::Binary(vec![0; room]));
+        assert!(!backlog.is_overflowed());
+        assert_eq!(backlog.queued(), WS_BACKLOG_MAX_BYTES - 1);
+        registry
+            .lock()
+            .unwrap()
+            .emit(id, WsOut::Close(1001, "facet stopped".into()));
+        assert!(!backlog.is_overflowed(), "a close filled the backlog");
+        let mut last = None;
+        while let Ok(out) = rx.try_recv() {
+            backlog.release(ws_out_bytes(&out));
+            last = Some(out);
+        }
+        assert!(
+            matches!(&last, Some(WsOut::Close(1001, reason)) if reason == "facet stopped"),
+            "{last:?}"
+        );
+        assert_eq!(backlog.queued(), 0);
+        ws_unregister(id);
+    }
+
+    #[test]
+    fn a_host_close_after_the_backlog_filled_is_dropped() {
+        let id = 9_100_036;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let registry = ws_registry();
+        for _ in 0..20 {
+            registry
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Binary(vec![0; 1024 * 1024]));
+        }
+        assert!(backlog.is_overflowed());
+        registry
+            .lock()
+            .unwrap()
+            .emit(id, WsOut::Close(1001, "facet stopped".into()));
+        let mut closes = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let WsOut::Close(code, _) = out {
+                closes.push(code);
+            }
+        }
+        assert_eq!(closes, vec![1011]);
         ws_unregister(id);
     }
 }

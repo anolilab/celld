@@ -1474,6 +1474,11 @@ where
                             celld::js::WsOut::Close(code, reason) => Some(PumpClose {
                                 state: if outbound_close_is_clean {
                                     (*code, reason.clone(), true)
+                                } else if *code == 1011 && reason == celld::js::WS_BACKLOG_FULL {
+                                    // The host closed the socket because its
+                                    // peer stopped reading: the close handler
+                                    // sees that, not an abnormal end.
+                                    (*code, reason.clone(), false)
                                 } else {
                                     (1006, String::new(), false)
                                 },
@@ -3028,5 +3033,36 @@ mod pipe_tests {
             rest.is_empty(),
             "a frame followed the close the cell sent: {rest:?}"
         );
+    }
+
+    /// A Durable Object's close handler is told that the host closed its socket
+    /// because the peer stopped reading (1011, with the reason), where any
+    /// other close the object sends still reads as an abnormal end (1006).
+    #[tokio::test]
+    async fn an_object_close_handler_sees_the_backlog_close_and_nothing_else_changes() {
+        for (code, reason, want) in [
+            (
+                1011,
+                celld::js::WS_BACKLOG_FULL,
+                (1011, celld::js::WS_BACKLOG_FULL.to_string(), false),
+            ),
+            (4001, "done", (1006, String::new(), false)),
+        ] {
+            let (near, _far) = tokio::io::duplex(64 * 1024);
+            let socket =
+                fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+            let (frames, receiver) = mpsc::unbounded_channel();
+            frames
+                .send(celld::js::WsOut::Close(code, reason.to_string()))
+                .unwrap();
+            let mut outputs = receiver;
+            let (close, _writer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                pump_cell_socket(socket, &mut outputs, false, |_| async { Ok(()) }),
+            )
+            .await
+            .expect("the pump did not end after the close");
+            assert_eq!(close.state, want, "close {code}");
+        }
     }
 }
