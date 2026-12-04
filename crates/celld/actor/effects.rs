@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Effect dispatch keeps ordinary work off the core's lease timer thread.
@@ -156,6 +157,7 @@ impl StepOutput {
                 let outcome = match &result {
                     Ok(LeaseCasOutcome::Applied { .. }) => "applied",
                     Ok(LeaseCasOutcome::Rejected) => "rejected",
+                    Ok(LeaseCasOutcome::Conflict) => "conflict",
                     Err(Failure::Ambiguous) => "ambiguous",
                     Err(Failure::Definite) => "definite_failure",
                 };

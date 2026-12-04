@@ -392,3 +392,193 @@ async fn a_conditional_write_is_sent_once() {
     );
     server.abort();
 }
+
+/// A one-socket S3 stand-in that answers each PUT with `status` for the
+/// first `aborts` requests and 200 afterwards. A 409 carries the body an
+/// S3-compatible store with a per-key lock sends for a same-key race.
+#[allow(clippy::disallowed_methods)]
+async fn serve_puts(
+    aborts: usize,
+    status: &'static str,
+    body: &'static str,
+) -> (Bucket, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    crate::asyncrt::install_test_host_runtime();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0_u8; 16 * 1024];
+                let mut pending = Vec::new();
+                loop {
+                    let Ok(read) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    pending.extend_from_slice(&buffer[..read]);
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&pending[..end]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if pending.len() < end + 4 + length {
+                            break;
+                        }
+                        pending.drain(..end + 4 + length);
+                        let reply = if seen.fetch_add(1, Ordering::SeqCst) < aborts {
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\netag: \"applied\"\r\ncontent-length: 0\r\n\r\n"
+                                .to_string()
+                        };
+                        if socket.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let bucket = Bucket::open(
+        "s3://conflict-test",
+        Some(&format!("http://127.0.0.1:{port}")),
+        "us-east-1",
+        Some(StaticCredentials {
+            access_key_id: "key".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        }),
+        Some("conflict-test"),
+    )
+    .expect("open");
+    (bucket, requests, server)
+}
+
+const OPERATION_ABORTED: &str = "<Error><Code>OperationAborted</Code><Message>A conflicting \
+    conditional operation is currently in progress against this resource. Please try \
+    again.</Message></Error>";
+
+/// A 409 `OperationAborted` is the store's per-key lock aborting a racing
+/// writer, not a winner: the conditional write retries, then applies.
+#[tokio::test]
+async fn a_conditional_write_retries_an_aborted_operation() {
+    let (bucket, requests, server) = serve_puts(2, "409 Conflict", OPERATION_ABORTED).await;
+    let outcome = bucket
+        .put_cas("record", b"body".to_vec(), None)
+        .await
+        .expect("a transient conflict is not an error once it clears");
+    assert!(outcome.is_some(), "the retry applied");
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+/// A key that stays locked is not a lost race either: the caller gets an
+/// ambiguous error to reconcile, after a bounded number of attempts.
+#[tokio::test]
+async fn an_endlessly_aborted_conditional_write_is_ambiguous() {
+    let (bucket, requests, server) =
+        serve_puts(usize::MAX, "409 Conflict", OPERATION_ABORTED).await;
+    let outcome = bucket.put_cas("record", b"body".to_vec(), None).await;
+    assert!(
+        outcome.is_err(),
+        "a loss that never happened must not be reported: {outcome:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        5,
+        "one try and four retries"
+    );
+    server.abort();
+}
+
+/// A plain write sat outside the retry: the abort failed the caller.
+#[tokio::test]
+async fn a_plain_write_retries_an_aborted_operation() {
+    let (bucket, requests, server) = serve_puts(2, "409 Conflict", OPERATION_ABORTED).await;
+    bucket
+        .put("wake/entry", b"body".to_vec())
+        .await
+        .expect("the abort clears on retry");
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+/// A conflict that is not the lock abort stays a clean lost race answered
+/// at once.
+#[tokio::test]
+async fn a_lost_race_is_not_retried() {
+    let (bucket, requests, server) = serve_puts(
+        usize::MAX,
+        "409 Conflict",
+        "<Error><Code>ConditionalRequestConflict</Code></Error>",
+    )
+    .await;
+    let outcome = bucket
+        .put_cas("record", b"body".to_vec(), None)
+        .await
+        .expect("a 409 is a clean rejection");
+    assert_eq!(outcome, None);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+/// The verdict says which kind of rejection it was: a 409 is a conflict a
+/// same-guard retry may clear, a 412 is a lost race.
+#[tokio::test]
+async fn the_verdict_names_the_rejection_kind() {
+    let (bucket, _, server) = serve_puts(
+        usize::MAX,
+        "409 Conflict",
+        "<Error><Code>ConditionalRequestConflict</Code></Error>",
+    )
+    .await;
+    let verdict = bucket
+        .put_cas_verdict("record", b"body".to_vec(), None)
+        .await
+        .expect("a 409 is a clean rejection");
+    assert_eq!(verdict, CasPut::Rejected { conflict: true });
+    server.abort();
+
+    let (bucket, requests, server) = serve_puts(
+        usize::MAX,
+        "412 Precondition Failed",
+        "<Error><Code>PreconditionFailed</Code></Error>",
+    )
+    .await;
+    let verdict = bucket
+        .put_cas_verdict("record", b"body".to_vec(), Some("etag"))
+        .await
+        .expect("a 412 is a clean rejection");
+    assert_eq!(verdict, CasPut::Rejected { conflict: false });
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+/// Neither `Display` text of the error may decide the retry: a key that
+/// contains the code is still a clean lost race.
+#[test]
+fn the_object_path_does_not_read_as_a_service_code() {
+    let lookalike = Error::AlreadyExists {
+        path: "<Code>OperationAborted</Code>".to_string(),
+        source: "the key already exists".to_string().into(),
+    };
+    assert!(!is_transient_write_conflict(&lookalike));
+    assert!(is_clean_cas_rejection(&lookalike));
+}

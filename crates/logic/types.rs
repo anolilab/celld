@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! The vocabulary the core is written in: what it is told, what it
@@ -387,8 +388,13 @@ pub struct RestoredAlarm {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseCasOutcome {
-    Applied { etag: String },
+    Applied {
+        etag: String,
+    },
     Rejected,
+    /// A transient store conflict (HTTP 409) against the attempted guard:
+    /// a same-guard retry may clear it without a readback.
+    Conflict,
 }
 
 /// Deterministic timers are versioned effects, not implicit clock reads. A

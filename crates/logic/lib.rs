@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Clean-sheet celld decision core.
@@ -576,6 +577,10 @@ struct HeldNodeLease {
     timer_generation: u64,
 }
 
+/// How many times one renewal may retry a transient store conflict with
+/// the same guard before falling back to the readback.
+const MAX_SAME_GUARD_CONFLICT_RETRIES: u8 = 2;
+
 #[derive(Clone, Debug)]
 struct PendingNodeLease {
     spec: NodeLeaseSpec,
@@ -585,6 +590,8 @@ struct PendingNodeLease {
     /// desired record landed, but must not turn a failed create into an
     /// unbounded read/write loop.
     readback_only: bool,
+    /// Same-guard conflict retries spent on this attempt.
+    conflict_retries: u8,
     /// The monotonic instant `desired.expires_ms` was computed from.
     ///
     /// Authority is bounded by what the *bucket* says, and the bucket says
@@ -2579,6 +2586,7 @@ impl State {
             desired,
             prior: None,
             readback_only: false,
+            conflict_retries: 0,
             anchor_mono_ms: self.now_mono_ms,
             resume_local: false,
         };
@@ -2987,7 +2995,25 @@ impl State {
                 record.log_state = stamped_log_state;
                 self.complete_node_lease_write(pending, record, now_mono_ms, effects);
             }
-            Ok(LeaseCasOutcome::Rejected) => {
+            Ok(outcome @ (LeaseCasOutcome::Rejected | LeaseCasOutcome::Conflict)) => {
+                // A transient store conflict (HTTP 409) answers against the
+                // guard just attempted: AWS documents a same-guard retry,
+                // and the readback below costs a full round trip out of the
+                // remaining authority for an ETag the readback would only
+                // re-learn. Renewals retry twice with the same guard, then
+                // fall back to the readback like a lost race; an initial
+                // acquisition (no prior authority) always reads back.
+                if matches!(outcome, LeaseCasOutcome::Conflict)
+                    && pending.conflict_retries < MAX_SAME_GUARD_CONFLICT_RETRIES
+                {
+                    if let Some(prior) = &pending.prior {
+                        let guard = CasGuard::Match(prior.record.etag.clone());
+                        let mut pending = pending;
+                        pending.conflict_retries += 1;
+                        self.begin_node_lease_write(pending, guard, effects);
+                        return;
+                    }
+                }
                 // A rejected renewal is NOT proof of usurpation: an earlier
                 // AMBIGUOUS renewal can land after its own readback missed
                 // it, and then the ETag moved under our hand (#482 — R2
@@ -3297,6 +3323,7 @@ impl State {
                         desired,
                         prior: Some(prior),
                         readback_only: false,
+                        conflict_retries: 0,
                         anchor_mono_ms: now_mono_ms,
                         resume_local: false,
                     },
@@ -7787,6 +7814,8 @@ mod lazy_birth_model;
 mod lazy_birth_scenarios;
 #[cfg(test)]
 mod lazy_birth_tests;
+#[cfg(test)]
+mod lease_conflict_tests;
 #[cfg(test)]
 mod ownership_model;
 #[cfg(test)]
