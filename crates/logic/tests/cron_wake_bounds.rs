@@ -16,7 +16,7 @@ const ID: PublicationId = PublicationId {
 };
 
 /// `cron::next_after` must return `None` at the end of the `i64` range
-/// instead of wrapping to a negative timestamp (upstream #292).
+/// instead of wrapping to a negative timestamp.
 #[test]
 fn cron_next_after_at_i64_max_is_none() {
     for expression in ["* * * * *", "0 0 29 2 *", "0 0 L-2W * *", "0 0 * * 1"] {
@@ -66,7 +66,7 @@ fn cron_ordinary_schedules_unchanged() {
     );
 }
 
-/// `entry_key` for year 10000 must survive `parse_entry_key` (upstream #293).
+/// `entry_key` for year 10000 must survive `parse_entry_key`.
 #[test]
 fn wake_entry_key_year_10000_round_trips() {
     let due_ms = 253_402_300_800_000;
@@ -149,7 +149,7 @@ fn wake_migration_seed_still_parses() {
 }
 
 /// `0 0 L-2W * *` names the weekday nearest the 29th — a Saturday in
-/// August 2026 — which is Friday the 28th only (upstream #294).
+/// August 2026 — which is Friday the 28th only.
 #[test]
 fn cron_l2w_matches_once_in_august_2026() {
     let cron = parse("0 0 L-2W * *").unwrap();
