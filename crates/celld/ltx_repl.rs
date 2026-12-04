@@ -1075,6 +1075,10 @@ const TRIM_REQUESTS_IN_FLIGHT: usize = 4;
 /// the rest for the next.
 const PENDING_TRIMS_PER_PASS: usize = 64;
 
+/// What a parked entry costs against the cap besides its keys, so that entries
+/// with no keys, which only wait to prune a snapshot, are counted too.
+const PENDING_ENTRY_CHARGE: usize = 1;
+
 /// The most keys one late-upload sink takes. Uploads in flight when an
 /// eviction drains the journal are a few rounds, so this is generous.
 const LATE_KEYS_MAX: usize = 64;
@@ -3841,19 +3845,31 @@ impl LtxRepl {
     /// same epoch, to run when the trim does.
     fn park_prune(&self, cell: &str, epoch: u64, client: SharedObjectStoreClient, end: u64) {
         let mut pending = self.pending_trims.lock().unwrap();
+        let key = (cell.to_string(), epoch);
+        // An entry that holds no keys is still charged. At the cap the snapshot
+        // is simply not pruned, which is always safe: it stays until epoch GC.
+        if !pending.by_stream.contains_key(&key) {
+            if pending.held + PENDING_ENTRY_CHARGE > PENDING_TRIM_ENTRIES_MAX {
+                warn!(
+                    event = "eviction_epoch_trim",
+                    cell,
+                    epoch,
+                    "too many superseded objects are waiting; the superseded snapshots stay for epoch GC"
+                );
+                return;
+            }
+            pending.held += PENDING_ENTRY_CHARGE;
+        }
         let evicted_ms = asyncrt::mono_ms();
-        let trim = pending
-            .by_stream
-            .entry((cell.to_string(), epoch))
-            .or_insert_with(|| PendingTrim {
-                files: Vec::new(),
-                client,
-                evicted_ms,
-                generation: 0,
-                late: None,
-                prune_end: None,
-                retry_at_ms: 0,
-            });
+        let trim = pending.by_stream.entry(key).or_insert_with(|| PendingTrim {
+            files: Vec::new(),
+            client,
+            evicted_ms,
+            generation: 0,
+            late: None,
+            prune_end: None,
+            retry_at_ms: 0,
+        });
         trim.prune_end = Some(trim.prune_end.map_or(end, |held| held.max(end)));
         trim.generation += 1;
     }
@@ -3870,7 +3886,9 @@ impl LtxRepl {
         // A sink counts as LATE_KEYS_MAX held keys, so the keys that land in it
         // later stay inside the cap without being counted one by one.
         let reserve = if late.is_some() { LATE_KEYS_MAX } else { 0 };
-        if pending.held + reserve + files.len() > PENDING_TRIM_ENTRIES_MAX {
+        let new_entry = !pending.by_stream.contains_key(&(cell.to_string(), epoch));
+        let entry_charge = if new_entry { PENDING_ENTRY_CHARGE } else { 0 };
+        if pending.held + reserve + files.len() + entry_charge > PENDING_TRIM_ENTRIES_MAX {
             warn!(
                 event = "eviction_epoch_trim",
                 cell, epoch, "too many superseded objects are waiting; these stay for epoch GC"
@@ -3908,7 +3926,7 @@ impl LtxRepl {
             held += folded.len();
             trim.files.extend(folded);
         }
-        held += files.len() + reserve;
+        held += files.len() + reserve + entry_charge;
         // The grace restarts for everything the entry holds, and the new
         // generation tells a pass that already chose the entry.
         trim.files.extend(files);
@@ -4074,7 +4092,8 @@ impl LtxRepl {
                     Some(trim) if trim.generation == generation => {
                         let trim = pending.by_stream.remove(&(cell.clone(), epoch));
                         pending.held -= trim.as_ref().map_or(0, |trim| {
-                            trim.files.len()
+                            PENDING_ENTRY_CHARGE
+                                + trim.files.len()
                                 + if trim.late.is_some() {
                                     LATE_KEYS_MAX
                                 } else {
