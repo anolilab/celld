@@ -118,6 +118,13 @@ impl BackingStoreBudget {
         self.used() as f64 / cap as f64
     }
 
+    /// Whether `len` more bytes would fit under the cap now.
+    pub(super) fn fits(&self, len: usize) -> bool {
+        self.used()
+            .checked_add(len)
+            .is_some_and(|next| next <= self.cap())
+    }
+
     /// Reserve `len` bytes, or refuse.
     ///
     /// A compare-exchange loop, not a fetch-add followed by a check: two
@@ -663,6 +670,11 @@ export default {
           return Response.json(report(error));
         }
       }
+      // Read the request body, which the host builds as one backing store.
+      case "/body": {
+        const body = await request.arrayBuffer();
+        return Response.json({ ok: true, bytes: body.byteLength });
+      }
       case "/free": {
         const freed = held.length;
         held.length = 0;
@@ -706,14 +718,19 @@ const MIB_JS = 1024 * 1024;
     /// One request whose handler settles on promises alone, so its first turn is
     /// the whole request. Answers the JSON body.
     fn fetch(worker: &mut Worker, path: &str) -> serde_json::Value {
+        fetch_with_body(worker, path, bytes::Bytes::new())
+    }
+
+    /// [`fetch`] with a request body.
+    fn fetch_with_body(worker: &mut Worker, path: &str, body: bytes::Bytes) -> serde_json::Value {
         let (reply, mut receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
             queued_at: Instant::now(),
             entrypoint: None,
             invocation_limits: None,
             url: format!("http://test{path}"),
-            method: "GET".to_string(),
-            body: RequestBody::Bytes(bytes::Bytes::new()),
+            method: if body.is_empty() { "GET" } else { "POST" }.to_string(),
+            body: RequestBody::Bytes(body),
             headers: Vec::new(),
             request_id: None,
             tail_report: None,
@@ -721,7 +738,12 @@ const MIB_JS = 1024 * 1024;
         };
         let (entry, started) = worker.turn_begin(job, None);
         drop(started);
-        let mut entry = entry.expect("request starts");
+        let Some(mut entry) = entry else {
+            panic!(
+                "{path} did not start: {:?}",
+                receive.try_recv().map(|r| r.map(|r| r.status))
+            );
+        };
         entry.abandon();
         drop(entry);
         let response = receive
@@ -819,6 +841,22 @@ const MIB_JS = 1024 * 1024;
             // No explicit collection: the next turn has to make room itself.
             let report = fetch(&mut worker, "/alloc?mib=32");
             assert_eq!(report["ok"], true, "{report}");
+        });
+    }
+
+    /// The same for a store the host builds: the next turn's request body needs
+    /// the room the dead buffers hold, and has no V8 collect-and-retry behind it.
+    #[test]
+    fn dead_buffers_near_the_cap_do_not_refuse_the_next_request_body() {
+        on_engine_thread(|| {
+            let (mut worker, _) = load_with_test_cap();
+            let report = fetch(&mut worker, "/grow?step=4194304&target=58720256");
+            assert_eq!(report["grown"], 56 * MIB, "{report}");
+            fetch(&mut worker, "/free");
+            let body = bytes::Bytes::from(vec![7u8; 16 * MIB]);
+            let report = fetch_with_body(&mut worker, "/body", body);
+            assert_eq!(report["ok"], true, "{report}");
+            assert_eq!(report["bytes"], 16 * MIB, "{report}");
         });
     }
 
@@ -1060,7 +1098,7 @@ export default {
                 "the guest sees the budget's RangeError, got {text:?}"
             );
             assert!(
-                !text.contains("do not retry"),
+                !text.contains("Do not retry"),
                 "a read-only statement keeps the plain message: {text:?}"
             );
             assert!(closed, "the native cursor is closed");
@@ -1098,7 +1136,7 @@ export default {
                 "the guest sees why the statement failed: {text:?}"
             );
             assert!(
-                !text.contains("do not retry"),
+                !text.contains("Do not retry"),
                 "a write that did not stand is not reported as applied: {text:?}"
             );
             let inner = worker.inner.as_mut().expect("live worker");
@@ -1165,8 +1203,8 @@ export default {
                 &format!("INSERT INTO w(blob) VALUES (zeroblob({BLOB})) RETURNING blob"),
             );
             assert!(
-                text.starts_with("RangeError:") && text.contains("do not retry"),
-                "the guest learns the write stands: {text:?}"
+                text.starts_with("RangeError:") && text.contains("Do not retry"),
+                "the guest learns the write was applied: {text:?}"
             );
             assert!(closed);
             let inner = worker.inner.as_mut().expect("live worker");

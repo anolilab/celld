@@ -1338,6 +1338,13 @@ fn host_backing_store(
     let Some(budget) = backing_store_budget(scope) else {
         return Ok(v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared());
     };
+    // A guest allocation that does not fit makes V8 collect and retry. A host
+    // store gets the same, or buffers the guest dropped but the collector has
+    // not freed yet would refuse it. The collection frees their bytes before it
+    // returns.
+    if !budget.fits(bytes.capacity()) {
+        scope.low_memory_notification();
+    }
     array_buffer_budget::host_store(&budget, bytes).map(|store| store.make_shared())
 }
 
@@ -1368,7 +1375,9 @@ fn throw_host_store_refusal(
 /// the write itself was applied, and closing the cursor keeps that write. A row
 /// whose BLOB the budget cannot pay for is therefore refused after the write
 /// exists, and a guest that retried on the plain budget message would apply it
-/// twice. The distinct text says the effects stand.
+/// twice. The distinct text says the effects were applied. It does not claim
+/// they stand: if the error escapes a `transaction()` or `transactionSync()`
+/// callback, that transaction rolls them back.
 fn throw_host_store_refusal_after_write(
     scope: &mut v8::PinScope,
     refusal: &array_buffer_budget::HostStoreRefusal,
@@ -1376,9 +1385,9 @@ fn throw_host_store_refusal_after_write(
     let message = v8::String::new(
         scope,
         &format!(
-            "{refusal}. The statement had already executed, so its effects were \
-             applied and were not rolled back; only the returned row was refused: \
-             do not retry it"
+            "{refusal}. The statement had already executed and its effects were \
+             applied; only the returned row was refused. Do not retry it unless an \
+             enclosing transaction rolled it back"
         ),
     )
     .unwrap();
