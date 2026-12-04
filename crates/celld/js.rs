@@ -1341,8 +1341,11 @@ fn host_backing_store(
     // A guest allocation that does not fit makes V8 collect and retry. A host
     // store gets the same, or buffers the guest dropped but the collector has
     // not freed yet would refuse it. The collection frees their bytes before it
-    // returns.
-    if !budget.fits(bytes.capacity()) {
+    // returns. Like V8's retry, it runs only for a store that would otherwise
+    // be refused, and never for one larger than the whole cap, which no
+    // collection can make room for.
+    let retained = bytes.capacity();
+    if retained <= budget.cap() && !budget.fits(retained) {
         scope.low_memory_notification();
     }
     array_buffer_budget::host_store(&budget, bytes).map(|store| store.make_shared())
