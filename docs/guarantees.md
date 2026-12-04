@@ -327,8 +327,10 @@ node wrote for that epoch (no node, the same epoch, this node's session tag or o
 it carries for the cell; without a session, no node at that epoch). The
 ownership reads run eight at a time, ten seconds each. A
 record that names another node or another epoch drops the delete, and a failed
-read keeps it and tries it again after a back-off. A cell evicted again during the read keeps its
-new objects for their own grace. The objects go in bulk requests of up to 1,000
+read keeps it and tries it again after a back-off. With the trim on, the epoch's
+older snapshot is deleted under the same grace and ownership check, so a
+successor's chain always keeps a base. A cell evicted again during the read
+keeps its new objects for their own grace. The objects go in bulk requests of up to 1,000
 keys, at most four in flight on the node, and the rest are abandoned when the
 node stops. A restore anchors on the epoch's newest snapshot and reads only the
 objects past it. While the cell has not moved, no restore plan reads a deleted
