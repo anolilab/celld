@@ -154,6 +154,14 @@ pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 /// again for this long; its requests fail with the latch error meanwhile.
 const RECYCLE_BACKOFF_MS: u64 = 5_000;
 
+/// How long a failed start waits before retrying an uncovered restored alarm.
+/// The wake scan rediscovers covered alarms at about this pace; an uncovered
+/// one has no entry to find, so the core re-arms its timer this far out
+/// instead. One reactivation per backoff still heals a transient failure
+/// without traffic, while a start that never succeeds costs one restore per
+/// backoff instead of a hot loop.
+const FAILED_START_ALARM_REARM_MS: u64 = 60_000;
+
 /// The two local upper bounds on reusing an observed remote lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoteLeaseDeadline {
@@ -5477,6 +5485,42 @@ impl State {
                 // is left to prove one now, so the record stays with this node
                 // as it does after a failed restore.
                 let swapping = cell.swapping;
+                // The restore armed the cell's alarm timer just before this
+                // start failed. A covered alarm stays discoverable through
+                // its wake entry, so drop the in-process arming: otherwise
+                // the overdue timer reactivates the cell, the start fails
+                // again, and the cell loops through restores without any
+                // traffic. An uncovered alarm has no entry for the scan to
+                // find, so dropping it would leave it undelivered; re-arm it
+                // one backoff out instead. The bumped generation retires the
+                // restore's immediate timer.
+                if let Some(AlarmState::Armed { at_ms, covered, .. }) = cell.alarm {
+                    cell.alarm = None;
+                    if !covered {
+                        let generation = self.next_timer_generation;
+                        self.next_timer_generation = self
+                            .next_timer_generation
+                            .checked_add(1)
+                            .expect("timer generation exhausted");
+                        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+                        let due_mono_ms = now_mono_ms.saturating_add(
+                            u64::try_from(at_ms).unwrap_or(0).saturating_sub(now_ms),
+                        );
+                        cell.alarm = Some(AlarmState::Armed {
+                            at_ms,
+                            generation,
+                            covered,
+                        });
+                        effects.push(Effect::ScheduleTimer {
+                            timer: Timer::CellAlarm {
+                                cell: id.clone(),
+                                generation,
+                            },
+                            at_mono_ms: due_mono_ms
+                                .max(now_mono_ms.saturating_add(FAILED_START_ALARM_REARM_MS)),
+                        });
+                    }
+                }
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 cell.restore_failed |= swapping;
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
@@ -7987,6 +8031,8 @@ mod epoch_gc_tests;
 mod explorer;
 #[cfg(test)]
 mod failed_restore_tests;
+#[cfg(test)]
+mod failed_start_alarm_tests;
 #[cfg(test)]
 mod fence_confirming_tests;
 #[cfg(test)]

@@ -1,0 +1,194 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+
+//! A restore arms the cell's in-process alarm timer before the runtime starts.
+//! When that start fails, an overdue alarm must not reactivate the cell on
+//! every timer fire without any application traffic.
+
+use crate::*;
+
+const NOW_MS: u64 = 1_000_000;
+const CELL: &str = "c";
+const BACKOFF_MS: u64 = 60_000;
+
+struct Run {
+    state: State,
+    /// Every cell alarm timer the core scheduled, in order, with its due time.
+    timers: Vec<(Timer, u64)>,
+}
+
+impl Run {
+    fn new() -> Self {
+        let config = Config {
+            require_node_lease: false,
+            ..crate::test_support::config()
+        };
+        Self {
+            state: State::new("node", config),
+            timers: Vec::new(),
+        }
+    }
+
+    /// Feed `event` and answer the ownership effects until a restore or a
+    /// runtime start is left for the test, which it returns.
+    fn feed(&mut self, event: Event) -> Vec<Effect> {
+        let mut pending = on_event(&mut self.state, event);
+        let mut held = Vec::new();
+        while !pending.is_empty() {
+            let mut next = Vec::new();
+            for effect in pending {
+                let reply = match &effect {
+                    Effect::ReadOwner { op, .. } => Some(Event::OwnerRead {
+                        op: *op,
+                        now_ms: NOW_MS,
+                        result: Ok(None),
+                    }),
+                    Effect::CasOwner { op, .. } => Some(Event::OwnerCasCompleted {
+                        op: *op,
+                        result: Ok(CasOutcome::Applied),
+                    }),
+                    _ => None,
+                };
+                if let Effect::ScheduleTimer {
+                    timer: timer @ Timer::CellAlarm { .. },
+                    at_mono_ms,
+                } = &effect
+                {
+                    self.timers.push((timer.clone(), *at_mono_ms));
+                }
+                match reply {
+                    Some(reply) => next.extend(on_event(&mut self.state, reply)),
+                    None => held.push(effect),
+                }
+            }
+            pending = next;
+        }
+        held
+    }
+
+    /// Request the cell and complete its restore with an overdue alarm.
+    /// Returns the effects the restore's completion produced, which hold the
+    /// runtime start.
+    fn restore_with_overdue_alarm(&mut self, covered: bool) -> Vec<Effect> {
+        let held = self.feed(Event::RequestAt {
+            request: 1,
+            cell: CELL.into(),
+            now_mono_ms: NOW_MS,
+        });
+        let op = held
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Restore { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("a restore");
+        self.feed(Event::RestoreCompleted {
+            op,
+            result: Ok(RestoreOutcome {
+                restored: true,
+                alarm: Some(RestoredAlarm {
+                    at_ms: NOW_MS as i64 - 1_000,
+                    covered,
+                }),
+            }),
+        })
+    }
+
+    fn fail_start(&mut self, held: &[Effect]) -> Vec<Effect> {
+        let op = held
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartRuntime { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("a runtime start");
+        self.feed(Event::RuntimeStarted {
+            op,
+            isolate: None,
+            generation: 0,
+            result: Err(Failure::Definite),
+        })
+    }
+
+    fn fire(&mut self, timer: Timer) -> Vec<Effect> {
+        self.feed(Event::TimerFired {
+            timer,
+            now_ms: NOW_MS,
+            now_mono_ms: NOW_MS,
+        })
+    }
+}
+
+fn reactivates(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::ReadOwner { .. } | Effect::Restore { .. } | Effect::StartRuntime { .. }
+        )
+    })
+}
+
+fn request_failed(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Complete {
+                request: 1,
+                result: Err(RequestError::RuntimeFailed),
+            }
+        )
+    })
+}
+
+/// A covered alarm stays discoverable through its wake entry, so the failed
+/// start drops the arming the restore seeded: the overdue timer used to find
+/// the cell dormant, reactivate it, fail the start again, and repeat.
+#[test]
+fn a_failed_start_disarms_a_covered_restored_alarm() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(true);
+    assert!(
+        held.iter()
+            .any(|effect| matches!(effect, Effect::StartRuntime { .. })),
+        "a restored cell must start: {held:?}"
+    );
+    let effects = run.fail_start(&held);
+    assert!(request_failed(&effects), "{effects:?}");
+
+    let (timer, _) = run
+        .timers
+        .first()
+        .cloned()
+        .expect("the restore armed a timer");
+    let effects = run.fire(timer);
+    assert!(
+        !reactivates(&effects),
+        "a failed start must not reactivate on its restored alarm: {effects:?}"
+    );
+}
+
+/// No wake entry exists for an uncovered alarm, so dropping it would leave it
+/// undelivered until traffic arrives. It is re-armed one scan pace out: the
+/// restore's immediate timer is retired, and each failure waits one backoff
+/// instead of looping.
+#[test]
+fn a_failed_start_rearms_an_uncovered_restored_alarm_at_scan_pace() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(false);
+    let effects = run.fail_start(&held);
+    assert!(request_failed(&effects), "{effects:?}");
+
+    assert_eq!(run.timers.len(), 2, "one re-arm: {:?}", run.timers);
+    assert_eq!(run.timers[1].1, NOW_MS + BACKOFF_MS);
+
+    let effects = run.fire(run.timers[0].0.clone());
+    assert!(
+        !reactivates(&effects),
+        "the retired immediate timer must not reactivate: {effects:?}"
+    );
+    let effects = run.fire(run.timers[1].0.clone());
+    assert!(
+        reactivates(&effects),
+        "the re-armed timer must reactivate the cell: {effects:?}"
+    );
+}
