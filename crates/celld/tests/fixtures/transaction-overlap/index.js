@@ -1,0 +1,54 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+import { DurableObject } from "cloudflare:workers";
+
+export class Cell extends DurableObject {
+  tx(label, log) {
+    return this.ctx.storage
+      .transaction(async (t) => {
+        log.push(`${label} callback ran`);
+        await t.get(label);
+        await t.put(label, `${label}-committed`);
+      })
+      .then(
+        () => log.push(`${label} ok`),
+        (error) => log.push(`${label} rejected: ${error.message}`),
+      );
+  }
+
+  async fetch(request) {
+    const mode = new URL(request.url).searchParams.get("mode");
+    const log = [];
+    if (mode === "overlap-then-third") {
+      // Two transactions start together; a third starts once the first has
+      // settled, while the second still waits for its turn.
+      const a = this.tx("a", log);
+      const b = this.tx("b", log);
+      await a;
+      const c = this.tx("c", log);
+      await Promise.all([b, c]);
+    } else if (mode === "background-settle") {
+      // A background job runs one transaction after another while the handler
+      // claims its own.
+      const job = (async () => {
+        await this.tx("stage", log);
+        await this.tx("settle", log);
+      })();
+      this.ctx.waitUntil(job);
+      await this.tx("claim-next", log);
+      await this.tx("rearm", log);
+      await job;
+    } else {
+      throw new Error(`unknown mode ${mode}`);
+    }
+    const stored = Object.fromEntries(await this.ctx.storage.list());
+    return Response.json({ mode, log, stored });
+  }
+}
+
+// Each mode runs on its own object, so the two cannot share state.
+export default {
+  fetch(request, env) {
+    const mode = new URL(request.url).searchParams.get("mode") ?? "none";
+    return env.CELL.get(env.CELL.idFromName(mode)).fetch(request);
+  },
+};
