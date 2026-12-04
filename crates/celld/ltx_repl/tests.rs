@@ -12,6 +12,7 @@ use crate::cell_directory_runs::testing::Counting;
 use celld_ltx::object_store::path::Path as ObjPath;
 use celld_ltx::object_store::PutPayload;
 
+mod close;
 mod compaction;
 mod confirm;
 mod restore;

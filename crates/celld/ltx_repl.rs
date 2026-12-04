@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! In-process replication backend built on `celld-ltx`.
 //!
@@ -881,6 +882,14 @@ struct Cell {
     /// eviction's confirm asks the bucket for exactly this file with one HEAD
     /// when the position it closed is this file's end.
     last_percell_file: Mutex<Option<(u64, u64)>>,
+    /// The newest handoff ticket (0: none). While `synced_seq` has not reached
+    /// it, per-cell captures skip the time-based checkpoint
+    /// (`Db::sync_before_close`): its sealing write would commit a
+    /// content-free txid that this cell would upload as its own L0 just
+    /// before the snapshot that supersedes it. A ticket and not a flag keeps
+    /// the exemption until a capture covers the handoff, even when a capture
+    /// that started before `handoff_wait` runs in between.
+    handoff_ticket: AtomicU64,
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
@@ -2807,6 +2816,7 @@ impl LtxRepl {
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_percell_file: Mutex::new(None),
+            handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
             compaction: compaction_queue.map(|(queue, resume_cut)| {
@@ -3062,7 +3072,14 @@ impl LtxRepl {
         else {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
+        // Publish a lower bound before taking the ticket, so a capture that
+        // reads the new `req_seq` also sees a pending handoff, then raise it
+        // to the ticket itself.
+        handle
+            .handoff_ticket
+            .fetch_max(handle.req_seq.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        handle.handoff_ticket.fetch_max(ticket, Ordering::SeqCst);
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         self.wait_for_durability_ticket(&handle, cell, epoch, ticket)
@@ -3843,7 +3860,7 @@ impl LtxRepl {
             let db = replica
                 .db_mut()
                 .ok_or_else(|| anyhow!("handoff snapshot database is unavailable"))?;
-            db.sync()
+            db.sync_before_close()
                 .map_err(|error| anyhow!("capture handoff database: {error}"))?;
             let durable_txid = db.pos()?.txid;
             if durable_txid == TXID(0) {
@@ -4177,7 +4194,14 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         let mut replica = handle_.replica.lock().unwrap();
         let from = replica.as_mut()?.pos().txid.0 + 1;
         let db = replica.as_mut()?.db_mut()?;
-        if let Err(error) = db.sync() {
+        let handoff_pending = handle_.handoff_ticket.load(Ordering::SeqCst)
+            > handle_.synced_seq.load(Ordering::SeqCst);
+        let synced = if handoff_pending {
+            db.sync_before_close()
+        } else {
+            db.sync()
+        };
+        if let Err(error) = synced {
             warn!(%error, "ltx wal capture failed");
             return Some(Err(()));
         }
