@@ -1138,40 +1138,98 @@ impl ReplicaClient for ObjectStoreClient {
     }
 }
 
-impl ObjectStoreClient {
-    /// Delete the LTX objects named by `files` with one single-key DELETE
-    /// each (`DeleteObject`), at most `concurrency` in flight. A bulk
-    /// `POST ?delete` (`DeleteObjects`) is deliberately not used: R2 prices
-    /// only single `DeleteObject` as a free operation
-    /// (https://developers.cloudflare.com/r2/pricing), and S3 single
-    /// DELETEs are free. Returns the number of failed deletes. A missing
-    /// key is ignored (delete is idempotent); any other per-key error
-    /// counts as failed but never stops the remaining keys.
-    pub async fn delete_ltx_keys(&self, files: &[FileInfo], concurrency: usize) -> usize {
-        if files.is_empty() {
-            return 0;
+/// The most keys one bulk delete request carries (the S3 `DeleteObjects` limit).
+pub const DELETE_BATCH_KEYS: usize = 1000;
+
+/// What a bulk delete of LTX objects left undone, and why.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    /// Keys the store did not confirm deleted.
+    pub failed: usize,
+    /// The first failure's message.
+    pub first_error: Option<String>,
+    /// The failures by kind.
+    pub by_kind: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl DeleteReport {
+    /// Fold the report of another batch into this one.
+    pub fn merge(&mut self, other: DeleteReport) {
+        self.failed += other.failed;
+        if self.first_error.is_none() {
+            self.first_error = other.first_error;
         }
-        let Ok(store) = self.store().await else {
-            return files.len();
+        for (kind, count) in other.by_kind {
+            *self.by_kind.entry(kind).or_default() += count;
+        }
+    }
+
+    fn note(&mut self, kind: &'static str, message: String) {
+        self.first_error.get_or_insert(message);
+        *self.by_kind.entry(kind).or_default() += 1;
+    }
+}
+
+fn delete_error_kind(error: &object_store::Error) -> &'static str {
+    match error {
+        object_store::Error::PermissionDenied { .. } => "permission_denied",
+        object_store::Error::Unauthenticated { .. } => "unauthenticated",
+        object_store::Error::Precondition { .. } => "precondition",
+        object_store::Error::NotSupported { .. } => "not_supported",
+        object_store::Error::Generic { .. } => "generic",
+        _ => "other",
+    }
+}
+
+impl ObjectStoreClient {
+    /// Delete the LTX objects named by `files` (at most [`DELETE_BATCH_KEYS`])
+    /// in one `delete_stream` call, which an S3-family store sends as one bulk
+    /// `DeleteObjects` request. One request per batch, not one per key: the
+    /// store's single `delete` is the same bulk request with one key, so a key
+    /// at a time would be a request per object. A missing key is not a
+    /// failure (delete is idempotent). The report says how many keys the store
+    /// did not confirm, the first cause, and the failures by kind, and a
+    /// failure never stops the caller's remaining batches.
+    pub async fn delete_ltx_keys(&self, files: &[FileInfo]) -> DeleteReport {
+        let mut report = DeleteReport::default();
+        if files.is_empty() {
+            return report;
+        }
+        debug_assert!(files.len() <= DELETE_BATCH_KEYS);
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(error) => {
+                report.failed = files.len();
+                report.note("store", error.to_string());
+                return report;
+            }
         };
-        let keys: Vec<ObjPath> = files
+        let keys: Vec<std::result::Result<ObjPath, object_store::Error>> = files
             .iter()
-            .map(|info| ObjPath::from(self.ltx_key(info.level, info.min_txid, info.max_txid)))
-            .collect();
-        futures_util::stream::iter(keys)
-            .map(|key| {
-                let store = store.clone();
-                async move {
-                    match store.delete(&key).await {
-                        Ok(()) => 0_usize,
-                        Err(object_store::Error::NotFound { .. }) => 0,
-                        Err(_) => 1,
-                    }
-                }
+            .map(|info| {
+                Ok(ObjPath::from(self.ltx_key(
+                    info.level,
+                    info.min_txid,
+                    info.max_txid,
+                )))
             })
-            .buffered(concurrency.max(1))
-            .fold(0_usize, |failed, one| async move { failed + one })
-            .await
+            .collect();
+        let mut confirmed = 0_usize;
+        let mut deleted = store.delete_stream(futures_util::stream::iter(keys).boxed());
+        while let Some(result) = deleted.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => confirmed += 1,
+                Err(error) => report.note(delete_error_kind(&error), error.to_string()),
+            }
+        }
+        report.failed = files.len().saturating_sub(confirmed);
+        if report.failed > 0 && report.by_kind.is_empty() {
+            report.note(
+                "incomplete",
+                "the delete stream ended before every key".into(),
+            );
+        }
+        report
     }
 }
 

@@ -645,6 +645,44 @@ pub(crate) fn owns_epoch(
     record.is_some_and(|record| names_with(session, node, record, cell) && record.epoch == epoch)
 }
 
+/// Whether `record` is the form this process's own release of `epoch` writes:
+/// no node, the same epoch, and the tag of this session (or a carried one). A
+/// release is a compare-and-swap by the owner of the epoch, and an epoch is
+/// owned once, so a released record at `epoch` is the owner's own act. A record
+/// at another epoch is not: the cell moved on.
+pub(crate) fn released_epoch(
+    session: Option<&Session>,
+    cell: &str,
+    epoch: u64,
+    record: Option<&OwnerRecord>,
+) -> bool {
+    record.is_some_and(|record| {
+        record.node.is_none()
+            && record.epoch == epoch
+            && match (session, record.by.as_deref()) {
+                (Some(session), Some(tag)) => {
+                    tag == session.tags.own() || session.resumed_at(cell, tag, epoch)
+                }
+                _ => true,
+            }
+    })
+}
+
+/// The owner check of the eviction trim: the record still names this process at
+/// `epoch` (an eviction that keeps the record), or is the released form this
+/// process wrote for it. A record that names another node, or any other epoch,
+/// means the cell moved and the superseded objects are not this node's to
+/// delete.
+pub(crate) fn may_trim_epoch(
+    session: Option<&Session>,
+    node: &str,
+    cell: &str,
+    epoch: u64,
+    record: Option<&OwnerRecord>,
+) -> bool {
+    owns_epoch(session, node, cell, epoch, record) || released_epoch(session, cell, epoch, record)
+}
+
 /// What a session makes of an id that verified as `kind`.
 pub(crate) fn check_issued(session: Option<&Session>, kind: IdKind) -> Result<IdKind, IdRefusal> {
     // Only an id of this session's own tag is judged here. An id of another
@@ -2811,6 +2849,45 @@ mod tests {
         assert!(!owns(3, Some(&record("m", 3, Some("old")))), "another node");
         assert!(!owns(3, None));
         assert!(owns(3, Some(&record("n", 3, Some(&hex(&[1; 8]))))));
+    }
+
+    fn released(epoch: u64, by: Option<&str>) -> OwnerRecord {
+        OwnerRecord {
+            node: None,
+            epoch,
+            etag: "e".into(),
+            by: by.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_trim_may_follow_a_release_this_process_wrote_and_a_record_it_still_holds() {
+        let session = Session::with_tag(Mode::Shadow, [1; 8], &["old".to_string()]);
+        session.note_resumed("c", "old", 3);
+        let may = |epoch, record: Option<&OwnerRecord>| {
+            may_trim_epoch(Some(&session), "n", "c", epoch, record)
+        };
+        // Still ours.
+        assert!(may(3, Some(&record("n", 3, Some(&hex(&[1; 8]))))));
+        // Our release: no node, the same epoch, our tag or a carried one.
+        assert!(may(3, Some(&released(3, Some(&hex(&[1; 8]))))));
+        assert!(may(3, Some(&released(3, Some("old")))));
+        assert!(may(3, Some(&released(3, None))));
+        // Not ours: another process's tag, another epoch, another node, no record.
+        assert!(!may(3, Some(&released(3, Some("stranger")))));
+        assert!(
+            !may(3, Some(&released(4, Some(&hex(&[1; 8]))))),
+            "the cell moved on"
+        );
+        assert!(
+            !may(3, Some(&record("m", 4, Some(&hex(&[1; 8]))))),
+            "taken at a higher epoch"
+        );
+        assert!(
+            !may(3, Some(&record("m", 3, Some(&hex(&[1; 8]))))),
+            "another node"
+        );
+        assert!(!may(3, None));
     }
 
     #[test]

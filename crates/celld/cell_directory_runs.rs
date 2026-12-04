@@ -487,6 +487,8 @@ pub(crate) mod testing {
         pub hanging_deletes: AtomicBool,
         /// Keys asked of `delete_stream`, answered or not.
         pub deletes: Arc<AtomicUsize>,
+        /// Calls of `delete_stream`, each one bulk request on an S3-family store.
+        pub delete_calls: AtomicUsize,
         /// Every delete fails, as when the bucket refuses them.
         pub failing_deletes: AtomicBool,
         /// Changes the bucket the first time a key is read, as another node
@@ -686,6 +688,7 @@ pub(crate) mod testing {
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
             self.requests.fetch_add(1, Ordering::SeqCst);
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
             if self.hanging_deletes.load(Ordering::SeqCst) {
                 return futures_util::stream::pending().boxed();
             }

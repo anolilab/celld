@@ -332,3 +332,195 @@ fn a_late_snapshot_from_a_node_that_lost_the_cell_deletes_nothing_a_successor_ne
         assert_eq!(rows(&next.path), [1, 2, 3, 5]);
     });
 }
+
+fn l0_file(txid: u64) -> celld_ltx::FileInfo {
+    celld_ltx::FileInfo {
+        level: 0,
+        min_txid: TXID(txid),
+        max_txid: TXID(txid),
+        ..Default::default()
+    }
+}
+
+fn delete_calls(rig: &Rig) -> usize {
+    rig.store.delete_calls.load(Ordering::SeqCst)
+}
+
+fn pending(rig: &Rig) -> Vec<(usize, u64)> {
+    rig.ltx
+        .pending_trims
+        .lock()
+        .unwrap()
+        .values()
+        .map(|trim| (trim.files.len(), trim.generation))
+        .collect()
+}
+
+/// The trim asks the store for one bulk request per thousand keys, and not one
+/// per key: the store's single delete is the same bulk request with one key.
+#[test]
+fn a_trim_is_one_bulk_request_per_thousand_keys() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let files: Vec<_> = (1..=2500).map(l0_file).collect();
+
+        LtxRepl::run_epoch_trim(
+            SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1))),
+            Arc::new(Semaphore::new(4)),
+            CELL.to_string(),
+            1,
+            files,
+            rig.ltx.tasks.stop_token(),
+        )
+        .await;
+
+        assert_eq!(delete_calls(&rig), 3, "2,500 keys in three requests");
+        assert_eq!(deletes(&rig), 2500);
+    });
+}
+
+/// An eviction that trims its three objects costs one bulk request.
+#[test]
+fn an_eviction_trim_of_three_objects_is_one_request() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        trim_as_owner(&rig).await;
+
+        assert_eq!(deletes(&rig), 3);
+        assert_eq!(delete_calls(&rig), 1);
+    });
+}
+
+/// The node's request budget bounds every trim at once: with one slot, a second
+/// trim waits for the first's request.
+#[test]
+fn trims_share_the_nodes_bulk_request_budget() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        rig.store.hanging_deletes.store(true, Ordering::SeqCst);
+        let requests = Arc::new(Semaphore::new(1));
+        let trim = |cell: &str| {
+            LtxRepl::run_epoch_trim(
+                SharedObjectStoreClient(Arc::new(rig.ltx.client_for(cell, 1))),
+                requests.clone(),
+                cell.to_string(),
+                1,
+                vec![l0_file(1)],
+                rig.ltx.tasks.stop_token(),
+            )
+        };
+
+        let both = futures_util::future::join(trim("a"), trim("b"));
+        let outcome = asyncrt::timeout(Duration::from_millis(300), both).await;
+
+        assert!(outcome.is_err(), "the deletes are parked");
+        assert_eq!(delete_calls(&rig), 1, "the second trim waits for the slot");
+    });
+}
+
+/// A failed delete says why: the count, the first cause and the kinds.
+#[test]
+fn a_failed_delete_reports_its_cause() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        rig.store.failing_deletes.store(true, Ordering::SeqCst);
+
+        let report = rig
+            .ltx
+            .client_for(CELL, 1)
+            .delete_ltx_keys(&[l0_file(1), l0_file(2), l0_file(3)])
+            .await;
+
+        assert_eq!(report.failed, 3);
+        assert!(report
+            .first_error
+            .as_deref()
+            .is_some_and(|error| error.contains("refuses deletes")));
+        assert_eq!(report.by_kind.get("generic"), Some(&3));
+    });
+}
+
+/// An eviction of the same epoch while the pass reads the ownership record
+/// adds files that have not waited out a grace. The pass deletes only what it
+/// selected, which is nothing, and the next pass takes them all.
+#[test]
+fn a_second_eviction_during_the_ownership_read_keeps_its_grace() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        assert_eq!(pending(&rig), [(3, 1)]);
+
+        // The cell wakes and is evicted again while the record is read.
+        rig.ltx
+            .trim_superseded(0, |_, _| async {
+                rig.ltx.park_trim(
+                    CELL,
+                    1,
+                    SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1))),
+                    vec![l0_file(4)],
+                );
+                Ok(true)
+            })
+            .await;
+        trim_idle(&rig).await;
+
+        assert_eq!(deletes(&rig), 0, "the pass deletes only what it selected");
+        assert_eq!(
+            pending(&rig),
+            [(4, 2)],
+            "the entry waits with its new files"
+        );
+
+        trim_as_owner(&rig).await;
+        assert_eq!(deletes(&rig), 4);
+        assert!(pending(&rig).is_empty());
+    });
+}
+
+/// The grace is read off the clock the pass is given, a monotonic one, so a
+/// jump of the wall clock cannot end it early.
+#[test]
+fn the_grace_runs_on_the_monotonic_clock() {
+    run(async {
+        let rig = rig_with_retention(Some(60_000));
+        three_synced_writes(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        let evicted = rig
+            .ltx
+            .pending_trims
+            .lock()
+            .unwrap()
+            .values()
+            .map(|trim| trim.evicted_ms)
+            .next()
+            .expect("a parked trim");
+        assert!(
+            evicted <= asyncrt::mono_ms(),
+            "the eviction is stamped on the monotonic clock"
+        );
+
+        rig.ltx
+            .trim_superseded_at(evicted + 59_999, 60_000, |_, _| async { Ok(true) })
+            .await;
+        trim_idle(&rig).await;
+        assert_eq!(deletes(&rig), 0, "a millisecond short of the grace");
+
+        rig.ltx
+            .trim_superseded_at(evicted + 60_000, 60_000, |_, _| async { Ok(true) })
+            .await;
+        trim_idle(&rig).await;
+        assert_eq!(deletes(&rig), 3, "at the grace");
+    });
+}
