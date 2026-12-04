@@ -1,5 +1,5 @@
-// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! v0 of the in-fleet replicated log tier (`CELLD_DURABILITY=fleet`).
 //!
@@ -2981,9 +2981,16 @@ impl FollowerStore {
             if state.fragment_epoch == 0 {
                 continue;
             }
-            let closed = record
-                .as_ref()
-                .is_none_or(|record| log_tier::fragment_closed(record, state.fragment_epoch));
+            // A superseded session's copy is garbage only once recovery has
+            // sealed THIS follower's epoch: the lease can name a successor
+            // without the predecessor ever having been recovered (a late
+            // lease delete lets the next generation install over a session
+            // that still held acked rows only on its followers), and then
+            // these fragments are the last copies.
+            let closed = match &record {
+                Some(record) => log_tier::fragment_closed(record, state.fragment_epoch),
+                None => state.sealed_to >= state.fragment_epoch,
+            };
             if !closed {
                 continue;
             }
@@ -10102,13 +10109,13 @@ mod fragment_gc_tests {
             .expect("lease puts");
     }
 
-    fn write_fragment(dir: &std::path::Path, epoch: u64, end: u64) {
+    fn write_fragment(dir: &std::path::Path, epoch: u64, end: u64, sealed_to: u64) {
         std::fs::create_dir_all(dir).expect("fragment dir");
         let state = FollowerState {
             fragment_epoch: epoch,
             base: 0,
             end,
-            sealed_to: 0,
+            sealed_to,
         };
         std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
         for seq in 1..=end {
@@ -10145,10 +10152,32 @@ mod fragment_gc_tests {
             let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
             write_lease(&bucket, "dead", "gen9", true).await;
             let fragment = dir.path().join("peerlog/dead/gen2");
-            write_fragment(&fragment, 6, 3);
+            write_fragment(&fragment, 6, 3, 6);
             store.gc_fragments().await;
             assert_eq!(entries(&fragment), 0, "orphaned entries are removed");
             assert!(sealed_to(&fragment) >= 6, "a straggling append is refused");
+        });
+    }
+
+    /// The path that loses the last copies: generation 1 never opens a log
+    /// and its lease is tombstoned and deleted slowly; generation 2 installs
+    /// over the tombstone, opens its log and acks rows held only by
+    /// followers; the late delete lands and generation 2 fences; generation 3
+    /// installs against an absent lease and so never recovers generation 2.
+    /// The lease now names generation 3, yet no recovery sealed generation
+    /// 2's fragments on this follower, so they stay.
+    #[test]
+    fn a_superseded_session_nobody_recovered_keeps_its_fragments() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = test_bucket(dir.path());
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            write_lease(&bucket, "dead", "gen3", true).await;
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            write_fragment(&fragment, 6, 3, 0);
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 3, "unsealed fragments are kept");
+            assert_eq!(sealed_to(&fragment), 0, "no seal mark is extended");
         });
     }
 
@@ -10161,7 +10190,7 @@ mod fragment_gc_tests {
             let bucket = test_bucket(dir.path());
             let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
             let fragment = dir.path().join("peerlog/dead/gen2");
-            write_fragment(&fragment, 6, 3);
+            write_fragment(&fragment, 6, 3, 0);
             store.gc_fragments().await;
             assert_eq!(entries(&fragment), 3, "no lease: kept");
             write_lease(&bucket, "dead", "gen2", false).await;
