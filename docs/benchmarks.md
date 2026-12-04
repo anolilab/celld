@@ -581,7 +581,8 @@ The job compares the build under test (`celld-pr`) with main (`celld-main`), bot
 beside them for reference. A runtime that cannot be downloaded or started is a row marked "not
 evaluated" and never fails the job. The job fails when the build under test cannot be measured,
 or when its class A or class B (requests under the workload's key prefixes: `cells/`, `log/`,
-`wake/`, `v1/do/`, `v1/alarms/`) exceeds main's by more than 5 % for any workload. Counts are
+`wake/`, `v1/do/`, `v1/alarms/`) exceeds main's by more than 5 % **and** by more than 2 requests
+for any workload; identical builds vary by up to 2 requests on the smallest count. Counts are
 compared as integers; a missing or zero count for main is "not evaluated", not a pass. Latency is
 shown, never gated. Requests to shared keys (leases, the capacity record) are listed as "All A"
 and "All B" and are not gated.

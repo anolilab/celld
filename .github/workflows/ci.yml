@@ -139,8 +139,8 @@ jobs:
   # Bucket requests of the build under test against main, with Cello and Workerd
   # shown for reference (see docs/benchmarks.md). Fails only when the build under
   # test cannot be measured or its class A or class B exceeds main's by more than
-  # 5 %. Not part of `CI ok` until the owner has seen the main-against-main
-  # spread; a manual run with s3bench_mode=noise measures that spread.
+  # 5 % and more than 2 requests (the measured main-against-main noise). A
+  # manual run with s3bench_mode=noise measures that noise again.
   s3bench:
     name: Bucket requests (s3bench)
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.s3bench_mode != 'none')
@@ -280,7 +280,7 @@ jobs:
   ci-ok:
     name: CI ok
     if: always()
-    needs: [fmt, clippy, test, build, msrv]
+    needs: [fmt, clippy, test, build, msrv, s3bench]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -290,5 +290,6 @@ jobs:
         run: |
           echo "$RESULTS"
           for result in $RESULTS; do
-            [ "$result" = success ] || exit 1
+            # s3bench runs on pull requests only, so it is skipped on a push.
+            [ "$result" = success ] || [ "$result" = skipped ] || exit 1
           done

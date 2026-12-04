@@ -31,6 +31,10 @@ pub type Tri = Option<bool>;
 /// The most that the PR build's class A or class B may exceed main's by, in
 /// percent, before the gate fails.
 pub const MARGIN_PCT: u64 = 5;
+/// A rise of at most this many requests never fails the gate, whatever its
+/// percentage: a workload with a small count (about 30 class A requests) varies
+/// by up to 2 requests between identical builds, which is several percent.
+pub const MARGIN_REQUESTS: u64 = 2;
 
 /// A bucket request as the counting proxy saw it: the path and query are as
 /// sent, so still percent-encoded, and the path starts with the bucket.
@@ -567,14 +571,22 @@ pub fn gated(measured: &Measured) -> (u64, u64) {
     (measured.workload.a, measured.workload.b)
 }
 
-/// Whether `pr` is within [`MARGIN_PCT`] of `main`. A zero `main` gives no
-/// ratio, so it is not evaluated rather than passed or failed. Integer maths:
-/// a count never rounds into the margin.
+/// Whether `pr` is within the margin of `main`: a rise fails only when it is
+/// more than [`MARGIN_PCT`] **and** more than [`MARGIN_REQUESTS`] requests. A
+/// zero `main` gives no ratio, so it is not evaluated rather than passed or
+/// failed. Integer maths: a count never rounds into the margin.
 pub fn within_margin(pr: u64, main: u64) -> Tri {
     if main == 0 {
         return None;
     }
-    Some(u128::from(pr) * 100 <= u128::from(main) * u128::from(100 + MARGIN_PCT))
+    Some(pr <= margin_limit(main))
+}
+
+/// The largest count of `pr` that still passes against `main`.
+pub fn margin_limit(main: u64) -> u64 {
+    let by_percent = u128::from(main) * u128::from(100 + MARGIN_PCT) / 100;
+    let by_requests = u128::from(main) + u128::from(MARGIN_REQUESTS);
+    u64::try_from(by_percent.max(by_requests)).unwrap_or(u64::MAX)
 }
 
 /// One compared figure.
@@ -735,7 +747,7 @@ fn tri(verdict: Tri) -> &'static str {
 /// The gate as a markdown table, then its overall verdict.
 pub fn gate_table(lines: &[GateLine]) -> String {
     let mut text = format!(
-        "| Workload | Class | PR | main | Change | Limit +{MARGIN_PCT}% | Verdict |\n\
+        "| Workload | Class | PR | main | Change | Limit (+{MARGIN_PCT}% or +{MARGIN_REQUESTS}) | Verdict |\n\
          |---|---|--:|--:|--:|--:|---|\n"
     );
     let show = |n: Option<u64>| n.map_or_else(|| "n/a".to_owned(), thousands);
@@ -744,10 +756,9 @@ pub fn gate_table(lines: &[GateLine]) -> String {
             (Some(pr), Some(main)) => delta(pr, main),
             _ => "n/a".to_owned(),
         };
-        let limit = line.main.map_or_else(
-            || "n/a".to_owned(),
-            |m| thousands((m * (100 + MARGIN_PCT)) / 100),
-        );
+        let limit = line
+            .main
+            .map_or_else(|| "n/a".to_owned(), |m| thousands(margin_limit(m)));
         text.push_str(&format!(
             "| {} | {} | {} | {} | {change} | {limit} | {} |\n",
             line.workload,
@@ -1167,13 +1178,19 @@ mod tests {
     }
 
     #[test]
-    fn the_margin_is_five_percent_in_whole_requests() {
+    fn a_rise_fails_only_above_five_percent_and_above_two_requests() {
         assert_eq!(within_margin(105, 100), Some(true));
         assert_eq!(within_margin(106, 100), Some(false));
         assert_eq!(within_margin(0, 100), Some(true));
-        // 5 % of 19 is 0.95: one extra request is already over.
         assert_eq!(within_margin(19, 19), Some(true));
-        assert_eq!(within_margin(20, 19), Some(false));
+        // A small count: up to 2 more requests always pass, a third fails.
+        assert_eq!(within_margin(21, 19), Some(true));
+        assert_eq!(within_margin(22, 19), Some(false));
+        assert_eq!(within_margin(32, 30), Some(true));
+        assert_eq!(within_margin(33, 30), Some(false));
+        // A large count: the percentage decides.
+        assert_eq!(within_margin(5_250, 5_000), Some(true));
+        assert_eq!(within_margin(5_251, 5_000), Some(false));
         assert_eq!(within_margin(1_000_000, 0), None);
         assert_eq!(within_margin(0, 0), None);
         assert_eq!(within_margin(u64::MAX, u64::MAX), Some(true));
