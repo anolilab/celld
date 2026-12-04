@@ -1,3 +1,6 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+// The workload definitions, key-family and billing-class rules and the accounting tests follow
+// its s3bench tool; the code is rewritten in Rust.
 //! The accounting of the `s3bench` target as pure functions: how a recorded
 //! bucket request is billed and which key family it belongs to, what a bucket
 //! holds, write-latency percentiles, how rounds are aggregated, the 5 % gate on

@@ -1,3 +1,6 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+// The workload definitions, key-family and billing-class rules and the accounting tests follow
+// its s3bench tool; the code is rewritten in Rust.
 //! Bucket requests of a Worker with Durable Objects, for the build under test
 //! against main and against two other runtimes for reference.
 //!
@@ -488,16 +491,19 @@ async fn run_sustained(
 
 struct Settings {
     noise: bool,
+    /// The head-to-head of several runtimes, with a restore check; no gate.
+    h2h: bool,
     rounds: usize,
     workloads: Vec<Workload>,
     specs: Vec<Spec>,
 }
 
 fn settings() -> Settings {
-    let noise = match env_text("S3BENCH_MODE").as_deref() {
-        None | Some("compare") => false,
-        Some("noise") => true,
-        Some(other) => panic!("S3BENCH_MODE={other:?} must be compare or noise"),
+    let (noise, h2h) = match env_text("S3BENCH_MODE").as_deref() {
+        None | Some("compare") => (false, false),
+        Some("noise") => (true, false),
+        Some("h2h") => (false, true),
+        Some(other) => panic!("S3BENCH_MODE={other:?} must be compare, noise or h2h"),
     };
     let extra: Vec<(String, String)> = env_text("S3BENCH_CELLD_ENV")
         .map(|list| {
@@ -533,6 +539,43 @@ fn settings() -> Settings {
     let main = env_text("S3BENCH_CELLD_MAIN_BIN");
     let specs = if noise {
         vec![celld("main-a", main.clone()), celld("main-b", main)]
+    } else if h2h {
+        let once = |mut spec: Spec| {
+            spec.max_rounds = 1;
+            spec
+        };
+        let rivet = |label: &str, cache0: bool| Spec {
+            label: label.to_owned(),
+            kind: Kind::OpenOrange,
+            bin: env_text("S3BENCH_RIVET_ENGINE_BIN"),
+            env: [("OPENORANGE_BIN", env_text("S3BENCH_OPENORANGE_BIN"))]
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v)))
+                .chain(cache0.then(|| {
+                    (
+                        "RIVET__STORAGE__COLD_STORE__DISK_CACHE_BYTES".to_owned(),
+                        "0".to_owned(),
+                    )
+                }))
+                .collect(),
+            nodes: 1,
+            max_rounds: 1,
+        };
+        let mut fleet = celld("celld-fleet-3", main.clone());
+        fleet.nodes = 3;
+        fleet
+            .env
+            .push(("CELLD_DURABILITY".to_owned(), "fleet".to_owned()));
+        let mut bucket = celld("celld-bucket", main);
+        bucket.nodes = 1;
+        vec![
+            once(bucket),
+            once(fleet),
+            other("cello", Kind::Cello, "S3BENCH_CELLO_BIN"),
+            other("workerd", Kind::Workerd, "S3BENCH_WORKERD_BIN"),
+            rivet("openorange", false),
+            rivet("openorange-cache0", true),
+        ]
     } else {
         vec![
             celld("celld-pr", Some(celld_bin())),
@@ -564,6 +607,7 @@ fn settings() -> Settings {
         .collect();
     Settings {
         noise,
+        h2h,
         rounds,
         workloads,
         specs,
@@ -769,6 +813,119 @@ fn noise_report(raw: &Raw, rows: &[Row], settings: &Settings, timing: &str) -> (
     (text, unmeasured)
 }
 
+/// What a runtime does before it acknowledges a write, for the head-to-head.
+fn durability(label: &str) -> &'static str {
+    match label {
+        "celld-bucket" | "cello" => "bucket: each write is proven by an upload",
+        "celld-fleet-3" => "a peer's fsync, or the bucket when there is no peer",
+        "workerd" => "bucket (cluster mode)",
+        _ => "replicated local disk; flushed to the bucket later (about a minute)",
+    }
+}
+
+/// Writes to an actor, stops the runtime, deletes its local state, starts it
+/// again from the bucket alone, and expects the next write to continue the
+/// count. The wait before the stop lets a write-behind runtime flush.
+async fn restore_check(ctx: &Ctx, spec: &Spec) -> Result<String, String> {
+    let bucket = format!(
+        "s3b-{}-r{}",
+        ctx.run,
+        ctx.trials.fetch_add(1, Ordering::Relaxed)
+    );
+    create_bucket(&ctx.endpoint, &ctx.creds, &bucket).await?;
+    let proxy = Proxy::start(
+        "127.0.0.1:0",
+        ctx.endpoint.trim_start_matches("http://").to_owned(),
+        bucket.clone(),
+        Classifier::default_layout(),
+    )
+    .await;
+    let dir = ctx.work.join(format!("{bucket}-restore"));
+    let start = |dir: PathBuf| {
+        let (proxy_url, bucket) = (proxy.url.clone(), bucket.clone());
+        async move {
+            launch(
+                spec,
+                &dir,
+                &ctx.fixture,
+                &bucket,
+                &proxy_url,
+                &ctx.creds,
+                60,
+                &ctx.client,
+            )
+            .await
+        }
+    };
+    let running = start(dir.clone()).await?;
+    let steps = (0..3)
+        .map(|i| Step {
+            at: Duration::from_millis(200 * i),
+            path: "/agent/restore/write".into(),
+            want: Some(i + 1),
+        })
+        .collect();
+    drive(&running.publics, vec![steps]).await?;
+    let wait = Duration::from_secs(positive("S3BENCH_RESTORE_WAIT_S", 90));
+    tokio::time::sleep(wait).await;
+    drop(running);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("could not wipe the local state: {e}"))?;
+    let begun = Instant::now();
+    let running = start(dir).await?;
+    let mut last = String::new();
+    while begun.elapsed() < Duration::from_secs(120) {
+        let one = vec![vec![Step {
+            at: Duration::ZERO,
+            path: "/agent/restore/write".into(),
+            want: Some(4),
+        }]];
+        match drive(&running.publics, one).await {
+            Ok(_) => {
+                return Ok(format!(
+                "the write after the restart continued the count (n=4), {:.0} s after the restart",
+                begun.elapsed().as_secs_f64()
+            ))
+            }
+            Err(reason) => last = reason,
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Err(format!(
+        "the last acknowledged write was not readable after 120 s: {last}"
+    ))
+}
+
+fn h2h_report(
+    rows: &[Row],
+    restores: &[(String, Result<String, String>)],
+    settings: &Settings,
+    timing: &str,
+) -> String {
+    let mut text = String::from("## Head to head\n\n");
+    text.push_str(&table(rows, "-", "-"));
+    text.push_str("\n### Sustained churn\n\n");
+    text.push_str(&sustained_table(rows));
+    text.push_str("\n### Durability and restore from the bucket alone\n\n");
+    text.push_str("| Runtime | A write is acknowledged by | Restore check |\n|---|---|---|\n");
+    for spec in &settings.specs {
+        let verdict = match restores.iter().find(|(label, _)| *label == spec.label) {
+            Some((_, Ok(note))) => format!("pass: {note}"),
+            Some((_, Err(reason))) => {
+                format!("FAIL or not checked: {}", reason.replace(['|', '\n'], " "))
+            }
+            None => "not checked".to_owned(),
+        };
+        text.push_str(&format!(
+            "| {} | {} | {verdict} |\n",
+            spec.label,
+            durability(&spec.label)
+        ));
+    }
+    text.push_str(&format!("\n{}\n\n{timing}\n", settings_note(settings)));
+    text
+}
+
 fn main() {
     let settings = settings();
     let creds = Creds {
@@ -816,7 +973,17 @@ fn main() {
     let raw = runtime.block_on(run_all(&ctx, &settings));
     let rows = rows(&raw, &settings);
     let timing = durations_note(&raw, started.elapsed());
-    let (report, fail) = if settings.noise {
+    let mut restores: Vec<(String, Result<String, String>)> = Vec::new();
+    if settings.h2h && env_text("S3BENCH_RESTORE").as_deref() != Some("0") {
+        for spec in &settings.specs {
+            eprintln!("s3bench: restore check {}", spec.label);
+            let result = runtime.block_on(restore_check(&ctx, spec));
+            restores.push((spec.label.clone(), result));
+        }
+    }
+    let (report, fail) = if settings.h2h {
+        (h2h_report(&rows, &restores, &settings, &timing), false)
+    } else if settings.noise {
         noise_report(&raw, &rows, &settings, &timing)
     } else {
         compare_report(&rows, &settings, &timing)
@@ -824,7 +991,13 @@ fn main() {
 
     let document = json!({
         "git_sha": git(&["rev-parse", "HEAD"]),
-        "mode": if settings.noise { "noise" } else { "compare" },
+        "mode": if settings.noise { "noise" } else if settings.h2h { "h2h" } else { "compare" },
+        "restore": restores.iter().map(|(label, result)| json!({
+            "runtime": label,
+            "durability": durability(label),
+            "ok": result.is_ok(),
+            "note": match result { Ok(n) => n, Err(e) => e },
+        })).collect::<Vec<_>>(),
         "rounds": settings.rounds,
         "margin_pct": MARGIN_PCT,
         "rows": rows.iter().map(|r| json!({
@@ -842,7 +1015,7 @@ fn main() {
             "seconds": result.as_ref().ok().map(|t| t.seconds),
             "not_evaluated": result.as_ref().err(),
         })).collect::<Vec<_>>(),
-        "gate": if settings.noise { Value::Null } else {
+        "gate": if settings.noise || settings.h2h { Value::Null } else {
             json!(tri_text(verdict(&gate(&rows, "celld-pr", "celld-main"))))
         },
     });

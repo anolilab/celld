@@ -1,3 +1,6 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+// The workload definitions, key-family and billing-class rules and the accounting tests follow
+// its s3bench tool; the code is rewritten in Rust.
 //! What the `s3bench` target does outside the counting proxy: talk to the store
 //! directly (create a bucket, list what it holds) and start a runtime against
 //! the proxy. celld goes through the shared fleet-node launcher; Cello and
@@ -141,6 +144,9 @@ pub enum Kind {
     Celld,
     Cello,
     Workerd,
+    /// OpenOrange serving the Worker on the Rivet engine. `Spec::bin` is the
+    /// engine; the `open-orange` command is in `Spec::env` as `OPENORANGE_BIN`.
+    OpenOrange,
 }
 
 /// A runtime to measure: its row label, what it is, where its binary is and
@@ -166,6 +172,7 @@ pub struct Running {
     probes: Vec<(String, String)>,
     _nodes: Vec<Node>,
     _proc: Option<Proc>,
+    _extra: Vec<Proc>,
 }
 
 impl Running {
@@ -330,6 +337,7 @@ pub async fn launch(
                     .collect(),
                 _nodes: nodes,
                 _proc: None,
+                _extra: Vec::new(),
             })
         }
         Kind::Cello => {
@@ -400,6 +408,107 @@ pub async fn launch(
                 probes: vec![(format!("http://127.0.0.1:{internal}"), token)],
                 _nodes: Vec::new(),
                 _proc: Some(proc),
+                _extra: Vec::new(),
+            })
+        }
+        Kind::OpenOrange => {
+            let orange = spec
+                .env
+                .iter()
+                .find(|(k, _)| k == "OPENORANGE_BIN")
+                .map(|(_, v)| v.clone())
+                .ok_or("OPENORANGE_BIN was not provided")?;
+            let engine_dir = dir.join("engine");
+            let logs = engine_dir.join("logs");
+            std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+            let mut engine = Command::new(bin);
+            engine
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap_or_default())
+                .env("HOME", dir)
+                .env("AWS_ALLOW_HTTP", "true")
+                .env("RIVET__AUTH__INSECURE_ALLOW_UNAUTHENTICATED", "true")
+                .env("RIVET__AUTH__ADMIN_TOKEN", "bench")
+                .env("RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET", bucket)
+                .env("RIVET__OBJECT_STORAGE__PRIMARY__S3__ENDPOINT", endpoint)
+                .env("RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION", region)
+                .env(
+                    "RIVET__OBJECT_STORAGE__PRIMARY__S3__ACCESS_KEY_ID",
+                    &creds.key,
+                )
+                .env(
+                    "RIVET__OBJECT_STORAGE__PRIMARY__S3__SECRET_ACCESS_KEY",
+                    &creds.secret,
+                )
+                .env("RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX", "bench")
+                .env("RIVET__STORAGE__AUTO_PROVISION_PARTITIONS", "1")
+                .env("RIVET__STORAGE__BALANCING__ENABLED", "false")
+                .env("RIVET__STORAGE__LOG_DIRECTORY", &logs)
+                .env("RIVET__STORAGE__LOG_SHARD__MAX_DISK_BYTES", "1073741824")
+                .env("RIVET__PEGBOARD__NODE_LOST_THRESHOLD", "7000")
+                .envs(
+                    spec.env
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("RIVET__"))
+                        .map(|(k, v)| (k, v)),
+                )
+                .current_dir(&engine_dir);
+            let engine_log = dir.join("engine.log");
+            let mut engine = Proc::spawn(engine, &engine_log)?;
+            // The engine listens on its default port.
+            let pool = "http://127.0.0.1:6420/pools/default?namespace=default";
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                if engine.exited() {
+                    return Err(format!("the engine exited: {}", tail(&engine_log)));
+                }
+                let made = client
+                    .put(pool)
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
+                if made {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("the engine was not ready: {}", tail(&engine_log)));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let project = dir.join("app");
+            std::fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+            for file in ["index.js", "wrangler.jsonc"] {
+                std::fs::copy(fixture.join(file), project.join(file)).map_err(|e| e.to_string())?;
+            }
+            let public = free_port();
+            let mut serve = Command::new(&orange);
+            serve
+                .args(["serve", "-c", "wrangler.jsonc", "--ip", "127.0.0.1"])
+                .args(["--port", &public.to_string()])
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap_or_default())
+                .env("HOME", dir)
+                .env("RIVET_ENDPOINT", "http://127.0.0.1:6420")
+                .env("RIVET_NAMESPACE", "default")
+                .current_dir(&project);
+            let serve_log = dir.join("serve.log");
+            let mut serve = Proc::spawn(serve, &serve_log)?;
+            let url = format!("http://127.0.0.1:{public}/__ready");
+            ready(
+                client,
+                &[url],
+                Duration::from_secs(90),
+                || !serve.exited(),
+                &serve_log,
+            )
+            .await?;
+            Ok(Running {
+                publics: vec![format!("http://127.0.0.1:{public}")],
+                probes: Vec::new(),
+                _nodes: Vec::new(),
+                _proc: Some(engine),
+                _extra: vec![serve],
             })
         }
         Kind::Workerd => {
@@ -454,6 +563,7 @@ pub async fn launch(
                 probes: Vec::new(),
                 _nodes: Vec::new(),
                 _proc: Some(proc),
+                _extra: Vec::new(),
             })
         }
     }
