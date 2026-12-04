@@ -325,9 +325,9 @@ struct BundleIndex {
     /// cell needs its evicted bundles only until its per-cell coverage passes
     /// this cut, so a covered cell costs no bundle read.
     evicted: BTreeMap<(String, u64), u64>,
-    /// The counters of the `Grant` marks that each bundle carries. Bundle GC
-    /// keeps a bundle until every one of them is in a chunk.
-    marks: HashMap<String, Vec<u64>>,
+    /// What the marks that each bundle carries wait for. Bundle GC keeps a bundle
+    /// until every one of them is in a chunk (K1).
+    marks: HashMap<String, Vec<crate::session::Hold>>,
 }
 
 /// One cell epoch's view of the index. The rows, the evicted bundles, and
@@ -433,13 +433,13 @@ impl BundleIndex {
         }
     }
 
-    fn set_marks(&mut self, key: &str, counters: Vec<u64>) {
-        if !counters.is_empty() {
-            self.marks.insert(key.to_string(), counters);
+    fn set_marks(&mut self, key: &str, holds: Vec<crate::session::Hold>) {
+        if !holds.is_empty() {
+            self.marks.insert(key.to_string(), holds);
         }
     }
 
-    fn marks_of(&self, key: &str) -> Vec<u64> {
+    fn marks_of(&self, key: &str) -> Vec<crate::session::Hold> {
         self.marks.get(key).cloned().unwrap_or_default()
     }
 
@@ -7802,30 +7802,29 @@ impl NodeLogManager {
                 let index = self.bundle_index.lock().unwrap();
                 (index.rows(&key), index.marks_of(&key))
             };
-            let rows = match indexed {
-                Some(rows) => rows,
-                None => {
-                    let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
-                        continue;
-                    };
-                    // A bundle that this process did not index: its marks are
-                    // in its footer.
-                    if let (Some(session), Ok(cells)) = (
-                        crate::session::current(),
-                        celld_ltx::bundle::decode_marks(&bytes),
-                    ) {
-                        marks.extend(
-                            cells
-                                .iter()
-                                .filter_map(|cell| session.own_counter_of_scope(cell)),
-                        );
+            let rows =
+                match indexed {
+                    Some(rows) => rows,
+                    None => {
+                        let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
+                            continue;
+                        };
+                        // A bundle that this process did not index: its marks are
+                        // in its footer.
+                        if let (Some(session), Ok(cells)) = (
+                            crate::session::current(),
+                            celld_ltx::bundle::decode_marks(&bytes),
+                        ) {
+                            marks.extend(cells.iter().filter_map(|name| {
+                                crate::session::hold_of_mark_cell(session, name)
+                            }));
+                        }
+                        match celld_ltx::bundle::decode_rows(&bytes) {
+                            Ok(rows) => rows,
+                            Err(_) => continue,
+                        }
                     }
-                    match celld_ltx::bundle::decode_rows(&bytes) {
-                        Ok(rows) => rows,
-                        Err(_) => continue,
-                    }
-                }
-            };
+                };
             // A bundle that carries a `Grant` is kept until its bit is in a
             // chunk: a `Grant` of a cell that never committed leaves no other
             // trace in the bucket.
@@ -8195,18 +8194,18 @@ impl NodeLogManager {
         // The `Grant` marks that no chunk holds yet ride the bundle with its
         // rows, as entries with no bytes.
         let mut entries = entries;
-        let mark_counters: Vec<u64> = match crate::session::current() {
+        let mark_counters: Vec<crate::session::Hold> = match crate::session::current() {
             Some(session) => {
-                let marks = session.unchecked_mark_scopes();
-                for (_, scope) in &marks {
+                let (names, holds) = crate::session::bundle_marks(session);
+                for cell in names {
                     entries.push(celld_ltx::bundle::BundleEntry {
-                        cell: scope.clone(),
+                        cell,
                         cell_epoch: 1,
                         txid: celld_ltx::bundle::MARK_TXID,
                         bytes: Vec::new(),
                     });
                 }
-                marks.into_iter().map(|(counter, _)| counter).collect()
+                holds
             }
             None => Vec::new(),
         };

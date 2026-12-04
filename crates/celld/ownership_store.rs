@@ -114,6 +114,8 @@ pub(crate) struct LeaseSessionWire {
 struct MemberCap {
     generation: String,
     capable: bool,
+    /// The session format its lease advertises.
+    format: u32,
     read_ms: u64,
     expires_ms: u64,
 }
@@ -134,6 +136,12 @@ pub(crate) const SESSION_FORMAT: u32 = 1;
 /// node of format 1 ignores `birth` and runs no P3, so it could claim an id
 /// whose record was lost.
 pub(crate) const BIRTH_FORMAT: u32 = 2;
+
+/// The format that adds the `Leaving` and `Left` marks (K3) to the log and the
+/// bundles, with the K1 holds on them. A leave mark rides a round only to members
+/// that advertise it. An older build reads such a mark as the name of a cell that
+/// no id matches, and skips it.
+pub(crate) const LEAVE_FORMAT: u32 = 3;
 
 /// Whether a lease read from the bucket is live and advertises the session
 /// format.
@@ -602,6 +610,8 @@ pub struct BucketOwnership {
     gate_hold: &'static crate::registry_seed::GateHold,
     /// The first-form record that the next conditional write of a cell carries.
     pub(crate) k5: crate::session_reader::K5Plans,
+    /// The epoch at which the reader rules said a cell is claimed.
+    pub(crate) expected: crate::session_reader::Expected,
     /// Whether the leases of an ensemble carry the capability, and when that was
     /// read, for which members: at most every [`MARKS_GATE_MS`]. Liveness is not
     /// cached; see `ensemble_live`.
@@ -881,6 +891,7 @@ impl BucketOwnership {
             registry_answers: RegistryAnswers::default(),
             gate_hold: crate::registry_seed::hold(),
             k5: crate::session_reader::K5Plans::default(),
+            expected: crate::session_reader::Expected::default(),
             marks_gate: std::sync::Mutex::new((0, false, Vec::new(), 0)),
             ensemble_live: std::sync::OnceLock::new(),
             member_caps: std::sync::Mutex::default(),
@@ -1658,7 +1669,9 @@ impl BucketOwnership {
     /// generation is the member's), `None` when any member has no fresh answer or
     /// another process holds its name now. Reads nothing: the answers come from
     /// [`Self::refresh_member_capability`], which runs off the ship path.
-    pub fn members_cached_capable(&self, members: &[(String, String)]) -> Option<bool> {
+    ///
+    /// The members must advertise at least `min_format`.
+    pub fn members_cached_at(&self, members: &[(String, String)], min_format: u32) -> Option<bool> {
         {
             let mut wanted = self.wanted_members.lock().unwrap();
             wanted.extend(members.iter().map(|(node, _)| node.clone()));
@@ -1675,7 +1688,7 @@ impl BucketOwnership {
             {
                 return None;
             }
-            all_capable &= cap.capable;
+            all_capable &= cap.format >= min_format && cap.capable;
         }
         Some(all_capable)
     }
@@ -1711,6 +1724,7 @@ impl BucketOwnership {
                         MemberCap {
                             generation: lease.generation.clone(),
                             capable: lease_capable(&lease, wall),
+                            format: lease_format(&lease, wall),
                             read_ms: crate::asyncrt::mono_ms(),
                             expires_ms: lease.expires_ms,
                         },
@@ -1886,6 +1900,14 @@ impl BucketOwnership {
                 )),
             }
         };
+        // The test knob: announce and confirm a leave for the id that was just
+        // granted, so that the marks of K3 travel the log, the bundles and the
+        // recovery.
+        if granted.is_ok() && session.is_granted(counter) && crate::session::test_leave_marks() {
+            if let Ok((nonce, _proof)) = session.queue_leaving(cell, 1) {
+                let _ = session.queue_left(cell, &nonce);
+            }
+        }
         crate::session::tolerate(session, "grant", granted)
     }
 
@@ -2041,6 +2063,7 @@ impl BucketOwnership {
         if matches!(&guard, CasGuard::Match(etag) if etag.is_empty()) {
             return Ok(CasOutcome::Rejected);
         }
+        let _ = self.expected.check(cell, &guard, epoch);
         let key = format!("cells/{cell}/own.json");
         let session = crate::session::current();
         let by = session.map(|session| session.tag());
@@ -2242,7 +2265,7 @@ impl BucketOwnership {
                     tag: session.tag(),
                     carried: record.tags.iter().skip(1).cloned().collect(),
                     mode: session.mode(),
-                    format: BIRTH_FORMAT,
+                    format: LEAVE_FORMAT,
                 }
             }),
         })
@@ -2795,6 +2818,39 @@ mod grant_tests {
         assert!(
             !ownership.may_grant().await,
             "an answer older than a second"
+        );
+    }
+
+    /// A member that advertises the older format reads grants and not leave marks:
+    /// the answer for the format of the leave marks is no, and for the grants yes.
+    #[tokio::test]
+    async fn a_member_of_the_older_format_gets_no_leave_marks() {
+        let (_dir, bucket, ownership) = world();
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(LEAVE_FORMAT))).await;
+        put_lease(&bucket, "old", &lease(future, Some(BIRTH_FORMAT))).await;
+        let members = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), "k".to_string()))
+                .collect()
+        };
+        let both = members(&["m", "old"]);
+        // The first call names the members to read; the refresh reads them.
+        let _ = ownership.members_cached_at(&both, SESSION_FORMAT);
+        ownership.refresh_member_capability().await;
+        assert_eq!(
+            ownership.members_cached_at(&both, SESSION_FORMAT),
+            Some(true)
+        );
+        assert_eq!(
+            ownership.members_cached_at(&both, LEAVE_FORMAT),
+            Some(false),
+            "a format-2 member gets no leave marks"
+        );
+        assert_eq!(
+            ownership.members_cached_at(&members(&["m"]), LEAVE_FORMAT),
+            Some(true)
         );
     }
 

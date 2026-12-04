@@ -130,6 +130,19 @@ impl Node {
             .expect("decode the node")
     }
 
+    /// The node's `/state`, or `None` when it does not answer (a killed node).
+    pub async fn try_state(&self, client: &reqwest::Client) -> Option<Value> {
+        client
+            .get(format!("{}/state", self.internal))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.home.join("celld.log")).unwrap_or_default()
     }
@@ -399,6 +412,45 @@ where
             fleet.clean().await;
         }
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// What the rules of mode `on`, computed beside the ones in force, said over the
+/// run: the sums over the nodes that answer. A `mismatch` or a claim at another
+/// epoch than the rules gave is a failure; `judged` is how many cells were
+/// compared.
+async fn taker_counts(fleet: &Fleet) -> (u64, u64, u64) {
+    let (mut judged, mut mismatch, mut epoch_mismatch) = (0, 0, 0);
+    for node in &fleet.nodes {
+        let Some(state) = node.try_state(&fleet.client).await else {
+            continue;
+        };
+        let taker = &state["storage_counters"]["lazy_birth_session"]["taker"];
+        let count = |key: &str| taker[key].as_u64().unwrap_or(0);
+        judged += count("same") + count("by_design") + count("mismatch");
+        mismatch += count("mismatch");
+        epoch_mismatch += count("claim_epoch_mismatch");
+    }
+    (judged, mismatch, epoch_mismatch)
+}
+
+/// 0 mismatches between the rules of `on` and the path in force, and every claim
+/// at the epoch the rules gave.
+async fn assert_taker_agrees(fleet: &Fleet, expect_judged: bool) {
+    let (judged, mismatch, epoch_mismatch) = taker_counts(fleet).await;
+    eprintln!(
+        "taker comparison: judged {judged}, mismatch {mismatch}, epoch mismatch {epoch_mismatch}"
+    );
+    assert_eq!(
+        mismatch, 0,
+        "the rules of `on` differ from the path in force"
+    );
+    assert_eq!(
+        epoch_mismatch, 0,
+        "a claim at another epoch than the rules gave"
+    );
+    if expect_judged {
+        assert!(judged > 0, "no cell was compared");
     }
 }
 
@@ -796,6 +848,208 @@ async fn a_node_with_the_flag_off_recovers_the_marks_that_shadow_wrote() {
             .filter(|key| key.ends_with(".loss.json"))
             .collect();
         assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
+                fleet.get_json(1, &format!("/bump?id={id}")).await
+            })
+            .await;
+            assert_eq!(n["n"], 2, "a write was lost");
+        }
+        fleet
+    })
+    .await;
+}
+
+/// `shadow` with the test knob that announces and confirms a leave for every
+/// granted id, and no checkpoint for an hour: the only trace of a leave is the
+/// marks in the bundles and on the followers.
+const LEAVES: &[(&str, &str)] = &[
+    ("CELLD_LAZY_BIRTH", "shadow"),
+    ("CELLD_TEST_TAGGED_IDS", "1"),
+    ("CELLD_TEST_LEAVE_MARKS", "1"),
+    ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "3600000"),
+];
+
+/// Wait for a bundle that carries a `Left` mark, and for the mark in a bundle to be
+/// held: the bundle is not deleted while no checkpoint wrote the chunk.
+async fn wait_for_a_left_mark(fleet: &Fleet) {
+    wait_until(
+        "a bundle with a Left mark",
+        Duration::from_secs(60),
+        || async {
+            for key in fleet.keys("log/").await {
+                if !key.ends_with(".ltxb") {
+                    continue;
+                }
+                let (bytes, _) = fleet.bucket.get(&key).await.ok()??;
+                if celld_ltx::bundle::decode_marks(&bytes)
+                    .ok()?
+                    .iter()
+                    .any(|name| name.contains("#left#"))
+                {
+                    return Some(());
+                }
+            }
+            None
+        },
+    )
+    .await;
+}
+
+/// K3's marks travel the log: a `Leaving` and a `Left` for each id that a node
+/// granted, with no checkpoint. When the minting node is killed, the recoverer
+/// reads them from the followers' tails and the bundles, and the sealed chunk
+/// holds the left entry of each id, confirmed, and its granted bit.
+#[tokio::test]
+async fn leave_marks_that_no_checkpoint_wrote_survive_the_loss_of_the_minting_node() {
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 4).await;
+        let tag = ids[0][..16].to_string();
+        wait_for_a_left_mark(&fleet).await;
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        assert!(
+            chunk["left"].as_object().is_none_or(|left| left.is_empty()),
+            "no checkpoint ran: {chunk}"
+        );
+        fleet.nodes[0].kill();
+        wait_until(
+            "another node to serve the id",
+            Duration::from_secs(180),
+            || async {
+                for node in [1, 2] {
+                    if let Some(out) = fleet.get_json(node, &format!("/bump?id={}", ids[0])).await {
+                        return Some(out);
+                    }
+                }
+                None
+            },
+        )
+        .await;
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        assert_eq!(chunk["state"], "sealed", "{chunk}");
+        for id in &ids {
+            let counter = counter_of(&header, id);
+            let entry = &chunk["left"][counter.to_string()];
+            assert!(
+                chunk["granted"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(counter)),
+                "a left entry implies the bit: {chunk}"
+            );
+            assert_eq!(entry["epoch"], 1, "{chunk}");
+            assert_eq!(entry["nonces"].as_array().map(Vec::len), Some(1), "{chunk}");
+            assert_eq!(entry["done"], entry["nonces"][0], "{chunk}");
+        }
+        let losses: Vec<String> = fleet
+            .keys("log/")
+            .await
+            .into_iter()
+            .filter(|key| key.ends_with(".loss.json"))
+            .collect();
+        assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        assert_taker_agrees(&fleet, true).await;
+        fleet
+    })
+    .await;
+}
+
+/// Rolling back to `off` after leave marks were written: the node that comes back
+/// with the flag off recovers the log that holds them cleanly (it skips marks it
+/// does not act on), declares no loss, and every agent still answers with its last
+/// write.
+#[tokio::test]
+async fn a_node_with_the_flag_off_recovers_the_leave_marks_that_shadow_wrote() {
+    let off: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", "off")];
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 6).await;
+        wait_for_a_left_mark(&fleet).await;
+        fleet.nodes[0].kill();
+        fleet.respawn(0, off).await;
+        wait_until(
+            "the predecessor log to be recovered and sealed",
+            Duration::from_secs(120),
+            || async {
+                fleet.nodes[0]
+                    .log()
+                    .contains("node log recovered and sealed")
+                    .then_some(())
+            },
+        )
+        .await;
+        let losses: Vec<String> = fleet
+            .keys("log/")
+            .await
+            .into_iter()
+            .filter(|key| key.ends_with(".loss.json"))
+            .collect();
+        assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
+                fleet.get_json(1, &format!("/bump?id={id}")).await
+            })
+            .await;
+            assert_eq!(n["n"], 2, "a write was lost");
+        }
+        fleet
+    })
+    .await;
+}
+
+/// A node restarted in the same mode finds its own marks again: the node that
+/// comes back with the flag on and the knob on recovers the log with the marks,
+/// starts a new session, and the old one is sealed with its left entries.
+#[tokio::test]
+async fn a_restart_in_the_same_mode_recovers_its_leave_marks() {
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 4).await;
+        let tag = ids[0][..16].to_string();
+        wait_for_a_left_mark(&fleet).await;
+        fleet.nodes[0].kill();
+        fleet.respawn(0, LEAVES).await;
+        wait_until(
+            "the predecessor session to be sealed",
+            Duration::from_secs(120),
+            || async {
+                let header = fleet.object(&format!("fleet/sessions/{tag}.json")).await?;
+                (header["state"] == "sealed").then_some(())
+            },
+        )
+        .await;
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        for id in &ids {
+            let entry = &chunk["left"][counter_of(&header, id).to_string()];
+            assert!(entry["done"].is_string(), "a confirmed leave: {chunk}");
+        }
         for id in &ids {
             let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
                 fleet.get_json(1, &format!("/bump?id={id}")).await
@@ -1563,6 +1817,7 @@ async fn s5_run(mode: &'static str) -> (Duration, usize) {
                 let _ = std::fs::write(format!("{dir}/s5-{mode}-node-{index}.log"), node.log());
             }
         }
+        assert_taker_agrees(&fleet, false).await;
         *result.lock().unwrap() = (started.elapsed(), wrong);
         fleet
     })
@@ -1818,6 +2073,20 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
                     );
                 }
             }
+        }
+        // The check of the capture (B5) failed on no node in any preserved restart.
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let failed: Vec<String> = node
+                .log()
+                .lines()
+                .filter(|line| {
+                    (line.contains("shadow_failure") && line.contains("capture"))
+                        || line.contains("has no confirmed")
+                        || line.contains("will not carry")
+                })
+                .map(str::to_string)
+                .collect();
+            assert!(failed.is_empty(), "node {index}: {failed:?}");
         }
         if let Ok(dir) = std::env::var("LAZY_FLEET_KEEP_LOGS") {
             for (index, node) in fleet.nodes.iter().enumerate() {
@@ -2115,7 +2384,7 @@ async fn a_node_with_the_flag_off_forwards_an_undecided_minted_id_to_its_minter(
         // A build with these rules says so in its lease: a session grants without a
         // read only while every live lease advertises this format.
         let lease = fleet.object("nodes/lazy-0.json").await.expect("a lease");
-        assert_eq!(lease["session"]["format"], 2, "{lease}");
+        assert_eq!(lease["session"]["format"], 3, "{lease}");
     };
     let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
     fleet.nodes.clear();
@@ -2179,6 +2448,7 @@ async fn dead_session_without_a_log_is_sealed(left: Left) {
             .await
             .expect("the header");
         assert_eq!(header["state"], "sealed", "{header}");
+        assert_taker_agrees(&fleet, true).await;
         let record = fleet
             .object(&format!("cells/Cell:{}/own.json", ids[0]))
             .await
@@ -2266,6 +2536,7 @@ async fn a_record_read_under_an_open_header_is_judged_again_after_the_gate() {
                 .unwrap_or(0);
         }
         assert!(refused >= 1, "the P3 refusal is not counted in /state");
+        assert_taker_agrees(&fleet, true).await;
         let record = fleet
             .object(&format!("cells/Cell:{}/own.json", ids[0]))
             .await
