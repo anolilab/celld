@@ -1,4 +1,3 @@
-// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 

@@ -1,5 +1,5 @@
-// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Effect dispatch keeps ordinary work off the core's lease timer thread.
 
@@ -27,6 +27,20 @@ pub(crate) enum LeaseRequest {
         record: NodeLeaseRecord,
         authority_expires_ms: Option<u64>,
     },
+}
+
+/// How long a renewal waits after a lease conflict before it retries with the
+/// same guard. The retry's own attempt is bounded to half the authority left,
+/// floored at 250 ms, so the wait is skipped unless the authority covers it
+/// plus that floor with margin.
+fn conflict_wait_ms(remaining_ms: u64) -> u64 {
+    const WAIT_MS: u64 = 25;
+    const RETRY_FLOOR_MS: u64 = 250;
+    if remaining_ms >= 2 * (WAIT_MS + RETRY_FLOOR_MS) {
+        WAIT_MS
+    } else {
+        0
+    }
 }
 
 /// Futures and timer arms emitted by one Actor transition.
@@ -143,6 +157,19 @@ impl StepOutput {
                             .await
                     }
                 };
+                // A conflict means the store is still working on another
+                // operation: give it a moment before the core's same-guard
+                // retry lands. The wait is spent out of the authority the
+                // retry needs, so it only happens when that authority can
+                // cover the wait plus an attempt.
+                if let (Ok(LeaseCasOutcome::Conflict), Some(expires_ms)) =
+                    (&result, authority_expires_ms)
+                {
+                    let wait_ms = conflict_wait_ms(expires_ms.saturating_sub(now_ms()));
+                    if wait_ms > 0 {
+                        crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    }
+                }
                 let completed_ms = now_ms();
                 let elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(attempt_started_mono_ms);
                 let prior_authority_headroom_ms = authority_expires_ms
@@ -249,6 +276,15 @@ mod tests {
             message: "task failed".to_owned(),
             cancelled,
         })
+    }
+
+    #[test]
+    fn a_conflict_waits_only_while_the_authority_covers_the_retry() {
+        assert_eq!(super::conflict_wait_ms(9_000), 25);
+        assert_eq!(super::conflict_wait_ms(550), 25);
+        assert_eq!(super::conflict_wait_ms(549), 0);
+        assert_eq!(super::conflict_wait_ms(20), 0);
+        assert_eq!(super::conflict_wait_ms(0), 0);
     }
 
     #[test]
