@@ -540,6 +540,9 @@ pub struct UpstreamWebSocket {
 pub struct UpstreamLink {
     outbound: Option<tokio::sync::mpsc::UnboundedSender<WsOut>>,
     room: Option<Arc<WsRoom>>,
+    /// The connector releases every frame it takes off the channel, so the
+    /// frames put on it here are counted as the registry counts its own.
+    backlog: Option<Arc<WsBacklog>>,
 }
 
 impl UpstreamLink {
@@ -550,7 +553,11 @@ impl UpstreamLink {
         let (Some(room), Some(outbound)) = (&self.room, &self.outbound) else {
             return;
         };
-        if room.reserve(ws_out_bytes(&out)).await {
+        let bytes = ws_out_bytes(&out);
+        if room.reserve(bytes).await {
+            if let Some(backlog) = &self.backlog {
+                backlog.add(bytes);
+            }
             let _ = outbound.send(out);
         }
     }
@@ -558,7 +565,11 @@ impl UpstreamLink {
     /// Queue a close behind the frames already sent.
     pub fn close(&self, code: u16, reason: &str) {
         if let Some(outbound) = &self.outbound {
-            let _ = outbound.send(WsOut::Close(code, reason.to_string()));
+            let out = WsOut::Close(code, reason.to_string());
+            if let Some(backlog) = &self.backlog {
+                backlog.add(ws_out_bytes(&out));
+            }
+            let _ = outbound.send(out);
         }
     }
 }
@@ -585,6 +596,7 @@ impl UpstreamWebSocket {
             link: Arc::new(UpstreamLink {
                 outbound: handoff.outbound,
                 room: handoff.room,
+                backlog: handoff.backlog,
             }),
         }
     }
@@ -620,6 +632,7 @@ pub(crate) struct UpstreamHandoff {
     pub(crate) pull: WsPullReceiver,
     pub(crate) outbound: Option<tokio::sync::mpsc::UnboundedSender<WsOut>>,
     pub(crate) room: Option<Arc<WsRoom>>,
+    pub(crate) backlog: Option<Arc<WsBacklog>>,
 }
 
 pub enum WsIn {
@@ -751,7 +764,7 @@ impl WsRegistry {
                             tracing::warn!(
                                 ws_id = id,
                                 code,
-                                "dropped a close for a WebSocket already closed for its send backlog"
+                                "dropped a close for a WebSocket that already has one queued or whose send backlog filled"
                             );
                         }
                     }
@@ -847,7 +860,7 @@ impl WsRegistry {
                         tracing::warn!(
                             ws_id = id,
                             code,
-                            "dropped a close for a WebSocket already closed for its send backlog"
+                            "dropped a close for a WebSocket that already has one queued or whose send backlog filled"
                         );
                     }
                 }
@@ -1776,6 +1789,8 @@ enum WsAdmit {
 pub struct WsBacklog {
     queued: std::sync::atomic::AtomicUsize,
     overflowed: std::sync::atomic::AtomicBool,
+    /// Whether a close was admitted: later ones are dropped.
+    close_admitted: std::sync::atomic::AtomicBool,
     /// Wakes whoever waits for the backlog to fill, so a write already in
     /// progress can be bounded from that moment.
     filled: tokio::sync::Notify,
@@ -1791,7 +1806,12 @@ impl WsBacklog {
         // generation swap, an output gate that could not prove a write
         // durable, a stopped facet): it keeps its code and reason however full
         // the queue is, and is counted so the connector's release balances.
+        // Only the first one: a socket has one close, and a Worker that calls
+        // close() again and again must not grow the queue past the cap.
         if matches!(out, WsOut::Close(..)) {
+            if self.close_admitted.swap(true, Ordering::SeqCst) {
+                return WsAdmit::Drop;
+            }
             self.add(bytes);
             return WsAdmit::Send;
         }
@@ -2364,6 +2384,69 @@ mod parked_worker_tests {
             }
         }
         assert_eq!(closes, vec![1011]);
+        ws_unregister(id);
+    }
+
+    /// A Worker that calls close() again and again queues one close: the
+    /// first keeps its code, the rest are dropped, and the queue does not grow.
+    #[test]
+    fn repeated_closes_do_not_grow_the_queue() {
+        let id = 9_100_037;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let registry = ws_registry();
+        for round in 0..1000 {
+            registry
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Close(4000 + (round % 10) as u16, "again".into()));
+        }
+        let mut codes = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            backlog.release(ws_out_bytes(&out));
+            if let WsOut::Close(code, _) = out {
+                codes.push(code);
+            }
+        }
+        assert_eq!(codes, vec![4000]);
+        assert_eq!(backlog.queued(), 0);
+        ws_unregister(id);
+    }
+
+    /// Frames a client relays to an upstream and frames the Worker queues share
+    /// one channel and one counter: the counter always equals the bytes really
+    /// queued, so taking a relayed frame never releases the Worker's.
+    #[tokio::test]
+    async fn relayed_frames_and_worker_frames_are_counted_together() {
+        let id = 9_100_038;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        let room = ws_room(id);
+        ws_register(id, tx.clone());
+        let link = UpstreamLink {
+            outbound: Some(tx),
+            room: Some(room.clone()),
+            backlog: Some(backlog.clone()),
+        };
+        let relayed = WsOut::Binary(vec![0; 64 * 1024]);
+        let worker = WsOut::Binary(vec![0; 1024]);
+        let (relayed_bytes, worker_bytes) = (ws_out_bytes(&relayed), ws_out_bytes(&worker));
+        link.send(relayed).await;
+        ws_registry().lock().unwrap().emit(id, worker);
+        assert_eq!(backlog.queued(), relayed_bytes + worker_bytes);
+        // The connector takes the relayed frame: only its bytes are given back.
+        let first = rx.try_recv().unwrap();
+        room.release(ws_out_bytes(&first));
+        backlog.release(ws_out_bytes(&first));
+        assert_eq!(backlog.queued(), worker_bytes);
+        link.close(1000, "bye");
+        let close_bytes = ws_out_bytes(&WsOut::Close(1000, "bye".into()));
+        assert_eq!(backlog.queued(), worker_bytes + close_bytes);
+        while let Ok(out) = rx.try_recv() {
+            backlog.release(ws_out_bytes(&out));
+        }
+        assert_eq!(backlog.queued(), 0);
         ws_unregister(id);
     }
 }
