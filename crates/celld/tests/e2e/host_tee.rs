@@ -120,14 +120,27 @@ async fn a_body_tee_branch_that_falls_32_mib_behind_fails_loudly() {
     );
 }
 
-/// A tee of a tee draws on one budget, so the copies together stay inside it:
-/// two unread copies of 24 MiB would hold 48 MiB, so an unread copy fails
-/// loudly instead of the request holding more than the cap, and the branch
-/// that was read still sees every byte.
+/// A tee of a tee that fits in the budget passes whole: 24 MiB, with three
+/// copies unread until the first is done, is held without failing anything.
 #[tokio::test]
-async fn tees_of_one_request_share_one_budget() {
+async fn a_tee_of_a_tee_that_fits_arrives_whole() {
     let server = Server::start("host-tee", SHORT_STALL).await;
     let size = 24 << 20;
+    assert_eq!(
+        post(&server, "/chain", size).await,
+        json!({ "a": size, "b": size, "c": size })
+    );
+}
+
+/// A tee of a tee that does not fit: the two unread copies of 64 MiB would hold
+/// more than a tee may, so the pump waits and then, with the first reader
+/// starved and nothing taken for the stall window, fails the copy that holds
+/// the budget loudly. The branch that was read still sees every byte and no copy
+/// ends short as if it had finished.
+#[tokio::test]
+async fn a_tee_of_a_tee_that_does_not_fit_fails_a_copy_loudly() {
+    let server = Server::start("host-tee", SHORT_STALL).await;
+    let size = 64 << 20;
     let result = post(&server, "/chain", size).await;
     assert_eq!(result["a"], json!(size), "{result}");
     // A copy either arrives whole or fails loudly; one never ends short as if
