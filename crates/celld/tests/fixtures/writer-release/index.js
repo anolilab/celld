@@ -18,6 +18,26 @@ const routes = {
     start();
     return outcome === "ready" ? "ok" : `ready stayed pending: ${outcome}`;
   },
+  // A write the sink is still running keeps occupying capacity after its
+  // writer released the lock: the next writer's ready waits for it.
+  async readyWaitsForAnInFlightWrite() {
+    let finish;
+    const stream = new WritableStream(
+      { write: () => new Promise((resolve) => (finish = resolve)) },
+      { highWaterMark: 1 },
+    );
+    const first = stream.getWriter();
+    const write = first.write("a");
+    first.releaseLock();
+    const second = stream.getWriter();
+    const before = await Promise.race([second.ready.then(() => "ready"), timeout(300)]);
+    if (before !== "timeout") return `ready resolved during the write: ${before}`;
+    if (second.desiredSize !== 0) return `desiredSize ${second.desiredSize}`;
+    finish();
+    await write;
+    const after = await Promise.race([second.ready.then(() => "ready"), timeout(500)]);
+    return after === "ready" ? "ok" : "ready stayed pending after the write";
+  },
   // While the stream is erroring the writer reports the queue formula, which
   // is negative once a queued write is past the high-water mark; null is for
   // an errored stream.

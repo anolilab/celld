@@ -15,3 +15,11 @@ async fn desired_size_is_the_queue_formula_while_the_stream_is_erroring() {
     let server = Server::start("writer-release", &[]).await;
     assert_eq!(server.get_text("/desiredSizeWhileErroring").await, "ok");
 }
+
+/// A write the sink is running keeps occupying capacity when its writer
+/// releases the lock, so the next writer's `ready` waits for it.
+#[tokio::test]
+async fn a_new_writer_waits_for_a_write_still_in_flight() {
+    let server = Server::start("writer-release", &[]).await;
+    assert_eq!(server.get_text("/readyWaitsForAnInFlightWrite").await, "ok");
+}

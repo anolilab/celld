@@ -180,12 +180,12 @@ class WritableStreamDefaultWriter {
     // with the same error; the chunks are dropped.
     for (const entry of s._queue) entry.reject(err);
     s._queue = [];
-    s._queueSize = 0;
-    // The queue is empty now, so the stream is no longer over its
-    // high-water mark. Recompute rather than leave the stale flag: a new
-    // writer's ready resolves on construction only when backpressure is
-    // clear, and nothing else re-runs the check while the start gate is
-    // still open.
+    // A write the sink is running stays in the queue total until it settles,
+    // as the spec has it: it still occupies capacity.
+    s._queueSize = s._inFlightWrite ? s._inFlightWrite.size : 0;
+    // Recompute rather than leave the stale flag: a new writer's ready
+    // resolves on construction only when backpressure is clear, and nothing
+    // else re-runs the check while the start gate is still open.
     s._backpressure = s._queueSize >= s._hwm;
     s._locked = false;
     s._writer = null;
