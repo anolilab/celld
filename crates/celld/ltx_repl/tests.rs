@@ -16,6 +16,7 @@ mod compaction;
 mod confirm;
 mod restore;
 mod retained;
+mod trim;
 
 const CELL: &str = "cell";
 const PREFIX: &str = "fleet/";
@@ -172,6 +173,19 @@ async fn synced(rig: &Rig) {
         rig.ltx.sync_wait(CELL, 1, Duration::from_secs(10)).await,
         SyncWait::Durable
     ));
+}
+
+/// Await every background trim handed off so far. The spawn counts the trim
+/// before `evict` returns, and the last task to finish wakes waiters, so this
+/// needs no sleep and no polling.
+async fn trim_idle(rig: &Rig) {
+    loop {
+        let changed = rig.ltx.trim_changed.notified();
+        if rig.ltx.trim_inflight.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        changed.await;
+    }
 }
 
 fn live(rig: &Rig, epoch: u64) -> PathBuf {

@@ -305,6 +305,17 @@ continues its predecessor from the cut it paged from, and a predecessor that
 does not end exactly at that cut is not part of the chain. A legacy
 `e<epoch>.seal.json` object does not limit the chain.
 
+An eviction that publishes a handoff snapshot then deletes, in the background,
+the epoch's per-cell L0 and L1 objects whose last transaction the snapshot
+covers. It names them from the keys this residency uploaded, so it lists
+nothing, and it sends one single-key DELETE per object (free on S3 and R2), at
+most eight at a time, abandoning the rest when the node stops. A restore
+anchors on the epoch's newest snapshot and reads only the objects past it, so
+a deleted object is in no restore plan whenever its DELETE lands, including
+after a wake at the same epoch. Failed or abandoned deletes leave garbage that
+no restore reads and never fail the eviction. An eviction without a snapshot
+deletes nothing.
+
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
 filled cell reads only its local file. A chain smaller than

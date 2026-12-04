@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! In-process replication backend built on `celld-ltx`.
 //!
@@ -154,6 +155,15 @@ impl ReplicaClient for SharedObjectStoreClient {
 
     async fn delete_all(&self) -> celld_ltx::Result<()> {
         self.0.delete_all().await
+    }
+}
+
+impl SharedObjectStoreClient {
+    /// Single-key deletes for the eviction trim (see
+    /// `ObjectStoreClient::delete_ltx_keys`): one `DeleteObject` per key,
+    /// never bulk `POST ?delete`.
+    async fn delete_ltx_keys(&self, files: &[celld_ltx::FileInfo], concurrency: usize) -> usize {
+        self.0.delete_ltx_keys(files, concurrency).await
     }
 }
 
@@ -881,6 +891,16 @@ struct Cell {
     /// eviction's confirm asks the bucket for exactly this file with one HEAD
     /// when the position it closed is this file's end.
     last_percell_file: Mutex<Option<(u64, u64)>>,
+    /// Every per-cell object key this residency itself uploaded under this
+    /// cell epoch's prefix (level, min txid, max txid), in upload order,
+    /// capped at `EPOCH_UPLOAD_JOURNAL_MAX`. The eviction trim deletes the
+    /// entries its handoff snapshot supersedes from these keys alone, with
+    /// no LIST: the keys name only this epoch (sync L0s, compaction L1s,
+    /// same-epoch recovery uploads), so an older epoch's objects and this
+    /// epoch's snapshot are never candidates. A hot cell over a long epoch
+    /// uploads far more rounds than the cap; once full, later uploads stay
+    /// unjournaled and remain as restore-invisible garbage for epoch GC.
+    epoch_uploads: Mutex<Vec<(i32, u64, u64)>>,
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
@@ -944,6 +964,29 @@ fn credit_percell_upload(handle: &Cell, txid: u64) {
 struct ShipBatch {
     cells: Vec<(CellHandle, u64)>,
     marks: Vec<crate::session::Hold>,
+}
+
+/// Cap the per-cell upload journal: entries are one upload round each, and a
+/// long-lived hot cell uploads far more rounds in one epoch than the trim can
+/// usefully delete in one pass (8192 entries are about 200 KiB). Every
+/// upload's max is at or below the closing snapshot's, so every journaled
+/// entry is trimmable; once full, later uploads stay unjournaled and remain as
+/// restore-invisible garbage for epoch GC.
+const EPOCH_UPLOAD_JOURNAL_MAX: usize = 8192;
+
+/// Remember one per-cell object key this residency uploaded, so the eviction
+/// trim can delete it from the journal alone, with no LIST. Call only after
+/// the PUT's success response: a journaled key names an object the successor
+/// restore provably finds, and the trim filter keeps only keys the handoff
+/// snapshot supersedes.
+fn note_epoch_upload(handle: &Cell, level: i32, min_txid: u64, max_txid: u64) {
+    let mut journal = handle
+        .epoch_uploads
+        .lock()
+        .expect("epoch upload journal poisoned");
+    if journal.len() < EPOCH_UPLOAD_JOURNAL_MAX {
+        journal.push((level, min_txid, max_txid));
+    }
 }
 
 /// Whether the bucket covers every cell row in one shipped batch, so that
@@ -1266,6 +1309,11 @@ pub struct LtxRepl {
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     task_owner: Mutex<Option<LtxTaskOwner>>,
+    /// Background epoch trims in flight (evict hands off deletes and
+    /// returns). The pair lets tests await a trim deterministically;
+    /// production code never waits on it.
+    trim_inflight: Arc<AtomicU64>,
+    trim_changed: Arc<Notify>,
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
@@ -1618,6 +1666,8 @@ impl LtxRepl {
                 tasks,
                 replica_close_tasks,
             })),
+            trim_inflight: Arc::new(AtomicU64::new(0)),
+            trim_changed: Arc::new(Notify::new()),
             durability_timeout_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(
@@ -2157,6 +2207,18 @@ impl LtxRepl {
                 anyhow!("upload recovered l0 {cell} e{epoch} t{min_txid}-{max_txid}: {error}")
             })?;
         self.note_covered(cell, epoch, max_txid);
+        // A same-epoch upload (a fold into a still-resident epoch) joins the
+        // trim journal; uploads into dead epochs have no resident handle and
+        // stay out of it, so the trim never names another epoch's objects.
+        if let Some(handle) = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
+        {
+            note_epoch_upload(&handle, 0, min_txid, max_txid);
+        }
         Ok(())
     }
 
@@ -2807,6 +2869,7 @@ impl LtxRepl {
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_percell_file: Mutex::new(None),
+            epoch_uploads: Mutex::new(Vec::new()),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
             compaction: compaction_queue.map(|(queue, resume_cut)| {
@@ -3537,6 +3600,14 @@ impl LtxRepl {
         };
         if let Some(end) = snapshot_end {
             self.prune_superseded_snapshots(cell, epoch, end);
+            // The snapshot covers the whole closed database, so the journaled
+            // per-cell objects at or below its end are garbage no restore
+            // reads (the planner anchors on the snapshot and only extends past
+            // it). Hand their single-key DELETEs to a background task and
+            // return: they may land at any time after the snapshot is
+            // visible. Best effort: leftovers stay as restore-invisible
+            // garbage for epoch GC and never fail the eviction.
+            self.spawn_epoch_trim(cell, epoch, &handle, end);
         }
 
         // Keep the local Db until one authoritative restore artifact is
@@ -3550,6 +3621,127 @@ impl LtxRepl {
         }
         self.remove_local(cell, epoch, retained);
         Ok(artifact)
+    }
+
+    /// Drain this handle's upload journal to the trim candidates: only keys
+    /// with `max_txid <= snapshot_max` that are not a snapshot. The restore
+    /// planner anchors on the latest snapshot and only extends past it, so a
+    /// deleted object is in no restore plan whenever its DELETE lands. A
+    /// wake at the same epoch compacts from the snapshot's end and uploads
+    /// only strictly newer keys. Another epoch's objects are never journaled.
+    fn trim_candidates(handle: &CellHandle, snapshot_max: u64) -> Vec<celld_ltx::FileInfo> {
+        let uploads = std::mem::take(
+            &mut *handle
+                .epoch_uploads
+                .lock()
+                .expect("epoch upload journal poisoned"),
+        );
+        uploads
+            .into_iter()
+            .filter(|(level, _, max_txid)| {
+                *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
+            })
+            .map(|(level, min_txid, max_txid)| celld_ltx::FileInfo {
+                level,
+                min_txid: TXID(min_txid),
+                max_txid: TXID(max_txid),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Hand the trim keys to a background task and return at once, so a long
+    /// journal never stalls the handoff or the shutdown drain. The task
+    /// abandons the remaining keys on stop; whatever stays is
+    /// restore-invisible garbage for epoch GC.
+    fn spawn_epoch_trim(&self, cell: &str, epoch: u64, handle: &CellHandle, snapshot_max: u64) {
+        let files = Self::trim_candidates(handle, snapshot_max);
+        if files.is_empty() {
+            return;
+        }
+        let client = handle.client.clone();
+        let stop = self.tasks.stop_token();
+        // Count the trim before it can finish, so a waiter that sees zero
+        // never misses one handed off before it looked.
+        self.trim_inflight.fetch_add(1, Ordering::SeqCst);
+        let inflight = self.trim_inflight.clone();
+        let changed = self.trim_changed.clone();
+        let cell = cell.to_string();
+        let stopped_cell = cell.clone();
+        if !self.tasks.spawn_owned("ltx_epoch_trim", {
+            let inflight = inflight.clone();
+            let changed = changed.clone();
+            async move {
+                Self::run_epoch_trim(client, cell, epoch, files, stop).await;
+                if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    changed.notify_waiters();
+                }
+            }
+        }) {
+            if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                changed.notify_waiters();
+            }
+            warn!(
+                event = "eviction_epoch_trim",
+                cell = stopped_cell,
+                epoch,
+                "node is stopping; superseded objects stay for epoch GC"
+            );
+        }
+    }
+
+    /// Delete trim keys in the background with bounded concurrency, abandoning
+    /// the rest on stop. Single-key DELETEs only (`DeleteObject`, free on S3
+    /// and R2); never bulk `POST ?delete`. Missing keys are ignored; other
+    /// failures are counted and reported, never retried here.
+    async fn run_epoch_trim(
+        client: SharedObjectStoreClient,
+        cell: String,
+        epoch: u64,
+        files: Vec<celld_ltx::FileInfo>,
+        stop: StopToken,
+    ) {
+        const TRIM_KEYS_PER_CHUNK: usize = 64;
+        const TRIM_DELETE_CONCURRENCY: usize = 8;
+        let mut failed = 0_usize;
+        let mut done = 0_usize;
+        for chunk in files.chunks(TRIM_KEYS_PER_CHUNK) {
+            let chunk_failed = asyncrt::select_biased! {
+                "a stop signal abandons the remaining trim keys as GC garbage";
+                _ = stop.stopped() => {
+                    warn!(
+                        event = "eviction_epoch_trim",
+                        cell,
+                        epoch,
+                        done,
+                        files = files.len(),
+                        "node is stopping; abandoning the remaining trim keys"
+                    );
+                    return;
+                }
+                chunk_failed = client.delete_ltx_keys(chunk, TRIM_DELETE_CONCURRENCY) => chunk_failed,
+            };
+            done += chunk.len();
+            failed += chunk_failed;
+        }
+        if failed == 0 {
+            info!(
+                event = "eviction_epoch_trim",
+                cell,
+                epoch,
+                files = files.len(),
+                "deleted per-cell objects the handoff snapshot supersedes"
+            );
+        } else {
+            warn!(
+                event = "eviction_epoch_trim",
+                cell,
+                epoch,
+                files = files.len(),
+                failed,
+                "eviction trim left garbage for epoch GC"
+            );
+        }
     }
 
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
@@ -4245,6 +4437,9 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             handle.ready.notify_waiters();
             return Some(false);
         }
+        // The PUT acked: journal the key so the eviction trim can delete this
+        // L0 from the journal alone, with no LIST.
+        note_epoch_upload(&handle, 0, *min_txid, *max_txid);
     }
     if let Some((min_txid, max_txid, _)) = uploads.last() {
         *handle.last_percell_file.lock().unwrap() = Some((*min_txid, *max_txid));
@@ -4439,6 +4634,10 @@ async fn compact_cell(
             // count toward the next one only approximately, which delays it
             // by at most one window.
             compaction.pending_bytes.store(0, Ordering::SeqCst);
+            // The L1 PUT acked inside the round: journal the key so the
+            // eviction trim can delete it from the journal alone. The trim
+            // filter keeps only keys the handoff snapshot supersedes.
+            note_epoch_upload(&handle, info.level, info.min_txid.0, info.max_txid.0);
             info!(
                 event = "ltx_compaction",
                 trigger,

@@ -485,6 +485,10 @@ pub(crate) mod testing {
         pub down: AtomicBool,
         /// A delete never answers, as when the bucket stalls it.
         pub hanging_deletes: AtomicBool,
+        /// Keys asked of `delete_stream`, answered or not.
+        pub deletes: Arc<AtomicUsize>,
+        /// Every delete fails, as when the bucket refuses them.
+        pub failing_deletes: AtomicBool,
         /// Changes the bucket the first time a key is read, as another node
         /// does between a listing and the read that follows it.
         pub swap_on_first_get: std::sync::Mutex<Option<Swap>>,
@@ -686,13 +690,20 @@ pub(crate) mod testing {
                 return futures_util::stream::pending().boxed();
             }
             let touched = self.touched.clone();
+            let deletes = self.deletes.clone();
             let locations = locations
                 .inspect(move |location| {
                     if let Ok(location) = location {
                         touched.lock().unwrap().push(location.to_string());
+                        deletes.fetch_add(1, Ordering::SeqCst);
                     }
                 })
                 .boxed();
+            if self.failing_deletes.load(Ordering::SeqCst) {
+                return locations
+                    .map(|_| Err(refused("the bucket refuses deletes")))
+                    .boxed();
+            }
             self.inner.delete_stream(locations)
         }
 

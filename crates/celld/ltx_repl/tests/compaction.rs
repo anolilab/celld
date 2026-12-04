@@ -32,7 +32,7 @@ fn a_reopened_handle_compacts_from_the_snapshot_when_no_l0_holds_the_rows_below_
 }
 
 #[test]
-fn a_reopened_handle_leaves_the_level_files_below_its_snapshot_alone() {
+fn a_reopened_handle_compacts_only_above_its_snapshot() {
     run(async {
         let rig = rig_with(Some(EVERY_ROW));
         first_lifetime(&rig).await;
@@ -44,7 +44,10 @@ fn a_reopened_handle_leaves_the_level_files_below_its_snapshot_alone() {
             .evict(CELL, 1, Retained::Resumable, None)
             .await
             .expect("first eviction");
-        assert_eq!(level(&rig, 1, 1).await, [(1, 1)]);
+        // The snapshot covers the level file below it, so the eviction deletes
+        // it, and the reopened handle starts above the snapshot.
+        trim_idle(&rig).await;
+        assert!(level(&rig, 1, 1).await.is_empty());
 
         let resumed = rig
             .ltx
@@ -55,7 +58,7 @@ fn a_reopened_handle_leaves_the_level_files_below_its_snapshot_alone() {
         synced(&rig).await;
 
         round(&rig, 1).await;
-        assert_eq!(level(&rig, 1, 1).await, [(1, 1), (3, 3)]);
+        assert_eq!(level(&rig, 1, 1).await, [(3, 3)]);
     });
 }
 
