@@ -464,7 +464,7 @@ fn a_second_eviction_during_the_ownership_read_keeps_its_grace() {
             .evict(CELL, 1, Retained::Base, None)
             .await
             .expect("eviction");
-        assert_eq!(pending(&rig), [(3, 1)]);
+        assert_eq!(pending(&rig), [(3, 2)]);
 
         // The cell wakes and is evicted again while the record is read.
         rig.ltx
@@ -484,7 +484,7 @@ fn a_second_eviction_during_the_ownership_read_keeps_its_grace() {
         assert_eq!(deletes(&rig), 0, "the pass deletes only what it selected");
         assert_eq!(
             pending(&rig),
-            [(4, 2)],
+            [(4, 3)],
             "the entry waits with its new files"
         );
 
@@ -669,11 +669,13 @@ fn a_slow_ownership_read_does_not_hold_the_pass() {
         }
         let now = asyncrt::mono_ms() + 1;
 
-        let pass = rig
-            .ltx
-            .trim_superseded_with(now, 0, Duration::from_millis(50), |_, _| {
-                std::future::pending::<anyhow::Result<bool>>()
-            });
+        let pass = rig.ltx.trim_superseded_with(
+            now,
+            0,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            |_, _| std::future::pending::<anyhow::Result<bool>>(),
+        );
         asyncrt::timeout(Duration::from_secs(5), pass)
             .await
             .expect("the pass returns although no read answers");
@@ -832,5 +834,154 @@ fn a_late_upload_sink_is_bounded() {
         let sink = &pending.by_stream.values().next().unwrap().late;
         let late = sink.as_ref().expect("a sink").0.lock().unwrap().len();
         assert_eq!(late, LATE_KEYS_MAX);
+    });
+}
+
+/// A pass has a budget in all: reads that never answer cannot hold it past
+/// the budget, and the next pass reaches the entries this one did not.
+#[test]
+fn a_pass_stops_at_its_budget_and_the_next_one_goes_on() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        for index in 0..64 {
+            rig.ltx
+                .park_trim(&format!("a{index:02}"), 1, client(), vec![(0, 1, 1)], None);
+        }
+        let now = asyncrt::mono_ms() + 1;
+        let started = std::time::Instant::now();
+
+        rig.ltx
+            .trim_superseded_with(
+                now,
+                0,
+                Duration::from_secs(60),
+                Duration::from_millis(200),
+                |_, _| std::future::pending::<anyhow::Result<bool>>(),
+            )
+            .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the budget, not the 60 s read bound, ends the pass"
+        );
+        assert_eq!(pending(&rig).len(), 64, "nothing was settled or dropped");
+    });
+}
+
+/// The scenario that leaves a successor's chain without a base. The trim took
+/// the objects below the first snapshot while the cell was owned, the cell woke
+/// and was lost, and the old node publishes a late second snapshot above the
+/// position its successor cut at. The prune that the second snapshot licenses
+/// must not run for a node that no longer owns the cell.
+#[test]
+fn a_late_snapshot_cannot_prune_the_base_of_a_successors_chain() {
+    run(async {
+        let a = rig_with_retention(Some(0));
+        let path = first_lifetime(&a).await;
+        synced(&a).await;
+        for value in 2..=3 {
+            write(&path, &format!("INSERT INTO t VALUES ({value});"));
+            synced(&a).await;
+        }
+        // The first eviction publishes S1 and, owning the cell, trims the
+        // objects below it.
+        a.ltx
+            .evict(CELL, 1, Retained::Resumable, None)
+            .await
+            .expect("first eviction");
+        trim_as_owner(&a).await;
+        assert!(level(&a, 1, 0).await.is_empty());
+        assert_eq!(level(&a, 1, replica::SNAPSHOT_LEVEL).await, [(1, 3)]);
+
+        // The cell wakes at its own epoch and writes; it is then taken at
+        // epoch 2, which restores from S1 and the rows after it.
+        let resumed = a.ltx.activate(options(1, false, true)).await.expect("wake");
+        write(&resumed.path, "INSERT INTO t VALUES (4);");
+        synced(&a).await;
+        let b = rig_over(&a);
+        let taken = b
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(2, false, false)
+            })
+            .await
+            .expect("takeover");
+        assert_eq!(rows(&taken.path), [1, 2, 3, 4]);
+        write(&taken.path, "INSERT INTO t VALUES (6);");
+        assert!(matches!(
+            b.ltx.sync_wait(CELL, 2, Duration::from_secs(10)).await,
+            SyncWait::Durable
+        ));
+
+        // The old node, which lost the cell, evicts late with a write nobody
+        // acknowledged: a second snapshot above the successor's cut.
+        write(&resumed.path, "INSERT INTO t VALUES (5);");
+        a.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("late eviction");
+        a.ltx.trim_superseded(0, |_, _| async { Ok(false) }).await;
+        trim_idle(&a).await;
+
+        assert_eq!(
+            level(&a, 1, replica::SNAPSHOT_LEVEL).await.first(),
+            Some(&(1, 3)),
+            "the base of the successor's chain stays"
+        );
+        let c = rig_over(&a);
+        let next = c
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(3, false, false)
+            })
+            .await
+            .expect("a restore of the successor's epoch");
+        assert_eq!(rows(&next.path), [1, 2, 3, 4, 6]);
+    });
+}
+
+/// An owner that is still the owner prunes the snapshot a newer one supersedes,
+/// once the pass has confirmed it.
+#[test]
+fn the_owner_prunes_a_superseded_snapshot_after_the_pass_confirms_it() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let path = first_lifetime(&rig).await;
+        synced(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Resumable, None)
+            .await
+            .expect("first eviction");
+        let resumed = rig
+            .ltx
+            .activate(options(1, false, true))
+            .await
+            .expect("wake");
+        write(&resumed.path, "INSERT INTO t VALUES (2);");
+        synced(&rig).await;
+        let _ = path;
+        rig.ltx
+            .evict(CELL, 1, Retained::Resumable, None)
+            .await
+            .expect("second eviction");
+        assert_eq!(
+            level(&rig, 1, replica::SNAPSHOT_LEVEL).await.len(),
+            2,
+            "nothing is pruned before the pass"
+        );
+
+        trim_as_owner(&rig).await;
+        // The prune runs as a detached task; wait for it through the listing.
+        for _ in 0..100 {
+            if level(&rig, 1, replica::SNAPSHOT_LEVEL).await.len() == 1 {
+                break;
+            }
+            asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(level(&rig, 1, replica::SNAPSHOT_LEVEL).await.len(), 1);
     });
 }

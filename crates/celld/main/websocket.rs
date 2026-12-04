@@ -1023,11 +1023,15 @@ pub(crate) async fn outbound_websocket_task(
 
     let (outbound, outputs) = mpsc::unbounded_channel();
     sink.register(id);
+    // The backlog is asked for before the channel is registered, so every
+    // frame the Worker queues is counted and released.
+    let backlog = celld::js::ws_backlog(id);
     celld::js::ws_register(id, outbound);
     // The room a returned socket's client reserves before it sends. Frames
     // are released as they leave the channel.
     let mut outputs = Accounted {
         room: celld::js::ws_room(id),
+        backlog,
         frames: outputs,
     };
     if let Err(error) = sink
@@ -1111,6 +1115,9 @@ enum CloseInitiator {
 struct PumpClose {
     state: CloseState,
     initiator: CloseInitiator,
+    /// A write was given up before it finished, so the socket may hold half a
+    /// frame: nothing may be written on it again, and the connection is dropped.
+    writer_dead: bool,
 }
 
 impl PumpClose {
@@ -1124,11 +1131,13 @@ impl PumpClose {
                 false,
             ),
             initiator: CloseInitiator::Application,
+            writer_dead: false,
         }
     }
 
     fn is_message_too_big(&self) -> bool {
-        *self == Self::message_too_big()
+        let too_big = Self::message_too_big();
+        self.state == too_big.state && self.initiator == too_big.initiator
     }
 }
 
@@ -1202,6 +1211,13 @@ trait Outputs {
         None
     }
 
+    /// Resolves when a write in progress should be given up: the peer took
+    /// nothing for long enough after the backlog of what the Worker sent it
+    /// filled. Never, by default.
+    fn stalled(&self) -> impl std::future::Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     /// How long the pump goes on reading the peer after it wrote the close the
     /// application sent. Closing a TCP socket that still has unread receive
     /// data makes the kernel send a reset, and the reset discards celld's own
@@ -1217,22 +1233,76 @@ impl Outputs for mpsc::UnboundedReceiver<celld::js::WsOut> {
     }
 }
 
+/// How long one write to a peer may take once the backlog of what the Worker
+/// sent it filled. The peer is reading nothing, so waiting on it only keeps
+/// the queue in memory.
+const BACKLOGGED_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A socket's output channel, giving back the backlog the registry charged
+/// for each frame as the frame leaves the channel.
+struct Backlogged {
+    frames: mpsc::UnboundedReceiver<celld::js::WsOut>,
+    backlog: std::sync::Arc<celld::js::WsBacklog>,
+    /// How long a write may go on once the backlog filled.
+    stall: std::time::Duration,
+}
+
+impl Backlogged {
+    /// The channel of socket `id`, to be registered after this call.
+    fn new(id: u64, frames: mpsc::UnboundedReceiver<celld::js::WsOut>) -> Self {
+        Self {
+            frames,
+            backlog: celld::js::ws_backlog(id),
+            stall: BACKLOGGED_WRITE_TIMEOUT,
+        }
+    }
+
+    /// A frame already queued, if any.
+    fn try_recv(&mut self) -> Result<celld::js::WsOut, mpsc::error::TryRecvError> {
+        let out = self.frames.try_recv()?;
+        self.backlog.release(celld::js::ws_out_bytes(&out));
+        Ok(out)
+    }
+}
+
+impl Outputs for Backlogged {
+    async fn recv(&mut self) -> Option<celld::js::WsOut> {
+        let out = self.frames.recv().await?;
+        self.backlog.release(celld::js::ws_out_bytes(&out));
+        Some(out)
+    }
+
+    async fn stalled(&self) {
+        self.backlog.wait_overflowed().await;
+        tokio::time::sleep(self.stall).await;
+    }
+}
+
 /// The connector's channel, giving back the room a client reserved for each
-/// frame as the frame leaves the channel.
+/// frame as the frame leaves the channel, and the backlog the registry charged
+/// for it.
 struct Accounted {
     frames: mpsc::UnboundedReceiver<celld::js::WsOut>,
     room: std::sync::Arc<celld::js::WsRoom>,
+    backlog: std::sync::Arc<celld::js::WsBacklog>,
 }
 
 impl Outputs for Accounted {
     async fn recv(&mut self) -> Option<celld::js::WsOut> {
         let out = self.frames.recv().await?;
-        self.room.release(celld::js::ws_out_bytes(&out));
+        let bytes = celld::js::ws_out_bytes(&out);
+        self.room.release(bytes);
+        self.backlog.release(bytes);
         Some(out)
     }
 
     fn write_timeout(&self) -> Option<std::time::Duration> {
         self.room.is_counting().then_some(UPSTREAM_WRITE_TIMEOUT)
+    }
+
+    async fn stalled(&self) {
+        self.backlog.wait_overflowed().await;
+        tokio::time::sleep(BACKLOGGED_WRITE_TIMEOUT).await;
     }
 }
 
@@ -1318,7 +1388,11 @@ where
     let mut close = PumpClose {
         state: (1006, String::new(), false),
         initiator: CloseInitiator::Transport,
+        writer_dead: false,
     };
+    // Set when a write was dropped half done, by its timeout or by the stall
+    // of a peer that stopped reading.
+    let abandoned = std::sync::atomic::AtomicBool::new(false);
     let (stop_writer, mut stopped) = tokio::sync::oneshot::channel::<()>();
     // Whether the close frame of the application reached the socket.
     let close_written = std::sync::atomic::AtomicBool::new(false);
@@ -1376,6 +1450,7 @@ where
                         return Some(PumpClose {
                             state: (code, reason, true),
                             initiator: CloseInitiator::Peer,
+                            writer_dead: false,
                         });
                     }
                     _ => Ok(()),
@@ -1397,20 +1472,47 @@ where
                         let output = output?;
                         let closed = match &output {
                             celld::js::WsOut::Close(code, reason) => Some(PumpClose {
-                                state: if outbound_close_is_clean {
+                                state: if *code == 1011 && reason == celld::js::WS_BACKLOG_FULL {
+                                    // The host closed the socket because its
+                                    // peer stopped reading: whoever hears of the
+                                    // close sees that, and that it was not clean,
+                                    // whatever the kind of socket.
+                                    (*code, reason.clone(), false)
+                                } else if outbound_close_is_clean {
                                     (*code, reason.clone(), true)
                                 } else {
                                     (1006, String::new(), false)
                                 },
                                 initiator: CloseInitiator::Application,
+                                writer_dead: false,
                             }),
                             _ => None,
                         };
-                        let written = match outputs.write_timeout() {
-                            Some(limit) => tokio::time::timeout(limit, write_ws_out(&writer, output))
-                                .await
-                                .unwrap_or(Written::Failed),
-                            None => write_ws_out(&writer, output).await,
+                        let bounded = async {
+                            match outputs.write_timeout() {
+                                Some(limit) => {
+                                    match tokio::time::timeout(limit, write_ws_out(&writer, output))
+                                        .await
+                                    {
+                                        Ok(written) => written,
+                                        Err(_) => {
+                                            abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            Written::Failed
+                                        }
+                                    }
+                                }
+                                None => write_ws_out(&writer, output).await,
+                            }
+                        };
+                        // The backlog can fill while this very write is stuck
+                        // on a peer that stopped reading, so the write is
+                        // raced against that too.
+                        let written = celld::asyncrt::select! {
+                            written = bounded => written,
+                            _ = outputs.stalled() => {
+                                abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
+                                Written::Failed
+                            },
                         };
                         if written != Written::Data {
                             close_written.store(written == Written::Close, std::sync::atomic::Ordering::Relaxed);
@@ -1438,6 +1540,9 @@ where
                     let settled = tokio::time::timeout(MESSAGE_TOO_BIG_CLOSE_TIMEOUT, &mut write)
                         .await
                         .is_ok();
+                    if !settled {
+                        abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // A close the cell already sent is the last frame on the
                     // socket; the reader dropped its partial message and the
                     // stream is out of step, so the 1009 is the last one
@@ -1472,6 +1577,7 @@ where
             }
         }
     }
+    close.writer_dead |= abandoned.load(std::sync::atomic::Ordering::Relaxed);
     (close, writer)
 }
 
@@ -1490,7 +1596,8 @@ async fn worker_websocket_task<S>(
     socket.set_auto_close(false);
     let id = worker.id();
     let inbound = worker.inbound();
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, outputs) = mpsc::unbounded_channel();
+    let mut outputs = Backlogged::new(id, outputs);
     celld::js::ws_register(id, outbound);
     let (close, writer) = pump_cell_socket(socket, &mut outputs, true, move |data| {
         let inbound = inbound.clone();
@@ -1502,7 +1609,7 @@ async fn worker_websocket_task<S>(
         }
     })
     .await;
-    if close.initiator == CloseInitiator::Peer {
+    if close.initiator == CloseInitiator::Peer && !close.writer_dead {
         echo_websocket_close(&writer, &close.state, false).await;
     }
     let _ = worker
@@ -1548,7 +1655,9 @@ async fn upstream_websocket_task<S>(
     .await;
     match close.initiator {
         CloseInitiator::Peer => {
-            echo_websocket_close(&writer, &close.state, false).await;
+            if !close.writer_dead {
+                echo_websocket_close(&writer, &close.state, false).await;
+            }
             let code =
                 celld_logic::schedule::websocket_echo_close(close.state.0, close.state.2, false)
                     .unwrap_or(1011);
@@ -1577,7 +1686,8 @@ pub(super) async fn websocket_task<S>(
 {
     socket.set_auto_close(false);
     let route = SocketRoute::of(&target);
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, outputs) = mpsc::unbounded_channel();
+    let mut outputs = Backlogged::new(target.id, outputs);
     celld::js::ws_register(target.id, outbound);
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
@@ -1644,20 +1754,37 @@ pub(super) async fn websocket_task<S>(
             );
         }
     }
-    // The pump already wrote its 1009 for an over-cap message, and no frame
-    // may follow a close on the wire.
-    if !close.is_message_too_big() {
-        let mut handler_sent_close = false;
-        while let Ok(output) = outputs.try_recv() {
-            handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
-            if write_ws_out(&writer, output).await != Written::Data {
-                break;
-            }
-        }
-        echo_websocket_close(&writer, &close.state, handler_sent_close).await;
-    }
+    write_close_tail(&writer, &mut outputs, &close).await;
+    // A writer that was given up on goes with the task: the connection closes
+    // and what was still queued for it is dropped with the channel.
+    drop(writer);
+    drop(outputs);
     app.websocket_closed(route.cell().to_string(), target.id);
     celld::js::ws_unregister(target.id);
+}
+
+/// What the cell still has to say to a socket once the pump is over: the
+/// frames queued meanwhile and the close echo.
+///
+/// Nothing is written when the pump already wrote its 1009 for an over-cap
+/// message (no frame may follow a close on the wire), nor when it gave up on
+/// a write that may have left half a frame: the writer is dead then, and the
+/// connection is dropped rather than written to again.
+async fn write_close_tail<S>(writer: &SocketWriter<S>, outputs: &mut Backlogged, close: &PumpClose)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    if close.is_message_too_big() || close.writer_dead {
+        return;
+    }
+    let mut handler_sent_close = false;
+    while let Ok(output) = outputs.try_recv() {
+        handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
+        if write_ws_out(writer, output).await != Written::Data {
+            break;
+        }
+    }
+    echo_websocket_close(writer, &close.state, handler_sent_close).await;
 }
 
 /// Headers that the WebSocket server must compute or remove for a 101.
@@ -2488,6 +2615,111 @@ mod pipe_tests {
             .unwrap();
         assert_eq!(close.state, (4002, "done".to_string(), true));
     }
+
+    /// The backlog of what a Worker sent can fill while a write to the peer is
+    /// already stuck, because the peer stopped reading mid-frame. That write
+    /// is given up once the stall time passes from the moment the backlog
+    /// fills, so the connection and its queue are not held for good.
+    #[tokio::test]
+    async fn a_write_stuck_before_the_backlog_fills_is_given_up_after_it_fills() {
+        let id = 9_310_001;
+        let (near, _far) = tokio::io::duplex(1024);
+        let socket = fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.stall = Duration::from_millis(300);
+        celld::js::ws_register(id, tx);
+        // The first frame is far larger than the pipe, so its write blocks.
+        celld::js::ws_emit_batch(vec![(id, celld::js::WsOut::Binary(vec![0; 256 * 1024]))]);
+        let filler = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for _ in 0..18 {
+                celld::js::ws_emit_batch(vec![(
+                    id,
+                    celld::js::WsOut::Binary(vec![0; 1024 * 1024]),
+                )]);
+            }
+        });
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            pump_cell_socket(socket, &mut outputs, true, |_| async { Ok(()) }),
+        )
+        .await;
+        let (close, _writer) = ended.expect("the pump held a write the peer never took");
+        assert_eq!(close.state.0, 1006);
+        assert!(
+            close.writer_dead,
+            "the abandoned write left the writer usable"
+        );
+        filler.await.unwrap();
+        celld::js::ws_unregister(id);
+    }
+
+    /// Reads whatever the far end of a pipe has received so far.
+    async fn received(far: &mut tokio::io::DuplexStream) -> usize {
+        use tokio::io::AsyncReadExt;
+        let mut total = 0;
+        let mut buffer = vec![0_u8; 4096];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(100), far.read(&mut buffer)).await
+        {
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        total
+    }
+
+    /// Once the pump gave up on a write it may have cut a frame short, so the
+    /// frames still queued and the close echo are not written, and the task
+    /// that owns the socket finishes at once instead of blocking on a peer
+    /// that reads nothing.
+    #[tokio::test]
+    async fn nothing_is_written_after_an_abandoned_write() {
+        let id = 9_310_002;
+        let (near, mut far) = tokio::io::duplex(1024);
+        let socket = fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.stall = Duration::from_millis(300);
+        celld::js::ws_register(id, tx);
+        celld::js::ws_emit_batch(vec![(id, celld::js::WsOut::Binary(vec![0; 256 * 1024]))]);
+        let filler = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for _ in 0..18 {
+                celld::js::ws_emit_batch(vec![(
+                    id,
+                    celld::js::WsOut::Binary(vec![0; 1024 * 1024]),
+                )]);
+            }
+        });
+        let (close, writer) = tokio::time::timeout(
+            Duration::from_secs(10),
+            pump_cell_socket(socket, &mut outputs, true, |_| async { Ok(()) }),
+        )
+        .await
+        .expect("the pump held a write the peer never took");
+        filler.await.unwrap();
+        assert!(close.writer_dead);
+        // What reached the peer so far is the start of the cut frame; the peer
+        // now reads again, as a peer that was merely slow would.
+        let before = received(&mut far).await;
+        assert!(before > 0);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            write_close_tail(&writer, &mut outputs, &close),
+        )
+        .await
+        .expect("the tail blocked on a writer that was given up");
+        assert_eq!(
+            received(&mut far).await,
+            0,
+            "a frame followed the abandoned write"
+        );
+        celld::js::ws_unregister(id);
+    }
+
     /// The header of one masked client frame, with the payload length it
     /// announces; the mask is all zeros, so the payload goes out as it is.
     fn masked_header(fin: bool, opcode: u8, len: usize) -> Vec<u8> {
@@ -2739,7 +2971,11 @@ mod pipe_tests {
             .await
             .expect("a stalled write held the pump for good")
             .unwrap();
-        assert_eq!(close, PumpClose::message_too_big());
+        assert!(close.is_message_too_big());
+        assert!(
+            close.writer_dead,
+            "the write that did not settle was not given up"
+        );
         // Only the prefix of the stalled frame crossed: no 1009 followed it.
         drop(writer);
         let mut rest = Vec::new();
@@ -2798,5 +3034,68 @@ mod pipe_tests {
             rest.is_empty(),
             "a frame followed the close the cell sent: {rest:?}"
         );
+    }
+
+    /// A Durable Object's close handler is told that the host closed its socket
+    /// because the peer stopped reading (1011, with the reason), where any
+    /// other close the object sends still reads as an abnormal end (1006).
+    #[tokio::test]
+    async fn an_object_close_handler_sees_the_backlog_close_and_nothing_else_changes() {
+        for (code, reason, want) in [
+            (
+                1011,
+                celld::js::WS_BACKLOG_FULL,
+                (1011, celld::js::WS_BACKLOG_FULL.to_string(), false),
+            ),
+            (4001, "done", (1006, String::new(), false)),
+        ] {
+            let (near, _far) = tokio::io::duplex(64 * 1024);
+            let socket =
+                fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+            let (frames, receiver) = mpsc::unbounded_channel();
+            frames
+                .send(celld::js::WsOut::Close(code, reason.to_string()))
+                .unwrap();
+            let mut outputs = receiver;
+            let (close, _writer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                pump_cell_socket(socket, &mut outputs, false, |_| async { Ok(()) }),
+            )
+            .await
+            .expect("the pump did not end after the close");
+            assert_eq!(close.state, want, "close {code}");
+        }
+    }
+
+    /// The host's backlog close is never reported as clean: not on a Worker or
+    /// an outbound socket, where an application close is, and not on an object.
+    #[tokio::test]
+    async fn the_backlog_close_is_unclean_for_every_kind_of_socket() {
+        for clean_application_closes in [true, false] {
+            let (near, _far) = tokio::io::duplex(64 * 1024);
+            let socket =
+                fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+            let (frames, receiver) = mpsc::unbounded_channel();
+            frames
+                .send(celld::js::WsOut::Close(
+                    1011,
+                    celld::js::WS_BACKLOG_FULL.to_string(),
+                ))
+                .unwrap();
+            let mut outputs = receiver;
+            let (close, _writer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                pump_cell_socket(socket, &mut outputs, clean_application_closes, |_| async {
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("the pump did not end after the close");
+            assert_eq!(
+                close.state,
+                (1011, celld::js::WS_BACKLOG_FULL.to_string(), false),
+                "clean application closes: {clean_application_closes}"
+            );
+        }
     }
 }
