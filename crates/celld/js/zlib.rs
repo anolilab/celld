@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! zlib: the one-shot `__zlib` op and the streaming compression backend.
@@ -5,6 +6,15 @@
 //! `CompressionStream` and `DecompressionStream` need output chunk by chunk,
 //! so a stream keeps a live flate2 writer whose `Vec` sink is drained after
 //! every push. The one-shot op has no such state and runs to completion.
+//!
+//! A live writer is native memory V8 neither sees nor bounds: a gzip encoder
+//! holds roughly 300 KiB, a decoder roughly 75 KiB. Three rules bound it. The
+//! table is an isolate slot, so retiring an isolate frees every stream it still
+//! holds. JS releases a stream on its last flush, on cancel or abort, on a
+//! failed transform, and through a `FinalizationRegistry` when a stream is
+//! abandoned mid-flight. And an isolate holds at most [`MAX_LIVE_ZLIB_STREAMS`]
+//! at once, so a tenant that keeps streams reachable, or outruns the collector,
+//! is refused instead of growing the process.
 use super::*;
 
 pub(super) fn op_zlib(
@@ -156,19 +166,43 @@ impl ZlibStream {
     }
 }
 
-/// Live compression streams, keyed by an id JS holds across awaits.
+/// The most native compression streams one isolate may hold at once.
 ///
-/// **Process-wide, not per thread.** A `CompressionStream` outlives the turn
-/// that created it, and under D1 the next turn of that request runs on
-/// whichever tokio worker takes it — a thread-local table loses the stream,
-/// and a per-thread counter is worse than that: two workers hand out the same
-/// id, so one request's stream answers another's push. The ids are what JS
-/// holds, so they have to be unique across the process.
-static ZLIB_STREAMS: OnceLock<Mutex<HashMap<u64, ZlibStream>>> = OnceLock::new();
-static ZLIB_STREAM_NEXT: AtomicU64 = AtomicU64::new(1);
+/// Sized against the default 128 MiB V8 heap: 128 gzip encoders hold about
+/// 38 MiB, decoders about a quarter of that. Reaching it means streams were
+/// left open faster than the collector frees them; the constructor then throws
+/// a `RangeError`.
+const MAX_LIVE_ZLIB_STREAMS: usize = 128;
 
-fn zlib_streams() -> &'static Mutex<HashMap<u64, ZlibStream>> {
-    ZLIB_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Live compression streams for one isolate, keyed by an id JS holds across
+/// awaits.
+///
+/// An isolate slot, as `TextDecoders` is: a `CompressionStream` is a JS object,
+/// so it never leaves the isolate that made it, and every op that touches it
+/// runs under that isolate's `v8::Locker`, whichever tokio worker drives the
+/// turn. A process-wide table was emptied only by JS, so a stream left open
+/// stayed for the life of the process after its isolate was gone. Dropping the
+/// isolate now drops the table.
+///
+/// Ids count up per isolate and are never reused, so a finalizer's late release
+/// of a stream that already ended is a no-op.
+#[derive(Default)]
+struct ZlibStreams {
+    live: HashMap<u64, ZlibStream>,
+    next: u64,
+    /// Dropped with the table, so a test can see the isolate's teardown
+    /// release it. Never read: its drop is the observation.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    teardown_probe: Option<Arc<()>>,
+}
+
+/// The calling isolate's stream table, created on first use.
+fn zlib_streams<'a>(scope: &'a mut v8::PinScope) -> &'a mut ZlibStreams {
+    if scope.get_slot::<ZlibStreams>().is_none() {
+        scope.set_slot(ZlibStreams::default());
+    }
+    scope.get_slot_mut::<ZlibStreams>().expect("just set")
 }
 
 fn zlib_stream_return(
@@ -187,7 +221,9 @@ fn zlib_stream_return(
 }
 
 /// `__zlib_stream_new(format, decompress)` -> id. JS validates the format
-/// and throws the spec TypeError, so an unknown one here is a bug.
+/// and throws the spec TypeError, so an unknown one here is a bug. An isolate
+/// already holding [`MAX_LIVE_ZLIB_STREAMS`] gets a `RangeError` and no native
+/// state.
 pub(super) fn op_zlib_stream_new(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -195,9 +231,25 @@ pub(super) fn op_zlib_stream_new(
 ) {
     let format = args.get(0).to_rust_string_lossy(scope);
     let decompress = args.get(1).boolean_value(scope);
+    let streams = zlib_streams(scope);
+    if streams.live.len() >= MAX_LIVE_ZLIB_STREAMS {
+        let message = v8::String::new(
+            scope,
+            &format!(
+                "Too many open compression streams in this isolate (limit \
+                 {MAX_LIVE_ZLIB_STREAMS}); close, cancel or abort the ones \
+                 no longer in use."
+            ),
+        )
+        .unwrap();
+        let exception = v8::Exception::range_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    }
     let stream = ZlibStream::new(&format, decompress).expect("JS validated the compression format");
-    let id = ZLIB_STREAM_NEXT.fetch_add(1, Ordering::Relaxed);
-    zlib_streams().lock().unwrap().insert(id, stream);
+    streams.next += 1;
+    let id = streams.next;
+    streams.live.insert(id, stream);
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -211,21 +263,16 @@ pub(super) fn op_zlib_stream_push(
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
-    let result = {
-        let mut streams = zlib_streams().lock().unwrap();
-        let stream = streams
-            .get_mut(&id)
-            .ok_or_else(|| anyhow!("zlib stream already closed"));
-        match stream {
-            Ok(stream) => {
-                let out = stream.push(&bytes);
-                if out.is_err() {
-                    streams.remove(&id);
-                }
-                out
+    let streams = &mut zlib_streams(scope).live;
+    let result = match streams.get_mut(&id) {
+        Some(stream) => {
+            let out = stream.push(&bytes);
+            if out.is_err() {
+                streams.remove(&id);
             }
-            Err(error) => Err(error),
+            out
         }
+        None => Err(anyhow!("zlib stream already closed")),
     };
     zlib_stream_return(scope, rv, result);
 }
@@ -237,20 +284,260 @@ pub(super) fn op_zlib_stream_end(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let result = zlib_streams()
-        .lock()
-        .unwrap()
+    let result = zlib_streams(scope)
+        .live
         .remove(&id)
         .ok_or_else(|| anyhow!("zlib stream already closed"));
     zlib_stream_return(scope, rv, result.and_then(ZlibStream::finish));
 }
 
-/// `__zlib_stream_drop(id)` — cancelled/aborted transform cleanup.
+/// `__zlib_stream_drop(id)` — cancelled/aborted transform cleanup, and the
+/// `FinalizationRegistry` release of an abandoned stream. An id that already
+/// ended is a no-op.
 pub(super) fn op_zlib_stream_drop(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    zlib_streams().lock().unwrap().remove(&id);
+    zlib_streams(scope).live.remove(&id);
+}
+
+/// Native stream lifetimes: every way a stream ends releases its entry, the cap
+/// refuses the stream past it, collection releases an abandoned stream, and
+/// retiring the isolate releases whatever it still held. Every stream here is a
+/// small deflate-raw decoder or a short round trip.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::{Compat, RequestBody, Worker, WorkerConfig, WorkerConfigOptions};
+    use std::time::Instant;
+
+    const SCRIPT: &str = r#"
+const held = [];
+async function drain(readable) {
+  const reader = readable.getReader();
+  let length = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+  }
+  return length;
+}
+async function through(stream, input) {
+  const writer = stream.writable.getWriter();
+  const output = drain(stream.readable);
+  await writer.write(input);
+  await writer.close();
+  return output;
+}
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const n = Number(url.searchParams.get("n") ?? 0);
+    switch (url.pathname) {
+      case "/roundtrip": {
+        const input = new TextEncoder().encode("zlib ".repeat(4096));
+        for (const format of ["gzip", "deflate", "deflate-raw"]) {
+          await through(new CompressionStream(format), input);
+        }
+        return Response.json({ ok: true });
+      }
+      case "/release": {
+        // Held, so only the stream's own ending can release its entry.
+        const cancelled = new CompressionStream("gzip");
+        held.push(cancelled);
+        await cancelled.readable.cancel("done");
+        const aborted = new DecompressionStream("deflate");
+        held.push(aborted);
+        await aborted.writable.abort("done");
+        const poisoned = new DecompressionStream("gzip");
+        held.push(poisoned);
+        const writer = poisoned.writable.getWriter();
+        const read = drain(poisoned.readable).then(() => "resolved", (e) => e.name);
+        const wrote = await writer.write(new Uint8Array(16).fill(7))
+          .then(() => "resolved", (e) => e.name);
+        // A chunk that is not a BufferSource fails before any push, so the
+        // transform must still release its native entry.
+        const invalid = new CompressionStream("gzip");
+        held.push(invalid);
+        const iwriter = invalid.writable.getWriter();
+        const iread = drain(invalid.readable).then(() => "resolved", (e) => e.name);
+        const iwrote = await iwriter.write(123)
+          .then(() => "resolved", (e) => e.name);
+        return Response.json({ wrote, read: await read, iwrote, iread: await iread });
+      }
+      case "/fill":
+        for (let i = 0; i < n; i++) held.push(new DecompressionStream("deflate-raw"));
+        return Response.json({ ok: true });
+      case "/one":
+        try {
+          held.push(new DecompressionStream("deflate-raw"));
+          return Response.json({ ok: true });
+        } catch (e) {
+          return Response.json({ ok: false, name: e.name });
+        }
+      case "/cancel-one":
+        await held.pop().readable.cancel("done");
+        return Response.json({ ok: true });
+      case "/abandon":
+        for (let i = 0; i < n; i++) new DecompressionStream("deflate-raw");
+        return Response.json({ ok: true });
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
+"#;
+
+    /// Runs `test` on a thread created after V8 initialised: the protection-key
+    /// access an isolate needs is inherited at thread creation.
+    fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+        crate::runtime::init_v8();
+        crate::asyncrt::install_test_host_runtime();
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    fn load() -> Worker {
+        let config = WorkerConfig::new(WorkerConfigOptions {
+            src: SCRIPT.to_string(),
+            script_name: "compression-lifecycle".to_string(),
+            compat: Compat::default(),
+            ..Default::default()
+        });
+        Worker::load_config(Arc::new(config)).expect("load worker")
+    }
+
+    /// One request whose handler settles on promises alone, so its first turn
+    /// is the whole request. Answers the JSON body.
+    fn fetch(worker: &mut Worker, path: &str) -> serde_json::Value {
+        let (reply, mut receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            entrypoint: None,
+            invocation_limits: None,
+            url: format!("http://test{path}"),
+            method: "GET".to_string(),
+            body: RequestBody::Bytes(bytes::Bytes::new()),
+            headers: Vec::new(),
+            request_id: None,
+            tail_report: None,
+            reply,
+        };
+        let (entry, started) = worker.turn_begin(job, None);
+        drop(started);
+        let mut entry = entry.expect("request starts");
+        entry.abandon();
+        drop(entry);
+        let response = receive
+            .try_recv()
+            .expect("answered in one turn")
+            .expect("ok answer");
+        assert_eq!(response.status, 200, "{path} answered {}", response.status);
+        serde_json::from_slice(&response.body).expect("json body")
+    }
+
+    fn live(worker: &Worker) -> usize {
+        let inner = worker.inner.as_ref().expect("live worker");
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<ZlibStreams>()
+            .map_or(0, |streams| streams.live.len())
+    }
+
+    /// A full collection, then the foreground tasks it posted: V8 runs
+    /// `FinalizationRegistry` callbacks from one.
+    fn collect(worker: &mut Worker) {
+        worker.settle_heap();
+        let inner = worker.inner.as_ref().expect("live worker");
+        let (locker, _cells) = inner.lock();
+        let platform = v8::V8::get_current_platform();
+        for _ in 0..1024 {
+            if !v8::Platform::pump_message_loop(&platform, &locker, false) {
+                return;
+            }
+        }
+        panic!("foreground tasks kept coming after 1024 runs");
+    }
+
+    #[test]
+    fn round_trip_releases_on_flush() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            assert_eq!(fetch(&mut worker, "/roundtrip")["ok"], true);
+            assert_eq!(live(&worker), 0);
+        });
+    }
+
+    #[test]
+    fn cancel_abort_push_error_and_invalid_chunk_release_while_held() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            let report = fetch(&mut worker, "/release");
+            assert_eq!(report["wrote"], "TypeError", "{report}");
+            assert_eq!(report["read"], "TypeError", "{report}");
+            assert_eq!(report["iwrote"], "TypeError", "{report}");
+            assert_eq!(report["iread"], "TypeError", "{report}");
+            assert_eq!(live(&worker), 0);
+        });
+    }
+
+    #[test]
+    fn the_stream_past_the_cap_is_refused() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            fetch(&mut worker, &format!("/fill?n={MAX_LIVE_ZLIB_STREAMS}"));
+            assert_eq!(live(&worker), MAX_LIVE_ZLIB_STREAMS);
+            let refused = fetch(&mut worker, "/one");
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert_eq!(refused["name"], "RangeError", "{refused}");
+            assert_eq!(live(&worker), MAX_LIVE_ZLIB_STREAMS);
+            fetch(&mut worker, "/cancel-one");
+            assert_eq!(live(&worker), MAX_LIVE_ZLIB_STREAMS - 1);
+            assert_eq!(fetch(&mut worker, "/one")["ok"], true);
+        });
+    }
+
+    #[test]
+    fn abandoned_streams_release_after_collection() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            fetch(&mut worker, &format!("/abandon?n={MAX_LIVE_ZLIB_STREAMS}"));
+            assert_eq!(live(&worker), MAX_LIVE_ZLIB_STREAMS);
+            collect(&mut worker);
+            assert_eq!(live(&worker), 0);
+            assert_eq!(fetch(&mut worker, "/one")["ok"], true);
+        });
+    }
+
+    #[test]
+    fn retiring_an_isolate_releases_its_streams() {
+        on_engine_thread(|| {
+            let mut full = load();
+            let mut other = load();
+            fetch(&mut full, &format!("/fill?n={MAX_LIVE_ZLIB_STREAMS}"));
+            assert_eq!(
+                fetch(&mut other, "/one")["ok"],
+                true,
+                "the cap is per isolate"
+            );
+            let probe = Arc::new(());
+            let released = Arc::downgrade(&probe);
+            {
+                let inner = full.inner.as_ref().expect("live worker");
+                let (mut locker, _cells) = inner.lock();
+                let streams = locker
+                    .get_slot_mut::<ZlibStreams>()
+                    .expect("the isolate made streams");
+                assert_eq!(streams.live.len(), MAX_LIVE_ZLIB_STREAMS);
+                streams.teardown_probe = Some(probe);
+            }
+            drop(full);
+            assert!(
+                released.upgrade().is_none(),
+                "the retired isolate's stream table outlived it"
+            );
+            assert_eq!(live(&other), 1);
+        });
+    }
 }

@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -1289,10 +1290,18 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             let s = v8::String::new(tc, &v).unwrap();
             r.resolve(tc, s.into());
         }
-        Ok(asyncrt::OpOut::Bytes(b)) => {
-            let v = bytes_value(tc, b);
-            r.resolve(tc, v);
-        }
+        Ok(asyncrt::OpOut::Bytes(b)) => match bytes_value(tc, b) {
+            Ok(v) => {
+                r.resolve(tc, v);
+            }
+            // The bytes cannot be presented, so the promise must not resolve
+            // with a value the guest would have to guess at: the reader gets
+            // the `RangeError` V8 would have raised for a refused allocation.
+            Err(refusal) => {
+                let exception = host_store_error(tc, &refusal);
+                r.reject(tc, exception);
+            }
+        },
         Err(e) => {
             let s = v8::String::new(tc, &e).unwrap();
             let ex = v8::Exception::error(tc, s);
@@ -1301,12 +1310,125 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
     }
 }
 
-/// Move `bytes` into a `Uint8Array` without copying.
-fn bytes_value<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
+/// The backing-store budget of the isolate this scope belongs to.
+///
+/// Every isolate `load_config` builds has one, held in [`HeapLimitState`];
+/// `None` means this scope is not on a Worker isolate and there is nothing to
+/// charge.
+fn backing_store_budget(
+    scope: &mut v8::PinScope,
+) -> Option<Arc<array_buffer_budget::BackingStoreBudget>> {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .map(|state| state.external.clone())
+}
+
+/// A store for bytes the host already owns, charged to this isolate's budget.
+///
+/// Answers [`array_buffer_budget::HostStoreRefusal`] when the bytes would take
+/// the isolate past its ceiling, and **schedules no exception**: V8 forbids
+/// running JavaScript operations once an exception is pending, and a caller may
+/// have to abandon a half-built row, batch or argument list. Each caller either
+/// throws at an op boundary, rejects a promise, or propagates the error before
+/// touching V8 again.
+fn host_backing_store(
+    scope: &mut v8::PinScope,
+    bytes: Vec<u8>,
+) -> Result<v8::SharedRef<v8::BackingStore>, array_buffer_budget::HostStoreRefusal> {
+    let Some(budget) = backing_store_budget(scope) else {
+        return Ok(v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared());
+    };
+    // A guest allocation that does not fit makes V8 collect and retry. A host
+    // store gets the same, or buffers the guest dropped but the collector has
+    // not freed yet would refuse it. The collection frees their bytes before it
+    // returns. Like V8's retry, it runs only for a store that would otherwise
+    // be refused, and never for one larger than the whole cap, which no
+    // collection can make room for.
+    let retained = bytes.capacity();
+    if retained <= budget.cap() && !budget.fits(retained) {
+        scope.low_memory_notification();
+    }
+    array_buffer_budget::host_store(&budget, bytes).map(|store| store.make_shared())
+}
+
+/// The `RangeError` a refusal becomes at a JavaScript boundary: the shape V8
+/// raises for a refused allocation, naming the budget.
+fn host_store_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    refusal: &array_buffer_budget::HostStoreRefusal,
+) -> v8::Local<'s, v8::Value> {
+    let message = v8::String::new(scope, &refusal.to_string()).unwrap();
+    v8::Exception::range_error(scope, message)
+}
+
+/// Schedule the refusal's `RangeError`; the caller must return without running
+/// further JavaScript.
+fn throw_host_store_refusal(
+    scope: &mut v8::PinScope,
+    refusal: &array_buffer_budget::HostStoreRefusal,
+) {
+    let exception = host_store_error(scope, refusal);
+    scope.throw_exception(exception);
+}
+
+/// The same `RangeError`, for a refusal that arrives **after** the statement it
+/// belongs to ran.
+///
+/// A SQLite cursor yields a write statement's first `RETURNING` row only after
+/// the write itself was applied, and closing the cursor keeps that write. A row
+/// whose BLOB the budget cannot pay for is therefore refused after the write
+/// exists, and a guest that retried on the plain budget message would apply it
+/// twice. The distinct text says the effects were applied. It does not claim
+/// they stand: if the error escapes a `transaction()` or `transactionSync()`
+/// callback, that transaction rolls them back.
+fn throw_host_store_refusal_after_write(
+    scope: &mut v8::PinScope,
+    refusal: &array_buffer_budget::HostStoreRefusal,
+) {
+    let message = v8::String::new(
+        scope,
+        &format!(
+            "{refusal}. The statement had already executed and its effects were \
+             applied; only the returned row was refused. Do not retry it unless an \
+             enclosing transaction rolled it back"
+        ),
+    )
+    .unwrap();
+    let exception = v8::Exception::range_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// Move `bytes` into a `Uint8Array` without copying, charged to the isolate's
+/// backing-store budget.
+///
+/// A refusal is a value, not a pending exception; see [`host_backing_store`].
+/// Callers that can propagate an error should let it, callers at a synchronous
+/// op boundary use [`bytes_value_or_throw`], and promise paths reject with
+/// [`host_store_error`].
+fn bytes_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
     let len = bytes.len();
-    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let store = host_backing_store(scope, bytes)?;
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
-    v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into()
+    Ok(v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into())
+}
+
+/// [`bytes_value`] for a synchronous op callback: throws the refusal's
+/// `RangeError` and answers `None`, so the caller returns with nothing else
+/// passed to (or set on) the guest.
+fn bytes_value_or_throw<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    match bytes_value(scope, bytes) {
+        Ok(value) => Some(value),
+        Err(refusal) => {
+            throw_host_store_refusal(scope, &refusal);
+            None
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2131,6 +2253,29 @@ impl WorkerIsolate {
         let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
             return;
         };
+        // A host store has no V8 collect-and-retry behind it, so buffers the
+        // guest dropped but the collector has not freed would refuse the next
+        // request body. Collect before the turn when the budget is past its
+        // recovery share. An isolate that legitimately keeps that much alive
+        // would pay a full collection every time, so each collection that frees
+        // little doubles the wait for the next one, and the wait starts over
+        // once the budget drains.
+        if state.external.used_share() >= HEAP_RECOVERY_SHARE {
+            let due = state
+                .external_nudge
+                .lock()
+                .is_ok_and(|mut backoff| backoff.due(Instant::now()));
+            if due {
+                let before = state.external.used();
+                locker.low_memory_notification();
+                state.external_nudges.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut backoff) = state.external_nudge.lock() {
+                    backoff.collected(before, state.external.used());
+                }
+            }
+        } else if let Ok(mut backoff) = state.external_nudge.lock() {
+            backoff.drained();
+        }
         if !state.excessively_exceeded.load(Ordering::Relaxed) {
             return;
         }
@@ -2215,6 +2360,12 @@ const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
 
 struct HeapLimitState {
     excessively_exceeded: AtomicBool,
+    /// Backing-store memory this isolate's ArrayBuffer allocator handed out plus
+    /// the host's own stores, and the ceiling both enforce.
+    external: Arc<array_buffer_budget::BackingStoreBudget>,
+    /// When the budget may buy another collection before a turn.
+    external_nudge: Mutex<array_buffer_budget::NudgeBackoff>,
+    external_nudges: AtomicUsize,
     /// The limit V8 gave this isolate, before any emergency extension.
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
@@ -3994,7 +4145,12 @@ fn install_trace<'s>(
 ) -> Option<v8::Local<'s, v8::Value>> {
     let context = trace?;
     let previous = scope.get_continuation_preserved_embedder_data();
-    let buffer = v8::ArrayBuffer::new(scope, 25);
+    // A host-owned store, not `v8::ArrayBuffer::new`: that call aborts the
+    // process when the isolate's allocator refuses, and a 25-byte trace rider is
+    // host bookkeeping rather than guest data, so it is not charged to the
+    // guest's budget. One such buffer exists per in-flight traced turn.
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(vec![0_u8; 25]).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
     let data = buffer.get_backing_store().data()?;
     let bytes = data.as_ptr() as *mut u8;
     // SAFETY: a freshly created 25-byte buffer, written before any JS
@@ -4817,7 +4973,7 @@ fn begin_entrypoint_rpc(
         let entrypoint = v8::String::new(tc, entrypoint).unwrap();
         let (path, args) = match operation {
             crate::WorkerRpcOperation::Get { path } => (path, v8::null(tc).into()),
-            crate::WorkerRpcOperation::Call { path, args } => (path, bytes_value(tc, args)),
+            crate::WorkerRpcOperation::Call { path, args } => (path, bytes_value(tc, args)?),
         };
         let path = path
             .iter()
@@ -4827,7 +4983,7 @@ fn begin_entrypoint_rpc(
         // The caller's props, structured-clone bytes like `args`. `local` stays
         // false: the call crossed an isolate boundary.
         let local = v8::Boolean::new(tc, false);
-        let props = bytes_value(tc, props);
+        let props = bytes_value(tc, props)?;
         let recv = v8::undefined(tc).into();
         begin_event_context(tc)?;
         let ret = f
@@ -5100,7 +5256,7 @@ fn queue_batch_value<'s>(
         set_queue_property(scope, object, "id", id.into())?;
         let timestamp = v8::Number::new(scope, message.timestamp_ms as f64);
         set_queue_property(scope, object, "timestamp", timestamp.into())?;
-        let body = bytes_value(scope, message.body);
+        let body = bytes_value(scope, message.body)?;
         set_queue_property(scope, object, "body", body)?;
         let content_type = v8::String::new(scope, message.content_type.as_str()).unwrap();
         set_queue_property(scope, object, "contentType", content_type.into())?;
@@ -5170,11 +5326,14 @@ fn begin_queue(
 }
 
 /// for the JSON flavor, a `Uint8Array` for structured clone.
-fn rpc_data_value<'s>(scope: &mut v8::PinScope<'s, '_>, data: RpcData) -> v8::Local<'s, v8::Value> {
-    match data {
+fn rpc_data_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: RpcData,
+) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
+    Ok(match data {
         RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
-        RpcData::V8(bytes) => bytes_value(scope, bytes.into()),
-    }
+        RpcData::V8(bytes) => bytes_value(scope, bytes.into())?,
+    })
 }
 
 /// The inverse: `__dispatchRpc` answers in the flavor it was asked in.
@@ -5472,7 +5631,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                     // of the routing seam collecting it first.
                     let (body_value, stream_id) = match body {
                         RequestBody::Bytes(bytes) => {
-                            (bytes_value(tc, bytes.into()), v8::null(tc).into())
+                            (bytes_value(tc, bytes.into())?, v8::null(tc).into())
                         }
                         RequestBody::Stream(id) => (
                             v8::undefined(tc).into(),
@@ -5524,7 +5683,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                     let arguments = [
                         v8::String::new(tc, &scope).unwrap().into(),
                         v8::String::new(tc, &method).unwrap().into(),
-                        rpc_data_value(tc, args),
+                        rpc_data_value(tc, args)?,
                     ];
                     let recv = v8::undefined(tc).into();
                     f.call(tc, recv, &arguments)
@@ -5581,7 +5740,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                         WsIn::Text(text) => {
                             ("__wsMessage", v8::String::new(tc, &text).unwrap().into())
                         }
-                        WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)),
+                        WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)?),
                     };
                     let f = internal_function(tc, name)?;
                     let arguments = [
@@ -5953,7 +6112,7 @@ fn start_fetch<'s>(
         FetchTarget::Entrypoint(entrypoint) => {
             let dispatch = internal_function(tc, "__dispatchEntrypointFetch")?;
             let name = v8::String::new(tc, &entrypoint.name).unwrap();
-            let props = bytes_value(tc, entrypoint.props);
+            let props = bytes_value(tc, entrypoint.props)?;
             // Settlement and synchronous-throw cleanup both close this host
             // frame. The dispatcher supplies its own handler context, but
             // omitting the outer frame would leave those paths unbalanced.
@@ -6020,13 +6179,25 @@ impl Worker {
         let do_classes = config.do_classes.as_slice();
         let node = config.node.as_str();
         let compat = config.compat;
-        let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
+        let heap_limit = v8_heap_limit_bytes();
+        // Before the isolate exists, because V8 takes the allocator with its
+        // creation: every `new ArrayBuffer(n)` in the guest draws on this budget
+        // from the first line of the module.
+        let backing_stores = array_buffer_budget::BackingStoreBudget::new(
+            array_buffer_budget::external_limit_bytes(heap_limit),
+        );
+        let params = v8::CreateParams::default()
+            .heap_limits(0, heap_limit)
+            .array_buffer_allocator(array_buffer_budget::allocator(&backing_stores).make_shared());
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
+            external: backing_stores,
+            external_nudge: Mutex::new(array_buffer_budget::NudgeBackoff::default()),
+            external_nudges: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
         });
@@ -6312,7 +6483,8 @@ impl Worker {
                 //   state is a raw pointer into the `HeapLimitState` above;
                 // - `host_import_module_dynamically`, a bare fn pointer that
                 //   captures nothing;
-                // - a default `CreateParams` allocator, owned by V8.
+                // - the isolate's `ArrayBuffer` allocator, whose only state is
+                //   an `Arc` of atomic counters.
                 //
                 // Nothing else is attached, and the assertion fails the build
                 // if a slot type ever stops being thread-safe.
@@ -6362,6 +6534,41 @@ impl Worker {
         // The source identity belongs to this installed SQLite turn. Reading
         // it from the pool after this guard drops reaches no cell connection.
         Ok(observe_alarm(cell, alarm))
+    }
+
+    /// The backing-store budget as `(charged bytes, ceiling)`, for a test that
+    /// measures the allocator rather than the guest.
+    #[cfg(test)]
+    pub(crate) fn backing_store_budget_for_test(&self) -> Option<(usize, usize)> {
+        let inner = self.inner.as_ref()?;
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<Arc<HeapLimitState>>()
+            .map(|state| (state.external.used(), state.external.cap()))
+    }
+
+    /// Lower the isolate's backing-store ceiling. Only for a test: the production
+    /// ceiling comes from `CELLD_V8_EXTERNAL_LIMIT_MB`, which a test process
+    /// cannot set per isolate.
+    #[cfg(test)]
+    pub(crate) fn set_external_limit_for_test(&self, bytes: usize) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let (locker, _cells) = inner.lock();
+        if let Some(state) = locker.get_slot::<Arc<HeapLimitState>>() {
+            state.external.set_cap(bytes);
+        }
+    }
+
+    /// How many collections the backing-store budget has bought, for a test.
+    #[cfg(test)]
+    pub(crate) fn external_nudges_for_test(&self) -> Option<usize> {
+        let inner = self.inner.as_ref()?;
+        let (locker, _cells) = inner.lock();
+        locker
+            .get_slot::<Arc<HeapLimitState>>()
+            .map(|state| state.external_nudges.load(Ordering::Relaxed))
     }
 
     /// Collect objects left by cell adoption after an isolate becomes full.
@@ -9138,7 +9345,10 @@ fn op_rpc_signal_poll(
     let signals = rpc_signals().lock().unwrap();
     match signals.get(&signal) {
         Some(RpcSignalState::Aborted(reason)) => {
-            rv.set(bytes_value(scope, reason.clone()));
+            let Some(reason) = bytes_value_or_throw(scope, reason.clone()) else {
+                return;
+            };
+            rv.set(reason);
         }
         Some(RpcSignalState::Live(_)) => {}
         None => rv.set(v8::null(scope).into()),
@@ -10300,14 +10510,17 @@ fn webcrypto_return_bytes(
     mut rv: v8::ReturnValue<v8::Value>,
     bytes: &[u8],
 ) {
-    let buffer = v8::ArrayBuffer::new(scope, bytes.len());
-    if !bytes.is_empty() {
-        let store = buffer.get_backing_store();
-        let destination = unsafe {
-            std::slice::from_raw_parts_mut(store.data().unwrap().as_ptr() as *mut u8, bytes.len())
-        };
-        destination.copy_from_slice(bytes);
-    }
+    // One copy either way: the bytes move into a `Vec` the store owns instead of
+    // into a store V8 allocated. `v8::ArrayBuffer::New` aborts the process when
+    // the allocator refuses, while a host store past the budget is refused here
+    // with a `RangeError` the guest catches.
+    let store = match host_backing_store(scope, bytes.to_vec()) {
+        Ok(store) => store,
+        // The op answers nothing: an empty view would read as a valid
+        // zero-length answer to bytes that were never delivered.
+        Err(refusal) => return throw_host_store_refusal(scope, &refusal),
+    };
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
     let view = v8::Uint8Array::new(scope, buffer, 0, bytes.len()).unwrap();
     rv.set(view.into());
 }
@@ -10514,6 +10727,7 @@ fn op_heap_over_admission_share(
 // calls the very functions the ops call rather than a second implementation
 // of the object record.
 mod ai_ops;
+mod array_buffer_budget;
 pub(crate) mod r2_ops;
 mod storage_ops;
 mod vfs;
@@ -10726,7 +10940,10 @@ fn op_atob(
             // for a typed view, so a 25 MiB value does not become 25 million
             // JavaScript numbers before the cell can store it.
             if args.get(1).boolean_value(scope) {
-                rv.set(bytes_value(scope, bytes));
+                let Some(value) = bytes_value_or_throw(scope, bytes) else {
+                    return;
+                };
+                rv.set(value);
                 return;
             }
             // atob returns a binary string (latin1)
@@ -12301,11 +12518,11 @@ fn op_btoa(
 /// Live streaming decoders for one isolate, keyed by an id JS holds across
 /// awaits.
 ///
-/// An isolate slot rather than a process-wide `Mutex<HashMap<..>>` like
-/// [`zlib_streams`]. The reason that one is process-wide holds here too — a
-/// `TextDecoder` in streaming mode outlives the turn that made it, and the
-/// next turn can run on a different tokio worker — but it argues against a
-/// *thread-local*, not against this. A `TextDecoder` is a JS object, so it
+/// An isolate slot rather than a process-wide `Mutex<HashMap<..>>`; the
+/// compression streams in `zlib.rs` follow the same rule. A `TextDecoder` in
+/// streaming mode outlives the turn that made it, and the next turn can run on
+/// a different tokio worker — but that argues against a *thread-local*, not
+/// against this. A `TextDecoder` is a JS object, so it
 /// never leaves the isolate that made it, and every op that touches its
 /// decoder runs under that isolate's `v8::Locker`. The lock the embedder
 /// already holds is what makes the access exclusive, which `&mut Isolate`
@@ -12527,7 +12744,7 @@ fn make_incoming_request<'s>(
     let stream_id = body.stream_id();
     let (body, stream_id) = match stream_id {
         None => (
-            bytes_value(tc, body.into_held_bytes().unwrap()),
+            bytes_value(tc, body.into_held_bytes().unwrap())?,
             v8::undefined(tc).into(),
         ),
         Some(id) => (
@@ -12578,7 +12795,7 @@ fn make_request<'s>(
     let u = v8::String::new(tc, url).unwrap();
     let m = v8::String::new(tc, method).unwrap();
     let bytes = body.into_held_bytes().unwrap_or_default();
-    let b = bytes_value(tc, bytes);
+    let b = bytes_value(tc, bytes)?;
     let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
     let recv = v8::undefined(tc).into();
     f.call(tc, recv, &[u.into(), m.into(), b, h.into()])

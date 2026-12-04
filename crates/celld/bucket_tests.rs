@@ -550,10 +550,16 @@ async fn the_verdict_names_the_rejection_kind() {
     )
     .await;
     let verdict = bucket
-        .put_cas_verdict("record", b"body".to_vec(), None)
+        .put_cas_verdict("record", b"body".to_vec(), Some("etag"))
         .await
         .expect("a 409 is a clean rejection");
     assert_eq!(verdict, CasPut::Rejected { conflict: true });
+    // A create has no guard to retry: whatever the status, it is a lost race.
+    let verdict = bucket
+        .put_cas_verdict("record", b"body".to_vec(), None)
+        .await
+        .expect("a lost create is a clean rejection");
+    assert_eq!(verdict, CasPut::Rejected { conflict: false });
     server.abort();
 
     let (bucket, requests, server) = serve_puts(

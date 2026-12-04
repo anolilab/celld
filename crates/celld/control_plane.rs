@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // Managed control-plane sessions execute outside the Actor execution domain.
@@ -1031,10 +1032,12 @@ where
     T: FnMut(String) -> TFut,
     TFut: Future<Output = anyhow::Result<Option<String>>>,
 {
-    use fastwebsockets::{FragmentCollectorRead, Payload};
+    use fastwebsockets::Payload;
 
     let (reader, writer) = socket.split(tokio::io::split);
-    let mut reader = FragmentCollectorRead::new(reader);
+    // The same message cap as every tenant socket: an over-cap message ends the
+    // read with FrameTooLarge, and the session with it.
+    let mut reader = crate::ws_message::CappedFragmentReader::new(reader);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
 
     let mut ticker = tokio::time::interval(heartbeat_period);

@@ -1159,10 +1159,13 @@ impl Bucket {
                 }
                 Err(error) if is_clean_cas_rejection(&error) => {
                     // Log the kind, not just the fact: a 409 `AlreadyExists`
-                    // is a transient conflict a same-guard retry may clear,
-                    // while a 412 `Precondition` is a lost race that needs a
-                    // fresh read.
-                    let conflict = matches!(error, Error::AlreadyExists { .. });
+                    // on an update is a transient conflict a same-guard retry
+                    // may clear, while a 412 `Precondition` is a lost race that
+                    // needs a fresh read. A create has no guard to retry, and
+                    // S3 answers a lost create with a 412 that `object_store`
+                    // also maps to `AlreadyExists`, so a create is never a
+                    // conflict.
+                    let conflict = token.is_some() && matches!(error, Error::AlreadyExists { .. });
                     tracing::debug!(
                         key = key.as_str(),
                         scheme = self.scheme(),

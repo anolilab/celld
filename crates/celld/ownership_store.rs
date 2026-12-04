@@ -2308,7 +2308,15 @@ impl BucketOwnership {
             // A 409-style conflict keeps the attempted guard: the core
             // retries it unchanged instead of spending a readback on an
             // ETag it already holds.
-            crate::bucket::CasPut::Rejected { conflict: true } => Ok(LeaseCasOutcome::Conflict),
+            crate::bucket::CasPut::Rejected { conflict: true } => {
+                // The store is still working on a conflicting operation:
+                // give it a moment before the core's retry lands. This sits
+                // inside the attempt the shell bounds to half the remaining
+                // authority, so the wait can only turn into an ambiguous
+                // answer inside that bound, never run past it.
+                crate::asyncrt::sleep(std::time::Duration::from_millis(25)).await;
+                Ok(LeaseCasOutcome::Conflict)
+            }
             crate::bucket::CasPut::Rejected { conflict: false } => Ok(LeaseCasOutcome::Rejected),
         }
     }
