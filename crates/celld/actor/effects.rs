@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Effect dispatch keeps ordinary work off the core's lease timer thread.
@@ -19,6 +20,10 @@ pub(crate) enum LeaseRequest {
     ReadSelf {
         op: OpId,
         node: String,
+        /// The prior record's peer-visible expiry for a renewal readback.
+        /// Bounds the read to half the remaining authority; `None`
+        /// (initial acquisition) reads unbounded.
+        authority_expires_ms: Option<u64>,
     },
     Cas {
         op: OpId,
@@ -72,8 +77,30 @@ impl StepOutput {
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
         let ownership = ownership.clone();
         let future: EffectFuture = match request {
-            LeaseRequest::ReadSelf { op, node } => Box::pin(async move {
-                let result = ownership.read_self_node_lease(&node).await;
+            LeaseRequest::ReadSelf {
+                op,
+                node,
+                authority_expires_ms,
+            } => Box::pin(async move {
+                // A renewal readback that hangs on a stalled store wedges
+                // every renewal behind it until the fence timer, with proven
+                // headroom left. Bound it like the CAS arm and report a
+                // timeout as definite: a read commits nothing, and the core
+                // retries from preserved authority.
+                let result = match authority_expires_ms {
+                    Some(expires_ms) => {
+                        let remaining = expires_ms.saturating_sub(now_ms());
+                        let bound =
+                            std::time::Duration::from_millis((remaining / 2).clamp(250, 2_500));
+                        match crate::asyncrt::timeout(bound, ownership.read_self_node_lease(&node))
+                            .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(Failure::Definite),
+                        }
+                    }
+                    None => ownership.read_self_node_lease(&node).await,
+                };
                 CompletedEffect::plain(Event::SelfNodeLeaseRead {
                     op,
                     now_ms: now_ms(),
@@ -247,6 +274,54 @@ mod tests {
             message: "task failed".to_owned(),
             cancelled,
         })
+    }
+
+    /// The readback after a failed renewal runs out of the authority the node
+    /// has left. A store that never answers it must hand the core a definite
+    /// failure while that authority remains, so the core retries instead of
+    /// waiting on the read until the fence.
+    #[tokio::test]
+    async fn a_renewal_readback_on_a_stalled_store_ends_within_the_authority() {
+        use crate::actor::{MemoryOwnership, Ownership};
+        use crate::ownership_store::now_ms;
+        use celld_logic::{Event, Failure};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        crate::asyncrt::install_test_host_runtime();
+        let memory = Arc::new(Mutex::new(MemoryOwnership {
+            node: "n".to_owned(),
+            owners: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            next_etag: 1,
+        }));
+        let ownership = Ownership::Memory(memory.clone());
+        // The held lock is the store that does not answer.
+        let _stalled = memory.lock().await;
+        let mut out = super::StepOutput::default();
+        out.lease(
+            super::LeaseRequest::ReadSelf {
+                op: 7,
+                node: "n".to_owned(),
+                authority_expires_ms: Some(now_ms() + 1_000),
+            },
+            &ownership,
+        );
+        let Some(super::EffectJob::Lease(read)) = out.effects.pop() else {
+            panic!("the readback is a lease effect");
+        };
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the readback ends while authority remains");
+        assert!(matches!(
+            completed.event,
+            Event::SelfNodeLeaseRead {
+                op: 7,
+                result: Err(Failure::Definite),
+                ..
+            }
+        ));
     }
 
     #[test]
