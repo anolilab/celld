@@ -391,6 +391,17 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
         bucket.put_cas(&key, tombstone, Some(&etag)).await?;
         return Ok(false);
     }
+    // A record with no log is deleted outright, and a session whose lease is
+    // missing is judged by what it left under `log/<node>/`: bundles or
+    // checkpoints an earlier generation's cleanup has not finished removing
+    // would read as a lost session. Keep the record until they are gone; the
+    // node's next boot, or the next seal, settles them.
+    if !crate::node_log::surviving_generations(bucket, node)
+        .await?
+        .is_empty()
+    {
+        return Ok(false);
+    }
     // No conditional delete in object_store: fence with a CAS tombstone
     // (`expires_ms: 0`, still a dead record), then delete. A crash between
     // the two leaves a record that still reads as dead and retires on the
@@ -484,6 +495,28 @@ mod boot_address_retirement_tests {
                 .unwrap();
             assert!(retire_dead_node(&bucket, "dead", 1_000_000).await.unwrap());
             assert!(address_is_live(&bucket).await);
+        });
+    }
+
+    // A record with no log is not deleted while an earlier generation's
+    // bundles or checkpoints still sit under its prefix: with the lease gone
+    // they would read as a lost session.
+    #[test]
+    fn a_logless_lease_stays_while_session_objects_remain() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let bucket = crate::dev::open_local_bucket(&dir.path().join("store.db")).unwrap();
+            bucket.put("nodes/dead.json", lease(1, "g3")).await.unwrap();
+            bucket
+                .put("log/dead/g2/bundle/e1-1.ltxb", vec![7u8; 8])
+                .await
+                .unwrap();
+            assert!(!retire_dead_node(&bucket, "dead", 1_000_000).await.unwrap());
+            assert!(bucket.get("nodes/dead.json").await.unwrap().is_some());
+
+            bucket.delete("log/dead/g2/bundle/e1-1.ltxb").await.unwrap();
+            assert!(retire_dead_node(&bucket, "dead", 1_000_000).await.unwrap());
+            assert!(bucket.get("nodes/dead.json").await.unwrap().is_none());
         });
     }
 
