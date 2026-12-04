@@ -1025,10 +1025,12 @@ struct PendingTrim {
     /// Bumped whenever an eviction adds files or restarts the grace, so a pass
     /// that read the ownership record can tell that the entry changed under it.
     generation: u64,
-    /// Where uploads that completed after an eviction drained its journal put
-    /// their keys, with the end of the snapshot that eviction published. Only
-    /// the keys that snapshot covers are deleted.
-    late: Vec<(LateKeys, u64)>,
+    /// Where uploads that completed after the newest eviction drained its
+    /// journal put their keys, with the end of the snapshot that eviction
+    /// published. Only the keys that snapshot covers are deleted. An entry
+    /// holds one sink: an earlier eviction's sink is folded into `files` when
+    /// the next eviction of the epoch parks, because that residency is over.
+    late: Option<(LateKeys, u64)>,
     /// The earliest monotonic time a pass examines the entry again after its
     /// ownership read failed, so entries that keep failing do not keep the
     /// later ones from being examined.
@@ -1062,7 +1064,12 @@ const TRIM_REQUESTS_IN_FLIGHT: usize = 4;
 /// the rest for the next.
 const PENDING_TRIMS_PER_PASS: usize = 64;
 
-/// The most keys held for later across every evicted cell. A key is a level and
+/// The most keys one late-upload sink takes. Uploads in flight when an
+/// eviction drains the journal are a few rounds, so this is generous.
+const LATE_KEYS_MAX: usize = 64;
+
+/// The most keys held for later across every evicted cell, a sink counted as
+/// `LATE_KEYS_MAX` whether or not it is full. A key is a level and
 /// two txids, 24 bytes, so the cap is about 24 MB of keys, plus the map's own
 /// bookkeeping per evicted cell. An eviction past it leaves its objects for
 /// epoch GC.
@@ -1090,7 +1097,7 @@ fn note_epoch_upload(handle: &Cell, level: i32, min_txid: u64, max_txid: u64) {
         .as_ref()
     {
         let mut late = late.lock().expect("trim sink poisoned");
-        if late.len() < EPOCH_UPLOAD_JOURNAL_MAX {
+        if late.len() < LATE_KEYS_MAX {
             late.push((level, min_txid, max_txid));
         }
         return;
@@ -3820,7 +3827,10 @@ impl LtxRepl {
         late: Option<(LateKeys, u64)>,
     ) {
         let mut pending = self.pending_trims.lock().unwrap();
-        if pending.held + files.len() > PENDING_TRIM_ENTRIES_MAX {
+        // A sink counts as LATE_KEYS_MAX held keys, so the keys that land in it
+        // later stay inside the cap without being counted one by one.
+        let reserve = if late.is_some() { LATE_KEYS_MAX } else { 0 };
+        if pending.held + reserve + files.len() > PENDING_TRIM_ENTRIES_MAX {
             warn!(
                 event = "eviction_epoch_trim",
                 cell, epoch, "too many superseded objects are waiting; these stay for epoch GC"
@@ -3828,7 +3838,7 @@ impl LtxRepl {
             return;
         }
         let evicted_ms = asyncrt::mono_ms();
-        pending.held += files.len();
+        let mut held = pending.held;
         let trim = pending
             .by_stream
             .entry((cell.to_string(), epoch))
@@ -3837,17 +3847,35 @@ impl LtxRepl {
                 client,
                 evicted_ms,
                 generation: 0,
-                late: Vec::new(),
+                late: None,
                 retry_at_ms: 0,
             });
         // Another eviction of the same epoch (a cell that woke at its own
-        // epoch) restarts the grace for everything the entry holds, and the
-        // new generation tells a pass that already chose the entry.
+        // epoch) ends the residency whose sink the entry holds, so that sink's
+        // keys join the entry's files and the sink is dropped: an entry never
+        // holds more than one.
+        if let Some((old, snapshot_max)) = trim.late.take() {
+            held -= LATE_KEYS_MAX;
+            let folded: Vec<_> = old
+                .lock()
+                .expect("trim sink poisoned")
+                .drain(..)
+                .filter(|(level, _, max_txid)| {
+                    *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
+                })
+                .collect();
+            held += folded.len();
+            trim.files.extend(folded);
+        }
+        held += files.len() + reserve;
+        // The grace restarts for everything the entry holds, and the new
+        // generation tells a pass that already chose the entry.
         trim.files.extend(files);
-        trim.late.extend(late);
+        trim.late = late;
         trim.evicted_ms = evicted_ms;
         trim.generation += 1;
         trim.retry_at_ms = 0;
+        pending.held = held;
     }
 
     /// Delete the per-cell objects that evictions' snapshots superseded, for
@@ -3972,7 +4000,14 @@ impl LtxRepl {
                 match pending.by_stream.get(&(cell.clone(), epoch)) {
                     Some(trim) if trim.generation == generation => {
                         let trim = pending.by_stream.remove(&(cell.clone(), epoch));
-                        pending.held -= trim.as_ref().map_or(0, |trim| trim.files.len());
+                        pending.held -= trim.as_ref().map_or(0, |trim| {
+                            trim.files.len()
+                                + if trim.late.is_some() {
+                                    LATE_KEYS_MAX
+                                } else {
+                                    0
+                                }
+                        });
                         trim
                     }
                     // An eviction added files while the record was read. They
@@ -3996,7 +4031,7 @@ impl LtxRepl {
             // The uploads that completed after the journal was drained, which
             // the snapshot also covers, go with the rest.
             let mut files = trim.files;
-            for (late, snapshot_max) in trim.late {
+            if let Some((late, snapshot_max)) = trim.late {
                 files.extend(late.lock().expect("trim sink poisoned").drain(..).filter(
                     |(level, _, max_txid)| {
                         *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max

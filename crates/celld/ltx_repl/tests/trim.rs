@@ -769,3 +769,59 @@ fn the_trim_setting_is_off_by_default_and_read_from_the_environment() {
     assert!(on.trim_superseded);
     assert_eq!(on.epoch_gc_grace_ms, Some(60_000));
 }
+
+/// A cell that wakes at its own epoch and is evicted again before its trim runs
+/// parks again and again. The entry keeps one sink, and the keys held, sinks
+/// included, stay within the cap.
+#[test]
+fn repeated_evictions_of_one_epoch_cannot_exhaust_the_pending_list() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        for _ in 0..200 {
+            // Uploads that landed after the drain: a full sink.
+            let sink: LateKeys = Arc::new(Mutex::new(
+                (0..LATE_KEYS_MAX as u64)
+                    .map(|txid| (0, txid, txid))
+                    .collect(),
+            ));
+            let files = (0..8192_u64).map(|txid| (0, txid, txid)).collect();
+            rig.ltx
+                .park_trim(CELL, 1, client(), files, Some((sink, u64::MAX)));
+            let held = rig.ltx.pending_trims.lock().unwrap().held;
+            assert!(held <= PENDING_TRIM_ENTRIES_MAX, "the cap holds: {held}");
+        }
+
+        let pending = rig.ltx.pending_trims.lock().unwrap();
+        assert_eq!(pending.by_stream.len(), 1);
+        let entry = pending.by_stream.values().next().unwrap();
+        assert_eq!(
+            pending.held,
+            entry.files.len() + LATE_KEYS_MAX,
+            "the count is the files and one sink"
+        );
+    });
+}
+
+/// A late-upload sink takes a bounded number of keys.
+#[test]
+fn a_late_upload_sink_is_bounded() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        let handle = resident(&rig, 1);
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        for _ in 0..500 {
+            note_epoch_upload(&handle, 0, 1, 3);
+        }
+
+        let pending = rig.ltx.pending_trims.lock().unwrap();
+        let sink = &pending.by_stream.values().next().unwrap().late;
+        let late = sink.as_ref().expect("a sink").0.lock().unwrap().len();
+        assert_eq!(late, LATE_KEYS_MAX);
+    });
+}
