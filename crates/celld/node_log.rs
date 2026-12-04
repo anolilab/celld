@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! v0 of the in-fleet replicated log tier (`CELLD_DURABILITY=fleet`).
@@ -1403,7 +1404,16 @@ pub(crate) async fn write_dead_record(
 pub(crate) async fn seal_absent_log(bucket: &Bucket, node: &str) -> anyhow::Result<()> {
     for _attempt in 0..5 {
         let Some((bytes, token)) = bucket.get(&lease_key(node)).await? else {
-            return Ok(());
+            // No lease and no record. A session that never existed leaves
+            // nothing behind; a session whose lease an operator deleted
+            // leaves its objects. Sealing "absent" over leftover objects
+            // would orphan acked rows with no record and no line: look under
+            // the session prefix, and declare the bounded loss loudly when
+            // anything survives.
+            if !bucket.list_any(&format!("log/{node}/")).await? {
+                return Ok(());
+            }
+            return declare_absent_loss(bucket, node).await;
         };
         let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
         if wire.log.is_some() {
@@ -1434,6 +1444,43 @@ pub(crate) async fn seal_absent_log(bucket: &Bucket, node: &str) -> anyhow::Resu
     Err(anyhow!(
         "sealing the absent log of {node} lost every CAS race"
     ))
+}
+
+/// Declare the loss of a session whose lease is gone but whose objects
+/// survive. The record marks the FIRST declaration: its `declared_at_ms` and
+/// `declared_by` are the forensics of when the loss was found, so a later
+/// pass over the still-deleted session keeps them. A conditional create wins
+/// the first write and loses every later one; a create that is rejected must
+/// read back before the seal may stand, because a transient conflict does not
+/// prove that a record exists.
+async fn declare_absent_loss(bucket: &Bucket, node: &str) -> anyhow::Result<()> {
+    let key = format!("log/{node}.loss.json");
+    let loss = serde_json::json!({
+        "leader": node,
+        "declared_at_ms": crate::ownership_store::now_ms(),
+        "declared_by": "seal_absent_log",
+        "note": "no lease or log record survived for this session, but objects remain \
+                 under its prefix; acked writes in those objects are unrecoverable",
+    });
+    let body = serde_json::to_vec(&loss)?;
+    for attempt in 1..=3u64 {
+        if bucket.put_cas(&key, body.clone(), None).await?.is_some() {
+            warn!(
+                node,
+                "declared bounded loss: the session's lease and record are gone but its objects \
+                 survive; acked writes in those objects are unrecoverable"
+            );
+            return Ok(());
+        }
+        if bucket.get(&key).await?.is_some() {
+            return Ok(());
+        }
+        crate::asyncrt::sleep(std::time::Duration::from_millis(20 * attempt)).await;
+    }
+    anyhow::bail!(
+        "loss record {key} is rejected but reads absent; \
+         refusing to seal the session absent without it"
+    )
 }
 
 /// The LIVE session's writer for its own folded log: publish the desired
@@ -8997,12 +9044,63 @@ mod seal_absent_log_tests {
         });
     }
 
+    /// A session whose lease an operator deleted leaves its objects behind.
+    /// Sealing it "absent" would orphan acked rows with no record and no
+    /// line: the seal declares the loss in a record instead.
+    #[test]
+    fn a_deleted_lease_with_surviving_objects_declares_a_loss() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead/gen9/bundle/e1-1.ltxb", vec![0xA5u8; 64])
+                .await
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            let (bytes, _) = bucket
+                .get("log/dead.loss.json")
+                .await
+                .unwrap()
+                .expect("a deleted lease with objects leaves a loss record");
+            let loss: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(loss["leader"], "dead");
+        });
+    }
+
+    /// The record names the first declaration, not the latest pass.
+    #[test]
+    fn a_second_pass_keeps_the_first_loss_declaration() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead/gen9/bundle/e1-1.ltxb", vec![0xA5u8; 64])
+                .await
+                .unwrap();
+            let first = serde_json::json!({"leader": "dead", "declared_at_ms": 111});
+            bucket
+                .put("log/dead.loss.json", serde_json::to_vec(&first).unwrap())
+                .await
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            let (bytes, _) = bucket.get("log/dead.loss.json").await.unwrap().unwrap();
+            let loss: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(loss["declared_at_ms"], 111);
+        });
+    }
+
     #[test]
     fn a_missing_lease_is_left_alone() {
         run(async {
             let (_dir, bucket) = bucket();
             seal_absent_log(&bucket, "dead").await.unwrap();
             assert!(bucket.get(&lease_key("dead")).await.unwrap().is_none());
+            assert!(
+                bucket.get("log/dead.loss.json").await.unwrap().is_none(),
+                "nothing was orphaned, so no loss is declared"
+            );
         });
     }
 }
