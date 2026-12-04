@@ -550,3 +550,48 @@ number was taken with.
 A bucket-backed system keeps its state in the bucket, so before trusting a
 count, check that one agent restores from the bucket alone: remove the
 server's local state, restart it, and request an agent that it had.
+
+## `s3bench`: bucket requests on every pull request
+
+`cargo bench -p celld --bench s3bench --profile lab` runs three workloads against a local
+RustFS through the counting proxy, with a delay added to every request the store serves, and
+reports for each: class A and class B requests (R2 rules: PUT, POST, LIST and COPY are A; GET
+and HEAD are B; a bulk `POST ?delete` is A; a single-key DELETE is free), requests by key
+family, stored bytes, and write latency p50, p95 and p99. The billing and key-family rules are
+unit-tested in `benches/s3bench/accounting.rs` (`cargo test -p celld --lib s3bench`).
+
+| Workload | What it does | Delay per request |
+| --- | --- | --- |
+| `churn` | 24 objects, 4 staggered writes each, 13 s idle (eviction at 10 s, checked: all 24 dormant), then one return write per object | 100 ms |
+| `hot` | 8 concurrent writers, 12 writes each, to one primed object | 40 ms |
+| `sustained` | N actors awake at all times; each lives 60 s, upserts 64 bytes about every 10 s (+-20 %, seeded) and is replaced by a new one. Ramp, 30 s settle, 120 s hold; every number comes from the hold | 30 ms |
+
+`sustained` drives the Worker over HTTP, because the fixture serves HTTP only. It reports
+failed-or-slow writes (failed, or acknowledged after 1 s, as a share of every write the
+population should have made in the hold, so a write that was never sent counts), p99 write
+latency from send to acknowledgement, class A and B per actor lifetime, and the projected monthly
+cost at S3 rates (GET $0.0004, PUT and LIST $0.005 per 1,000) and R2 rates (class A $4.50, class B
+$0.36 per million). The projection is 10,000 actors awake all month, each living 60 s: about
+438M actors a month. That is the assumption of the cost model above, so its cost is directly
+comparable to the 10K-concurrent figures of plans 006 and 007. `S3BENCH_SUSTAINED_LEVELS=1024,2000,5000`
+with `S3BENCH_NODES=3` runs the larger levels, which the pull-request job does not.
+
+The job compares the build under test (`celld-pr`) with main (`celld-main`), both built in the
+`lab` profile and run with `CELLD_DURABILITY=bucket`, and shows Cello and Workerd (cluster mode)
+beside them for reference. A runtime that cannot be downloaded or started is a row marked "not
+evaluated" and never fails the job. The job fails when the build under test cannot be measured,
+or when its class A or class B (requests under the workload's key prefixes: `cells/`, `log/`,
+`wake/`, `v1/do/`, `v1/alarms/`) exceeds main's by more than 5 % **and** by more than 2 requests
+for any workload; identical builds vary by up to 2 requests on the smallest count. Counts are
+compared as integers; a missing or zero count for main is "not evaluated", not a pass. Latency is
+shown, never gated. Requests to shared keys (leases, the capacity record) are listed as "All A"
+and "All B" and are not gated.
+
+`S3BENCH_MODE=noise` runs main against itself, interleaved, for `S3BENCH_ROUNDS` rounds and
+reports the spread of every count. `S3BENCH_CELLD_ENV=CELLD_LAZY_BIRTH=read` adds a setting to
+every celld node, to check whether a workload exercises it. See the header of
+`benches/s3bench.rs` for every setting.
+
+The runtimes for reference are pinned in `.github/s3bench-runtimes.pin` with their SHA-256
+digests, and `.github/scripts/install-s3bench-runtimes.sh` verifies them before anything is
+unpacked.

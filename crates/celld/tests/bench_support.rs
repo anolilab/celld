@@ -634,3 +634,103 @@ async fn the_proxy_refuses_a_batch_delete_body_over_the_limit_and_counts_nothing
     assert_eq!(response.status(), 413);
     assert!(proxy.take().is_empty());
 }
+
+#[tokio::test]
+async fn the_proxy_relays_the_host_header_as_the_client_sent_it() {
+    // A SigV4 signature covers `host`: a store that is reached through the
+    // proxy only verifies it when the header still names the proxy.
+    let (upstream, received) = upstream_that_records().await;
+    let proxy = Proxy::start(
+        "127.0.0.1:0",
+        upstream.clone(),
+        "bench".to_owned(),
+        Classifier::default_layout(),
+    )
+    .await;
+    let address = proxy.url.trim_start_matches("http://").to_owned();
+    assert_ne!(address, upstream);
+    let response = reqwest::Client::new()
+        .get(format!("{}/bench/key", proxy.url))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let relayed = String::from_utf8(received.await.unwrap())
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        relayed.contains(&format!("host: {address}\r\n")),
+        "the store saw another host than {address}: {relayed}"
+    );
+}
+
+#[tokio::test]
+async fn the_proxy_records_each_request_and_delays_only_relayed_ones() {
+    let (upstream, received) = upstream_that_records().await;
+    // Far longer than a loaded machine takes to answer a request itself.
+    let delay = Duration::from_secs(2);
+    let proxy = Proxy::start_with(
+        "127.0.0.1:0",
+        upstream,
+        "bench".to_owned(),
+        Classifier::default_layout(),
+        support::ProxyOptions {
+            delay,
+            record: true,
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let control = Instant::now();
+    client
+        .get(format!("{}/.proxy/tally", proxy.url))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        control.elapsed() < Duration::from_secs(1),
+        "a control route was delayed"
+    );
+    assert!(proxy.records().is_empty());
+    let relayed = Instant::now();
+    client
+        .get(format!("{}/bench/cells/a%2Fb/own.json?x=1", proxy.url))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        relayed.elapsed() >= delay,
+        "a relayed request was not delayed"
+    );
+    received.await.unwrap();
+    assert_eq!(proxy.record_count(), 1);
+    assert_eq!(
+        proxy.records(),
+        [support::RequestRecord {
+            method: "GET".to_owned(),
+            path: "/bench/cells/a%2Fb/own.json".to_owned(),
+            query: "x=1".to_owned(),
+            status: 200,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_proxy_without_the_record_option_keeps_no_records() {
+    let (upstream, received) = upstream_that_records().await;
+    let proxy = Proxy::start(
+        "127.0.0.1:0",
+        upstream,
+        "bench".to_owned(),
+        Classifier::default_layout(),
+    )
+    .await;
+    reqwest::Client::new()
+        .get(format!("{}/bench/key", proxy.url))
+        .send()
+        .await
+        .unwrap();
+    received.await.unwrap();
+    assert_eq!(proxy.record_count(), 0);
+    assert!(proxy.records().is_empty());
+}

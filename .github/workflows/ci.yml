@@ -6,6 +6,21 @@ on:
     branches: [main]
   merge_group:
   workflow_dispatch:
+    inputs:
+      s3bench_mode:
+        description: "Bucket-request benchmark: none, compare (this ref against main) or noise (main against itself)"
+        type: choice
+        options: [none, compare, noise]
+        default: none
+      s3bench_rounds:
+        description: "s3bench rounds (a noise run needs at least 5)"
+        default: "5"
+      s3bench_levels:
+        description: "s3bench sustained-churn levels, comma-separated awake actors"
+        default: "256"
+      s3bench_nodes:
+        description: "s3bench celld nodes (3 for the larger sustained levels)"
+        default: "1"
 
 permissions:
   contents: read
@@ -121,12 +136,151 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +"$MSRV" check --workspace --all-targets --locked
 
+  # Bucket requests of the build under test against main, with Cello and Workerd
+  # shown for reference (see docs/benchmarks.md). Fails only when the build under
+  # test cannot be measured or its class A or class B exceeds main's by more than
+  # 5 % and more than 2 requests (the measured main-against-main noise). A
+  # manual run with s3bench_mode=noise measures that noise again.
+  s3bench:
+    name: Bucket requests (s3bench)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.s3bench_mode != 'none')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # A job-level block replaces the workflow's, so contents is stated again.
+    # The write is for the one sticky comment, and only a pull request from this
+    # repository gets a token that can use it.
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      # RustFS's default account; the store runs on this runner only.
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_REGION: us-east-1
+      S3BENCH_S3_ENDPOINT: http://127.0.0.1:19830
+      S3BENCH_OUT: ${{ github.workspace }}/target/s3bench
+      S3BENCH_MODE: ${{ inputs.s3bench_mode == 'noise' && 'noise' || 'compare' }}
+      S3BENCH_ROUNDS: ${{ inputs.s3bench_rounds || '3' }}
+      S3BENCH_SUSTAINED_LEVELS: ${{ inputs.s3bench_levels || '256' }}
+      S3BENCH_NODES: ${{ inputs.s3bench_nodes || '1' }}
+      S3BENCH_PR_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # Two commits: in a pull request's merge commit, HEAD^1 is the tip of
+          # the base branch that the merge was made with.
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - name: Find the main commit to compare with
+        id: main
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ] && git rev-parse --verify -q 'HEAD^2' >/dev/null; then
+            sha=$(git rev-parse 'HEAD^1')
+          elif [ "$EVENT" = pull_request ]; then
+            sha=$BASE_SHA
+          else
+            sha=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          fi
+          echo "main is $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "S3BENCH_MAIN_SHA=$sha" >> "$GITHUB_ENV"
+      # main's celld is cached by main's commit. A cache saved by a pull
+      # request's run is visible to that pull request only, so each pull request
+      # builds main's celld once and reuses it for its later pushes.
+      - name: Restore main's celld
+        id: main-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/s3bench-main
+          key: s3bench-main-celld-${{ runner.os }}-${{ steps.main.outputs.sha }}
+      - name: Check out main
+        if: steps.main-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.main.outputs.sha }}
+          path: main-src
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-x86_64-s3bench
+      - name: Build main's celld
+        if: steps.main-cache.outputs.cache-hit != 'true'
+        working-directory: main-src
+        env:
+          MAIN_BIN_DIR: ${{ runner.temp }}/s3bench-main
+          # Inside the target directory that the cache step saves.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/main
+        run: |
+          set -euo pipefail
+          cargo build --profile lab --locked --bin celld
+          mkdir -p "$MAIN_BIN_DIR"
+          cp "$CARGO_TARGET_DIR/lab/celld" "$MAIN_BIN_DIR/celld"
+      - name: Build the bench and the build under test
+        run: cargo bench -p celld --bench s3bench --profile lab --locked --no-run
+      - name: Start RustFS
+        run: |
+          set -euo pipefail
+          docker run -d --name rustfs -p 127.0.0.1:19830:9000 rustfs/rustfs:1.0.5
+          timeout 60 sh -c 'until curl -s -o /dev/null http://127.0.0.1:19830/; do sleep 1; done'
+      # Cello and Workerd are for reference: a failed download is a row marked
+      # "not evaluated", never a failed job.
+      - name: Install Cello and Workerd
+        run: .github/scripts/install-s3bench-runtimes.sh "$RUNNER_TEMP/s3bench-runtimes"
+      - name: Run the benchmark
+        env:
+          S3BENCH_CELLD_MAIN_BIN: ${{ runner.temp }}/s3bench-main/celld
+        run: cargo bench -p celld --bench s3bench --profile lab --locked
+      - name: Show the report
+        if: always()
+        run: |
+          if [ -f "$S3BENCH_OUT/report.md" ]; then
+            cat "$S3BENCH_OUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # One comment per pull request, found by its marker and updated on every
+      # push. A pull request from a fork has a read-only token, so it only gets
+      # the summary above.
+      - name: Post the comment
+        if: >-
+          always() && github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          report="$S3BENCH_OUT/report.md"
+          [ -f "$report" ] || { echo "no report was written"; exit 0; }
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- celld-s3bench -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" -F body=@"$report" >/dev/null
+          else
+            gh api --method POST "repos/$REPO/issues/$PR/comments" -F body=@"$report" >/dev/null
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: s3bench
+          path: target/s3bench
+          if-no-files-found: ignore
+      - name: Stop RustFS
+        if: always()
+        run: docker rm -f -v rustfs
+
   # The one status to require on main, so adding or renaming a job does not
   # mean editing the branch rules.
   ci-ok:
     name: CI ok
     if: always()
-    needs: [fmt, clippy, test, build, msrv]
+    needs: [fmt, clippy, test, build, msrv, s3bench]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -136,5 +290,6 @@ jobs:
         run: |
           echo "$RESULTS"
           for result in $RESULTS; do
-            [ "$result" = success ] || exit 1
+            # s3bench runs on pull requests only, so it is skipped on a push.
+            [ "$result" = success ] || [ "$result" = skipped ] || exit 1
           done

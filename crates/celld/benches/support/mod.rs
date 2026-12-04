@@ -423,7 +423,29 @@ pub fn diff(after: &Tally, before: &Tally) -> Result<Tally, String> {
 pub struct Proxy {
     pub url: String,
     tally: Arc<Mutex<Tally>>,
+    records: Option<Arc<Mutex<Vec<RequestRecord>>>>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+/// One request as the store answered it, kept in arrival order when the proxy
+/// is started with [`ProxyOptions::record`]. The path and query are as sent
+/// (percent-encoded), so a caller can apply its own billing rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestRecord {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub status: u16,
+}
+
+/// What a proxy does beyond relaying and tallying.
+#[derive(Clone, Default)]
+pub struct ProxyOptions {
+    /// Added before every relayed request, to emulate a store that is far
+    /// away. The control routes are not delayed.
+    pub delay: Duration,
+    /// Keep a [`RequestRecord`] per relayed request.
+    pub record: bool,
 }
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -438,6 +460,22 @@ impl Proxy {
         root: String,
         classifier: Classifier,
     ) -> Proxy {
+        Proxy::start_with(listen, upstream, root, classifier, ProxyOptions::default()).await
+    }
+
+    /// [`Proxy::start`] with a per-request delay and an optional record of
+    /// every request.
+    pub async fn start_with(
+        listen: &str,
+        upstream: String,
+        root: String,
+        classifier: Classifier,
+        options: ProxyOptions,
+    ) -> Proxy {
+        let records = options
+            .record
+            .then(|| Arc::new(Mutex::new(Vec::<RequestRecord>::new())));
+        let (shared_records, delay) = (records.clone(), options.delay);
         let listener = TcpListener::bind(listen).await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let tally = Arc::new(Mutex::new(Tally::new()));
@@ -460,9 +498,16 @@ impl Proxy {
                     classifier.clone(),
                 );
                 let classifier_info = classifier_info.clone();
+                let records = shared_records.clone();
                 let service = service_fn(move |request: Request<Incoming>| {
                     let (tally, upstream, root) = (tally.clone(), upstream.clone(), root.clone());
                     let classifier_info = classifier_info.clone();
+                    let records = records.clone();
+                    let sent = (
+                        request.method().to_string(),
+                        request.uri().path().to_owned(),
+                        request.uri().query().unwrap_or("").to_owned(),
+                    );
                     let kind = kind(&request);
                     let batch = kind == "BATCH_DELETE";
                     let key = relative(&key_of(&request), &root);
@@ -482,6 +527,9 @@ impl Proxy {
                                 request.uri().path(),
                                 peer.ip(),
                             ));
+                        }
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
                         }
                         let (response, shape) = if batch {
                             let (parts, body) = request.into_parts();
@@ -505,6 +553,14 @@ impl Proxy {
                             .unwrap()
                             .entry((kind.to_owned(), shape, part))
                             .or_default() += 1;
+                        if let Some(records) = records {
+                            records.lock().unwrap().push(RequestRecord {
+                                method: sent.0,
+                                path: sent.1,
+                                query: sent.2,
+                                status: response.status().as_u16(),
+                            });
+                        }
                         Ok::<_, BoxError>(response)
                     }
                 });
@@ -514,7 +570,39 @@ impl Proxy {
                 );
             }
         });
-        Proxy { url, tally, accept }
+        Proxy {
+            url,
+            tally,
+            records,
+            accept,
+        }
+    }
+
+    /// The requests recorded so far, oldest first; empty unless the proxy was
+    /// started with `record`.
+    pub fn records(&self) -> Vec<RequestRecord> {
+        self.records
+            .as_ref()
+            .map(|records| records.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// [`Proxy::record_count`] as a function that outlives the borrow, for a
+    /// task that marks a moment in the run.
+    pub fn record_counter(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let records = self.records.clone();
+        move || {
+            records
+                .as_ref()
+                .map_or(0, |records| records.lock().unwrap().len())
+        }
+    }
+
+    /// How many requests are recorded: a mark to slice [`Proxy::records`] by.
+    pub fn record_count(&self) -> usize {
+        self.records
+            .as_ref()
+            .map_or(0, |records| records.lock().unwrap().len())
     }
 
     pub fn source(&self) -> TallySource {
@@ -1266,6 +1354,18 @@ impl Node {
         endpoint: &str,
         env: &[(&str, &str)],
     ) -> Node {
+        Node::spawn_bin(&celld_bin(), dir, index, bucket, endpoint, env)
+    }
+
+    /// [`Node::spawn`] for a given binary, so one run can start two builds.
+    pub fn spawn_bin(
+        bin: &str,
+        dir: &Path,
+        index: usize,
+        bucket: &str,
+        endpoint: &str,
+        env: &[(&str, &str)],
+    ) -> Node {
         let (public, internal) = (free_port(), free_port());
         let home = dir.join(format!("node-{index}"));
         std::fs::create_dir_all(&home).expect("create node directory");
@@ -1276,7 +1376,7 @@ impl Node {
             .append(true)
             .open(home.join("celld.log"))
             .expect("open node log");
-        let child = Command::new(celld_bin())
+        let child = Command::new(bin)
             .args([
                 "--bucket",
                 bucket,

@@ -94,6 +94,9 @@ pub(crate) mod registry_writer;
 pub mod replication;
 pub(crate) mod response_encoding;
 pub mod runtime;
+#[cfg(test)]
+#[path = "benches/s3bench/accounting.rs"]
+mod s3bench_accounting;
 pub mod secret_cli;
 pub mod secrets;
 pub mod session;
