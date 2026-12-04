@@ -1698,7 +1698,15 @@ async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
         "one create-only write of own.json for each agent"
     );
     assert!(a <= 2.05 && b <= 1.05, "per agent A {a:.3} B {b:.3}");
-    assert!(a < off_a && b < off_b, "read costs less than off");
+    // Class B per agent is not compared with off. Read's class B saving is the
+    // GET of own.json, which `own_get == 0` already pins. What is left of B in
+    // both modes is shared traffic (lease reads above all) scaled out of the
+    // window, about 1.0 per agent either way. Its noise flips a strict
+    // comparison between identical builds, so B is held to the cap above only.
+    assert!(
+        a < off_a,
+        "read costs less class A than off: {a:.3} >= {off_a:.3}"
+    );
 }
 
 const READ: &[(&str, &str)] = &[
