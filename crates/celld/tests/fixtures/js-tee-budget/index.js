@@ -146,6 +146,16 @@ const checks = {
       Number.isFinite = original;
     }
   },
+  // One chunk over the budget is queued for both branches. Reading one to the
+  // end leaves the other holding it alone, so when the source then ends the
+  // other branch must fail, not close with the chunk still readable.
+  async the_last_chunk_cannot_escape_the_budget() {
+    const [first, second] = source(1, () => new Uint8Array(40 * MIB)).tee();
+    // Let both branches queue the chunk before either is read.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    equal(await drain(first.getReader()), 40 * MIB, "bytes the read branch saw");
+    equal(await failure(second.getReader().read()), MESSAGE, "the lagging branch's read");
+  },
   async a_source_error_reaches_both_branches() {
     const failing = new ReadableStream({
       pull(controller) {

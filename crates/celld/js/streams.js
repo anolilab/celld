@@ -560,6 +560,9 @@ class ReadableStream {
     let failed1 = false, failed2 = false;
     let reason1, reason2;
     let reading = false;
+    // The budget is checked from the first read of a branch on, not while
+    // the branches are still being built.
+    let ready = false;
     // The charge of the chunk the in-flight pull is enqueuing, computed
     // once per chunk before either enqueue (which may transfer a buffer).
     // A default branch's size strategy reads it back, so the budget and
@@ -657,6 +660,9 @@ class ReadableStream {
 
     function pullAlgorithm() {
       if (reading || closed) return Promise.resolve();
+      // A branch's read has dequeued a chunk since the last enqueue, which
+      // can widen the gap to its sibling; the budget is checked then too.
+      if (ready) failLagging();
       reading = true;
       return reader.read().then(
         ({ value, done }) => {
@@ -664,6 +670,10 @@ class ReadableStream {
           try {
             if (done) {
               if (closed) return;
+              // A branch that fell behind by more than the budget while the
+              // other was read to the end is failed before the source's end
+              // closes it: otherwise the last chunk would escape the limit.
+              failLagging();
               // The source has ended: the tee is finished whatever a
               // branch does next, and its `cancel` must not run.
               closed = true;
@@ -732,6 +742,7 @@ class ReadableStream {
       }
     });
 
+    ready = true;
     return [branch1, branch2];
   }
 

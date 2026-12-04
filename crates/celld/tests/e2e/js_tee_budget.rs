@@ -11,7 +11,7 @@ async fn a_tee_branch_that_falls_32_mib_behind_fails_loudly() {
     let results: BTreeMap<String, String> = server.get_json("/").await;
     assert_eq!(
         results.len(),
-        11,
+        12,
         "the fixture ran a different set of checks: {results:#?}"
     );
     let failed: Vec<_> = results
