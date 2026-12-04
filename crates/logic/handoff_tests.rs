@@ -4,8 +4,8 @@
 //! Unit tests for the lazy handoff policy.
 //!
 //! Each policy condition forces the snapshot on its own; only a chain that is
-//! born in this epoch and journaled here, per-cell covered, short, and never
-//! overflowed skips it. The boundary (16 skips, 17 snapshots) is pinned so a
+//! born in this epoch and journaled here, per-cell covered, and short skips
+//! it. The boundary (16 skips, 17 snapshots) is pinned so a
 //! later constant change re-examines the restore-amplification budget.
 
 use crate::handoff::{handoff_snapshot_needed, HandoffChain, HANDOFF_CHAIN_MAX_OBJECTS};
