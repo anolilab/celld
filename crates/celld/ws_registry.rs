@@ -541,7 +541,7 @@ pub struct UpstreamLink {
     outbound: Option<tokio::sync::mpsc::UnboundedSender<WsOut>>,
     room: Option<Arc<WsRoom>>,
     /// The connector releases every frame it takes off the channel, so the
-    /// frames put on it here are counted as the registry counts its own.
+    /// frames put on it here are admitted and counted as the registry's own.
     backlog: Option<Arc<WsBacklog>>,
 }
 
@@ -554,22 +554,34 @@ impl UpstreamLink {
             return;
         };
         let bytes = ws_out_bytes(&out);
-        if room.reserve(bytes).await {
-            if let Some(backlog) = &self.backlog {
-                backlog.add(bytes);
+        if room.reserve(bytes).await && !self.queue(outbound, out) {
+            // Not queued: the connector will never release its room.
+            room.release(bytes);
+        }
+    }
+
+    /// Put a frame on the connector's channel through the same admission as the
+    /// frames the Worker queues: past the cap the frame becomes the 1011 close,
+    /// and what follows is dropped. False when nothing but a close was queued.
+    fn queue(&self, outbound: &tokio::sync::mpsc::UnboundedSender<WsOut>, out: WsOut) -> bool {
+        match self.backlog.as_ref().map(|backlog| backlog.admit(&out)) {
+            None | Some(WsAdmit::Send) => {
+                let _ = outbound.send(out);
+                true
             }
-            let _ = outbound.send(out);
+            Some(WsAdmit::Overflow) => {
+                let _ = outbound.send(WsOut::Close(1011, WS_BACKLOG_FULL.into()));
+                tracing::warn!("closed a returned WebSocket whose send backlog filled");
+                false
+            }
+            Some(WsAdmit::Drop) => false,
         }
     }
 
     /// Queue a close behind the frames already sent.
     pub fn close(&self, code: u16, reason: &str) {
         if let Some(outbound) = &self.outbound {
-            let out = WsOut::Close(code, reason.to_string());
-            if let Some(backlog) = &self.backlog {
-                backlog.add(ws_out_bytes(&out));
-            }
-            let _ = outbound.send(out);
+            self.queue(outbound, WsOut::Close(code, reason.to_string()));
         }
     }
 }
@@ -2446,6 +2458,42 @@ mod parked_worker_tests {
         while let Ok(out) = rx.try_recv() {
             backlog.release(ws_out_bytes(&out));
         }
+        assert_eq!(backlog.queued(), 0);
+        ws_unregister(id);
+    }
+
+    /// Frames a client relays to a returned socket's upstream meet the same cap
+    /// as the Worker's: with the Worker's frames nearly filling the channel, the
+    /// relayed frame that does not fit becomes the 1011 close, and the room it
+    /// reserved is given back.
+    #[tokio::test]
+    async fn a_relayed_frame_past_the_cap_closes_the_returned_socket_with_1011() {
+        let id = 9_100_039;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        let room = ws_room(id);
+        ws_register(id, tx.clone());
+        let link = UpstreamLink {
+            outbound: Some(tx),
+            room: Some(room.clone()),
+            backlog: Some(backlog.clone()),
+        };
+        for _ in 0..15 {
+            ws_registry()
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Binary(vec![0; 1024 * 1024]));
+        }
+        assert!(!backlog.is_overflowed());
+        link.send(WsOut::Binary(vec![0; 2 * 1024 * 1024])).await;
+        assert!(backlog.is_overflowed());
+        let mut last = None;
+        while let Ok(out) = rx.try_recv() {
+            backlog.release(ws_out_bytes(&out));
+            last = Some(out);
+        }
+        assert!(matches!(last, Some(WsOut::Close(1011, _))), "{last:?}");
+        assert_eq!(room.queued(), 0, "the relayed frame kept its room");
         assert_eq!(backlog.queued(), 0);
         ws_unregister(id);
     }

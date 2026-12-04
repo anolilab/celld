@@ -1472,13 +1472,14 @@ where
                         let output = output?;
                         let closed = match &output {
                             celld::js::WsOut::Close(code, reason) => Some(PumpClose {
-                                state: if outbound_close_is_clean {
-                                    (*code, reason.clone(), true)
-                                } else if *code == 1011 && reason == celld::js::WS_BACKLOG_FULL {
+                                state: if *code == 1011 && reason == celld::js::WS_BACKLOG_FULL {
                                     // The host closed the socket because its
-                                    // peer stopped reading: the close handler
-                                    // sees that, not an abnormal end.
+                                    // peer stopped reading: whoever hears of the
+                                    // close sees that, and that it was not clean,
+                                    // whatever the kind of socket.
                                     (*code, reason.clone(), false)
+                                } else if outbound_close_is_clean {
+                                    (*code, reason.clone(), true)
                                 } else {
                                     (1006, String::new(), false)
                                 },
@@ -3063,6 +3064,38 @@ mod pipe_tests {
             .await
             .expect("the pump did not end after the close");
             assert_eq!(close.state, want, "close {code}");
+        }
+    }
+
+    /// The host's backlog close is never reported as clean: not on a Worker or
+    /// an outbound socket, where an application close is, and not on an object.
+    #[tokio::test]
+    async fn the_backlog_close_is_unclean_for_every_kind_of_socket() {
+        for clean_application_closes in [true, false] {
+            let (near, _far) = tokio::io::duplex(64 * 1024);
+            let socket =
+                fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+            let (frames, receiver) = mpsc::unbounded_channel();
+            frames
+                .send(celld::js::WsOut::Close(
+                    1011,
+                    celld::js::WS_BACKLOG_FULL.to_string(),
+                ))
+                .unwrap();
+            let mut outputs = receiver;
+            let (close, _writer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                pump_cell_socket(socket, &mut outputs, clean_application_closes, |_| async {
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("the pump did not end after the close");
+            assert_eq!(
+                close.state,
+                (1011, celld::js::WS_BACKLOG_FULL.to_string(), false),
+                "clean application closes: {clean_application_closes}"
+            );
         }
     }
 }
