@@ -474,6 +474,7 @@ fn a_second_eviction_during_the_ownership_read_keeps_its_grace() {
                     1,
                     SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1))),
                     vec![(0, 4, 4)],
+                    None,
                 );
                 Ok(true)
             })
@@ -569,9 +570,9 @@ fn entries_that_keep_failing_do_not_starve_the_ones_behind_them() {
         // one that can.
         for index in 0..64 {
             rig.ltx
-                .park_trim(&format!("a{index:02}"), 1, client(), vec![(0, 1, 1)]);
+                .park_trim(&format!("a{index:02}"), 1, client(), vec![(0, 1, 1)], None);
         }
-        rig.ltx.park_trim("z", 1, client(), vec![(0, 2, 2)]);
+        rig.ltx.park_trim("z", 1, client(), vec![(0, 2, 2)], None);
         let owns = |cell: String, _| async move {
             if cell == "z" {
                 Ok(true)
@@ -604,9 +605,9 @@ fn the_held_key_count_follows_the_parked_entries() {
         let rig = rig_with_retention(Some(0));
         let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
         rig.ltx
-            .park_trim("a", 1, client(), vec![(0, 1, 1), (0, 2, 2)]);
-        rig.ltx.park_trim("a", 1, client(), vec![(0, 3, 3)]);
-        rig.ltx.park_trim("b", 1, client(), vec![(0, 1, 1)]);
+            .park_trim("a", 1, client(), vec![(0, 1, 1), (0, 2, 2)], None);
+        rig.ltx.park_trim("a", 1, client(), vec![(0, 3, 3)], None);
+        rig.ltx.park_trim("b", 1, client(), vec![(0, 1, 1)], None);
         assert_eq!(rig.ltx.pending_trims.lock().unwrap().held, 4);
 
         rig.ltx.trim_superseded(0, |_, _| async { Ok(false) }).await;
@@ -623,7 +624,7 @@ fn the_ownership_reads_of_a_pass_run_concurrently_within_a_limit() {
         let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
         for index in 0..20 {
             rig.ltx
-                .park_trim(&format!("c{index:02}"), 1, client(), vec![(0, 1, 1)]);
+                .park_trim(&format!("c{index:02}"), 1, client(), vec![(0, 1, 1)], None);
         }
         let running = Arc::new(AtomicUsize::new(0));
         let most = Arc::new(AtomicUsize::new(0));
@@ -664,7 +665,7 @@ fn a_slow_ownership_read_does_not_hold_the_pass() {
         let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
         for index in 0..10 {
             rig.ltx
-                .park_trim(&format!("c{index:02}"), 1, client(), vec![(0, 1, 1)]);
+                .park_trim(&format!("c{index:02}"), 1, client(), vec![(0, 1, 1)], None);
         }
         let now = asyncrt::mono_ms() + 1;
 
@@ -687,4 +688,93 @@ fn a_slow_ownership_read_does_not_hold_the_pass() {
             .values()
             .all(|trim| trim.retry_at_ms == now + TRIM_RETRY_MS));
     });
+}
+
+/// The ownership record decides nothing with the setting off: epoch GC alone
+/// does not turn the trim on, and the journal is not even kept.
+#[test]
+fn epoch_gc_alone_does_not_turn_the_trim_on() {
+    run(async {
+        let rig = rig_with_retention_only(Some(0));
+        three_synced_writes(&rig).await;
+        assert!(
+            resident(&rig, 1).epoch_uploads.lock().unwrap().is_empty(),
+            "nothing reads a journal, so none is kept"
+        );
+
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        trim_as_owner(&rig).await;
+
+        assert!(pending(&rig).is_empty());
+        assert_eq!(deletes(&rig), 0);
+        assert_eq!(level(&rig, 1, 0).await.len(), 3);
+    });
+}
+
+/// With the trim on, the journal is kept.
+#[test]
+fn the_journal_is_kept_when_the_trim_is_on() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        // The padding that keeps a first lifetime's snapshot names txids no
+        // transaction reaches; the three uploads are the keys below them.
+        let kept = resident(&rig, 1)
+            .epoch_uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, max_txid)| *max_txid < 1 << 40)
+            .count();
+        assert_eq!(kept, 3);
+    });
+}
+
+/// An upload that completes after the eviction drained the journal still
+/// reaches the trim, if the snapshot covers it, and one above the snapshot does
+/// not.
+#[test]
+fn an_upload_that_lands_after_the_journal_was_drained_is_trimmed_with_the_rest() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        let handle = resident(&rig, 1);
+
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        // A sync that was in flight acknowledges its PUT now.
+        note_epoch_upload(&handle, 0, 1, 3);
+        note_epoch_upload(&handle, 0, 9, 9);
+
+        trim_as_owner(&rig).await;
+
+        assert_eq!(deletes(&rig), 4, "the three journaled and the late one");
+    });
+}
+
+/// The trim is its own setting: off by default, on for `1`, and epoch GC does
+/// not imply it.
+#[test]
+fn the_trim_setting_is_off_by_default_and_read_from_the_environment() {
+    let with = |pairs: &'static [(&'static str, &'static str)]| {
+        LtxConfig::from_lookup(move |name| {
+            Ok(pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string()))
+        })
+    };
+    assert!(!with(&[]).trim_superseded);
+    assert!(!with(&[("CELLD_LTX_RETENTION_SECS", "60")]).trim_superseded);
+    let on = with(&[
+        ("CELLD_LTX_RETENTION_SECS", "60"),
+        ("CELLD_LTX_TRIM_SUPERSEDED", "1"),
+    ]);
+    assert!(on.trim_superseded);
+    assert_eq!(on.epoch_gc_grace_ms, Some(60_000));
 }

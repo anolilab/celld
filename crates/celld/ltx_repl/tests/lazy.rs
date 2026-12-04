@@ -68,10 +68,11 @@ fn a_short_chain_born_here_hands_off_without_a_snapshot_or_a_data_free_l0() {
 }
 
 /// A commit that reached the WAL after the last capture is not in the per-cell
-/// prefix, so the eviction captures and uploads it before it gives up the
-/// local copy.
+/// prefix. A skip would have to upload it as one more object after judging the
+/// chain, so the cell keeps its snapshot, which captures it, and the successor
+/// restores the row.
 #[test]
-fn a_commit_after_the_last_capture_is_uploaded_before_the_handoff() {
+fn a_commit_after_the_last_capture_keeps_the_snapshot_that_captures_it() {
     run(async {
         let rig = rig();
         let path = lazy_lifetime(&rig).await;
@@ -84,7 +85,7 @@ fn a_commit_after_the_last_capture_is_uploaded_before_the_handoff() {
             .await
             .expect("eviction");
 
-        assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
+        assert_eq!(artifact, EvictionRestoreArtifact::Snapshot);
         assert_eq!(successor_rows(&rig).await, [1, 2]);
     });
 }
@@ -178,5 +179,87 @@ fn a_cell_restored_from_the_bucket_keeps_its_snapshot() {
             .expect("second eviction");
 
         assert_eq!(artifact, EvictionRestoreArtifact::Snapshot);
+    });
+}
+
+/// Sixteen objects are the bound: the chain hands off through its L0 objects,
+/// and a successor reads exactly those sixteen.
+#[test]
+fn a_chain_of_sixteen_objects_hands_off_without_a_snapshot() {
+    run(async {
+        let rig = rig();
+        let path = lazy_lifetime(&rig).await;
+        synced(&rig).await;
+        for value in 2..=16 {
+            write(&path, &format!("INSERT INTO t VALUES ({value});"));
+            synced(&rig).await;
+        }
+        assert_eq!(level(&rig, 1, 0).await.len(), 16);
+
+        let artifact = rig
+            .ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
+        assert_eq!(level(&rig, 1, 0).await.len(), 16, "no seventeenth object");
+        assert_eq!(successor_rows(&rig).await.len(), 16);
+    });
+}
+
+/// A chain at the bound with a commit still in the WAL would grow to seventeen
+/// objects if the eviction uploaded it after deciding to skip, so it keeps its
+/// snapshot and no successor reads more than the bound.
+#[test]
+fn a_chain_at_the_bound_with_a_pending_commit_keeps_its_snapshot() {
+    run(async {
+        let rig = rig();
+        let path = lazy_lifetime(&rig).await;
+        synced(&rig).await;
+        for value in 2..=16 {
+            write(&path, &format!("INSERT INTO t VALUES ({value});"));
+            synced(&rig).await;
+        }
+        write(&path, "INSERT INTO t VALUES (17);");
+
+        let artifact = rig
+            .ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        assert_eq!(artifact, EvictionRestoreArtifact::Snapshot);
+        assert_eq!(
+            level(&rig, 1, 0).await.len(),
+            16,
+            "the commit is in the snapshot"
+        );
+        assert_eq!(successor_rows(&rig).await.len(), 17);
+    });
+}
+
+/// A snapshot-free eviction of a cell that holds data is counted as its own
+/// outcome, and not as an empty cell.
+#[test]
+fn a_snapshot_free_eviction_is_counted_under_its_own_outcome() {
+    run(async {
+        let rig = rig();
+        lazy_lifetime(&rig).await;
+        synced(&rig).await;
+        let counts = || crate::storage_counters::counts().evictions;
+        let before = counts()[5];
+
+        let artifact = rig
+            .ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
+        assert!(counts()[5] > before, "counted as a chain handoff");
+        assert!(crate::storage_counters::to_json()["evictions"]["chain"]
+            .as_u64()
+            .is_some_and(|chain| chain > 0));
     });
 }

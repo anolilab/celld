@@ -244,13 +244,15 @@ Each scenario of the JSON also carries:
     and `over_budget` are cells for which none is attempted, a paged cell and a
     cell whose image is over the snapshot budget. `publish_failed` is a
     snapshot that was attempted and not confirmed, on this pass or an earlier one
-    of the same cell. `empty` is a cell that never committed a write.
+    of the same cell. `empty` is a cell that never committed a write. `chain`
+    is a cell that holds data and was handed off through its short L0 chain,
+    with no snapshot attempted.
   - `evicted_share` is `evictions.total` over the agents. It is the share of
     agents ever evicted only while no cell is evicted twice and the nodes hold
     no cell but the agents: `evictions_exceed_agents` is true when that cannot
     hold, and facets are evicted through the same path. `packable_share` is
     `(snapshot + publish_failed) / (snapshot + publish_failed + paged +
-    over_budget)`: the evictions that wrote one full snapshot per cell, or tried
+    over_budget + chain)`: the evictions that wrote one full snapshot per cell, or tried
     to, over those that did not. `empty` evictions have nothing to pack and are
     left out.
 - `retained_bundles`: the node-log bundles each node still holds, read from

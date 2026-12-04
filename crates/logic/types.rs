@@ -389,8 +389,13 @@ pub struct RestoredAlarm {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseCasOutcome {
-    Applied { etag: String },
+    Applied {
+        etag: String,
+    },
     Rejected,
+    /// A transient store conflict (HTTP 409) against the attempted guard:
+    /// a same-guard retry may clear it without a readback.
+    Conflict,
 }
 
 /// Deterministic timers are versioned effects, not implicit clock reads. A
@@ -575,6 +580,8 @@ pub enum Event {
     },
     NodeLeaseCasCompleted {
         op: OpId,
+        /// The wall clock at completion, for the fence's own expiry check.
+        now_ms: u64,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
         /// The folded log state the shell serialized into THIS attempt's

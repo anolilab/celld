@@ -17,11 +17,16 @@
 //! The decision is pure; the caller (`ltx_repl::evict`) supplies the facts by
 //! I/O and calls [`handoff_snapshot_needed`]. A skip declines the snapshot
 //! exactly like the over-budget/paged paths (compaction pause held, run lock
-//! taken) and ends in the existing L0-chain fallback (`sync_wait` Durable,
-//! then `epoch_replicated`), so no new proof is introduced and refusal
-//! behaviour is unchanged. No trim runs without a published snapshot
-//! (`trim_max` stays `None`): the L0s are the data. Snapshot behaviour is
-//! byte-identical whenever the policy says a snapshot is needed.
+//! taken) and ends in the existing L0-chain proof: `confirm_closed` asks the
+//! bucket for the position the cell closed at. The caller adds one proof of
+//! its own and one condition to this decision: it skips only when
+//! `Db::has_uncaptured_changes` finds nothing in the WAL past the last capture
+//! and the per-cell prefix covers the local position. Then the proof needs no
+//! `sync_wait`, which would mint a content-free txid or upload one more object
+//! after the bound below was judged. A cell with a commit the prefix lacks
+//! keeps its snapshot, which captures it. No trim runs without a published
+//! snapshot (`trim_max` stays `None`): the L0s are the data. Snapshot behaviour
+//! is byte-identical whenever the policy says a snapshot is needed.
 //!
 //! The skip applies iff ALL of:
 //! 1. **Born in this epoch, journaled here.** The restorable chain starts at
