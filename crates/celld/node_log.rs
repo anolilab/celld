@@ -7698,6 +7698,13 @@ impl NodeLogManager {
         let Some(grace_ms) = self.ltx.epoch_gc_grace_ms() else {
             return Ok(());
         };
+        // The objects an eviction's snapshot superseded go first: they need
+        // only the grace and the ownership record, not a resident cell.
+        self.ltx
+            .trim_superseded(grace_ms, |cell, epoch| async move {
+                self.owns_epoch(&cell, epoch).await
+            })
+            .await;
         let resident: BTreeSet<(String, u64)> = self.ltx.resident_epochs().into_iter().collect();
         let now = mono_ms();
         // The cells that have been due longest go first. A cell this pass

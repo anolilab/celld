@@ -190,6 +190,13 @@ async fn trim_idle(rig: &Rig) {
     }
 }
 
+/// The maintenance pass that deletes superseded objects, with the ownership
+/// record naming this node, and then the deletes it started.
+async fn trim_as_owner(rig: &Rig) {
+    rig.ltx.trim_superseded(0, |_, _| async { Ok(true) }).await;
+    trim_idle(rig).await;
+}
+
 fn live(rig: &Rig, epoch: u64) -> PathBuf {
     rig.ltx.db_path(CELL, epoch)
 }
