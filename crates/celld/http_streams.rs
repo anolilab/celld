@@ -223,6 +223,12 @@ struct TeeBranchStream {
     state: TeeBranchState,
 }
 
+impl Drop for TeeBranchStream {
+    fn drop(&mut self) {
+        self.state.counters.waiting.store(false, Ordering::Release);
+    }
+}
+
 impl futures_util::Stream for TeeBranchStream {
     type Item = Result<Vec<u8>, String>;
 
@@ -2130,10 +2136,15 @@ async fn send_http_tee_item(
             Sent,
             Closed,
             Over,
+            Terminated,
         }
         let outcome = {
             let mut inner = branch.budget.inner.lock().unwrap();
-            if branch.counters.revoked.load(Ordering::Acquire) {
+            if termination.reason() != HttpStreamTerminationReason::Live {
+                // The source ended while this pump waited: nothing it produced
+                // may become visible now.
+                Outcome::Terminated
+            } else if branch.counters.revoked.load(Ordering::Acquire) {
                 // Failed or dropped already: nothing may be charged to it.
                 Outcome::Closed
             } else if tee_over(&inner, branch, sibling, bytes).is_some() {
@@ -2160,6 +2171,7 @@ async fn send_http_tee_item(
         match outcome {
             Outcome::Sent => return HttpTeeSendOutcome::Sent,
             Outcome::Closed => return HttpTeeSendOutcome::BranchClosed,
+            Outcome::Terminated => return HttpTeeSendOutcome::SourceTerminated,
             Outcome::Over => {
                 // Registered before the check, so a receive between the check
                 // and the wait is not missed.
@@ -2180,18 +2192,24 @@ async fn send_http_tee_item(
                 // while this tee is still over its own cap.
                 let act = {
                     let mut inner = branch.budget.inner.lock().unwrap();
-                    let victim = tee_over(&inner, branch, sibling, bytes).and_then(|excess| {
-                        let candidates: Vec<_> = [branch, sibling]
-                            .into_iter()
-                            .filter(|candidate| !candidate.counters.revoked.load(Ordering::Acquire))
-                            .map(|candidate| TeeVictimCandidate {
-                                stream_id: candidate.stream_id,
-                                buffered: candidate.counters.buffered.load(Ordering::Acquire),
-                                starving: candidate.counters.waiting.load(Ordering::Acquire),
-                            })
-                            .collect();
-                        choose_tee_victim(&candidates, excess, stalled)
-                    });
+                    // Only a tee over its own cap may fail a copy: when the
+                    // isolate alone is full the pump just waits.
+                    let victim = tee_over(&inner, branch, sibling, bytes)
+                        .filter(|excess| *excess > 0)
+                        .and_then(|excess| {
+                            let candidates: Vec<_> = [branch, sibling]
+                                .into_iter()
+                                .filter(|candidate| {
+                                    !candidate.counters.revoked.load(Ordering::Acquire)
+                                })
+                                .map(|candidate| TeeVictimCandidate {
+                                    stream_id: candidate.stream_id,
+                                    buffered: candidate.counters.buffered.load(Ordering::Acquire),
+                                    starving: candidate.counters.waiting.load(Ordering::Acquire),
+                                })
+                                .collect();
+                            choose_tee_victim(&candidates, excess, stalled)
+                        });
                     if let Some(victim) = victim {
                         inner.revoke(victim);
                     }
@@ -2209,9 +2227,7 @@ async fn send_http_tee_item(
                         // Wait for a receive, a revocation or a consumer
                         // starting to wait, and look again when the stall
                         // window could have run out.
-                        let remaining = window
-                            .saturating_sub(idle)
-                            .max(std::time::Duration::from_millis(50));
+                        let remaining = tee_wait_for(window, idle);
                         crate::asyncrt::select! {
                             _ = &mut room => {},
                             _ = crate::asyncrt::sleep(remaining) => {},
@@ -2224,6 +2240,18 @@ async fn send_http_tee_item(
                 }
             }
         }
+    }
+}
+
+/// How long a blocked pump sleeps before it looks again. Until the stall window
+/// ends, until it ends (not shorter than 50 ms); once it has passed with no
+/// victim, a whole window, because only a receive, a revocation or the end of
+/// the source can change anything and each of them wakes the pump.
+fn tee_wait_for(window: std::time::Duration, idle: std::time::Duration) -> std::time::Duration {
+    if idle >= window {
+        window
+    } else {
+        (window - idle).max(std::time::Duration::from_millis(50))
     }
 }
 
@@ -2291,6 +2319,12 @@ async fn fan_out_oversize_item(
     termination: &HttpStreamTermination,
 ) -> Option<(bool, bool)> {
     let bytes = tee_item_cost(&item);
+    let consumed = || {
+        first.counters.consumed.load(Ordering::Acquire)
+            + second.counters.consumed.load(Ordering::Acquire)
+    };
+    let mut seen = consumed();
+    let mut idle_since = asyncrt::mono_ms();
     loop {
         let room = first.budget.room.notified();
         tokio::pin!(room);
@@ -2298,6 +2332,11 @@ async fn fan_out_oversize_item(
         {
             let mut inner = first.budget.inner.lock().unwrap();
             let live = |branch: &HttpTeeBranch| !branch.counters.revoked.load(Ordering::Acquire);
+            if termination.reason() != HttpStreamTerminationReason::Live {
+                drop(inner);
+                end_tee_branches(first, second, source_id, termination);
+                return None;
+            }
             if !live(first) && !live(second) {
                 return Some((false, false));
             }
@@ -2321,9 +2360,25 @@ async fn fan_out_oversize_item(
                 return Some((sent[0], sent[1]));
             }
         }
+        // A reader taking anything restarts the window; with none for the whole
+        // stall window the chunk is given up loudly rather than awaited for good.
+        let now = consumed();
+        if now != seen {
+            seen = now;
+            idle_since = asyncrt::mono_ms();
+        }
+        let window = tee_stall();
+        let idle = std::time::Duration::from_millis(asyncrt::mono_ms().saturating_sub(idle_since));
+        if idle >= window {
+            for branch in [first, second] {
+                send_tee_terminal_error(branch, HTTP_TEE_SKEW_MESSAGE);
+            }
+            return None;
+        }
+        let remaining = (window - idle).min(std::time::Duration::from_millis(250));
         crate::asyncrt::select! {
             _ = &mut room => {},
-            _ = crate::asyncrt::sleep(std::time::Duration::from_millis(250)) => {},
+            _ = crate::asyncrt::sleep(remaining) => {},
             _ = futures_util::future::poll_fn(|context| termination.poll_reason(context)) => {},
         }
         if termination.reason() != HttpStreamTerminationReason::Live {
@@ -3066,6 +3121,113 @@ mod tee_budget_tests {
         assert!(
             !held.load(Ordering::SeqCst),
             "the branch's queue was freed under the registry lock"
+        );
+    }
+
+    /// When other tees fill the isolate, a tee under its own cap with a reader
+    /// that has gone quiet only waits: its copy is never failed for it.
+    #[tokio::test]
+    async fn a_full_isolate_alone_never_fails_a_tees_own_copy() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (a, _a_state) = branch(&budget, 1);
+        let (b, _b_state) = branch(&budget, 2);
+        let (mine, _mine_state) = branch(&budget, 3);
+        let (reader, _reader_state) = branch(&budget, 4);
+        // This tee holds 1 MiB, far under its cap; its reader is starved.
+        fill(&mine, 1);
+        fill(&a, 32);
+        fill(&b, 31);
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+        reader.counters.waiting.store(true, Ordering::Release);
+        let mut waiting = std::pin::pin!(send_to(&reader, &mine, Ok(vec![0; MIB])));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let outcome = crate::asyncrt::timeout(WINDOW * 3, &mut waiting).await;
+        assert!(outcome.is_err(), "the pump went on");
+        assert!(!mine.counters.revoked.load(Ordering::Acquire));
+        assert!(!reader.counters.revoked.load(Ordering::Acquire));
+    }
+
+    /// An oversize chunk whose tee never drains is given up with the skew error
+    /// once the stall window passes, not awaited for good.
+    #[tokio::test]
+    async fn an_oversize_chunk_that_cannot_be_placed_fails_loudly_after_the_window() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (a, _a_state) = branch(&budget, 1);
+        let (b, mut b_state) = branch(&budget, 2);
+        fill(&a, 1);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let outcome = crate::asyncrt::timeout(
+            WINDOW * 5,
+            fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 40 * MIB]), &termination),
+        )
+        .await
+        .expect("an oversize chunk waited for good");
+        assert_eq!(outcome, None);
+        assert_eq!(
+            b_state.recv().await,
+            Some(Err(HTTP_TEE_SKEW_MESSAGE.to_string()))
+        );
+    }
+
+    /// A source that ended while the pump waited publishes nothing, even when
+    /// the room it waited for frees up at the same moment.
+    #[tokio::test]
+    async fn an_expired_source_publishes_nothing_when_room_frees() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (a, mut a_state) = branch(&budget, 1);
+        let (b, _b_state) = branch(&budget, 2);
+        fill(&a, 32);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let mut waiting = std::pin::pin!(send_http_tee_item(
+            &service,
+            &b,
+            &a,
+            Ok(vec![0; MIB]),
+            &termination
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // The source ends without waking the pump, and room frees.
+        termination.commit(HttpStreamTerminationReason::Skewed);
+        assert!(a_state.recv().now_or_never().is_some());
+        assert_eq!(waiting.await, HttpTeeSendOutcome::SourceTerminated);
+        assert_eq!(
+            used(&budget),
+            31 * MIB as u64,
+            "a chunk of the ended source was queued"
+        );
+    }
+
+    /// A branch stream that is dropped is not a reader waiting for bytes.
+    #[test]
+    fn a_dropped_branch_stream_is_not_a_waiting_reader() {
+        use futures_util::StreamExt as _;
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (_a, state) = branch(&budget, 1);
+        let counters = Arc::clone(&state.counters);
+        let mut stream = TeeBranchStream { state };
+        assert!(stream.next().now_or_never().is_none());
+        assert!(counters.waiting.load(Ordering::Acquire));
+        drop(stream);
+        assert!(!counters.waiting.load(Ordering::Acquire));
+    }
+
+    /// Past the stall window a blocked pump sleeps a whole window, not 50 ms.
+    #[test]
+    fn a_pump_past_the_window_does_not_poll() {
+        let window = std::time::Duration::from_secs(30);
+        assert_eq!(
+            tee_wait_for(window, std::time::Duration::from_secs(40)),
+            window
+        );
+        assert_eq!(tee_wait_for(window, window), window);
+        assert_eq!(
+            tee_wait_for(window, std::time::Duration::from_millis(29_990)),
+            std::time::Duration::from_millis(50)
         );
     }
 }
