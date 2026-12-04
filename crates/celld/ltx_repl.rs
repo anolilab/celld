@@ -623,6 +623,11 @@ pub(crate) struct LtxConfig {
     /// (`CELLD_LTX_RETENTION_SECS`, unset or `0`). `Some(0)` is on with no
     /// grace, a value the environment cannot express.
     pub(crate) epoch_gc_grace_ms: Option<u64>,
+    /// Whether an eviction's snapshot lets the owner delete the per-cell
+    /// objects it supersedes (`CELLD_LTX_TRIM_SUPERSEDED`, off by default).
+    /// It takes effect only with epoch GC on: the grace is the one of epoch GC,
+    /// and epoch GC alone does not turn it on.
+    pub(crate) trim_superseded: bool,
     /// Bytes per second a paged cell hydrates in the background, 0 for none
     /// (`CELLD_LTX_HYDRATE_MBPS`).
     pub(crate) hydrate_bytes_per_s: u64,
@@ -661,6 +666,15 @@ impl LtxConfig {
                 .unwrap_or(None)
                 .filter(|secs| *secs > 0)
                 .map(|secs| secs.saturating_mul(1000)),
+            trim_superseded: lookup("CELLD_LTX_TRIM_SUPERSEDED")
+                .and_then(|value| {
+                    crate::env_vars::parse_flag(
+                        "CELLD_LTX_TRIM_SUPERSEDED",
+                        value.as_deref(),
+                        false,
+                    )
+                })
+                .unwrap_or(false),
             hydrate_bytes_per_s: optional_u64("CELLD_LTX_HYDRATE_MBPS")
                 .unwrap_or(None)
                 .unwrap_or(DEFAULT_HYDRATE_MBPS)
@@ -903,6 +917,13 @@ struct Cell {
     /// uploads far more rounds than the cap; once full, later uploads stay
     /// unjournaled and remain as restore-invisible garbage for epoch GC.
     epoch_uploads: Mutex<Vec<(i32, u64, u64)>>,
+    /// Whether this residency keeps the upload journal: the trim is on and the
+    /// stream is not a facet. Without a trim nothing reads the journal, so it
+    /// is not kept.
+    journal_uploads: bool,
+    /// Where an upload that completes after the eviction drained the journal
+    /// puts its key, for the trim that eviction parked.
+    trim_late: Mutex<Option<LateKeys>>,
     /// The newest handoff ticket (0: none). While `synced_seq` has not reached
     /// it, per-cell captures skip the time-based checkpoint
     /// (`Db::sync_before_close`): its sealing write would commit a
@@ -984,6 +1005,14 @@ struct ShipBatch {
 /// restore-invisible garbage for epoch GC.
 const EPOCH_UPLOAD_JOURNAL_MAX: usize = 8192;
 
+/// One per-cell object key as the upload journal keeps it: level, min txid and
+/// max txid.
+type JournaledKey = (i32, u64, u64);
+
+/// Where the keys of uploads that complete after an eviction drained the
+/// journal are collected for its trim.
+type LateKeys = Arc<Mutex<Vec<JournaledKey>>>;
+
 /// The superseded objects of one evicted epoch, held until the grace has
 /// passed and the owner has been confirmed.
 struct PendingTrim {
@@ -996,6 +1025,10 @@ struct PendingTrim {
     /// Bumped whenever an eviction adds files or restarts the grace, so a pass
     /// that read the ownership record can tell that the entry changed under it.
     generation: u64,
+    /// Where uploads that completed after an eviction drained its journal put
+    /// their keys, with the end of the snapshot that eviction published. Only
+    /// the keys that snapshot covers are deleted.
+    late: Vec<(LateKeys, u64)>,
     /// The earliest monotonic time a pass examines the entry again after its
     /// ownership read failed, so entries that keep failing do not keep the
     /// later ones from being examined.
@@ -1041,10 +1074,27 @@ const PENDING_TRIM_ENTRIES_MAX: usize = 1_000_000;
 /// restore provably finds, and the trim filter keeps only keys the handoff
 /// snapshot supersedes.
 fn note_epoch_upload(handle: &Cell, level: i32, min_txid: u64, max_txid: u64) {
+    if !handle.journal_uploads {
+        return;
+    }
     let mut journal = handle
         .epoch_uploads
         .lock()
         .expect("epoch upload journal poisoned");
+    // An eviction drains the journal and installs the sink under this lock, so
+    // a key lands in one or the other and none is lost between them.
+    if let Some(late) = handle
+        .trim_late
+        .lock()
+        .expect("trim sink poisoned")
+        .as_ref()
+    {
+        let mut late = late.lock().expect("trim sink poisoned");
+        if late.len() < EPOCH_UPLOAD_JOURNAL_MAX {
+            late.push((level, min_txid, max_txid));
+        }
+        return;
+    }
     if journal.len() < EPOCH_UPLOAD_JOURNAL_MAX {
         journal.push((level, min_txid, max_txid));
     }
@@ -1413,6 +1463,8 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
+    /// See [`LtxConfig::trim_superseded`].
+    trim_superseded: bool,
     /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
     /// shrink the WAL FILE, so after every periodic restart the capture's
     /// tail read spans the stale high-water region — ~350 KB per sync on
@@ -1745,6 +1797,7 @@ impl LtxRepl {
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
+            trim_superseded: config.trim_superseded,
             truncate_pages: Some(config.truncate_pages),
             cell_directory,
             registry,
@@ -2061,6 +2114,12 @@ impl LtxRepl {
     /// The epoch-GC grace in milliseconds, or `None` when epoch GC is off.
     pub(crate) fn epoch_gc_grace_ms(&self) -> Option<u64> {
         self.epoch_gc_grace_ms
+    }
+
+    /// Whether superseded objects are trimmed: the setting is on and epoch GC
+    /// is on, whose grace the trim waits out.
+    fn trim_on(&self) -> bool {
+        self.trim_superseded && self.epoch_gc_grace_ms.is_some()
     }
 
     /// The streams this node holds, with the epoch it holds each at.
@@ -2939,6 +2998,8 @@ impl LtxRepl {
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_percell_file: Mutex::new(None),
             epoch_uploads: Mutex::new(Vec::new()),
+            journal_uploads: self.trim_on() && !crate::engine_api::is_facet_cell(cell),
+            trim_late: Mutex::new(None),
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
@@ -3710,19 +3771,25 @@ impl LtxRepl {
     /// (see [`Self::trim_superseded`] for when it is). A wake at the same epoch
     /// compacts from the snapshot's end and uploads only strictly newer keys.
     /// Another epoch's objects are never journaled.
-    fn trim_candidates(handle: &CellHandle, snapshot_max: u64) -> Vec<(i32, u64, u64)> {
-        let uploads = std::mem::take(
-            &mut *handle
+    fn trim_candidates(handle: &CellHandle, snapshot_max: u64) -> (Vec<JournaledKey>, LateKeys) {
+        let late = Arc::new(Mutex::new(Vec::new()));
+        // Drain the journal and install the sink under the journal's lock, so
+        // an upload that completes after this point is routed to the sink.
+        let uploads = {
+            let mut journal = handle
                 .epoch_uploads
                 .lock()
-                .expect("epoch upload journal poisoned"),
-        );
-        uploads
+                .expect("epoch upload journal poisoned");
+            *handle.trim_late.lock().expect("trim sink poisoned") = Some(late.clone());
+            std::mem::take(&mut *journal)
+        };
+        let files = uploads
             .into_iter()
             .filter(|(level, _, max_txid)| {
                 *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
             })
-            .collect()
+            .collect();
+        (files, late)
     }
 
     /// Park the trim keys of an eviction until [`Self::trim_superseded`] has
@@ -3731,14 +3798,17 @@ impl LtxRepl {
     /// nothing is trimmed. A facet stream has no ownership record to confirm,
     /// so its objects stay for epoch GC too.
     fn defer_epoch_trim(&self, cell: &str, epoch: u64, handle: &CellHandle, snapshot_max: u64) {
-        let files = Self::trim_candidates(handle, snapshot_max);
-        if files.is_empty()
-            || self.epoch_gc_grace_ms.is_none()
-            || crate::engine_api::is_facet_cell(cell)
-        {
+        if !handle.journal_uploads {
             return;
         }
-        self.park_trim(cell, epoch, handle.client.clone(), files);
+        let (files, late) = Self::trim_candidates(handle, snapshot_max);
+        self.park_trim(
+            cell,
+            epoch,
+            handle.client.clone(),
+            files,
+            Some((late, snapshot_max)),
+        );
     }
 
     fn park_trim(
@@ -3747,6 +3817,7 @@ impl LtxRepl {
         epoch: u64,
         client: SharedObjectStoreClient,
         files: Vec<(i32, u64, u64)>,
+        late: Option<(LateKeys, u64)>,
     ) {
         let mut pending = self.pending_trims.lock().unwrap();
         if pending.held + files.len() > PENDING_TRIM_ENTRIES_MAX {
@@ -3766,12 +3837,14 @@ impl LtxRepl {
                 client,
                 evicted_ms,
                 generation: 0,
+                late: Vec::new(),
                 retry_at_ms: 0,
             });
         // Another eviction of the same epoch (a cell that woke at its own
         // epoch) restarts the grace for everything the entry holds, and the
         // new generation tells a pass that already chose the entry.
         trim.files.extend(files);
+        trim.late.extend(late);
         trim.evicted_ms = evicted_ms;
         trim.generation += 1;
         trim.retry_at_ms = 0;
@@ -3920,7 +3993,17 @@ impl LtxRepl {
                 );
                 continue;
             }
-            self.spawn_epoch_trim(&cell, epoch, trim.client, trim.files);
+            // The uploads that completed after the journal was drained, which
+            // the snapshot also covers, go with the rest.
+            let mut files = trim.files;
+            for (late, snapshot_max) in trim.late {
+                files.extend(late.lock().expect("trim sink poisoned").drain(..).filter(
+                    |(level, _, max_txid)| {
+                        *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
+                    },
+                ));
+            }
+            self.spawn_epoch_trim(&cell, epoch, trim.client, files);
         }
     }
 

@@ -316,14 +316,15 @@ continues its predecessor from the cut it paged from, and a predecessor that
 does not end exactly at that cut is not part of the chain. A legacy
 `e<epoch>.seal.json` object does not limit the chain.
 
-With epoch GC on (`CELLD_LTX_RETENTION_SECS`), an eviction that publishes a
-handoff snapshot lets the node delete, later, the epoch's per-cell L0 and L1
+With epoch GC on (`CELLD_LTX_RETENTION_SECS`) and `CELLD_LTX_TRIM_SUPERSEDED=1`,
+an eviction that publishes a handoff snapshot lets the node delete, later, the epoch's per-cell L0 and L1
 objects whose last transaction the snapshot covers. It names them from the keys
 this residency uploaded, so it lists nothing. The maintenance pass deletes them
 only when the retention grace has passed since the snapshot, measured on the
 monotonic clock, and the ownership record then shows that the cell has not
 moved: it still names this node at that epoch, or it is the released form this
-node wrote for that epoch (no node, the same epoch, this node's session tag). A
+node wrote for that epoch (no node, the same epoch, this node's session tag). The
+ownership reads run eight at a time, ten seconds each. A
 record that names another node or another epoch drops the delete, and a failed
 read keeps it and tries it again after a back-off. A cell evicted again during the read keeps its
 new objects for their own grace. The objects go in bulk requests of up to 1,000
@@ -338,8 +339,9 @@ bounded to that cut reads them, and the ownership check is what prevents it. A
 restore that planned against the objects before the snapshot existed and reads
 them after the delete plans once more from a fresh listing. A failed or
 abandoned delete leaves garbage that no restore reads, is logged with its first
-cause and its count by kind, and never fails the eviction. Without epoch GC, for
-a facet stream, and for an eviction without a snapshot, nothing is deleted.
+cause and its count by kind, and never fails the eviction. Without both
+settings, for a facet stream, and for an eviction without a snapshot, nothing is
+deleted.
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a

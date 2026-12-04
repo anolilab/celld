@@ -54,6 +54,28 @@ fn rig_configured(
     host: LtxHost,
     epoch_gc_grace_ms: Option<u64>,
 ) -> Rig {
+    // The trim follows epoch GC here; `rig_with_retention_only` is epoch GC
+    // without it.
+    rig_with_settings(
+        compaction,
+        host,
+        epoch_gc_grace_ms,
+        epoch_gc_grace_ms.is_some(),
+    )
+}
+
+/// A rig whose epoch GC runs with `grace_ms` and whose trim of superseded
+/// objects is off, as with `CELLD_LTX_RETENTION_SECS` alone.
+fn rig_with_retention_only(grace_ms: Option<u64>) -> Rig {
+    rig_with_settings(None, production_ltx_host(), grace_ms, false)
+}
+
+fn rig_with_settings(
+    compaction: Option<CompactionConfig>,
+    host: LtxHost,
+    epoch_gc_grace_ms: Option<u64>,
+    trim_superseded: bool,
+) -> Rig {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = Arc::new(Counting::default());
     let ltx = LtxRepl::assemble(
@@ -72,6 +94,7 @@ fn rig_configured(
         5_000,
         LtxConfig {
             epoch_gc_grace_ms,
+            trim_superseded,
             ..LtxConfig::from_lookup(|_| Ok(None))
         },
         None,
