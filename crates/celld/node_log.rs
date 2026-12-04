@@ -9091,6 +9091,27 @@ mod seal_absent_log_tests {
         });
     }
 
+    /// Another node's objects and this node's own loss records share the
+    /// `log/` prefix without being under `log/<node>/`.
+    #[test]
+    fn objects_of_a_sibling_name_are_not_a_surviving_session() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead2/gen1/bundle/e1-1.ltxb", vec![1u8; 8])
+                .await
+                .unwrap();
+            bucket
+                .put("log/dead.e7.loss.json", b"{}".to_vec())
+                .await
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            assert!(bucket.get("log/dead.loss.json").await.unwrap().is_none());
+        });
+    }
+
     #[test]
     fn a_missing_lease_is_left_alone() {
         run(async {
