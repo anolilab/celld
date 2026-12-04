@@ -159,11 +159,13 @@ impl ReplicaClient for SharedObjectStoreClient {
 }
 
 impl SharedObjectStoreClient {
-    /// Single-key deletes for the eviction trim (see
-    /// `ObjectStoreClient::delete_ltx_keys`): one `DeleteObject` per key,
-    /// never bulk `POST ?delete`.
-    async fn delete_ltx_keys(&self, files: &[celld_ltx::FileInfo], concurrency: usize) -> usize {
-        self.0.delete_ltx_keys(files, concurrency).await
+    /// One bulk delete of a batch of keys for the eviction trim (see
+    /// `ObjectStoreClient::delete_ltx_keys`).
+    async fn delete_ltx_keys(
+        &self,
+        files: &[celld_ltx::FileInfo],
+    ) -> celld_ltx::client::object_store::DeleteReport {
+        self.0.delete_ltx_keys(files).await
     }
 }
 
@@ -1001,19 +1003,45 @@ const EPOCH_UPLOAD_JOURNAL_MAX: usize = 8192;
 /// The superseded objects of one evicted epoch, held until the grace has
 /// passed and the owner has been confirmed.
 struct PendingTrim {
-    files: Vec<celld_ltx::FileInfo>,
+    /// The keys to delete as (level, min txid, max txid): all a trim needs.
+    files: Vec<(i32, u64, u64)>,
     client: SharedObjectStoreClient,
-    /// When the eviction that superseded them published its snapshot, by this
-    /// node's clock.
+    /// When the newest eviction that superseded them published its snapshot,
+    /// on the monotonic clock: a jump of the wall clock must not end the grace.
     evicted_ms: u64,
+    /// Bumped whenever an eviction adds files or restarts the grace, so a pass
+    /// that read the ownership record can tell that the entry changed under it.
+    generation: u64,
+    /// The earliest monotonic time a pass examines the entry again after its
+    /// ownership read failed, so entries that keep failing do not keep the
+    /// later ones from being examined.
+    retry_at_ms: u64,
 }
+
+/// Every parked trim, with a running count of the keys they hold.
+#[derive(Default)]
+struct PendingTrims {
+    by_stream: BTreeMap<(String, u64), PendingTrim>,
+    /// The sum of every entry's keys, kept as entries come and go.
+    held: usize,
+}
+
+/// How long an entry waits to be examined again after its ownership read
+/// failed.
+const TRIM_RETRY_MS: u64 = 30_000;
+
+/// The most bulk delete requests the node has in flight for trims, across every
+/// evicted cell.
+const TRIM_REQUESTS_IN_FLIGHT: usize = 4;
 
 /// The most trims one maintenance pass starts. A pass that finds more leaves
 /// the rest for the next.
 const PENDING_TRIMS_PER_PASS: usize = 64;
 
-/// The most journal entries held for later across every evicted cell (about
-/// 24 MB). An eviction past it leaves its objects for epoch GC.
+/// The most keys held for later across every evicted cell. A key is a level and
+/// two txids, 24 bytes, so the cap is about 24 MB of keys, plus the map's own
+/// bookkeeping per evicted cell. An eviction past it leaves its objects for
+/// epoch GC.
 const PENDING_TRIM_ENTRIES_MAX: usize = 1_000_000;
 
 /// Remember one per-cell object key this residency uploaded, so the eviction
@@ -1364,10 +1392,12 @@ pub struct LtxRepl {
     /// production code never waits on it.
     trim_inflight: Arc<AtomicU64>,
     trim_changed: Arc<Notify>,
+    /// Bounds the bulk delete requests every trim of the node has in flight.
+    trim_requests: Arc<Semaphore>,
     /// Superseded per-cell objects whose delete waits for the epoch-GC grace
     /// and an ownership check, by the stream and epoch that evicted them. See
     /// [`LtxRepl::trim_superseded`].
-    pending_trims: Mutex<BTreeMap<(String, u64), PendingTrim>>,
+    pending_trims: Mutex<PendingTrims>,
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
@@ -1722,7 +1752,8 @@ impl LtxRepl {
             })),
             trim_inflight: Arc::new(AtomicU64::new(0)),
             trim_changed: Arc::new(Notify::new()),
-            pending_trims: Mutex::new(BTreeMap::new()),
+            trim_requests: Arc::new(Semaphore::new(TRIM_REQUESTS_IN_FLIGHT)),
+            pending_trims: Mutex::new(PendingTrims::default()),
             durability_timeout_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(
@@ -3761,7 +3792,7 @@ impl LtxRepl {
     /// (see [`Self::trim_superseded`] for when it is). A wake at the same epoch
     /// compacts from the snapshot's end and uploads only strictly newer keys.
     /// Another epoch's objects are never journaled.
-    fn trim_candidates(handle: &CellHandle, snapshot_max: u64) -> Vec<celld_ltx::FileInfo> {
+    fn trim_candidates(handle: &CellHandle, snapshot_max: u64) -> Vec<(i32, u64, u64)> {
         let uploads = std::mem::take(
             &mut *handle
                 .epoch_uploads
@@ -3772,12 +3803,6 @@ impl LtxRepl {
             .into_iter()
             .filter(|(level, _, max_txid)| {
                 *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
-            })
-            .map(|(level, min_txid, max_txid)| celld_ltx::FileInfo {
-                level,
-                min_txid: TXID(min_txid),
-                max_txid: TXID(max_txid),
-                ..Default::default()
             })
             .collect()
     }
@@ -3795,27 +3820,43 @@ impl LtxRepl {
         {
             return;
         }
+        self.park_trim(cell, epoch, handle.client.clone(), files);
+    }
+
+    fn park_trim(
+        &self,
+        cell: &str,
+        epoch: u64,
+        client: SharedObjectStoreClient,
+        files: Vec<(i32, u64, u64)>,
+    ) {
         let mut pending = self.pending_trims.lock().unwrap();
-        let held: usize = pending.values().map(|trim| trim.files.len()).sum();
-        if held + files.len() > PENDING_TRIM_ENTRIES_MAX {
+        if pending.held + files.len() > PENDING_TRIM_ENTRIES_MAX {
             warn!(
                 event = "eviction_epoch_trim",
                 cell, epoch, "too many superseded objects are waiting; these stay for epoch GC"
             );
             return;
         }
-        let evicted_ms = asyncrt::wall_ms().max(0) as u64;
+        let evicted_ms = asyncrt::mono_ms();
+        pending.held += files.len();
         let trim = pending
+            .by_stream
             .entry((cell.to_string(), epoch))
             .or_insert_with(|| PendingTrim {
                 files: Vec::new(),
-                client: handle.client.clone(),
+                client,
                 evicted_ms,
+                generation: 0,
+                retry_at_ms: 0,
             });
         // Another eviction of the same epoch (a cell that woke at its own
-        // epoch) restarts the grace for everything it holds.
+        // epoch) restarts the grace for everything the entry holds, and the
+        // new generation tells a pass that already chose the entry.
         trim.files.extend(files);
         trim.evicted_ms = evicted_ms;
+        trim.generation += 1;
+        trim.retry_at_ms = 0;
     }
 
     /// Delete the per-cell objects that evictions' snapshots superseded, for
@@ -3837,23 +3878,38 @@ impl LtxRepl {
     /// margin for a restore that planned against the objects before the
     /// snapshot existed.
     ///
-    /// A failed ownership read keeps the trim for the next pass.
+    /// A failed ownership read keeps the trim for the next pass, and so does
+    /// an entry that another eviction changed while the record was read: the
+    /// pass deletes only what it selected, and the new files wait out their own
+    /// grace. The grace runs on the monotonic clock.
     pub(crate) async fn trim_superseded<F, Fut>(&self, grace_ms: u64, owns: F)
     where
         F: Fn(String, u64) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<bool>>,
     {
-        let now_ms = asyncrt::wall_ms().max(0) as u64;
-        let due: Vec<(String, u64)> = self
+        self.trim_superseded_at(asyncrt::mono_ms(), grace_ms, owns)
+            .await;
+    }
+
+    async fn trim_superseded_at<F, Fut>(&self, now_mono_ms: u64, grace_ms: u64, owns: F)
+    where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        let due: Vec<(String, u64, u64)> = self
             .pending_trims
             .lock()
             .unwrap()
+            .by_stream
             .iter()
-            .filter(|(_, trim)| now_ms.saturating_sub(trim.evicted_ms) >= grace_ms)
-            .map(|(key, _)| key.clone())
+            .filter(|(_, trim)| {
+                now_mono_ms.saturating_sub(trim.evicted_ms) >= grace_ms
+                    && now_mono_ms >= trim.retry_at_ms
+            })
+            .map(|((cell, epoch), trim)| (cell.clone(), *epoch, trim.generation))
             .take(PENDING_TRIMS_PER_PASS)
             .collect();
-        for (cell, epoch) in due {
+        for (cell, epoch, generation) in due {
             let confirmed = match owns(cell.clone(), epoch).await {
                 Ok(confirmed) => confirmed,
                 Err(error) => {
@@ -3862,17 +3918,36 @@ impl LtxRepl {
                         cell,
                         epoch,
                         error = %format!("{error:#}"),
-                        "the ownership read failed; the trim waits for the next pass"
+                        "the ownership read failed; the trim waits and is tried again"
                     );
+                    // Back the entry off, so a run of failing entries does not
+                    // keep the entries behind them from being examined.
+                    if let Some(trim) = self
+                        .pending_trims
+                        .lock()
+                        .unwrap()
+                        .by_stream
+                        .get_mut(&(cell.clone(), epoch))
+                    {
+                        trim.retry_at_ms = now_mono_ms.saturating_add(TRIM_RETRY_MS);
+                    }
                     continue;
                 }
             };
-            let Some(trim) = self
-                .pending_trims
-                .lock()
-                .unwrap()
-                .remove(&(cell.clone(), epoch))
-            else {
+            let trim = {
+                let mut pending = self.pending_trims.lock().unwrap();
+                match pending.by_stream.get(&(cell.clone(), epoch)) {
+                    Some(trim) if trim.generation == generation => {
+                        let trim = pending.by_stream.remove(&(cell.clone(), epoch));
+                        pending.held -= trim.as_ref().map_or(0, |trim| trim.files.len());
+                        trim
+                    }
+                    // An eviction added files while the record was read. They
+                    // have not waited out a grace, so the next pass decides.
+                    _ => None,
+                }
+            };
+            let Some(trim) = trim else {
                 continue;
             };
             if !confirmed {
@@ -3897,9 +3972,10 @@ impl LtxRepl {
         cell: &str,
         epoch: u64,
         client: SharedObjectStoreClient,
-        files: Vec<celld_ltx::FileInfo>,
+        files: Vec<(i32, u64, u64)>,
     ) {
         let stop = self.tasks.stop_token();
+        let requests = self.trim_requests.clone();
         // Count the trim before it can finish, so a waiter that sees zero
         // never misses one handed off before it looked.
         self.trim_inflight.fetch_add(1, Ordering::SeqCst);
@@ -3911,7 +3987,7 @@ impl LtxRepl {
             let inflight = inflight.clone();
             let changed = changed.clone();
             async move {
-                Self::run_epoch_trim(client, cell, epoch, files, stop).await;
+                Self::run_epoch_trim(client, requests, cell, epoch, files, stop).await;
                 if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
                     changed.notify_waiters();
                 }
@@ -3929,23 +4005,23 @@ impl LtxRepl {
         }
     }
 
-    /// Delete trim keys in the background with bounded concurrency, abandoning
-    /// the rest on stop. Single-key DELETEs only (`DeleteObject`, free on S3
-    /// and R2); never bulk `POST ?delete`. Missing keys are ignored; other
-    /// failures are counted and reported, never retried here.
+    /// Delete trim keys in the background, one bulk request per batch of up to
+    /// 1000 keys, abandoning the rest on stop. The node's `trim_requests`
+    /// bound how many of these requests run at once across every cell. Missing
+    /// keys are ignored; other failures are reported with their cause and never
+    /// retried here.
     async fn run_epoch_trim(
         client: SharedObjectStoreClient,
+        requests: Arc<Semaphore>,
         cell: String,
         epoch: u64,
-        files: Vec<celld_ltx::FileInfo>,
+        files: Vec<(i32, u64, u64)>,
         stop: StopToken,
     ) {
-        const TRIM_KEYS_PER_CHUNK: usize = 64;
-        const TRIM_DELETE_CONCURRENCY: usize = 8;
-        let mut failed = 0_usize;
+        let mut report = celld_ltx::client::object_store::DeleteReport::default();
         let mut done = 0_usize;
-        for chunk in files.chunks(TRIM_KEYS_PER_CHUNK) {
-            let chunk_failed = asyncrt::select_biased! {
+        for batch in files.chunks(celld_ltx::client::object_store::DELETE_BATCH_KEYS) {
+            let batch_report = asyncrt::select_biased! {
                 "a stop signal abandons the remaining trim keys as GC garbage";
                 _ = stop.stopped() => {
                     warn!(
@@ -3958,12 +4034,24 @@ impl LtxRepl {
                     );
                     return;
                 }
-                chunk_failed = client.delete_ltx_keys(chunk, TRIM_DELETE_CONCURRENCY) => chunk_failed,
+                batch_report = async {
+                    let batch: Vec<celld_ltx::FileInfo> = batch
+                        .iter()
+                        .map(|&(level, min_txid, max_txid)| celld_ltx::FileInfo {
+                            level,
+                            min_txid: TXID(min_txid),
+                            max_txid: TXID(max_txid),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let _slot = requests.acquire().await;
+                    client.delete_ltx_keys(&batch).await
+                } => batch_report,
             };
-            done += chunk.len();
-            failed += chunk_failed;
+            done += batch.len();
+            report.merge(batch_report);
         }
-        if failed == 0 {
+        if report.failed == 0 {
             info!(
                 event = "eviction_epoch_trim",
                 cell,
@@ -3977,7 +4065,9 @@ impl LtxRepl {
                 cell,
                 epoch,
                 files = files.len(),
-                failed,
+                failed = report.failed,
+                first_error = report.first_error.as_deref().unwrap_or(""),
+                kinds = ?report.by_kind,
                 "eviction trim left garbage for epoch GC"
             );
         }

@@ -253,7 +253,7 @@ fn nothing_is_trimmed_without_epoch_gc() {
     });
 }
 
-/// A failed ownership read keeps the trim for the next pass.
+/// A failed ownership read keeps the trim, which is tried again after a back-off.
 #[test]
 fn a_failed_ownership_read_keeps_the_trim_for_the_next_pass() {
     run(async {
@@ -269,7 +269,12 @@ fn a_failed_ownership_read_keeps_the_trim_for_the_next_pass() {
             .await;
         assert_eq!(deletes(&rig), 0);
 
-        trim_as_owner(&rig).await;
+        rig.ltx
+            .trim_superseded_at(asyncrt::mono_ms() + TRIM_RETRY_MS, 0, |_, _| async {
+                Ok(true)
+            })
+            .await;
+        trim_idle(&rig).await;
         assert_eq!(deletes(&rig), 3);
     });
 }
@@ -330,5 +335,280 @@ fn a_late_snapshot_from_a_node_that_lost_the_cell_deletes_nothing_a_successor_ne
             .await
             .expect("a restore of the successor's epoch");
         assert_eq!(rows(&next.path), [1, 2, 3, 5]);
+    });
+}
+
+fn l0_file(txid: u64) -> celld_ltx::FileInfo {
+    celld_ltx::FileInfo {
+        level: 0,
+        min_txid: TXID(txid),
+        max_txid: TXID(txid),
+        ..Default::default()
+    }
+}
+
+fn delete_calls(rig: &Rig) -> usize {
+    rig.store.delete_calls.load(Ordering::SeqCst)
+}
+
+fn pending(rig: &Rig) -> Vec<(usize, u64)> {
+    rig.ltx
+        .pending_trims
+        .lock()
+        .unwrap()
+        .by_stream
+        .values()
+        .map(|trim| (trim.files.len(), trim.generation))
+        .collect()
+}
+
+/// The trim asks the store for one bulk request per thousand keys, and not one
+/// per key: the store's single delete is the same bulk request with one key.
+#[test]
+fn a_trim_is_one_bulk_request_per_thousand_keys() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let files: Vec<_> = (1..=2500).map(|txid| (0, txid, txid)).collect();
+
+        LtxRepl::run_epoch_trim(
+            SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1))),
+            Arc::new(Semaphore::new(4)),
+            CELL.to_string(),
+            1,
+            files,
+            rig.ltx.tasks.stop_token(),
+        )
+        .await;
+
+        assert_eq!(delete_calls(&rig), 3, "2,500 keys in three requests");
+        assert_eq!(deletes(&rig), 2500);
+    });
+}
+
+/// An eviction that trims its three objects costs one bulk request.
+#[test]
+fn an_eviction_trim_of_three_objects_is_one_request() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        trim_as_owner(&rig).await;
+
+        assert_eq!(deletes(&rig), 3);
+        assert_eq!(delete_calls(&rig), 1);
+    });
+}
+
+/// The node's request budget bounds every trim at once: with one slot, a second
+/// trim waits for the first's request.
+#[test]
+fn trims_share_the_nodes_bulk_request_budget() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        rig.store.hanging_deletes.store(true, Ordering::SeqCst);
+        let requests = Arc::new(Semaphore::new(1));
+        let trim = |cell: &str| {
+            LtxRepl::run_epoch_trim(
+                SharedObjectStoreClient(Arc::new(rig.ltx.client_for(cell, 1))),
+                requests.clone(),
+                cell.to_string(),
+                1,
+                vec![(0, 1, 1)],
+                rig.ltx.tasks.stop_token(),
+            )
+        };
+
+        let both = futures_util::future::join(trim("a"), trim("b"));
+        let outcome = asyncrt::timeout(Duration::from_millis(300), both).await;
+
+        assert!(outcome.is_err(), "the deletes are parked");
+        assert_eq!(delete_calls(&rig), 1, "the second trim waits for the slot");
+    });
+}
+
+/// A failed delete says why: the count, the first cause and the kinds.
+#[test]
+fn a_failed_delete_reports_its_cause() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        rig.store.failing_deletes.store(true, Ordering::SeqCst);
+
+        let report = rig
+            .ltx
+            .client_for(CELL, 1)
+            .delete_ltx_keys(&[l0_file(1), l0_file(2), l0_file(3)])
+            .await;
+
+        assert_eq!(report.failed, 3);
+        assert!(report
+            .first_error
+            .as_deref()
+            .is_some_and(|error| error.contains("refuses deletes")));
+        assert_eq!(report.by_kind.get("generic"), Some(&3));
+    });
+}
+
+/// An eviction of the same epoch while the pass reads the ownership record
+/// adds files that have not waited out a grace. The pass deletes only what it
+/// selected, which is nothing, and the next pass takes them all.
+#[test]
+fn a_second_eviction_during_the_ownership_read_keeps_its_grace() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        three_synced_writes(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        assert_eq!(pending(&rig), [(3, 1)]);
+
+        // The cell wakes and is evicted again while the record is read.
+        rig.ltx
+            .trim_superseded(0, |_, _| async {
+                rig.ltx.park_trim(
+                    CELL,
+                    1,
+                    SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1))),
+                    vec![(0, 4, 4)],
+                );
+                Ok(true)
+            })
+            .await;
+        trim_idle(&rig).await;
+
+        assert_eq!(deletes(&rig), 0, "the pass deletes only what it selected");
+        assert_eq!(
+            pending(&rig),
+            [(4, 2)],
+            "the entry waits with its new files"
+        );
+
+        trim_as_owner(&rig).await;
+        assert_eq!(deletes(&rig), 4);
+        assert!(pending(&rig).is_empty());
+    });
+}
+
+/// The grace is read off the clock the pass is given, a monotonic one, so a
+/// jump of the wall clock cannot end it early.
+#[test]
+fn the_grace_runs_on_the_monotonic_clock() {
+    run(async {
+        let rig = rig_with_retention(Some(60_000));
+        three_synced_writes(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+        let evicted = rig
+            .ltx
+            .pending_trims
+            .lock()
+            .unwrap()
+            .by_stream
+            .values()
+            .map(|trim| trim.evicted_ms)
+            .next()
+            .expect("a parked trim");
+        assert!(
+            evicted <= asyncrt::mono_ms(),
+            "the eviction is stamped on the monotonic clock"
+        );
+
+        rig.ltx
+            .trim_superseded_at(evicted + 59_999, 60_000, |_, _| async { Ok(true) })
+            .await;
+        trim_idle(&rig).await;
+        assert_eq!(deletes(&rig), 0, "a millisecond short of the grace");
+
+        rig.ltx
+            .trim_superseded_at(evicted + 60_000, 60_000, |_, _| async { Ok(true) })
+            .await;
+        trim_idle(&rig).await;
+        assert_eq!(deletes(&rig), 3, "at the grace");
+    });
+}
+
+/// A key the stream neither confirmed nor named in an error was never answered,
+/// and counts under its own kind even when another kind was recorded.
+#[test]
+fn keys_a_stream_never_answered_count_under_their_own_kind() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        rig.store.truncated_deletes.store(true, Ordering::SeqCst);
+
+        let report = rig
+            .ltx
+            .client_for(CELL, 1)
+            .delete_ltx_keys(&[l0_file(1), l0_file(2), l0_file(3)])
+            .await;
+
+        assert_eq!(report.failed, 3);
+        assert_eq!(report.by_kind.get("generic"), Some(&1), "the error it gave");
+        assert_eq!(
+            report.by_kind.get("incomplete"),
+            Some(&2),
+            "the two it never answered"
+        );
+    });
+}
+
+/// Entries whose ownership read keeps failing do not keep the entries behind
+/// them from being examined: a pass examines at most sixty-four, and the failed
+/// ones back off.
+#[test]
+fn entries_that_keep_failing_do_not_starve_the_ones_behind_them() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        // Sixty-four streams whose record cannot be read, ahead in key order of
+        // one that can.
+        for index in 0..64 {
+            rig.ltx
+                .park_trim(&format!("a{index:02}"), 1, client(), vec![(0, 1, 1)]);
+        }
+        rig.ltx.park_trim("z", 1, client(), vec![(0, 2, 2)]);
+        let owns = |cell: String, _| async move {
+            if cell == "z" {
+                Ok(true)
+            } else {
+                Err(anyhow!("the store is down"))
+            }
+        };
+        let now = asyncrt::mono_ms() + 1;
+
+        rig.ltx.trim_superseded_at(now, 0, owns).await;
+        trim_idle(&rig).await;
+        assert_eq!(
+            deletes(&rig),
+            0,
+            "the first pass reaches only the failing entries"
+        );
+
+        rig.ltx.trim_superseded_at(now + 1, 0, owns).await;
+        trim_idle(&rig).await;
+        assert_eq!(deletes(&rig), 1, "the next pass reaches the good entry");
+        assert_eq!(pending(&rig).len(), 64, "the failing entries wait");
+    });
+}
+
+/// The running count of held keys follows the entries, so the cap holds
+/// without summing every entry on each eviction.
+#[test]
+fn the_held_key_count_follows_the_parked_entries() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        rig.ltx
+            .park_trim("a", 1, client(), vec![(0, 1, 1), (0, 2, 2)]);
+        rig.ltx.park_trim("a", 1, client(), vec![(0, 3, 3)]);
+        rig.ltx.park_trim("b", 1, client(), vec![(0, 1, 1)]);
+        assert_eq!(rig.ltx.pending_trims.lock().unwrap().held, 4);
+
+        rig.ltx.trim_superseded(0, |_, _| async { Ok(false) }).await;
+        assert_eq!(rig.ltx.pending_trims.lock().unwrap().held, 0);
     });
 }

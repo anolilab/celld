@@ -487,8 +487,13 @@ pub(crate) mod testing {
         pub hanging_deletes: AtomicBool,
         /// Keys asked of `delete_stream`, answered or not.
         pub deletes: Arc<AtomicUsize>,
+        /// Calls of `delete_stream`, each one bulk request on an S3-family store.
+        pub delete_calls: AtomicUsize,
         /// Every delete fails, as when the bucket refuses them.
         pub failing_deletes: AtomicBool,
+        /// A delete answers one error and then ends without answering the
+        /// rest of its keys.
+        pub truncated_deletes: AtomicBool,
         /// Changes the bucket the first time a key is read, as another node
         /// does between a listing and the read that follows it.
         pub swap_on_first_get: std::sync::Mutex<Option<Swap>>,
@@ -686,6 +691,7 @@ pub(crate) mod testing {
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
             self.requests.fetch_add(1, Ordering::SeqCst);
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
             if self.hanging_deletes.load(Ordering::SeqCst) {
                 return futures_util::stream::pending().boxed();
             }
@@ -699,6 +705,12 @@ pub(crate) mod testing {
                     }
                 })
                 .boxed();
+            if self.truncated_deletes.load(Ordering::SeqCst) {
+                return futures_util::stream::once(async {
+                    Err(refused("the bucket refuses deletes"))
+                })
+                .boxed();
+            }
             if self.failing_deletes.load(Ordering::SeqCst) {
                 return locations
                     .map(|_| Err(refused("the bucket refuses deletes")))
