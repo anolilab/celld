@@ -134,6 +134,10 @@ unavailable.
 - celld expires an unclaimed and inactive HTTP stream after 60 seconds. A
   successful stream operation starts a new 60-second period.
 - An expired or unknown stream reports an error instead of EOF.
+- An isolate holds at most 128 open `CompressionStream` and
+  `DecompressionStream` objects. The constructor past that throws a
+  `RangeError`. A stream is released when it ends, errors, or is cancelled or
+  aborted, and when it is garbage collected.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
