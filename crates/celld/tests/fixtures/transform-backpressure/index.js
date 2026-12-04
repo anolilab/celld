@@ -176,10 +176,31 @@ const checks = {
   },
 };
 
+// How many 128 KiB writes the producer of /stall has completed.
+let completed = 0;
+
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
     if (pathname === "/__ready") return new Response("ready");
+    if (pathname === "/progress") return new Response(String(completed));
+    if (pathname === "/stall") {
+      // A response streamed through a TransformStream, with 64 MiB to send. A
+      // client that does not read must hold the producer back: each write
+      // resolves only once the pump took the chunk off the stream.
+      const { readable, writable } = new TransformStream();
+      ctx.waitUntil(
+        (async () => {
+          const writer = writable.getWriter();
+          for (let index = 0; index < 512; index++) {
+            await writer.write(chunk);
+            completed++;
+          }
+          await writer.close();
+        })().catch(() => {}),
+      );
+      return new Response(readable);
+    }
     const results = {};
     for (const [name, check] of Object.entries(checks)) {
       try {
