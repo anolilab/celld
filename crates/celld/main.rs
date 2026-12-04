@@ -4881,6 +4881,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
                 });
+                // The answer a grant reads is kept warm while grants are asked.
+                let warmer = bucket_ownership.clone();
+                tokio::spawn(async move {
+                    while !session.is_closed() {
+                        warmer.refresh_grant_gate().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                });
             }
             let bucket = Arc::new(bucket);
             tokio::spawn(async move {
