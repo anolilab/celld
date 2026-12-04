@@ -158,6 +158,17 @@ impl ReplicaClient for SharedObjectStoreClient {
     }
 }
 
+impl SharedObjectStoreClient {
+    /// One bulk delete of a batch of keys for the eviction trim (see
+    /// `ObjectStoreClient::delete_ltx_keys`).
+    async fn delete_ltx_keys(
+        &self,
+        files: &[celld_ltx::FileInfo],
+    ) -> celld_ltx::client::object_store::DeleteReport {
+        self.0.delete_ltx_keys(files).await
+    }
+}
+
 /// One attempt consumes at most this many source objects. This bound keeps a
 /// first compaction of an old, write-hot cell from reading its complete L0
 /// history into memory.
@@ -612,6 +623,11 @@ pub(crate) struct LtxConfig {
     /// (`CELLD_LTX_RETENTION_SECS`, unset or `0`). `Some(0)` is on with no
     /// grace, a value the environment cannot express.
     pub(crate) epoch_gc_grace_ms: Option<u64>,
+    /// Whether an eviction's snapshot lets the owner delete the per-cell
+    /// objects it supersedes (`CELLD_LTX_TRIM_SUPERSEDED`, off by default).
+    /// It takes effect only with epoch GC on: the grace is the one of epoch GC,
+    /// and epoch GC alone does not turn it on.
+    pub(crate) trim_superseded: bool,
     /// Bytes per second a paged cell hydrates in the background, 0 for none
     /// (`CELLD_LTX_HYDRATE_MBPS`).
     pub(crate) hydrate_bytes_per_s: u64,
@@ -650,6 +666,15 @@ impl LtxConfig {
                 .unwrap_or(None)
                 .filter(|secs| *secs > 0)
                 .map(|secs| secs.saturating_mul(1000)),
+            trim_superseded: lookup("CELLD_LTX_TRIM_SUPERSEDED")
+                .and_then(|value| {
+                    crate::env_vars::parse_flag(
+                        "CELLD_LTX_TRIM_SUPERSEDED",
+                        value.as_deref(),
+                        false,
+                    )
+                })
+                .unwrap_or(false),
             hydrate_bytes_per_s: optional_u64("CELLD_LTX_HYDRATE_MBPS")
                 .unwrap_or(None)
                 .unwrap_or(DEFAULT_HYDRATE_MBPS)
@@ -882,6 +907,23 @@ struct Cell {
     /// eviction's confirm asks the bucket for exactly this file with one HEAD
     /// when the position it closed is this file's end.
     last_percell_file: Mutex<Option<(u64, u64)>>,
+    /// Every per-cell object key this residency itself uploaded under this
+    /// cell epoch's prefix (level, min txid, max txid), in upload order,
+    /// capped at `EPOCH_UPLOAD_JOURNAL_MAX`. The eviction trim deletes the
+    /// entries its handoff snapshot supersedes from these keys alone, with
+    /// no LIST: the keys name only this epoch (sync L0s, compaction L1s,
+    /// same-epoch recovery uploads), so an older epoch's objects and this
+    /// epoch's snapshot are never candidates. A hot cell over a long epoch
+    /// uploads far more rounds than the cap; once full, later uploads stay
+    /// unjournaled and remain as restore-invisible garbage for epoch GC.
+    epoch_uploads: Mutex<Vec<(i32, u64, u64)>>,
+    /// Whether this residency keeps the upload journal: the trim is on and the
+    /// stream is not a facet. Without a trim nothing reads the journal, so it
+    /// is not kept.
+    journal_uploads: bool,
+    /// Where an upload that completes after the eviction drained the journal
+    /// puts its key, for the trim that eviction parked.
+    trim_late: Mutex<Option<LateKeys>>,
     /// The newest handoff ticket (0: none). While `synced_seq` has not reached
     /// it, per-cell captures skip the time-based checkpoint
     /// (`Db::sync_before_close`): its sealing write would commit a
@@ -953,6 +995,131 @@ fn credit_percell_upload(handle: &Cell, txid: u64) {
 struct ShipBatch {
     cells: Vec<(CellHandle, u64)>,
     marks: Vec<crate::session::Hold>,
+}
+
+/// Cap the per-cell upload journal: entries are one upload round each, and a
+/// long-lived hot cell uploads far more rounds in one epoch than the trim can
+/// usefully delete in one pass (8192 entries are about 200 KiB). Every
+/// upload's max is at or below the closing snapshot's, so every journaled
+/// entry is trimmable; once full, later uploads stay unjournaled and remain as
+/// restore-invisible garbage for epoch GC.
+const EPOCH_UPLOAD_JOURNAL_MAX: usize = 8192;
+
+/// One per-cell object key as the upload journal keeps it: level, min txid and
+/// max txid.
+type JournaledKey = (i32, u64, u64);
+
+/// Where the keys of uploads that complete after an eviction drained the
+/// journal are collected for its trim.
+type LateKeys = Arc<Mutex<Vec<JournaledKey>>>;
+
+/// The superseded objects of one evicted epoch, held until the grace has
+/// passed and the owner has been confirmed.
+struct PendingTrim {
+    /// The keys to delete as (level, min txid, max txid): all a trim needs.
+    files: Vec<(i32, u64, u64)>,
+    client: SharedObjectStoreClient,
+    /// When the newest eviction that superseded them published its snapshot,
+    /// on the monotonic clock: a jump of the wall clock must not end the grace.
+    evicted_ms: u64,
+    /// Bumped whenever an eviction adds files or restarts the grace, so a pass
+    /// that read the ownership record can tell that the entry changed under it.
+    generation: u64,
+    /// The end of the newest snapshot an eviction published while the trim was
+    /// on. The snapshot that supersedes the older ones is pruned from this
+    /// entry, with the trim's grace and ownership check: with the objects
+    /// below an older snapshot trimmed, pruning it on the strength of a newer
+    /// snapshot a node that lost the cell published late could leave its
+    /// successor's chain without a base.
+    prune_end: Option<u64>,
+    /// Where uploads that completed after the newest eviction drained its
+    /// journal put their keys, with the end of the snapshot that eviction
+    /// published. Only the keys that snapshot covers are deleted. An entry
+    /// holds one sink: an earlier eviction's sink is folded into `files` when
+    /// the next eviction of the epoch parks, because that residency is over.
+    late: Option<(LateKeys, u64)>,
+    /// The earliest monotonic time a pass examines the entry again after its
+    /// ownership read failed, so entries that keep failing do not keep the
+    /// later ones from being examined.
+    retry_at_ms: u64,
+}
+
+/// Every parked trim, with a running count of the keys they hold.
+#[derive(Default)]
+struct PendingTrims {
+    by_stream: BTreeMap<(String, u64), PendingTrim>,
+    /// The sum of every entry's keys, kept as entries come and go.
+    held: usize,
+}
+
+/// How long an entry waits to be examined again after its ownership read
+/// failed.
+const TRIM_RETRY_MS: u64 = 30_000;
+
+/// The ownership reads one pass has in flight at once.
+const TRIM_OWNER_READS_IN_FLIGHT: usize = 8;
+
+/// How long one pass of the trim may take in all. A pass that reaches it stops
+/// where it is: the entries it did not settle are examined by the next.
+const TRIM_PASS_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long one ownership read may take before the pass gives up on it and
+/// backs the entry off, so a slow store cannot hold the maintenance tick.
+const TRIM_OWNER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most bulk delete requests the node has in flight for trims, across every
+/// evicted cell.
+const TRIM_REQUESTS_IN_FLIGHT: usize = 4;
+
+/// The most trims one maintenance pass starts. A pass that finds more leaves
+/// the rest for the next.
+const PENDING_TRIMS_PER_PASS: usize = 64;
+
+/// What a parked entry costs against the cap besides its keys, so that entries
+/// with no keys, which only wait to prune a snapshot, are counted too.
+const PENDING_ENTRY_CHARGE: usize = 1;
+
+/// The most keys one late-upload sink takes. Uploads in flight when an
+/// eviction drains the journal are a few rounds, so this is generous.
+const LATE_KEYS_MAX: usize = 64;
+
+/// The most keys held for later across every evicted cell, a sink counted as
+/// `LATE_KEYS_MAX` whether or not it is full. A key is a level and
+/// two txids, 24 bytes, so the cap is about 24 MB of keys, plus the map's own
+/// bookkeeping per evicted cell. An eviction past it leaves its objects for
+/// epoch GC.
+const PENDING_TRIM_ENTRIES_MAX: usize = 1_000_000;
+
+/// Remember one per-cell object key this residency uploaded, so the eviction
+/// trim can delete it from the journal alone, with no LIST. Call only after
+/// the PUT's success response: a journaled key names an object the successor
+/// restore provably finds, and the trim filter keeps only keys the handoff
+/// snapshot supersedes.
+fn note_epoch_upload(handle: &Cell, level: i32, min_txid: u64, max_txid: u64) {
+    if !handle.journal_uploads {
+        return;
+    }
+    let mut journal = handle
+        .epoch_uploads
+        .lock()
+        .expect("epoch upload journal poisoned");
+    // An eviction drains the journal and installs the sink under this lock, so
+    // a key lands in one or the other and none is lost between them.
+    if let Some(late) = handle
+        .trim_late
+        .lock()
+        .expect("trim sink poisoned")
+        .as_ref()
+    {
+        let mut late = late.lock().expect("trim sink poisoned");
+        if late.len() < LATE_KEYS_MAX {
+            late.push((level, min_txid, max_txid));
+        }
+        return;
+    }
+    if journal.len() < EPOCH_UPLOAD_JOURNAL_MAX {
+        journal.push((level, min_txid, max_txid));
+    }
 }
 
 /// Whether the bucket covers every cell row in one shipped batch, so that
@@ -1275,6 +1442,17 @@ pub struct LtxRepl {
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     task_owner: Mutex<Option<LtxTaskOwner>>,
+    /// Background epoch trims in flight (evict hands off deletes and
+    /// returns). The pair lets tests await a trim deterministically;
+    /// production code never waits on it.
+    trim_inflight: Arc<AtomicU64>,
+    trim_changed: Arc<Notify>,
+    /// Bounds the bulk delete requests every trim of the node has in flight.
+    trim_requests: Arc<Semaphore>,
+    /// Superseded per-cell objects whose delete waits for the epoch-GC grace
+    /// and an ownership check, by the stream and epoch that evicted them. See
+    /// [`LtxRepl::trim_superseded`].
+    pending_trims: Mutex<PendingTrims>,
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
@@ -1307,6 +1485,8 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
+    /// See [`LtxConfig::trim_superseded`].
+    trim_superseded: bool,
     /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
     /// shrink the WAL FILE, so after every periodic restart the capture's
     /// tail read spans the stale high-water region — ~350 KB per sync on
@@ -1627,6 +1807,10 @@ impl LtxRepl {
                 tasks,
                 replica_close_tasks,
             })),
+            trim_inflight: Arc::new(AtomicU64::new(0)),
+            trim_changed: Arc::new(Notify::new()),
+            trim_requests: Arc::new(Semaphore::new(TRIM_REQUESTS_IN_FLIGHT)),
+            pending_trims: Mutex::new(PendingTrims::default()),
             durability_timeout_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(
@@ -1635,6 +1819,7 @@ impl LtxRepl {
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
+            trim_superseded: config.trim_superseded,
             truncate_pages: Some(config.truncate_pages),
             cell_directory,
             registry,
@@ -1953,6 +2138,12 @@ impl LtxRepl {
         self.epoch_gc_grace_ms
     }
 
+    /// Whether superseded objects are trimmed: the setting is on and epoch GC
+    /// is on, whose grace the trim waits out.
+    fn trim_on(&self) -> bool {
+        self.trim_superseded && self.epoch_gc_grace_ms.is_some()
+    }
+
     /// The streams this node holds, with the epoch it holds each at.
     pub(crate) fn resident_epochs(&self) -> Vec<(String, u64)> {
         self.cells.lock().unwrap().keys().cloned().collect()
@@ -2166,6 +2357,18 @@ impl LtxRepl {
                 anyhow!("upload recovered l0 {cell} e{epoch} t{min_txid}-{max_txid}: {error}")
             })?;
         self.note_covered(cell, epoch, max_txid);
+        // A same-epoch upload (a fold into a still-resident epoch) joins the
+        // trim journal; uploads into dead epochs have no resident handle and
+        // stay out of it, so the trim never names another epoch's objects.
+        if let Some(handle) = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
+        {
+            note_epoch_upload(&handle, 0, min_txid, max_txid);
+        }
         Ok(())
     }
 
@@ -2816,6 +3019,9 @@ impl LtxRepl {
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_percell_file: Mutex::new(None),
+            epoch_uploads: Mutex::new(Vec::new()),
+            journal_uploads: self.trim_on() && !crate::engine_api::is_facet_cell(cell),
+            trim_late: Mutex::new(None),
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
@@ -3553,7 +3759,25 @@ impl LtxRepl {
             _ => retained,
         };
         if let Some(end) = snapshot_end {
-            self.prune_superseded_snapshots(cell, epoch, end);
+            // With the trim on, the objects below an older snapshot go, so
+            // pruning that snapshot is as unsafe as the trim for a node that
+            // lost the cell: it waits for the grace and the ownership check
+            // too. Without it, every older object is still there and the prune
+            // runs at once.
+            if !handle.journal_uploads {
+                self.prune_superseded_snapshots(cell, epoch, end);
+            }
+            // The snapshot covers the whole closed database, so the journaled
+            // per-cell objects at or below its end are garbage once nothing
+            // restores the epoch below the snapshot. That holds only while
+            // this node still owns the cell: a node that lost it can publish
+            // a late snapshot above the position a successor's chain cuts the
+            // epoch at, and the objects below it are that chain. So the delete
+            // waits for the epoch-GC grace and an ownership check, and
+            // `trim_superseded` runs it. Best effort: leftovers stay as
+            // restore-invisible garbage for epoch GC and never fail the
+            // eviction.
+            self.defer_epoch_trim(cell, epoch, &handle, end);
         }
 
         // Keep the local Db until one authoritative restore artifact is
@@ -3567,6 +3791,461 @@ impl LtxRepl {
         }
         self.remove_local(cell, epoch, retained);
         Ok(artifact)
+    }
+
+    /// Drain this handle's upload journal to the trim candidates: only keys
+    /// with `max_txid <= snapshot_max` that are not a snapshot. The restore
+    /// planner anchors on the latest snapshot and only extends past it, so
+    /// while this node owns the cell a deleted object is in no restore plan
+    /// (see [`Self::trim_superseded`] for when it is). A wake at the same epoch
+    /// compacts from the snapshot's end and uploads only strictly newer keys.
+    /// Another epoch's objects are never journaled.
+    fn trim_candidates(handle: &CellHandle, snapshot_max: u64) -> (Vec<JournaledKey>, LateKeys) {
+        let late = Arc::new(Mutex::new(Vec::new()));
+        // Drain the journal and install the sink under the journal's lock, so
+        // an upload that completes after this point is routed to the sink.
+        let uploads = {
+            let mut journal = handle
+                .epoch_uploads
+                .lock()
+                .expect("epoch upload journal poisoned");
+            *handle.trim_late.lock().expect("trim sink poisoned") = Some(late.clone());
+            std::mem::take(&mut *journal)
+        };
+        let files = uploads
+            .into_iter()
+            .filter(|(level, _, max_txid)| {
+                *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
+            })
+            .collect();
+        (files, late)
+    }
+
+    /// Park the trim keys of an eviction until [`Self::trim_superseded`] has
+    /// the grace behind it and the ownership record in front of it. Without
+    /// epoch GC (`CELLD_LTX_RETENTION_SECS`) there is no grace to wait for and
+    /// nothing is trimmed. A facet stream has no ownership record to confirm,
+    /// so its objects stay for epoch GC too.
+    fn defer_epoch_trim(&self, cell: &str, epoch: u64, handle: &CellHandle, snapshot_max: u64) {
+        if !handle.journal_uploads {
+            return;
+        }
+        let (files, late) = Self::trim_candidates(handle, snapshot_max);
+        self.park_trim(
+            cell,
+            epoch,
+            handle.client.clone(),
+            files,
+            Some((late, snapshot_max)),
+        );
+        self.park_prune(cell, epoch, handle.client.clone(), snapshot_max);
+    }
+
+    /// Park the prune of the snapshots `end` supersedes with the trim of the
+    /// same epoch, to run when the trim does.
+    fn park_prune(&self, cell: &str, epoch: u64, client: SharedObjectStoreClient, end: u64) {
+        let mut pending = self.pending_trims.lock().unwrap();
+        let key = (cell.to_string(), epoch);
+        // An entry that holds no keys is still charged. At the cap the snapshot
+        // is simply not pruned, which is always safe: it stays until epoch GC.
+        if !pending.by_stream.contains_key(&key) {
+            if pending.held + PENDING_ENTRY_CHARGE > PENDING_TRIM_ENTRIES_MAX {
+                warn!(
+                    event = "eviction_epoch_trim",
+                    cell,
+                    epoch,
+                    "too many superseded objects are waiting; the superseded snapshots stay for epoch GC"
+                );
+                return;
+            }
+            pending.held += PENDING_ENTRY_CHARGE;
+        }
+        let evicted_ms = asyncrt::mono_ms();
+        let trim = pending.by_stream.entry(key).or_insert_with(|| PendingTrim {
+            files: Vec::new(),
+            client,
+            evicted_ms,
+            generation: 0,
+            late: None,
+            prune_end: None,
+            retry_at_ms: 0,
+        });
+        trim.prune_end = Some(trim.prune_end.map_or(end, |held| held.max(end)));
+        trim.generation += 1;
+    }
+
+    fn park_trim(
+        &self,
+        cell: &str,
+        epoch: u64,
+        client: SharedObjectStoreClient,
+        files: Vec<(i32, u64, u64)>,
+        late: Option<(LateKeys, u64)>,
+    ) {
+        let mut pending = self.pending_trims.lock().unwrap();
+        // A sink counts as LATE_KEYS_MAX held keys, so the keys that land in it
+        // later stay inside the cap without being counted one by one.
+        let reserve = if late.is_some() { LATE_KEYS_MAX } else { 0 };
+        let new_entry = !pending.by_stream.contains_key(&(cell.to_string(), epoch));
+        let entry_charge = if new_entry { PENDING_ENTRY_CHARGE } else { 0 };
+        if pending.held + reserve + files.len() + entry_charge > PENDING_TRIM_ENTRIES_MAX {
+            warn!(
+                event = "eviction_epoch_trim",
+                cell, epoch, "too many superseded objects are waiting; these stay for epoch GC"
+            );
+            return;
+        }
+        let evicted_ms = asyncrt::mono_ms();
+        let mut held = pending.held;
+        let trim = pending
+            .by_stream
+            .entry((cell.to_string(), epoch))
+            .or_insert_with(|| PendingTrim {
+                files: Vec::new(),
+                client,
+                evicted_ms,
+                generation: 0,
+                late: None,
+                prune_end: None,
+                retry_at_ms: 0,
+            });
+        // Another eviction of the same epoch (a cell that woke at its own
+        // epoch) ends the residency whose sink the entry holds, so that sink's
+        // keys join the entry's files and the sink is dropped: an entry never
+        // holds more than one.
+        if let Some((old, snapshot_max)) = trim.late.take() {
+            held -= LATE_KEYS_MAX;
+            let folded: Vec<_> = old
+                .lock()
+                .expect("trim sink poisoned")
+                .drain(..)
+                .filter(|(level, _, max_txid)| {
+                    *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
+                })
+                .collect();
+            held += folded.len();
+            trim.files.extend(folded);
+        }
+        held += files.len() + reserve + entry_charge;
+        // The grace restarts for everything the entry holds, and the new
+        // generation tells a pass that already chose the entry.
+        trim.files.extend(files);
+        trim.late = late;
+        trim.evicted_ms = evicted_ms;
+        trim.generation += 1;
+        trim.retry_at_ms = 0;
+        pending.held = held;
+    }
+
+    /// Delete the per-cell objects that evictions' snapshots superseded, for
+    /// the streams whose grace has passed and whose ownership record still
+    /// names this node at the epoch that evicted them.
+    ///
+    /// The ownership check is what makes the delete safe. A restore anchors
+    /// on an epoch's newest snapshot, so the objects below it are no part of
+    /// any plan while this node owns the cell: a successor claims a higher
+    /// epoch only after the record leaves this node, and it plans after the
+    /// snapshot was published. A node that lost the cell before its eviction
+    /// publishes a snapshot above the position the successor's chain cuts the
+    /// epoch at, and a restore bounded to that cut reads exactly the objects
+    /// below the snapshot, so it must not delete them. The record is read
+    /// after the grace, and a record that names another node or epoch drops
+    /// the trim. The cell can still move between the read and the delete, and
+    /// that is safe for the reason above: the snapshot was published at least
+    /// a grace ago, so a successor's plan includes it. The grace is also the
+    /// margin for a restore that planned against the objects before the
+    /// snapshot existed.
+    ///
+    /// A failed or slow ownership read keeps the trim and backs the entry off,
+    /// and an entry that another eviction changed while the record was read
+    /// waits for the next pass: the pass deletes only what it selected, and the
+    /// new files wait out their own grace. The reads run eight at a time and
+    /// each is bounded, so a slow store cannot hold the maintenance tick. The
+    /// grace runs on the monotonic clock.
+    pub(crate) async fn trim_superseded<F, Fut>(&self, grace_ms: u64, owns: F)
+    where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        self.trim_superseded_at(asyncrt::mono_ms(), grace_ms, owns)
+            .await;
+    }
+
+    async fn trim_superseded_at<F, Fut>(&self, now_mono_ms: u64, grace_ms: u64, owns: F)
+    where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        self.trim_superseded_with(
+            now_mono_ms,
+            grace_ms,
+            TRIM_OWNER_READ_TIMEOUT,
+            TRIM_PASS_BUDGET,
+            owns,
+        )
+        .await;
+    }
+
+    async fn trim_superseded_with<F, Fut>(
+        &self,
+        now_mono_ms: u64,
+        grace_ms: u64,
+        read_timeout: Duration,
+        budget: Duration,
+        owns: F,
+    ) where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        if asyncrt::timeout(
+            budget,
+            self.trim_pass(now_mono_ms, grace_ms, read_timeout, owns),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                event = "eviction_epoch_trim",
+                budget_ms = budget.as_millis() as u64,
+                "the trim pass ran out of time; the entries it did not settle wait for the next"
+            );
+        }
+    }
+
+    async fn trim_pass<F, Fut>(
+        &self,
+        now_mono_ms: u64,
+        grace_ms: u64,
+        read_timeout: Duration,
+        owns: F,
+    ) where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        use futures_util::StreamExt as _;
+        let due: Vec<(String, u64, u64)> = self
+            .pending_trims
+            .lock()
+            .unwrap()
+            .by_stream
+            .iter()
+            .filter(|(_, trim)| {
+                now_mono_ms.saturating_sub(trim.evicted_ms) >= grace_ms
+                    && now_mono_ms >= trim.retry_at_ms
+            })
+            .map(|((cell, epoch), trim)| (cell.clone(), *epoch, trim.generation))
+            .take(PENDING_TRIMS_PER_PASS)
+            .collect();
+        // Back an entry off, so a run of failing or slow entries does not keep
+        // the entries behind them from being examined.
+        let back_off = |cell: &str, epoch: u64| {
+            if let Some(trim) = self
+                .pending_trims
+                .lock()
+                .unwrap()
+                .by_stream
+                .get_mut(&(cell.to_string(), epoch))
+            {
+                trim.retry_at_ms = now_mono_ms.saturating_add(TRIM_RETRY_MS);
+            }
+        };
+        // The reads run a few at a time, each bounded, and each entry settles as
+        // its read answers.
+        let mut reads =
+            futures_util::stream::iter(due.into_iter().map(|(cell, epoch, generation)| {
+                let read = owns(cell.clone(), epoch);
+                async move {
+                    let read = asyncrt::timeout(read_timeout, read).await;
+                    (cell, epoch, generation, read)
+                }
+            }))
+            .buffer_unordered(TRIM_OWNER_READS_IN_FLIGHT);
+        while let Some((cell, epoch, generation, read)) = reads.next().await {
+            let confirmed = match read {
+                Ok(Ok(confirmed)) => confirmed,
+                Ok(Err(error)) => {
+                    warn!(
+                        event = "eviction_epoch_trim",
+                        cell,
+                        epoch,
+                        error = %format!("{error:#}"),
+                        "the ownership read failed; the trim waits and is tried again"
+                    );
+                    back_off(&cell, epoch);
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        event = "eviction_epoch_trim",
+                        cell,
+                        epoch,
+                        timeout_ms = read_timeout.as_millis() as u64,
+                        "the ownership read timed out; the trim waits and is tried again"
+                    );
+                    back_off(&cell, epoch);
+                    continue;
+                }
+            };
+            let trim = {
+                let mut pending = self.pending_trims.lock().unwrap();
+                match pending.by_stream.get(&(cell.clone(), epoch)) {
+                    Some(trim) if trim.generation == generation => {
+                        let trim = pending.by_stream.remove(&(cell.clone(), epoch));
+                        pending.held -= trim.as_ref().map_or(0, |trim| {
+                            PENDING_ENTRY_CHARGE
+                                + trim.files.len()
+                                + if trim.late.is_some() {
+                                    LATE_KEYS_MAX
+                                } else {
+                                    0
+                                }
+                        });
+                        trim
+                    }
+                    // An eviction added files while the record was read. They
+                    // have not waited out a grace, so the next pass decides.
+                    _ => None,
+                }
+            };
+            let Some(trim) = trim else {
+                continue;
+            };
+            if !confirmed {
+                info!(
+                    event = "eviction_epoch_trim",
+                    cell,
+                    epoch,
+                    files = trim.files.len(),
+                    "this node no longer owns the cell; its superseded objects stay for epoch GC"
+                );
+                continue;
+            }
+            // The uploads that completed after the journal was drained, which
+            // the snapshot also covers, go with the rest.
+            let mut files = trim.files;
+            if let Some((late, snapshot_max)) = trim.late {
+                files.extend(late.lock().expect("trim sink poisoned").drain(..).filter(
+                    |(level, _, max_txid)| {
+                        *level != replica::SNAPSHOT_LEVEL && *max_txid <= snapshot_max
+                    },
+                ));
+            }
+            if !files.is_empty() {
+                self.spawn_epoch_trim(&cell, epoch, trim.client, files);
+            }
+            if let Some(end) = trim.prune_end {
+                self.prune_superseded_snapshots(&cell, epoch, end);
+            }
+        }
+    }
+
+    /// Hand the trim keys to a background task and return at once, so a long
+    /// journal never stalls the pass. The task abandons the remaining keys on
+    /// stop; whatever stays is restore-invisible garbage for epoch GC.
+    fn spawn_epoch_trim(
+        &self,
+        cell: &str,
+        epoch: u64,
+        client: SharedObjectStoreClient,
+        files: Vec<(i32, u64, u64)>,
+    ) {
+        let stop = self.tasks.stop_token();
+        let requests = self.trim_requests.clone();
+        // Count the trim before it can finish, so a waiter that sees zero
+        // never misses one handed off before it looked.
+        self.trim_inflight.fetch_add(1, Ordering::SeqCst);
+        let inflight = self.trim_inflight.clone();
+        let changed = self.trim_changed.clone();
+        let cell = cell.to_string();
+        let stopped_cell = cell.clone();
+        if !self.tasks.spawn_owned("ltx_epoch_trim", {
+            let inflight = inflight.clone();
+            let changed = changed.clone();
+            async move {
+                Self::run_epoch_trim(client, requests, cell, epoch, files, stop).await;
+                if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    changed.notify_waiters();
+                }
+            }
+        }) {
+            if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                changed.notify_waiters();
+            }
+            warn!(
+                event = "eviction_epoch_trim",
+                cell = stopped_cell,
+                epoch,
+                "node is stopping; superseded objects stay for epoch GC"
+            );
+        }
+    }
+
+    /// Delete trim keys in the background, one bulk request per batch of up to
+    /// 1000 keys, abandoning the rest on stop. The node's `trim_requests`
+    /// bound how many of these requests run at once across every cell. Missing
+    /// keys are ignored; other failures are reported with their cause and never
+    /// retried here.
+    async fn run_epoch_trim(
+        client: SharedObjectStoreClient,
+        requests: Arc<Semaphore>,
+        cell: String,
+        epoch: u64,
+        files: Vec<(i32, u64, u64)>,
+        stop: StopToken,
+    ) {
+        let mut report = celld_ltx::client::object_store::DeleteReport::default();
+        let mut done = 0_usize;
+        for batch in files.chunks(celld_ltx::client::object_store::DELETE_BATCH_KEYS) {
+            let batch_report = asyncrt::select_biased! {
+                "a stop signal abandons the remaining trim keys as GC garbage";
+                _ = stop.stopped() => {
+                    warn!(
+                        event = "eviction_epoch_trim",
+                        cell,
+                        epoch,
+                        done,
+                        files = files.len(),
+                        "node is stopping; abandoning the remaining trim keys"
+                    );
+                    return;
+                }
+                batch_report = async {
+                    let batch: Vec<celld_ltx::FileInfo> = batch
+                        .iter()
+                        .map(|&(level, min_txid, max_txid)| celld_ltx::FileInfo {
+                            level,
+                            min_txid: TXID(min_txid),
+                            max_txid: TXID(max_txid),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let _slot = requests.acquire().await;
+                    client.delete_ltx_keys(&batch).await
+                } => batch_report,
+            };
+            done += batch.len();
+            report.merge(batch_report);
+        }
+        if report.failed == 0 {
+            info!(
+                event = "eviction_epoch_trim",
+                cell,
+                epoch,
+                files = files.len(),
+                "deleted per-cell objects the handoff snapshot supersedes"
+            );
+        } else {
+            warn!(
+                event = "eviction_epoch_trim",
+                cell,
+                epoch,
+                files = files.len(),
+                failed = report.failed,
+                first_error = report.first_error.as_deref().unwrap_or(""),
+                kinds = ?report.by_kind,
+                "eviction trim left garbage for epoch GC"
+            );
+        }
     }
 
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
@@ -4269,6 +4948,9 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             handle.ready.notify_waiters();
             return Some(false);
         }
+        // The PUT acked: journal the key so the eviction trim can delete this
+        // L0 from the journal alone, with no LIST.
+        note_epoch_upload(&handle, 0, *min_txid, *max_txid);
     }
     if let Some((min_txid, max_txid, _)) = uploads.last() {
         *handle.last_percell_file.lock().unwrap() = Some((*min_txid, *max_txid));
@@ -4463,6 +5145,10 @@ async fn compact_cell(
             // count toward the next one only approximately, which delays it
             // by at most one window.
             compaction.pending_bytes.store(0, Ordering::SeqCst);
+            // The L1 PUT acked inside the round: journal the key so the
+            // eviction trim can delete it from the journal alone. The trim
+            // filter keeps only keys the handoff snapshot supersedes.
+            note_epoch_upload(&handle, info.level, info.min_txid.0, info.max_txid.0);
             info!(
                 event = "ltx_compaction",
                 trigger,

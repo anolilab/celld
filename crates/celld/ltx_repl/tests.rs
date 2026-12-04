@@ -17,6 +17,7 @@ mod compaction;
 mod confirm;
 mod restore;
 mod retained;
+mod trim;
 
 const CELL: &str = "cell";
 const PREFIX: &str = "fleet/";
@@ -53,6 +54,28 @@ fn rig_configured(
     host: LtxHost,
     epoch_gc_grace_ms: Option<u64>,
 ) -> Rig {
+    // The trim follows epoch GC here; `rig_with_retention_only` is epoch GC
+    // without it.
+    rig_with_settings(
+        compaction,
+        host,
+        epoch_gc_grace_ms,
+        epoch_gc_grace_ms.is_some(),
+    )
+}
+
+/// A rig whose epoch GC runs with `grace_ms` and whose trim of superseded
+/// objects is off, as with `CELLD_LTX_RETENTION_SECS` alone.
+fn rig_with_retention_only(grace_ms: Option<u64>) -> Rig {
+    rig_with_settings(None, production_ltx_host(), grace_ms, false)
+}
+
+fn rig_with_settings(
+    compaction: Option<CompactionConfig>,
+    host: LtxHost,
+    epoch_gc_grace_ms: Option<u64>,
+    trim_superseded: bool,
+) -> Rig {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = Arc::new(Counting::default());
     let ltx = LtxRepl::assemble(
@@ -71,6 +94,7 @@ fn rig_configured(
         5_000,
         LtxConfig {
             epoch_gc_grace_ms,
+            trim_superseded,
             ..LtxConfig::from_lookup(|_| Ok(None))
         },
         None,
@@ -173,6 +197,30 @@ async fn synced(rig: &Rig) {
         rig.ltx.sync_wait(CELL, 1, Duration::from_secs(10)).await,
         SyncWait::Durable
     ));
+}
+
+/// Await every background trim handed off so far. The spawn counts the trim
+/// before `evict` returns, and the last task to finish wakes waiters, so this
+/// needs no sleep and no polling.
+async fn trim_idle(rig: &Rig) {
+    loop {
+        // Register as a waiter before looking at the count, so a trim that
+        // finishes in between is not missed.
+        let changed = rig.ltx.trim_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if rig.ltx.trim_inflight.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        changed.await;
+    }
+}
+
+/// The maintenance pass that deletes superseded objects, with the ownership
+/// record naming this node, and then the deletes it started.
+async fn trim_as_owner(rig: &Rig) {
+    rig.ltx.trim_superseded(0, |_, _| async { Ok(true) }).await;
+    trim_idle(rig).await;
 }
 
 fn live(rig: &Rig, epoch: u64) -> PathBuf {
