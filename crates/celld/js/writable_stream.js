@@ -678,11 +678,18 @@ class TransformStream {
       },
       async cancel(reason) {
         if (flushing) return;
-        // The readable is closed by now, so nothing will pull again:
-        // error the writable before awaiting the transformer's cancel,
-        // or a write parked on the handshake would wait on it forever.
+        // Spec TransformStreamDefaultSourceCancelAlgorithm: the writable ends
+        // errored with the cancel reason, or with the transformer's cancel
+        // failure when that fails, and then a write parked on the handshake
+        // is released with that error. A transformer cancel that never
+        // settles keeps the parked write parked, as the spec does.
+        try {
+          await runCancel(reason);
+        } catch (e) {
+          writable?._errorStream(e);
+          throw e;
+        }
         writable?._errorStream(reason);
-        await runCancel(reason);
       },
     }, {
       // Spec: the readable side defaults to a highWaterMark of 0,
@@ -705,10 +712,16 @@ class TransformStream {
     // start has nowhere to go yet. Stash it and apply it as soon as the
     // writable is constructed: otherwise the write that later arrives parks
     // on a handshake nothing will ever release.
-    let startWindowError = null;
+    // The first error only, as the readable keeps its first; a flag rather
+    // than a sentinel value, since `controller.error(null)` is a real reason.
+    let hasStartError = false;
+    let startWindowError;
     const errorWritable = (e) => {
       if (writable) writable._errorStream(e);
-      else startWindowError = e;
+      else if (!hasStartError) {
+        hasStartError = true;
+        startWindowError = e;
+      }
     };
     const ctrl = new TransformStreamDefaultController(rsc, (e) => {
       if (readableError === null) readableError = e;
@@ -807,7 +820,7 @@ class TransformStream {
     _unblockWriteHooks.set(writable, () => setBackpressure(false));
     // A controller.error()/terminate() from start() ran before the
     // writable existed; apply it now, before any write can queue.
-    if (startWindowError !== null)
+    if (hasStartError)
       writable._errorStream(startWindowError);
     this.writable = writable;
   }

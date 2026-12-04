@@ -105,6 +105,48 @@ const checks = {
     const writer = writable.getWriter();
     equal((await state(writer.write("a"))).startsWith("rejected:"), true, "write after start terminate");
   },
+  // `controller.error(null)` is an error like any other.
+  async a_null_error_from_start_rejects_the_first_write() {
+    const { writable } = new TransformStream({ start: (c) => c.error(null) });
+    const writer = writable.getWriter();
+    equal(await state(writer.write("a")), "rejected:null", "write after a null start error");
+  },
+  // The writable keeps the first error from start(), as the readable does.
+  async the_first_error_from_start_is_the_one_kept() {
+    const { writable } = new TransformStream({
+      start(c) {
+        c.error(new Error("first"));
+        c.error(new Error("second"));
+      },
+    });
+    const writer = writable.getWriter();
+    equal(await state(writer.write("a")), "rejected:first", "write");
+    equal(await state(writer.closed), "rejected:first", "closed");
+  },
+  // A transformer cancel that fails ends the writable with that failure, and
+  // a parked write is released with it; one that succeeds ends it with the
+  // cancel reason.
+  async a_failing_transformer_cancel_errors_the_writable_with_its_failure() {
+    const { readable, writable } = new TransformStream({
+      cancel() {
+        throw new Error("cancel failed");
+      },
+    });
+    const writer = writable.getWriter();
+    const write = writer.write("a");
+    const cancelled = state(readable.cancel(new Error("reason")));
+    equal(await cancelled, "rejected:cancel failed", "readable.cancel");
+    equal(await state(write), "rejected:cancel failed", "parked write");
+    equal(await state(writer.closed), "rejected:cancel failed", "closed");
+  },
+  async a_transformer_cancel_that_succeeds_errors_the_writable_with_the_reason() {
+    const { readable, writable } = new TransformStream({ cancel() {} });
+    const writer = writable.getWriter();
+    const write = writer.write("a");
+    equal(await state(readable.cancel(new Error("reason"))), "resolved", "readable.cancel");
+    equal(await state(write), "rejected:reason", "parked write");
+    equal(await state(writer.closed), "rejected:reason", "closed");
+  },
   // A readable strategy whose size() throws errors the readable; the write
   // that enqueued it and the one parked behind it must not hang.
   async a_failing_size_releases_a_parked_write() {
