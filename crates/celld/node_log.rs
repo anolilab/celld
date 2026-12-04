@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! v0 of the in-fleet replicated log tier (`CELLD_DURABILITY=fleet`).
 //!
@@ -1403,7 +1404,21 @@ pub(crate) async fn write_dead_record(
 pub(crate) async fn seal_absent_log(bucket: &Bucket, node: &str) -> anyhow::Result<()> {
     for _attempt in 0..5 {
         let Some((bytes, token)) = bucket.get(&lease_key(node)).await? else {
-            return Ok(());
+            // No lease and no record. A session that never existed leaves
+            // nothing behind; a session whose lease an operator deleted
+            // leaves its objects. Sealing "absent" over leftover objects
+            // would orphan acked rows with no record and no line: look under
+            // the session prefix, and declare the bounded loss loudly when
+            // anything survives.
+            let generations = surviving_generations(bucket, node).await?;
+            if generations.is_empty() {
+                return Ok(());
+            }
+            if declare_absent_loss(bucket, node, &generations).await? {
+                return Ok(());
+            }
+            // A lease appeared meanwhile: judge it as any other lease.
+            continue;
         };
         let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
         if wire.log.is_some() {
@@ -1434,6 +1449,149 @@ pub(crate) async fn seal_absent_log(bucket: &Bucket, node: &str) -> anyhow::Resu
     Err(anyhow!(
         "sealing the absent log of {node} lost every CAS race"
     ))
+}
+
+/// The generations under `log/<node>/` that still hold bundles or recovery
+/// checkpoints. Loss records (`<generation>.e<epoch>.loss.json`,
+/// `<generation>.bundle-<name>.loss.json`) and the other keys of the prefix
+/// are not session data, the same cut every cleanup makes.
+pub(crate) async fn surviving_objects(
+    bucket: &Bucket,
+    node: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let prefix = format!("log/{node}/");
+    let mut objects = Vec::new();
+    for meta in bucket.list(&prefix).await? {
+        let key = meta.location.as_ref();
+        let Some((generation, tail)) = key
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            continue;
+        };
+        if tail.starts_with("bundle/") || tail.starts_with("recovered/") {
+            objects.push((generation.to_string(), key.to_string()));
+        }
+    }
+    Ok(objects)
+}
+
+pub(crate) async fn surviving_generations(
+    bucket: &Bucket,
+    node: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    Ok(surviving_objects(bucket, node)
+        .await?
+        .into_iter()
+        .map(|(generation, _)| generation)
+        .collect())
+}
+
+/// Settle what earlier generations of a node left under `log/<node>/` before
+/// the dead-node sweep retires the node's log-less lease record. Nothing is
+/// deleted: with the lease gone those objects would read as a lost session,
+/// and nothing here proves they were recovered. Each leftover generation gets
+/// its per-session loss record, so the seal that follows finds the loss
+/// already declared and the objects stay for an operator or a boot cleanup.
+///
+/// `lease_etag` is the dead record the sweep read. The scan runs after that
+/// read, so a successor that installed its lease in between, and wrote a
+/// bundle, is alive: the lease is read again, and nothing is declared once it
+/// no longer carries that etag. A generation equal to `keep` (the record's
+/// own) may hold rows no record points at, and parks the record. True when
+/// the record may retire.
+pub(crate) async fn settle_leftover_generations(
+    bucket: &Bucket,
+    node: &str,
+    keep: &str,
+    lease_etag: &str,
+) -> anyhow::Result<bool> {
+    let mut generations = surviving_generations(bucket, node).await?;
+    if generations.contains(keep) {
+        return Ok(false);
+    }
+    if generations.is_empty() {
+        return Ok(true);
+    }
+    match bucket.get(&lease_key(node)).await? {
+        Some((_, token)) if token == lease_etag => {}
+        _ => return Ok(false),
+    }
+    generations.remove(keep);
+    write_loss_records(bucket, node, &generations).await?;
+    Ok(true)
+}
+
+/// Declare the loss of each generation whose lease is gone but whose
+/// objects survive. A record is keyed by its session, so a later real loss
+/// of another generation of the same node is its own record. It marks the
+/// FIRST declaration: its `declared_at_ms` and `declared_by` are the
+/// forensics of when the loss was found, so a later pass over the
+/// still-deleted session keeps them. A conditional create wins the first
+/// write and loses every later one; a create that is rejected must read back
+/// before the seal may stand, because a transient conflict does not prove
+/// that a record exists. A failure is an error the takeover retries, never a
+/// silent seal.
+async fn declare_absent_loss(
+    bucket: &Bucket,
+    node: &str,
+    generations: &BTreeSet<String>,
+) -> anyhow::Result<bool> {
+    // The scan that found these generations ran after the lease read that
+    // found it missing. A successor that installed its lease in between, and
+    // wrote a bundle, is alive, not lost: read the lease again, and declare
+    // nothing once one exists. Any generation whose bundle was written before
+    // the scan installed its lease before the scan too, so it shows here.
+    if bucket.get(&lease_key(node)).await?.is_some() {
+        return Ok(false);
+    }
+    write_loss_records(bucket, node, generations).await?;
+    Ok(true)
+}
+
+/// Write the per-session loss record of each generation, keeping the first
+/// declaration of one that already has a record.
+async fn write_loss_records(
+    bucket: &Bucket,
+    node: &str,
+    generations: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    for generation in generations {
+        let key = format!("log/{node}/{generation}.loss.json");
+        let loss = serde_json::json!({
+            "leader": format!("{node}/{generation}"),
+            "declared_at_ms": crate::ownership_store::now_ms(),
+            "declared_by": "seal_absent_log",
+            "note": "no lease or log record survived for this session, but objects remain \
+                     under its prefix; nothing shows they were recovered, so acked writes in \
+                     those objects may be unrecoverable",
+        });
+        let body = serde_json::to_vec(&loss)?;
+        let mut declared = false;
+        for attempt in 1..=3u64 {
+            if bucket.put_cas(&key, body.clone(), None).await?.is_some() {
+                warn!(
+                    node,
+                    generation,
+                    "declared bounded loss: the session's lease and record are gone but its \
+                     objects survive; acked writes in those objects are unrecoverable"
+                );
+                declared = true;
+                break;
+            }
+            if bucket.get(&key).await?.is_some() {
+                declared = true;
+                break;
+            }
+            crate::asyncrt::sleep(std::time::Duration::from_millis(20 * attempt)).await;
+        }
+        anyhow::ensure!(
+            declared,
+            "loss record {key} is rejected but reads absent; \
+             refusing to seal the session absent without it"
+        );
+    }
+    Ok(())
 }
 
 /// The LIVE session's writer for its own folded log: publish the desired
@@ -8997,12 +9155,235 @@ mod seal_absent_log_tests {
         });
     }
 
+    /// A session whose lease an operator deleted leaves its objects behind.
+    /// Sealing it "absent" would orphan acked rows with no record and no
+    /// line: the seal declares the loss in a record instead.
+    #[test]
+    fn a_deleted_lease_with_surviving_objects_declares_a_loss() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead/gen9/bundle/e1-1.ltxb", vec![0xA5u8; 64])
+                .await
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            let (bytes, _) = bucket
+                .get("log/dead/gen9.loss.json")
+                .await
+                .unwrap()
+                .expect("a deleted lease with objects leaves a loss record");
+            let loss: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(loss["leader"], "dead/gen9");
+        });
+    }
+
+    /// The record names the first declaration, not the latest pass.
+    #[test]
+    fn a_second_pass_keeps_the_first_loss_declaration() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead/gen9/bundle/e1-1.ltxb", vec![0xA5u8; 64])
+                .await
+                .unwrap();
+            seal_absent_log(&bucket, "dead").await.unwrap();
+            let (first, _) = bucket
+                .get("log/dead/gen9.loss.json")
+                .await
+                .unwrap()
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            let (again, _) = bucket
+                .get("log/dead/gen9.loss.json")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first, again);
+        });
+    }
+
+    /// A loss is per session: a later generation of the same node that is
+    /// lost on its own gets its own record, and the earlier one stays.
+    #[test]
+    fn a_later_generation_is_declared_apart_from_an_earlier_one() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead/gen1/bundle/e1-1.ltxb", vec![1u8; 8])
+                .await
+                .unwrap();
+            seal_absent_log(&bucket, "dead").await.unwrap();
+            let (first, _) = bucket
+                .get("log/dead/gen1.loss.json")
+                .await
+                .unwrap()
+                .unwrap();
+            bucket
+                .put("log/dead/gen2/bundle/e1-1.ltxb", vec![2u8; 8])
+                .await
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            let (second, _) = bucket
+                .get("log/dead/gen2.loss.json")
+                .await
+                .unwrap()
+                .unwrap();
+            let second: serde_json::Value = serde_json::from_slice(&second).unwrap();
+            assert_eq!(second["leader"], "dead/gen2");
+            let (kept, _) = bucket
+                .get("log/dead/gen1.loss.json")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first, kept, "the earlier declaration stands");
+        });
+    }
+
+    /// Other nodes' objects, and the permanent loss records current code
+    /// writes under this node's prefix, are not a surviving session.
+    #[test]
+    fn loss_records_and_sibling_names_are_not_a_surviving_session() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            bucket
+                .put("log/dead2/gen1/bundle/e1-1.ltxb", vec![1u8; 8])
+                .await
+                .unwrap();
+            bucket
+                .put("log/dead/gen1.e7.loss.json", b"{}".to_vec())
+                .await
+                .unwrap();
+            bucket
+                .put("log/dead/gen1.bundle-e1-1.loss.json", b"{}".to_vec())
+                .await
+                .unwrap();
+
+            seal_absent_log(&bucket, "dead").await.unwrap();
+
+            assert!(
+                bucket
+                    .get("log/dead/gen1.loss.json")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no session data survives, so no loss is declared"
+            );
+        });
+    }
+
+    /// A successor that installs its lease and writes a bundle between the
+    /// lease read and the scan is alive: nothing is declared for it.
+    #[test]
+    fn a_session_whose_lease_appeared_meanwhile_is_not_declared_lost() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            let scanned: BTreeSet<String> = ["gen2".to_string()].into_iter().collect();
+            bucket
+                .put("log/dead/gen2/bundle/e1-1.ltxb", vec![2u8; 8])
+                .await
+                .unwrap();
+            lease_in(&bucket, crate::ownership_store::now_ms() + 60_000).await;
+
+            let declared = declare_absent_loss(&bucket, "dead", &scanned)
+                .await
+                .unwrap();
+
+            assert!(!declared);
+            assert!(bucket
+                .get("log/dead/gen2.loss.json")
+                .await
+                .unwrap()
+                .is_none());
+        });
+    }
+
+    /// A leftover generation nobody proved recovered keeps its objects, and
+    /// gets a loss record so the retired lease does not turn it into a
+    /// silent seal.
+    #[test]
+    fn leftovers_without_proof_are_declared_and_kept() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            let etag = lease_in(&bucket, 1).await;
+            bucket
+                .put("log/dead/gen1/bundle/e1-1.ltxb", vec![1u8; 8])
+                .await
+                .unwrap();
+
+            let retire = settle_leftover_generations(&bucket, "dead", "gen2", &etag)
+                .await
+                .unwrap();
+
+            assert!(retire);
+            assert!(bucket
+                .get("log/dead/gen1/bundle/e1-1.ltxb")
+                .await
+                .unwrap()
+                .is_some());
+            assert!(bucket
+                .get("log/dead/gen1.loss.json")
+                .await
+                .unwrap()
+                .is_some());
+        });
+    }
+
+    /// A successor that installs its lease and writes a bundle after the
+    /// sweep read the dead record is alive: nothing is declared for it.
+    #[test]
+    fn a_successor_installed_after_the_read_is_left_alone() {
+        run(async {
+            let (_dir, bucket) = bucket();
+            let stale = lease_in(&bucket, 1).await;
+            bucket
+                .put("log/dead/gen2/bundle/e1-1.ltxb", vec![2u8; 8])
+                .await
+                .unwrap();
+            // The successor replaces the lease the sweep read.
+            let (bytes, token) = bucket.get(&lease_key("dead")).await.unwrap().unwrap();
+            bucket
+                .put_cas(&lease_key("dead"), bytes.to_vec(), Some(&token))
+                .await
+                .unwrap()
+                .expect("the successor's lease lands");
+
+            let retire = settle_leftover_generations(&bucket, "dead", "gen1", &stale)
+                .await
+                .unwrap();
+
+            assert!(!retire);
+            assert!(bucket
+                .get("log/dead/gen2/bundle/e1-1.ltxb")
+                .await
+                .unwrap()
+                .is_some());
+            assert!(bucket
+                .get("log/dead/gen2.loss.json")
+                .await
+                .unwrap()
+                .is_none());
+        });
+    }
+
     #[test]
     fn a_missing_lease_is_left_alone() {
         run(async {
             let (_dir, bucket) = bucket();
             seal_absent_log(&bucket, "dead").await.unwrap();
             assert!(bucket.get(&lease_key("dead")).await.unwrap().is_none());
+            assert!(
+                surviving_generations(&bucket, "dead")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "nothing was orphaned, so no loss is declared"
+            );
         });
     }
 }
