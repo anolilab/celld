@@ -667,7 +667,8 @@ async fn the_proxy_relays_the_host_header_as_the_client_sent_it() {
 #[tokio::test]
 async fn the_proxy_records_each_request_and_delays_only_relayed_ones() {
     let (upstream, received) = upstream_that_records().await;
-    let delay = Duration::from_millis(200);
+    // Far longer than a loaded machine takes to answer a request itself.
+    let delay = Duration::from_secs(2);
     let proxy = Proxy::start_with(
         "127.0.0.1:0",
         upstream,
@@ -686,7 +687,10 @@ async fn the_proxy_records_each_request_and_delays_only_relayed_ones() {
         .send()
         .await
         .unwrap();
-    assert!(control.elapsed() < delay, "a control route was delayed");
+    assert!(
+        control.elapsed() < Duration::from_secs(1),
+        "a control route was delayed"
+    );
     assert!(proxy.records().is_empty());
     let relayed = Instant::now();
     client

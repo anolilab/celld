@@ -207,10 +207,10 @@ jobs:
           ref: ${{ steps.main.outputs.sha }}
           path: main-src
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: linux-x86_64-s3bench
-          save-if: true
+      # No rust-cache here: a pull request's run would save two lab target
+      # trees against the repository's cache quota and could evict the caches
+      # of the other jobs. Both lab builds are cold, and that is the job's
+      # build time.
       - name: Build main's celld
         if: steps.main-cache.outputs.cache-hit != 'true'
         working-directory: main-src

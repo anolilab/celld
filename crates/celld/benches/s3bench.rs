@@ -206,6 +206,8 @@ fn phase_json(summary: &Summary) -> Value {
 struct Trial {
     measured: Measured,
     phases: Value,
+    /// Wall time of the whole trial: bucket, start, workload, listing, stop.
+    seconds: f64,
 }
 
 async fn run_trial(ctx: &Ctx, spec: &Spec, workload: Workload) -> Result<Trial, String> {
@@ -214,7 +216,15 @@ async fn run_trial(ctx: &Ctx, spec: &Spec, workload: Workload) -> Result<Trial, 
         ctx.run,
         ctx.trials.fetch_add(1, Ordering::Relaxed)
     );
-    create_bucket(&ctx.endpoint, &ctx.creds, &bucket).await?;
+    // The store may answer HTTP a moment before it takes requests.
+    let mut attempt = 0;
+    while let Err(reason) = create_bucket(&ctx.endpoint, &ctx.creds, &bucket).await {
+        attempt += 1;
+        if attempt >= 15 {
+            return Err(reason);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     let proxy = Proxy::start_with(
         "127.0.0.1:0",
         ctx.endpoint.trim_start_matches("http://").to_owned(),
@@ -351,6 +361,7 @@ async fn run_trial(ctx: &Ctx, spec: &Spec, workload: Workload) -> Result<Trial, 
             rounds: 1,
         },
         phases: Value::Object(phases),
+        seconds: 0.0,
     })
 }
 
@@ -382,7 +393,6 @@ async fn run_sustained(
     let bases = running.publics.clone();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(8)
         .build()
         .map_err(|e| e.to_string())?;
     let start = tokio::time::Instant::now() + Duration::from_millis(500);
@@ -472,6 +482,7 @@ async fn run_sustained(
             rounds: 1,
         },
         phases,
+        seconds: 0.0,
     })
 }
 
@@ -578,7 +589,11 @@ async fn run_all(ctx: &Ctx, settings: &Settings) -> Raw {
                     workload.name(),
                     spec.label
                 );
-                let result = run_trial(ctx, spec, *workload).await;
+                let begun = Instant::now();
+                let mut result = run_trial(ctx, spec, *workload).await;
+                if let Ok(trial) = &mut result {
+                    trial.seconds = begun.elapsed().as_secs_f64();
+                }
                 if let Err(reason) = &result {
                     eprintln!("s3bench:   not measured: {reason}");
                 }
@@ -646,7 +661,39 @@ fn tri_text(verdict: Tri) -> &'static str {
     }
 }
 
-fn compare_report(rows: &[Row], settings: &Settings) -> (String, bool) {
+/// How long a trial of each workload took on this machine, on average, and
+/// how long the whole run took.
+fn durations_note(raw: &Raw, total: Duration) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for (_, workload, _, _) in raw {
+        if !names.contains(&workload.name()) {
+            names.push(workload.name());
+        }
+    }
+    let per: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let seconds: Vec<f64> = raw
+                .iter()
+                .filter(|(_, w, _, _)| w.name() == *name)
+                .filter_map(|(_, _, _, r)| r.as_ref().ok().map(|t| t.seconds))
+                .collect();
+            (!seconds.is_empty()).then(|| {
+                format!(
+                    "{name} {:.0} s",
+                    seconds.iter().sum::<f64>() / seconds.len() as f64
+                )
+            })
+        })
+        .collect();
+    format!(
+        "Time per trial on this runner, with the runtime's start and stop: {}. Whole run: {:.1} min.",
+        per.join(", "),
+        total.as_secs_f64() / 60.0
+    )
+}
+
+fn compare_report(rows: &[Row], settings: &Settings, timing: &str) -> (String, bool) {
     let lines = gate(rows, "celld-pr", "celld-main");
     let outcome = verdict(&lines);
     let down = failed_workloads(rows, "celld-pr");
@@ -677,7 +724,7 @@ fn compare_report(rows: &[Row], settings: &Settings) -> (String, bool) {
             down.join(", ")
         ));
     }
-    text.push_str(&format!("\n{}\n\n", settings_note(settings)));
+    text.push_str(&format!("\n{}\n\n{timing}\n\n", settings_note(settings)));
     text.push_str("<details><summary>Requests by key family</summary>\n\n");
     text.push_str(&accounting::families_table(rows));
     text.push_str("\n</details>\n");
@@ -685,7 +732,7 @@ fn compare_report(rows: &[Row], settings: &Settings) -> (String, bool) {
     (text, fail)
 }
 
-fn noise_report(raw: &Raw, rows: &[Row], settings: &Settings) -> (String, bool) {
+fn noise_report(raw: &Raw, rows: &[Row], settings: &Settings, timing: &str) -> (String, bool) {
     let mut sets: Vec<(String, &'static str, Vec<u64>)> = Vec::new();
     for workload in &settings.workloads {
         let measured: Vec<&Measured> = raw
@@ -717,7 +764,7 @@ fn noise_report(raw: &Raw, rows: &[Row], settings: &Settings) -> (String, bool) 
     text.push_str(&table(rows, "main-b", "main-a"));
     text.push('\n');
     text.push_str(&sustained_table(rows));
-    text.push_str(&format!("\n{}\n", settings_note(settings)));
+    text.push_str(&format!("\n{}\n\n{timing}\n", settings_note(settings)));
     let unmeasured = raw.iter().any(|(_, _, _, r)| r.is_err());
     (text, unmeasured)
 }
@@ -765,12 +812,14 @@ fn main() {
         .enable_all()
         .build()
         .expect("build the runtime");
+    let started = Instant::now();
     let raw = runtime.block_on(run_all(&ctx, &settings));
     let rows = rows(&raw, &settings);
+    let timing = durations_note(&raw, started.elapsed());
     let (report, fail) = if settings.noise {
-        noise_report(&raw, &rows, &settings)
+        noise_report(&raw, &rows, &settings, &timing)
     } else {
-        compare_report(&rows, &settings)
+        compare_report(&rows, &settings, &timing)
     };
 
     let document = json!({
@@ -790,6 +839,7 @@ fn main() {
             "runtime": label,
             "measured": result.as_ref().ok().map(|t| measured_json(&t.measured)),
             "phases": result.as_ref().ok().map(|t| t.phases.clone()),
+            "seconds": result.as_ref().ok().map(|t| t.seconds),
             "not_evaluated": result.as_ref().err(),
         })).collect::<Vec<_>>(),
         "gate": if settings.noise { Value::Null } else {
