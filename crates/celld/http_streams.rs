@@ -167,9 +167,9 @@ impl TeeBranchState {
     /// underflow: only the pump adds, and this receive follows its send.
     fn received(&self, item: &Result<Vec<u8>, String>) {
         let cost = tee_item_cost(item);
-        if matches!(item, Ok(bytes) if !bytes.is_empty()) {
-            self.counters.drained.store(true, Ordering::Release);
-        }
+        // Taking any item, an empty chunk or an error included, is progress:
+        // the consumer is reading this branch.
+        self.counters.drained.store(true, Ordering::Release);
         let mut inner = self.budget.inner.lock().unwrap();
         if self.counters.revoked.load(Ordering::Acquire) {
             return;
@@ -358,6 +358,12 @@ pub(crate) struct HttpStreamEntry {
     active_writes: usize,
     active_closes: usize,
     closing: bool,
+    /// The skew budget of the request that owns this stream, bound when the
+    /// stream was registered or handed to the request. A tee draws on it
+    /// whatever context happens to be installed when the tee is made: a
+    /// promise reaction of one request can run during another's turn, or after
+    /// its turn's context is gone.
+    tee_budget: Option<Arc<TeeSkewBudget>>,
 }
 
 pub(crate) struct ResponseStreamWriter {
@@ -376,6 +382,7 @@ impl HttpStreamEntry {
             active_writes: 0,
             active_closes: 0,
             closing: false,
+            tee_budget: None,
         }
     }
 
@@ -750,10 +757,18 @@ impl HttpStreamService {
                 );
                 let generation = Self::next_sequence(&mut state.next_generation);
                 let deadline_ms = now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS);
-                state.sources.insert(
-                    stream_id,
-                    HttpStreamEntry::new(generation, deadline_ms, candidate_source.take().unwrap()),
-                );
+                state.sources.insert(stream_id, {
+                    let mut entry = HttpStreamEntry::new(
+                        generation,
+                        deadline_ms,
+                        candidate_source.take().unwrap(),
+                    );
+                    // A stream a request opens belongs to that request's
+                    // budget from the start; ingress registers with no
+                    // request and is bound when a request takes it.
+                    entry.tee_budget = crate::js::ambient_tee_budget();
+                    entry
+                });
                 if let Some(writer) = candidate_writer.take() {
                     state.response_writers.insert(stream_id, writer);
                 }
@@ -1146,6 +1161,28 @@ impl HttpStreamService {
         }
         self.sweeper_notify.notify_one();
         drain.dispose_propagating();
+    }
+
+    /// The skew budget bound to stream `stream_id`, if one was.
+    pub(crate) fn tee_budget_of(&self, stream_id: u64) -> Option<Arc<TeeSkewBudget>> {
+        let state = self.state.lock().unwrap();
+        state.sources.get(&stream_id)?.tee_budget.clone()
+    }
+
+    /// Bind `budget` to stream `stream_id`: always when `overwrite`, and
+    /// otherwise only while the stream has none.
+    pub(crate) fn bind_tee_budget(
+        &self,
+        stream_id: u64,
+        budget: Arc<TeeSkewBudget>,
+        overwrite: bool,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = state.sources.get_mut(&stream_id) {
+            if overwrite || entry.tee_budget.is_none() {
+                entry.tee_budget = Some(budget);
+            }
+        }
     }
 
     /// Record a freshly registered tee branch's stream id in its state, so
@@ -2251,21 +2288,28 @@ async fn send_http_tee_item(
     }
 }
 
+/// Send one item to both branches. `None` when the source ended while the pump
+/// waited for room: its live branches then end with the termination's error,
+/// not with a clean end after a short body.
 async fn fan_out_http_tee_item(
     service: &Arc<HttpStreamService>,
     first: &HttpTeeBranch,
     second: &HttpTeeBranch,
+    source_id: u64,
     item: Result<Vec<u8>, String>,
     termination: &HttpStreamTermination,
 ) -> Option<(bool, bool)> {
-    let first = send_http_tee_item(service, first, item.clone(), termination).await;
-    if first == HttpTeeSendOutcome::SourceTerminated {
+    let sent_first = send_http_tee_item(service, first, item.clone(), termination).await;
+    if sent_first == HttpTeeSendOutcome::SourceTerminated {
+        end_tee_branches(first, second, source_id, termination);
         return None;
     }
-    let second = send_http_tee_item(service, second, item, termination).await;
-    if second == HttpTeeSendOutcome::SourceTerminated {
+    let sent_second = send_http_tee_item(service, second, item, termination).await;
+    if sent_second == HttpTeeSendOutcome::SourceTerminated {
+        end_tee_branches(first, second, source_id, termination);
         return None;
     }
+    let (first, second) = (sent_first, sent_second);
     Some((
         first == HttpTeeSendOutcome::Sent,
         second == HttpTeeSendOutcome::Sent,
@@ -2294,6 +2338,34 @@ fn send_tee_terminal_error(branch: &HttpTeeBranch, error: &str) {
         inner.used = inner.used.saturating_sub(cost);
         branch.counters.buffered.fetch_sub(cost, Ordering::AcqRel);
     }
+}
+
+/// A source that ends without a natural end must not look finished to the
+/// branches: each live one fails with the termination's error after the bytes
+/// it already holds, so no consumer mistakes dropped bytes for the end of the
+/// body. `Finished` and `Cancelled` are a clean end (the source was closed
+/// deliberately), so they stay one.
+fn end_tee_branches_for(
+    first: &HttpTeeBranch,
+    second: &HttpTeeBranch,
+    source_id: u64,
+    reason: HttpStreamTerminationReason,
+) {
+    if let Err(error) = HttpStreamService::termination_result(source_id, reason) {
+        for branch in [first, second] {
+            send_tee_terminal_error(branch, &error);
+        }
+    }
+}
+
+/// [`end_tee_branches_for`] with the reason the source's termination holds.
+fn end_tee_branches(
+    first: &HttpTeeBranch,
+    second: &HttpTeeBranch,
+    source_id: u64,
+    termination: &HttpStreamTermination,
+) {
+    end_tee_branches_for(first, second, source_id, termination.reason());
 }
 
 /// A one-shot error stream that replaces a skew-killed tee branch, so the
@@ -2337,6 +2409,10 @@ pub(crate) fn prepare_http_stream_tee(
         inner.branches.insert(id1, Arc::clone(&counters1));
         inner.branches.insert(id2, Arc::clone(&counters2));
     }
+    // The branches belong to the budget they draw on, so a tee of a branch
+    // draws on the same one.
+    service.bind_tee_budget(id1, Arc::clone(&budget), true);
+    service.bind_tee_budget(id2, Arc::clone(&budget), true);
     if !service.assign_tee_branch_id(id1) || !service.assign_tee_branch_id(id2) {
         service.cancel_source(id1);
         service.cancel_source(id2);
@@ -2375,9 +2451,15 @@ pub(crate) fn prepare_http_stream_tee(
             };
             match event {
                 HttpTransferredEvent::Chunk(bytes) => {
-                    let Some((first, second)) =
-                        fan_out_http_tee_item(&service, &first, &second, Ok(bytes), &termination)
-                            .await
+                    let Some((first, second)) = fan_out_http_tee_item(
+                        &service,
+                        &first,
+                        &second,
+                        source_id,
+                        Ok(bytes),
+                        &termination,
+                    )
+                    .await
                     else {
                         break;
                     };
@@ -2386,9 +2468,16 @@ pub(crate) fn prepare_http_stream_tee(
                     }
                 }
                 HttpTransferredEvent::Error(error) => {
-                    if fan_out_http_tee_item(&service, &first, &second, Err(error), &termination)
-                        .await
-                        .is_some()
+                    if fan_out_http_tee_item(
+                        &service,
+                        &first,
+                        &second,
+                        source_id,
+                        Err(error),
+                        &termination,
+                    )
+                    .await
+                    .is_some()
                     {
                         source.finish(HttpStreamTerminationReason::Finished);
                     }
@@ -2399,17 +2488,7 @@ pub(crate) fn prepare_http_stream_tee(
                     break;
                 }
                 HttpTransferredEvent::Terminated(reason) => {
-                    // A source that ends without a natural end must not look
-                    // finished to the branches: each live one fails with the
-                    // termination's error after the bytes it already holds, so
-                    // no consumer mistakes dropped bytes for the end of the
-                    // body. `Finished` and `Cancelled` are a clean end (the
-                    // source was closed deliberately), so they stay one.
-                    if let Err(error) = HttpStreamService::termination_result(source_id, reason) {
-                        for branch in [&first, &second] {
-                            send_tee_terminal_error(branch, &error);
-                        }
-                    }
+                    end_tee_branches_for(&first, &second, source_id, reason);
                     break;
                 }
             }
@@ -2774,5 +2853,72 @@ mod tee_budget_tests {
         assert_eq!(used(&budget), 0);
         assert!(revoked.sender.send(Ok(Vec::new())).is_ok());
         assert_eq!(used(&budget), 0, "a revoked branch is charged nothing");
+    }
+
+    /// A source that ends while the pump waits for room ends its branches
+    /// with the termination's error, not with a clean end after a short body:
+    /// the tee-of-a-tee case, where the budget fails the inner tee's leased
+    /// source while its pump waits.
+    #[tokio::test]
+    async fn a_source_cut_off_while_the_pump_waits_ends_its_branches_loudly() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (unread, _unread_state) = branch(&budget, 1);
+        let (live, mut live_state) = branch(&budget, 2);
+        for _ in 0..32 {
+            assert_eq!(
+                send(&unread, Ok(vec![0; MIB])).now_or_never(),
+                Some(HttpTeeSendOutcome::Sent)
+            );
+        }
+        let service = Arc::new(HttpStreamService::default());
+        let termination = Arc::new(HttpStreamTermination::new());
+        let mut waiting = std::pin::pin!(fan_out_http_tee_item(
+            &service,
+            &live,
+            &unread,
+            7,
+            Ok(vec![0; MIB]),
+            &termination,
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // The source is failed while the pump waits.
+        termination.commit(HttpStreamTerminationReason::Skewed);
+        if let Some(waker) = termination.take_waiter() {
+            waker.wake();
+        }
+        assert_eq!(waiting.await, None);
+        assert_eq!(
+            live_state.recv().await,
+            Some(Err(HTTP_TEE_SKEW_MESSAGE.to_string()))
+        );
+    }
+
+    /// A clean end stays clean.
+    #[tokio::test]
+    async fn a_source_that_finished_ends_its_branches_cleanly() {
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (a, mut a_state) = branch(&budget, 1);
+        let (b, _b_state) = branch(&budget, 2);
+        let termination = HttpStreamTermination::new();
+        termination.commit(HttpStreamTerminationReason::Finished);
+        end_tee_branches(&a, &b, 7, &termination);
+        assert!(a_state.recv().now_or_never().is_none());
+    }
+
+    /// A consumer that has taken only empty chunks is reading its branch: it
+    /// is not an unread copy.
+    #[tokio::test]
+    async fn taking_an_empty_chunk_counts_as_reading() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (a, mut a_state) = branch(&budget, 1);
+        assert_eq!(
+            send(&a, Ok(Vec::new())).now_or_never(),
+            Some(HttpTeeSendOutcome::Sent)
+        );
+        assert!(!a.counters.drained.load(Ordering::Acquire));
+        assert!(matches!(a_state.recv().await, Some(Ok(bytes)) if bytes.is_empty()));
+        assert!(a.counters.drained.load(Ordering::Acquire));
     }
 }
