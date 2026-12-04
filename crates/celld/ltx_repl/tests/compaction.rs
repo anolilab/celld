@@ -34,7 +34,7 @@ fn a_reopened_handle_compacts_from_the_snapshot_when_no_l0_holds_the_rows_below_
 #[test]
 fn a_reopened_handle_compacts_only_above_its_snapshot() {
     run(async {
-        let rig = rig_with(Some(EVERY_ROW));
+        let rig = rig_configured(Some(EVERY_ROW), production_ltx_host(), Some(0));
         first_lifetime(&rig).await;
         synced(&rig).await;
         round(&rig, 1).await;
@@ -46,7 +46,7 @@ fn a_reopened_handle_compacts_only_above_its_snapshot() {
             .expect("first eviction");
         // The snapshot covers the level file below it, so the eviction deletes
         // it, and the reopened handle starts above the snapshot.
-        trim_idle(&rig).await;
+        trim_as_owner(&rig).await;
         assert!(level(&rig, 1, 1).await.is_empty());
 
         let resumed = rig

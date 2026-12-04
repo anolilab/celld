@@ -316,16 +316,26 @@ continues its predecessor from the cut it paged from, and a predecessor that
 does not end exactly at that cut is not part of the chain. A legacy
 `e<epoch>.seal.json` object does not limit the chain.
 
-An eviction that publishes a handoff snapshot then deletes, in the background,
-the epoch's per-cell L0 and L1 objects whose last transaction the snapshot
-covers. It names them from the keys this residency uploaded, so it lists
-nothing, and it sends one single-key DELETE per object (free on S3 and R2), at
-most eight at a time, abandoning the rest when the node stops. A restore
-anchors on the epoch's newest snapshot and reads only the objects past it, so
-a deleted object is in no restore plan whenever its DELETE lands, including
-after a wake at the same epoch. Failed or abandoned deletes leave garbage that
-no restore reads and never fail the eviction. An eviction without a snapshot
-deletes nothing.
+With epoch GC on (`CELLD_LTX_RETENTION_SECS`), an eviction that publishes a
+handoff snapshot lets the node delete, later, the epoch's per-cell L0 and L1
+objects whose last transaction the snapshot covers. It names them from the keys
+this residency uploaded, so it lists nothing. The maintenance pass deletes them
+only when the retention grace has passed since the snapshot and a read of the
+ownership record then still names this node at that epoch. A record that names
+another node or epoch drops the delete, and a failed read keeps it for the next
+pass. Each object is one single-key DELETE (free on S3 and R2), at most eight
+at a time, and the rest are abandoned when the node stops. A restore anchors on
+the epoch's newest snapshot and reads only the objects past it. While this node
+owns the cell, no restore plan reads a deleted object: a successor claims a
+higher epoch only after the record leaves this node, and it plans after the
+snapshot exists. A node that lost the cell and publishes a late snapshot above
+the position its successor's chain cuts the epoch at must not delete the
+objects below that snapshot, because a restore bounded to that cut reads them,
+and the ownership check is what prevents it. A restore that planned against the
+objects before the snapshot existed and reads them after the delete plans once
+more from a fresh listing. Failed or abandoned deletes leave garbage that no
+restore reads and never fail the eviction. Without epoch GC, for a facet stream,
+and for an eviction without a snapshot, nothing is deleted.
 
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
