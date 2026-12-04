@@ -1368,6 +1368,33 @@ pub(crate) enum RecordRead {
     Absent,
 }
 
+/// The key recovery writes once a session's tail is safely uploaded, before
+/// it marks the lease record sealed. It outlives the lease record, which a
+/// successor generation overwrites.
+fn recovered_marker_key(session: &str) -> String {
+    format!("log/{session}.recovered.json")
+}
+
+/// Whether recovery finished for `session` (`<node>/<generation>`), or its
+/// loss was declared: the two cases in which a follower's copy is redundant
+/// after the lease moved on.
+async fn session_settled(bucket: &Bucket, session: &str) -> anyhow::Result<bool> {
+    if bucket.head(&recovered_marker_key(session)).await?.is_some() {
+        return Ok(true);
+    }
+    let Some((node, generation)) = session.split_once('/') else {
+        return Ok(false);
+    };
+    let prefix = format!("log/{node}/");
+    let stem = format!("{generation}.");
+    Ok(bucket.list(&prefix).await?.iter().any(|meta| {
+        meta.location
+            .as_ref()
+            .strip_prefix(&prefix)
+            .is_some_and(|name| name.starts_with(&stem) && name.ends_with(".loss.json"))
+    }))
+}
+
 pub(crate) async fn read_record_full(bucket: &Bucket, session: &str) -> anyhow::Result<RecordRead> {
     let (node, generation) = session.split_once('/').unwrap_or((session, ""));
     let Some((bytes, token)) = bucket.get(&lease_key(node)).await? else {
@@ -2981,20 +3008,25 @@ impl FollowerStore {
             if state.fragment_epoch == 0 {
                 continue;
             }
-            // A superseded session's copy is garbage only once recovery has
-            // sealed THIS follower's epoch: the lease can name a successor
-            // without the predecessor ever having been recovered (a late
-            // lease delete lets the next generation install over a session
-            // that still held acked rows only on its followers), and then
-            // these fragments are the last copies.
+            // A superseded session's copy is garbage only once its recovery
+            // finished: the lease can name a successor without the
+            // predecessor ever having been recovered (a late lease delete lets
+            // the next generation install over a session that still held
+            // acked rows only on its followers), and then these fragments are
+            // the last copies. The seal mark is no proof: a follower is
+            // sealed before recovery reads or uploads its tail.
             let closed = match &record {
                 Some(record) => log_tier::fragment_closed(record, state.fragment_epoch),
-                None => state.sealed_to >= state.fragment_epoch,
+                None => matches!(session_settled(bucket, &leader).await, Ok(true)),
             };
             if !closed {
                 continue;
             }
-            if state.base == state.end
+            // A superseded session's directory is cleared outright: a crash
+            // or a failed append cleanup can leave batch files behind a base
+            // that already equals the end.
+            if record.is_some()
+                && state.base == state.end
                 && self
                     .filesystem
                     .metadata(&self.dir(&leader).join("state.json"))
@@ -6657,6 +6689,19 @@ impl NodeLogManager {
                 )
                 .await?;
             }
+            // The tail is uploaded and the session sealed: leave the proof
+            // that outlives the lease record, so followers may drop their
+            // copies even after a successor generation took the lease.
+            self.bucket
+                .put(
+                    &recovered_marker_key(dead),
+                    serde_json::to_vec(&serde_json::json!({
+                        "session": dead,
+                        "recovered_at_ms": crate::ownership_store::now_ms(),
+                        "recovered_by": self.node,
+                    }))?,
+                )
+                .await?;
             // The record is re-read for the token the beats moved.
             let mut sealed = false;
             for _ in 0..3 {
@@ -10151,6 +10196,10 @@ mod fragment_gc_tests {
             let bucket = test_bucket(dir.path());
             let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
             write_lease(&bucket, "dead", "gen9", true).await;
+            bucket
+                .put("log/dead/gen2.recovered.json", b"{}".to_vec())
+                .await
+                .unwrap();
             let fragment = dir.path().join("peerlog/dead/gen2");
             write_fragment(&fragment, 6, 3, 6);
             store.gc_fragments().await;
@@ -10178,6 +10227,57 @@ mod fragment_gc_tests {
             store.gc_fragments().await;
             assert_eq!(entries(&fragment), 3, "unsealed fragments are kept");
             assert_eq!(sealed_to(&fragment), 0, "no seal mark is extended");
+        });
+    }
+
+    /// The recovered marker is written before the lease is marked sealed, so
+    /// it is the proof that survives the successor's lease. Recovery that
+    /// sealed this follower and then stopped before its upload left none: a
+    /// seal mark alone keeps the fragments. A declared loss settles the
+    /// session too.
+    #[test]
+    fn a_seal_mark_without_a_finished_recovery_keeps_the_fragments() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = test_bucket(dir.path());
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            write_lease(&bucket, "dead", "gen3", true).await;
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            write_fragment(&fragment, 6, 3, 6);
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 3, "sealed but never uploaded: kept");
+
+            bucket
+                .put("log/dead/gen2.e6.loss.json", b"{}".to_vec())
+                .await
+                .unwrap();
+            store.gc_fragments().await;
+            assert_eq!(entries(&fragment), 0, "a declared loss settles it");
+        });
+    }
+
+    /// Files a crash or a failed append cleanup left behind a base that
+    /// already equals the end are removed with the rest of a superseded
+    /// session's directory.
+    #[test]
+    fn a_superseded_sessions_stale_batch_files_are_removed() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = test_bucket(dir.path());
+            let store = FollowerStore::new(dir.path(), Some(bucket.clone()), "f1");
+            write_lease(&bucket, "dead", "gen9", true).await;
+            bucket
+                .put("log/dead/gen2.recovered.json", b"{}".to_vec())
+                .await
+                .unwrap();
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            write_fragment(&fragment, 6, 0, 6);
+            std::fs::write(fragment.join("1-3.entries"), b"stale").unwrap();
+            store.gc_fragments().await;
+            assert!(
+                !fragment.join("1-3.entries").exists(),
+                "the leftover batch file is gone"
+            );
         });
     }
 
