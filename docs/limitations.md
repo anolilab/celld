@@ -125,6 +125,18 @@ and its value.
   Azure App Service or Azure Container Apps does not work. Use a workload
   identity or a storage account key there.
 
+## Isolate memory
+
+- An isolate holds at most `CELLD_V8_EXTERNAL_LIMIT_MB` of `ArrayBuffer`
+  memory, four times its V8 heap limit by default. An allocation past it throws
+  a `RangeError`, and a buffer that celld builds for the Worker, such as a request
+  body, is refused the same way. A refused row of a SQL statement that writes
+  with `RETURNING` reports that the write was applied.
+- The limit does not cover resizable `ArrayBuffer`s, growable
+  `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
+  pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
+  that grows through them.
+
 ## WebSockets
 
 - An outbound Durable Object WebSocket keeps its cell resident. It closes when
