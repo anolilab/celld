@@ -12,6 +12,7 @@ mod e2e {
     pub mod container_fence;
     pub mod container_images;
     pub mod container_runs;
+    pub mod crypto_key_slots;
     pub mod d1_batch;
     pub mod d1_export;
     pub mod d1_local;
@@ -34,6 +35,7 @@ mod e2e {
     pub mod inbound_email;
     pub mod invoke;
     pub mod isolates;
+    pub mod js_tee_budget;
     pub mod lazy_birth;
     pub mod lazy_birth_fleet;
     pub mod loader_defects;
@@ -60,4 +62,5 @@ mod e2e {
     pub mod version_metadata;
     pub mod webcrypto;
     pub mod workflow_budget;
+    pub mod writer_release;
 }

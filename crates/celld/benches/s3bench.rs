@@ -30,7 +30,9 @@
 //! `AWS_SECRET_ACCESS_KEY` and `AWS_REGION` (us-east-1), `S3BENCH_CELLD_MAIN_BIN`,
 //! `S3BENCH_CELLO_BIN`, `S3BENCH_WORKERD_BIN` (a row without its binary is not
 //! evaluated), `S3BENCH_ROUNDS` (3; rounds alternate the order of the runtimes
-//! and the report takes the median), `S3BENCH_WORKLOADS` (`churn,hot`),
+//! and the report takes the median), `S3BENCH_HOT_ROUNDS` (9; the rounds of
+//! celld on `hot`, whose class A and B move with how many ownership reads of
+//! the concurrent writers share one), `S3BENCH_WORKLOADS` (`churn,hot`),
 //! `S3BENCH_MODE` (`compare`, or `noise` to measure main against itself),
 //! `S3BENCH_CELLD_ENV` (`NAME=value,...` added to every celld node, for
 //! example `CELLD_LAZY_BIRTH=read`), `S3BENCH_MAIN_SHA`, `S3BENCH_PR_SHA`
@@ -495,8 +497,21 @@ struct Settings {
     /// The head-to-head of several runtimes, with a restore check; no gate.
     h2h: bool,
     rounds: usize,
+    /// Rounds of `hot`. Its counts depend on how many concurrent writes share
+    /// one ownership read, which moves by a few requests from run to run, so a
+    /// median of three still flips the gate.
+    hot_rounds: usize,
     workloads: Vec<Workload>,
     specs: Vec<Spec>,
+}
+
+impl Settings {
+    fn rounds_of(&self, workload: Workload) -> usize {
+        match workload {
+            Workload::Hot => self.hot_rounds,
+            _ => self.rounds,
+        }
+    }
 }
 
 fn settings() -> Settings {
@@ -520,6 +535,7 @@ fn settings() -> Settings {
         })
         .unwrap_or_default();
     let rounds = positive("S3BENCH_ROUNDS", 3);
+    let hot_rounds = positive("S3BENCH_HOT_ROUNDS", 9);
     let nodes = positive("S3BENCH_NODES", 1);
     let celld = |label: &str, bin: Option<String>| Spec {
         label: label.to_owned(),
@@ -527,7 +543,8 @@ fn settings() -> Settings {
         bin,
         env: extra.clone(),
         nodes,
-        max_rounds: rounds,
+        // Every round of every workload.
+        max_rounds: usize::MAX,
     };
     let other = |label: &str, kind, var: &str| Spec {
         label: label.to_owned(),
@@ -610,6 +627,7 @@ fn settings() -> Settings {
         noise,
         h2h,
         rounds,
+        hot_rounds,
         workloads,
         specs,
     }
@@ -621,13 +639,27 @@ type Raw = Vec<(usize, Workload, String, Result<Trial, String>)>;
 /// order, so a slow minute of the machine does not always land on one of them.
 async fn run_all(ctx: &Ctx, settings: &Settings) -> Raw {
     let mut raw = Raw::new();
-    for round in 0..settings.rounds {
+    let most = settings
+        .workloads
+        .iter()
+        .map(|w| settings.rounds_of(*w))
+        .max()
+        .unwrap_or(0);
+    for round in 0..most {
         let mut order: Vec<&Spec> = settings.specs.iter().collect();
         if round % 2 == 1 {
             order.reverse();
         }
-        for workload in &settings.workloads {
-            for spec in order.iter().filter(|spec| round < spec.max_rounds) {
+        for workload in settings
+            .workloads
+            .iter()
+            .filter(|w| round < settings.rounds_of(**w))
+        {
+            let rounds = settings.rounds_of(*workload);
+            for spec in order
+                .iter()
+                .filter(|spec| round < spec.max_rounds.min(rounds))
+            {
                 eprintln!(
                     "s3bench: round {} {} {}",
                     round + 1,
@@ -680,10 +712,26 @@ fn rows(raw: &Raw, settings: &Settings) -> Vec<Row> {
     rows
 }
 
+/// How many rounds each value is the median of, as the report states it.
+fn rounds_text(settings: &Settings) -> String {
+    if settings.h2h {
+        return "One round of each runtime".to_owned();
+    }
+    let hot = settings.workloads.contains(&Workload::Hot);
+    if hot && settings.hot_rounds != settings.rounds {
+        format!(
+            "Median of {} round(s), {} for `hot`",
+            settings.rounds, settings.hot_rounds
+        )
+    } else {
+        format!("Median of {} round(s)", settings.rounds)
+    }
+}
+
 fn settings_note(settings: &Settings) -> String {
-    let rounds = settings.rounds;
+    let rounds = rounds_text(settings);
     format!(
-        "Median of {rounds} round(s); the order of the runtimes alternates each round. \
+        "{rounds}; the order of the runtimes alternates each round. \
          `churn`: {AGENTS} objects x {TURNS} staggered writes, {}s idle with eviction at {}s, then \
          one return write each, {} ms added per bucket request. `hot`: {CLIENTS} writers x \
          {PER_CLIENT} writes to one primed object, {} ms added per request. celld runs with \
@@ -799,10 +847,17 @@ fn noise_report(raw: &Raw, rows: &[Row], settings: &Settings, timing: &str) -> (
         }
     }
     let mut text = format!(
-        "## main against main: {} round(s), both copies interleaved\n\nEach value is one trial \
+        "## main against main: {}, both copies interleaved\n\nEach value is one trial \
          of the same main build. Spread is (max - min) / median over every trial of the workload. \
          The gate allows +{MARGIN_PCT}%.\n\n",
-        settings.rounds
+        if settings.workloads.contains(&Workload::Hot) && settings.hot_rounds != settings.rounds {
+            format!(
+                "{} round(s), {} for `hot`",
+                settings.rounds, settings.hot_rounds
+            )
+        } else {
+            format!("{} round(s)", settings.rounds)
+        }
     );
     text.push_str(&noise_table(&sets));
     text.push_str("\n### Median of each copy\n\n");
@@ -1000,6 +1055,7 @@ fn main() {
             "note": match result { Ok(n) => n, Err(e) => e },
         })).collect::<Vec<_>>(),
         "rounds": settings.rounds,
+        "hot_rounds": settings.hot_rounds,
         "margin_pct": MARGIN_PCT,
         "rows": rows.iter().map(|r| json!({
             "workload": r.workload,

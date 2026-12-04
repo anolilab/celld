@@ -74,7 +74,7 @@ pub(crate) fn started(max_resident: usize) -> State {
             },
         },
     );
-    let [Effect::ReadSelfNodeLease { op }] = effects.as_slice() else {
+    let [Effect::ReadSelfNodeLease { op, .. }] = effects.as_slice() else {
         panic!("expected a self lease read, got {effects:?}");
     };
     let effects = on_event(

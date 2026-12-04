@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
@@ -1114,6 +1115,11 @@ pub enum Effect {
     },
     ReadSelfNodeLease {
         op: OpId,
+        /// The prior record's peer-visible expiry for a renewal readback.
+        /// The shell bounds the read to half the remaining authority so a
+        /// hung readback cannot wedge renewals until the fence. An initial
+        /// acquisition has no prior authority.
+        authority_expires_ms: Option<u64>,
     },
     CasNodeLease {
         op: OpId,
