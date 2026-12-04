@@ -1112,6 +1112,29 @@ struct PumpClose {
     initiator: CloseInitiator,
 }
 
+impl PumpClose {
+    /// The close for a message that passed the cap: celld sent it, so it is
+    /// unclean, as the 1011 overload close is.
+    fn message_too_big() -> Self {
+        Self {
+            state: (
+                celld::ws_message::WS_MESSAGE_TOO_BIG_CODE,
+                celld::ws_message::WS_MESSAGE_TOO_BIG_REASON.to_string(),
+                false,
+            ),
+            initiator: CloseInitiator::Application,
+        }
+    }
+
+    fn is_message_too_big(&self) -> bool {
+        *self == Self::message_too_big()
+    }
+}
+
+/// How long the pump waits to write the 1009 close to a peer that stopped
+/// reading.
+const MESSAGE_TOO_BIG_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What writing one frame did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Written {
@@ -1284,10 +1307,10 @@ where
     F: FnMut(celld::js::WsIn) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    use fastwebsockets::{FragmentCollectorRead, Frame as WsFrame, OpCode, Payload};
+    use fastwebsockets::{Frame as WsFrame, OpCode, Payload};
 
     let (reader, writer) = socket.split(tokio::io::split);
-    let mut reader = FragmentCollectorRead::new(reader);
+    let mut reader = celld::ws_message::CappedFragmentReader::new(reader);
     let writer: SocketWriter<S> = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
 
     let linger = outputs.close_linger();
@@ -1328,8 +1351,14 @@ where
 
         let read = async {
             loop {
-                let Ok(frame) = reader.read_frame(&mut obligated).await else {
-                    return None;
+                let frame = match reader.read_frame(&mut obligated).await {
+                    Ok(frame) => frame,
+                    // A message past the cap, as one frame or as fragments, ends
+                    // the socket loudly instead of growing the assembly.
+                    Err(fastwebsockets::WebSocketError::FrameTooLarge) => {
+                        return Some(PumpClose::message_too_big());
+                    }
+                    Err(_) => return None,
                 };
                 let delivered = match frame.opcode {
                     OpCode::Text => {
@@ -1400,6 +1429,19 @@ where
                 // frame it started reaches the socket whole.
                 let _ = stop_writer.send(());
                 let _ = write.await;
+                if close.is_message_too_big() {
+                    // The reader dropped its partial message and the stream is
+                    // out of step, so this is the last frame on the socket.
+                    let frame = WsFrame::close(
+                        celld::ws_message::WS_MESSAGE_TOO_BIG_CODE,
+                        celld::ws_message::WS_MESSAGE_TOO_BIG_REASON.as_bytes(),
+                    );
+                    let _ = tokio::time::timeout(
+                        MESSAGE_TOO_BIG_CLOSE_TIMEOUT,
+                        async { writer.lock().await.write_frame(frame).await },
+                    )
+                    .await;
+                }
             }
             result = &mut write => {
                 if let Some(details) = result {
@@ -1499,6 +1541,11 @@ async fn upstream_websocket_task<S>(
             link.close(code, &close.state.1);
         }
         CloseInitiator::Transport => link.close(1001, "client went away"),
+        // The client's message passed the cap and the pump wrote the 1009: the
+        // upstream hears the same close.
+        CloseInitiator::Application if close.is_message_too_big() => {
+            link.close(close.state.0, &close.state.1);
+        }
         // The upstream closed first and its close was written to the client.
         CloseInitiator::Application => return,
     }
@@ -1583,14 +1630,18 @@ pub(super) async fn websocket_task<S>(
             );
         }
     }
-    let mut handler_sent_close = false;
-    while let Ok(output) = outputs.try_recv() {
-        handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
-        if write_ws_out(&writer, output).await != Written::Data {
-            break;
+    // The pump already wrote its 1009 for an over-cap message, and no frame
+    // may follow a close on the wire.
+    if !close.is_message_too_big() {
+        let mut handler_sent_close = false;
+        while let Ok(output) = outputs.try_recv() {
+            handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
+            if write_ws_out(&writer, output).await != Written::Data {
+                break;
+            }
         }
+        echo_websocket_close(&writer, &close.state, handler_sent_close).await;
     }
-    echo_websocket_close(&writer, &close.state, handler_sent_close).await;
     app.websocket_closed(route.cell().to_string(), target.id);
     celld::js::ws_unregister(target.id);
 }
@@ -2422,5 +2473,166 @@ mod pipe_tests {
             .expect("the pump did not consume the close of the peer")
             .unwrap();
         assert_eq!(close.state, (4002, "done".to_string(), true));
+    }
+    /// The header of one masked client frame, with the payload length it
+    /// announces; the mask is all zeros, so the payload goes out as it is.
+    fn masked_header(fin: bool, opcode: u8, len: usize) -> Vec<u8> {
+        let mut head = vec![(if fin { 0x80 } else { 0x00 }) | opcode];
+        if len < 126 {
+            head.push(0x80 | len as u8);
+        } else if len <= u16::MAX as usize {
+            head.push(0x80 | 126);
+            head.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            head.push(0x80 | 127);
+            head.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        head.extend_from_slice(&[0; 4]);
+        head
+    }
+
+    async fn write_masked_fragment(
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        fin: bool,
+        opcode: u8,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        writer
+            .write_all(&masked_header(fin, opcode, payload.len()))
+            .await?;
+        writer.write_all(payload).await
+    }
+
+    /// The code and reason of the close frame the pump wrote to the peer.
+    async fn read_close(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u16, String) {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 2];
+        reader.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 0x88, "a close frame");
+        let mut payload = vec![0u8; head[1] as usize];
+        reader.read_exact(&mut payload).await.unwrap();
+        (
+            u16::from_be_bytes([payload[0], payload[1]]),
+            String::from_utf8(payload[2..].to_vec()).unwrap(),
+        )
+    }
+
+    /// A peer that streams continuation frames without end must not grow the
+    /// node without bound: past 32 MiB the pump closes with 1009 while the
+    /// peer still has megabytes to send.
+    #[tokio::test]
+    async fn a_fragment_flood_past_the_cap_ends_with_1009() {
+        let (far, near) = tokio::io::duplex(64 * 1024);
+        let mut near =
+            fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        near.set_auto_close(false);
+        let (_frames, mut outputs) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(async move {
+            pump_cell_socket(near, &mut outputs, false, |_| async { Ok(()) })
+                .await
+                .0
+        });
+        let (mut reader, mut writer) = tokio::io::split(far);
+        let sender = tokio::spawn(async move {
+            let chunk = vec![0u8; 1024 * 1024];
+            let mut sent = 0usize;
+            for index in 0..48 {
+                let opcode = if index == 0 { 0x2 } else { 0x0 };
+                if write_masked_fragment(&mut writer, false, opcode, &chunk)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                sent += 1;
+            }
+            sent
+        });
+        let closed = tokio::time::timeout(Duration::from_secs(60), read_close(&mut reader)).await;
+        let (code, reason) = closed.expect("the flood was buffered without a close");
+        assert_eq!(code, celld::ws_message::WS_MESSAGE_TOO_BIG_CODE);
+        assert_eq!(reason, celld::ws_message::WS_MESSAGE_TOO_BIG_REASON);
+        let close = tokio::time::timeout(Duration::from_secs(30), pump)
+            .await
+            .expect("the flood must end the pump")
+            .unwrap();
+        assert_eq!(close, PumpClose::message_too_big());
+        let sent = sender.await.unwrap();
+        assert!(sent < 48, "the pump read the whole flood before it closed");
+    }
+
+    /// One frame that announces more than the cap is refused from its header.
+    #[tokio::test]
+    async fn a_frame_announcing_more_than_the_cap_ends_with_1009() {
+        use tokio::io::AsyncWriteExt;
+        let (far, near) = tokio::io::duplex(64 * 1024);
+        let mut near =
+            fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        near.set_auto_close(false);
+        let (_frames, mut outputs) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(async move {
+            pump_cell_socket(near, &mut outputs, false, |_| async { Ok(()) })
+                .await
+                .0
+        });
+        let (mut reader, mut writer) = tokio::io::split(far);
+        let announced = celld::ws_message::WS_MAX_MESSAGE_BYTES + 1;
+        writer
+            .write_all(&masked_header(true, 0x2, announced))
+            .await
+            .unwrap();
+        let (code, _) = tokio::time::timeout(Duration::from_secs(10), read_close(&mut reader))
+            .await
+            .expect("an oversize header must be refused before its payload");
+        assert_eq!(code, celld::ws_message::WS_MESSAGE_TOO_BIG_CODE);
+        let close = pump.await.unwrap();
+        assert_eq!(close, PumpClose::message_too_big());
+    }
+
+    /// Fragments below the cap still arrive as the one message the peer sent.
+    #[tokio::test]
+    async fn fragments_below_the_cap_arrive_as_one_message() {
+        let (far, near) = tokio::io::duplex(64 * 1024);
+        let mut near =
+            fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        near.set_auto_close(false);
+        let (_frames, mut outputs) = mpsc::unbounded_channel();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let pump = tokio::spawn({
+            let received = received.clone();
+            async move {
+                pump_cell_socket(near, &mut outputs, false, move |data| {
+                    if let celld::js::WsIn::Binary(bytes) = data {
+                        received.lock().unwrap().push(bytes);
+                    }
+                    async { Ok(()) }
+                })
+                .await
+                .0
+            }
+        });
+        let (_reader, mut writer) = tokio::io::split(far);
+        write_masked_fragment(&mut writer, false, 0x2, b"first")
+            .await
+            .unwrap();
+        write_masked_fragment(&mut writer, false, 0x0, b"second")
+            .await
+            .unwrap();
+        write_masked_fragment(&mut writer, true, 0x0, b"third")
+            .await
+            .unwrap();
+        write_masked_fragment(&mut writer, true, 0x8, &[0x03, 0xe8])
+            .await
+            .unwrap();
+        let close = tokio::time::timeout(Duration::from_secs(10), pump)
+            .await
+            .expect("the peer close must end the pump")
+            .unwrap();
+        assert_eq!(close.state, (1000, String::new(), true));
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![b"firstsecondthird".to_vec()]
+        );
     }
 }

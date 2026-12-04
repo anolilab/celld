@@ -147,6 +147,8 @@ unavailable.
   A close the caller sends is answered at once. The object still receives the
   frames sent before it, then the close, unless that takes longer than
   `CELLD_HANDLER_BUDGET_S`; the rest is then dropped.
+- A message over 32 MiB, as one frame or as fragments, closes the socket with
+  `1009`, as Cloudflare does. The cell sees that close as unclean.
 - If the isolate stops polling, celld discards unread frames during cleanup. A
   later pull reports an abnormal close.
 - A WebSocket transport cannot move to a new cell owner. A client must reconnect

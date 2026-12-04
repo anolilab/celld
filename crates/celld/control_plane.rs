@@ -1031,10 +1031,12 @@ where
     T: FnMut(String) -> TFut,
     TFut: Future<Output = anyhow::Result<Option<String>>>,
 {
-    use fastwebsockets::{FragmentCollectorRead, Payload};
+    use fastwebsockets::Payload;
 
     let (reader, writer) = socket.split(tokio::io::split);
-    let mut reader = FragmentCollectorRead::new(reader);
+    // The same message cap as every tenant socket: an over-cap message ends the
+    // read with FrameTooLarge, and the session with it.
+    let mut reader = crate::ws_message::CappedFragmentReader::new(reader);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
 
     let mut ticker = tokio::time::interval(heartbeat_period);
