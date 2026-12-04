@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // This is V8-thread SQLite plumbing outside the Actor execution domain.
@@ -473,12 +474,17 @@ impl Drop for CachedSqlStatement {
     }
 }
 
-impl Drop for SqlCursor<'_> {
-    fn drop(&mut self) {
+impl SqlCursor<'_> {
+    /// Reset and release the statement, answering SQLite's message when the
+    /// reset failed: the commit of a write stopped early is one such failure.
+    /// Nothing is left to release afterwards, so the drop that follows does
+    /// nothing.
+    fn release(&mut self) -> Option<String> {
         if self.statement.is_null() {
-            return;
+            return None;
         }
         let statement = std::mem::replace(&mut self.statement, std::ptr::null_mut());
+        let mut failure = None;
         // SAFETY: the cursor owns its live statement, and its connection stays
         // open until `close()`, which drops the cursors first.
         unsafe {
@@ -495,6 +501,7 @@ impl Drop for SqlCursor<'_> {
                 if self.stats.is_ok() {
                     self.stats.fail(sql_outcome(reset), reset);
                 }
+                failure = Some(failure_detail(self.database));
                 self.discard_cache_slot();
             }
             record_sql_statement(&self.scope, statement, self.written, self.stats);
@@ -507,6 +514,13 @@ impl Drop for SqlCursor<'_> {
                 rusqlite::ffi::sqlite3_finalize(statement);
             }
         }
+        failure
+    }
+}
+
+impl Drop for SqlCursor<'_> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -2396,6 +2410,34 @@ pub fn sql_cursor_close(cursor_id: u64) {
     sql_cursors(|cursors| {
         cursors.borrow_mut().remove(&cursor_id);
     });
+}
+
+/// Close a cursor, answering SQLite's message when closing it failed.
+///
+/// A write that returns rows commits when its statement is reset, so a failed
+/// close (a deferred foreign key, a full disk) means the write did not stand.
+pub fn sql_cursor_close_checked(cursor_id: u64) -> Result<(), String> {
+    sql_cursors(|cursors| {
+        let cursor = cursors.borrow_mut().remove(&cursor_id);
+        match cursor.and_then(|mut cursor| cursor.release()) {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Whether this cursor's statement writes, as opposed to only reading.
+///
+/// Call it **before** [`sql_cursor_close`]: a live cursor that already yielded a
+/// row from a write statement (`INSERT`/`UPDATE`/`DELETE ... RETURNING`) has run
+/// that write. `false` for an unknown or already closed cursor.
+pub fn sql_cursor_is_write(cursor_id: u64) -> bool {
+    sql_cursors(|cursors| {
+        cursors
+            .borrow()
+            .get(&cursor_id)
+            .is_some_and(|cursor| !cursor.readonly)
+    })
 }
 
 /// `(last_insert_rowid, changes)` for the cell's connection. D1 reports both in

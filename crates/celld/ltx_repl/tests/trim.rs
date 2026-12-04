@@ -4,6 +4,7 @@
 //! supersedes.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// Three rows, each synced to its own L0 object at epoch 1.
 async fn three_synced_writes(rig: &Rig) {
@@ -610,5 +611,80 @@ fn the_held_key_count_follows_the_parked_entries() {
 
         rig.ltx.trim_superseded(0, |_, _| async { Ok(false) }).await;
         assert_eq!(rig.ltx.pending_trims.lock().unwrap().held, 0);
+    });
+}
+
+/// The ownership reads of one pass run together, a few at a time, and not one
+/// after the other.
+#[test]
+fn the_ownership_reads_of_a_pass_run_concurrently_within_a_limit() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        for index in 0..20 {
+            rig.ltx
+                .park_trim(&format!("c{index:02}"), 1, client(), vec![(0, 1, 1)]);
+        }
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let owns = {
+            let (running, most) = (running.clone(), most.clone());
+            move |_: String, _| {
+                let (running, most) = (running.clone(), most.clone());
+                async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    asyncrt::sleep(Duration::from_millis(30)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(false)
+                }
+            }
+        };
+
+        rig.ltx
+            .trim_superseded_at(asyncrt::mono_ms() + 1, 0, owns)
+            .await;
+
+        let most = most.load(Ordering::SeqCst);
+        assert!(most > 1, "the reads overlap");
+        assert!(
+            most <= TRIM_OWNER_READS_IN_FLIGHT,
+            "and are bounded: {most}"
+        );
+        assert!(pending(&rig).is_empty(), "every entry was settled");
+    });
+}
+
+/// A read that never answers is given up on: the pass returns, and the entry
+/// waits for its back-off.
+#[test]
+fn a_slow_ownership_read_does_not_hold_the_pass() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        for index in 0..10 {
+            rig.ltx
+                .park_trim(&format!("c{index:02}"), 1, client(), vec![(0, 1, 1)]);
+        }
+        let now = asyncrt::mono_ms() + 1;
+
+        let pass = rig
+            .ltx
+            .trim_superseded_with(now, 0, Duration::from_millis(50), |_, _| {
+                std::future::pending::<anyhow::Result<bool>>()
+            });
+        asyncrt::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass returns although no read answers");
+
+        assert_eq!(pending(&rig).len(), 10, "nothing was deleted or dropped");
+        assert!(rig
+            .ltx
+            .pending_trims
+            .lock()
+            .unwrap()
+            .by_stream
+            .values()
+            .all(|trim| trim.retry_at_ms == now + TRIM_RETRY_MS));
     });
 }

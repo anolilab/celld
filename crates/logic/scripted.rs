@@ -78,7 +78,7 @@ impl Shell {
             },
         });
         let op = shell.expect("a self lease read", |effect| match effect {
-            Effect::ReadSelfNodeLease { op } => Some(*op),
+            Effect::ReadSelfNodeLease { op, .. } => Some(*op),
             _ => None,
         });
         shell.send(Event::SelfNodeLeaseRead {

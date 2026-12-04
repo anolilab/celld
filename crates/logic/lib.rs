@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
@@ -2704,7 +2705,10 @@ impl State {
         };
         let op = self.op();
         self.node_authority = NodeAuthority::Reading { op, pending };
-        effects.push(Effect::ReadSelfNodeLease { op });
+        effects.push(Effect::ReadSelfNodeLease {
+            op,
+            authority_expires_ms: None,
+        });
     }
 
     fn fail_initial_node_lease(&mut self, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
@@ -3117,13 +3121,20 @@ impl State {
                 // compares against what the shell actually serialized, for
                 // the same reason the ambiguous arm does.
                 let read = self.op();
+                let authority_expires_ms =
+                    pending.prior.as_ref().map(|prior| prior.record.expires_ms);
                 let mut pending = pending;
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
-                effects.push(Effect::ReadSelfNodeLease { op: read });
+                effects.push(Effect::ReadSelfNodeLease {
+                    op: read,
+                    authority_expires_ms,
+                });
             }
             Err(Failure::Ambiguous) => {
                 let read = self.op();
+                let authority_expires_ms =
+                    pending.prior.as_ref().map(|prior| prior.record.expires_ms);
                 let mut pending = pending;
                 pending.readback_only = true;
                 // The readback compares against what the shell actually
@@ -3131,7 +3142,10 @@ impl State {
                 // pre-attempt belief.
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
-                effects.push(Effect::ReadSelfNodeLease { op: read });
+                effects.push(Effect::ReadSelfNodeLease {
+                    op: read,
+                    authority_expires_ms,
+                });
             }
             Err(Failure::Definite) => {
                 if let Some(prior) = pending.prior {
@@ -7949,6 +7963,8 @@ mod output_gate_tests;
 mod ownership_model;
 #[cfg(test)]
 mod ownership_model_tests;
+#[cfg(test)]
+mod renewal_readback_tests;
 #[cfg(test)]
 mod reset_tests;
 #[cfg(test)]

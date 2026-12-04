@@ -429,7 +429,7 @@ fn a_rejected_resume_publishes_no_carried_tag_and_resumes_nothing() {
         let op = started
             .iter()
             .find_map(|effect| match effect {
-                Effect::ReadSelfNodeLease { op } => Some(*op),
+                Effect::ReadSelfNodeLease { op, .. } => Some(*op),
                 _ => None,
             })
             .expect("a self lease read");

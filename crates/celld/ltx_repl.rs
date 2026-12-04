@@ -1030,6 +1030,13 @@ struct PendingTrims {
 /// failed.
 const TRIM_RETRY_MS: u64 = 30_000;
 
+/// The ownership reads one pass has in flight at once.
+const TRIM_OWNER_READS_IN_FLIGHT: usize = 8;
+
+/// How long one ownership read may take before the pass gives up on it and
+/// backs the entry off, so a slow store cannot hold the maintenance tick.
+const TRIM_OWNER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The most bulk delete requests the node has in flight for trims, across every
 /// evicted cell.
 const TRIM_REQUESTS_IN_FLIGHT: usize = 4;
@@ -3878,10 +3885,12 @@ impl LtxRepl {
     /// margin for a restore that planned against the objects before the
     /// snapshot existed.
     ///
-    /// A failed ownership read keeps the trim for the next pass, and so does
-    /// an entry that another eviction changed while the record was read: the
-    /// pass deletes only what it selected, and the new files wait out their own
-    /// grace. The grace runs on the monotonic clock.
+    /// A failed or slow ownership read keeps the trim and backs the entry off,
+    /// and an entry that another eviction changed while the record was read
+    /// waits for the next pass: the pass deletes only what it selected, and the
+    /// new files wait out their own grace. The reads run eight at a time and
+    /// each is bounded, so a slow store cannot hold the maintenance tick. The
+    /// grace runs on the monotonic clock.
     pub(crate) async fn trim_superseded<F, Fut>(&self, grace_ms: u64, owns: F)
     where
         F: Fn(String, u64) -> Fut,
@@ -3896,6 +3905,21 @@ impl LtxRepl {
         F: Fn(String, u64) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<bool>>,
     {
+        self.trim_superseded_with(now_mono_ms, grace_ms, TRIM_OWNER_READ_TIMEOUT, owns)
+            .await;
+    }
+
+    async fn trim_superseded_with<F, Fut>(
+        &self,
+        now_mono_ms: u64,
+        grace_ms: u64,
+        read_timeout: Duration,
+        owns: F,
+    ) where
+        F: Fn(String, u64) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        use futures_util::StreamExt as _;
         let due: Vec<(String, u64, u64)> = self
             .pending_trims
             .lock()
@@ -3909,10 +3933,34 @@ impl LtxRepl {
             .map(|((cell, epoch), trim)| (cell.clone(), *epoch, trim.generation))
             .take(PENDING_TRIMS_PER_PASS)
             .collect();
-        for (cell, epoch, generation) in due {
-            let confirmed = match owns(cell.clone(), epoch).await {
-                Ok(confirmed) => confirmed,
-                Err(error) => {
+        // Back an entry off, so a run of failing or slow entries does not keep
+        // the entries behind them from being examined.
+        let back_off = |cell: &str, epoch: u64| {
+            if let Some(trim) = self
+                .pending_trims
+                .lock()
+                .unwrap()
+                .by_stream
+                .get_mut(&(cell.to_string(), epoch))
+            {
+                trim.retry_at_ms = now_mono_ms.saturating_add(TRIM_RETRY_MS);
+            }
+        };
+        // The reads run a few at a time, each bounded, and each entry settles as
+        // its read answers.
+        let mut reads =
+            futures_util::stream::iter(due.into_iter().map(|(cell, epoch, generation)| {
+                let read = owns(cell.clone(), epoch);
+                async move {
+                    let read = asyncrt::timeout(read_timeout, read).await;
+                    (cell, epoch, generation, read)
+                }
+            }))
+            .buffer_unordered(TRIM_OWNER_READS_IN_FLIGHT);
+        while let Some((cell, epoch, generation, read)) = reads.next().await {
+            let confirmed = match read {
+                Ok(Ok(confirmed)) => confirmed,
+                Ok(Err(error)) => {
                     warn!(
                         event = "eviction_epoch_trim",
                         cell,
@@ -3920,17 +3968,18 @@ impl LtxRepl {
                         error = %format!("{error:#}"),
                         "the ownership read failed; the trim waits and is tried again"
                     );
-                    // Back the entry off, so a run of failing entries does not
-                    // keep the entries behind them from being examined.
-                    if let Some(trim) = self
-                        .pending_trims
-                        .lock()
-                        .unwrap()
-                        .by_stream
-                        .get_mut(&(cell.clone(), epoch))
-                    {
-                        trim.retry_at_ms = now_mono_ms.saturating_add(TRIM_RETRY_MS);
-                    }
+                    back_off(&cell, epoch);
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        event = "eviction_epoch_trim",
+                        cell,
+                        epoch,
+                        timeout_ms = read_timeout.as_millis() as u64,
+                        "the ownership read timed out; the trim waits and is tried again"
+                    );
+                    back_off(&cell, epoch);
                     continue;
                 }
             };
