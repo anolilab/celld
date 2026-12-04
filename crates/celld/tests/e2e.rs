@@ -34,6 +34,7 @@ mod e2e {
     pub mod inbound_email;
     pub mod invoke;
     pub mod isolates;
+    pub mod js_tee_budget;
     pub mod lazy_birth;
     pub mod lazy_birth_fleet;
     pub mod loader_defects;
