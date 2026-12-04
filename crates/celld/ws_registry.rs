@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The WebSocket registry: the sockets an instance holds, the frames waiting
 //! to leave, and the isolate-polled input queues. Engine-neutral; the V8 ops
@@ -691,6 +692,9 @@ pub struct WsRegistry {
     pub(crate) upstream_handoffs: HashMap<u64, UpstreamHandoff>,
     /// Room towards the connection of each socket that has a connector.
     pub(crate) rooms: HashMap<u64, Arc<WsRoom>>,
+    /// The frames a Worker has queued towards the connection of each socket
+    /// whose connector counts them.
+    pub(crate) backlogs: HashMap<u64, Arc<WsBacklog>>,
     /// The request that owns a Worker socket (one with no cell scope), keyed
     /// by socket id. Recorded by the host where the isolate opens the socket,
     /// never taken from an argument the script supplies.
@@ -728,8 +732,14 @@ const PARKED_FULL: &str = "parked WebSocket buffer is full";
 impl WsRegistry {
     #[doc(hidden)]
     pub fn register(&mut self, id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
+        let backlog = self.backlogs.get(&id);
         if let Some(meta) = self.metadata.get_mut(&id) {
             for pending in meta.pending.drain(..) {
+                // The connector releases every frame it takes, so a frame it
+                // is given here is counted like one emitted later.
+                if let Some(backlog) = backlog {
+                    backlog.add(ws_out_bytes(&pending));
+                }
                 let _ = tx.send(pending);
             }
         }
@@ -741,6 +751,7 @@ impl WsRegistry {
         if let Some(room) = self.rooms.remove(&id) {
             room.close();
         }
+        self.backlogs.remove(&id);
         self.owners.remove(&id);
         // The owner stays while a queue or a prepared handoff still needs it,
         // so a connection that ends between preparing and taking over a
@@ -804,7 +815,18 @@ impl WsRegistry {
     pub fn emit(&mut self, id: u64, out: WsOut) {
         if let Some(tx) = self.outputs.get(&id) {
             tracing::debug!(ws_id = id, "queued outbound WebSocket frame");
-            let _ = tx.send(out);
+            match self.backlogs.get(&id).map(|backlog| backlog.admit(&out)) {
+                None | Some(WsAdmit::Send) => {
+                    let _ = tx.send(out);
+                }
+                Some(WsAdmit::Overflow) => {
+                    // The peer is not reading what the Worker sends. Keep what
+                    // is queued, end the socket behind it, and drop the rest.
+                    let _ = tx.send(WsOut::Close(1011, WS_BACKLOG_FULL.into()));
+                    tracing::warn!(ws_id = id, "closed a WebSocket whose send backlog filled");
+                }
+                Some(WsAdmit::Drop) => {}
+            }
         } else if let Some(first) = self.park_overflow(id, &out) {
             // Nobody holds the other end and the Worker sent more than a
             // parked socket may keep. The Worker learns it, and the request
@@ -1699,6 +1721,91 @@ impl WsRoom {
     }
 }
 
+/// How much a Worker may have queued towards one connection that is not
+/// reading before the socket is closed with 1011. One frame larger than this
+/// still goes, into an empty queue.
+pub const WS_BACKLOG_MAX_BYTES: usize = 16 * 1024 * 1024;
+const WS_BACKLOG_FULL: &str = "WebSocket send backlog is full";
+
+/// What `WsBacklog::admit` decided for one frame.
+enum WsAdmit {
+    Send,
+    /// The frame that overflowed the backlog: it is not sent, and a close
+    /// takes its place.
+    Overflow,
+    /// A frame after the overflow.
+    Drop,
+}
+
+/// The bytes a Worker has queued on the output channel of a socket whose
+/// connector writes them to a peer: the registry adds each frame it queues and
+/// the connector gives it back as it takes the frame off the channel. Only a
+/// socket whose connector asked for one (`ws_backlog`) is counted, so a channel
+/// that nobody releases is never charged.
+///
+/// This bounds what a peer that stops reading makes the node hold. The queue
+/// toward a Worker is the pull queue and the room above; this is the other
+/// direction.
+#[derive(Default)]
+pub struct WsBacklog {
+    queued: std::sync::atomic::AtomicUsize,
+    overflowed: std::sync::atomic::AtomicBool,
+}
+
+impl WsBacklog {
+    fn admit(&self, out: &WsOut) -> WsAdmit {
+        if self.overflowed.load(Ordering::SeqCst) {
+            return WsAdmit::Drop;
+        }
+        let bytes = ws_out_bytes(out);
+        let queued = self.queued.load(Ordering::SeqCst);
+        if queued > 0 && queued + bytes > WS_BACKLOG_MAX_BYTES {
+            self.overflowed.store(true, Ordering::SeqCst);
+            // The close that replaces the frame is released like any other.
+            self.add(ws_out_bytes(&WsOut::Close(1011, WS_BACKLOG_FULL.into())));
+            return WsAdmit::Overflow;
+        }
+        self.add(bytes);
+        WsAdmit::Send
+    }
+
+    fn add(&self, bytes: usize) {
+        self.queued.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Give back a frame the connector took off the channel.
+    pub fn release(&self, bytes: usize) {
+        let _ = self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                Some(queued.saturating_sub(bytes))
+            });
+    }
+
+    /// Whether the backlog filled: the peer reads nothing, so a write to it
+    /// should not be waited on for long.
+    pub fn is_overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::SeqCst)
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
+    }
+}
+
+/// The backlog of socket `id`, counting from now on. The connector that owns
+/// the socket asks for it before it registers its channel, and releases every
+/// frame it takes off the channel.
+pub fn ws_backlog(id: u64) -> Arc<WsBacklog> {
+    ws_registry()
+        .lock()
+        .unwrap()
+        .backlogs
+        .entry(id)
+        .or_default()
+        .clone()
+}
+
 /// The room of socket `id`'s connection, created by the connector that owns it.
 pub fn ws_room(id: u64) -> Arc<WsRoom> {
     ws_registry()
@@ -1957,5 +2064,78 @@ mod parked_worker_tests {
             .unwrap()
             .pull_retention
             .contains_key(&id));
+    }
+
+    /// Frames queued to a connection whose connector counts them go through
+    /// until 16 MiB wait; the frame past that becomes a 1011 close, and what
+    /// the Worker sends afterwards is dropped. A connector that takes a frame
+    /// off the channel gives its bytes back.
+    #[test]
+    fn a_worker_cannot_queue_past_the_backlog_toward_a_peer_that_is_not_reading() {
+        let id = 9_100_030;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let frame = || WsOut::Binary(vec![0; 1024 * 1024]);
+        let registry = ws_registry();
+        let mut sent = 0;
+        while sent < 64 {
+            registry.lock().unwrap().emit(id, frame());
+            sent += 1;
+            if backlog.is_overflowed() {
+                break;
+            }
+        }
+        // 16 frames of a MiB plus their headers do not fit in 16 MiB.
+        assert_eq!(sent, 16);
+        registry.lock().unwrap().emit(id, frame());
+        let mut taken = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            backlog.release(ws_out_bytes(&out));
+            taken.push(out);
+        }
+        assert_eq!(taken.len(), 16, "15 frames, the close, and nothing after");
+        assert!(matches!(taken[15], WsOut::Close(1011, _)));
+        assert_eq!(backlog.queued(), 0);
+        ws_unregister(id);
+    }
+
+    /// One frame larger than the whole backlog is queued alone.
+    #[test]
+    fn a_frame_larger_than_the_backlog_goes_into_an_empty_queue() {
+        let id = 9_100_031;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let registry = ws_registry();
+        registry
+            .lock()
+            .unwrap()
+            .emit(id, WsOut::Binary(vec![0; 32 * 1024 * 1024]));
+        assert!(!backlog.is_overflowed());
+        assert!(matches!(rx.try_recv(), Ok(WsOut::Binary(bytes)) if bytes.len() == 32 << 20));
+        ws_unregister(id);
+    }
+
+    /// A socket whose connector never asked for a backlog is not counted, so a
+    /// channel nobody releases cannot be charged into an overflow.
+    #[test]
+    fn a_socket_without_a_counting_connector_is_not_limited() {
+        let id = 9_100_032;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ws_register(id, tx);
+        let registry = ws_registry();
+        for _ in 0..24 {
+            registry
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Binary(vec![0; 1024 * 1024]));
+        }
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 24);
+        ws_unregister(id);
     }
 }

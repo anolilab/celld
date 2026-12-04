@@ -1022,11 +1022,15 @@ pub(crate) async fn outbound_websocket_task(
 
     let (outbound, outputs) = mpsc::unbounded_channel();
     sink.register(id);
+    // The backlog is asked for before the channel is registered, so every
+    // frame the Worker queues is counted and released.
+    let backlog = celld::js::ws_backlog(id);
     celld::js::ws_register(id, outbound);
     // The room a returned socket's client reserves before it sends. Frames
     // are released as they leave the channel.
     let mut outputs = Accounted {
         room: celld::js::ws_room(id),
+        backlog,
         frames: outputs,
     };
     if let Err(error) = sink
@@ -1193,22 +1197,69 @@ impl Outputs for mpsc::UnboundedReceiver<celld::js::WsOut> {
     }
 }
 
+/// How long one write to a peer may take once the backlog of what the Worker
+/// sent it filled. The peer is reading nothing, so waiting on it only keeps
+/// the queue in memory.
+const BACKLOGGED_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A socket's output channel, giving back the backlog the registry charged
+/// for each frame as the frame leaves the channel.
+struct Backlogged {
+    frames: mpsc::UnboundedReceiver<celld::js::WsOut>,
+    backlog: std::sync::Arc<celld::js::WsBacklog>,
+}
+
+impl Backlogged {
+    /// The channel of socket `id`, to be registered after this call.
+    fn new(id: u64, frames: mpsc::UnboundedReceiver<celld::js::WsOut>) -> Self {
+        Self {
+            frames,
+            backlog: celld::js::ws_backlog(id),
+        }
+    }
+
+    /// A frame already queued, if any.
+    fn try_recv(&mut self) -> Result<celld::js::WsOut, mpsc::error::TryRecvError> {
+        let out = self.frames.try_recv()?;
+        self.backlog.release(celld::js::ws_out_bytes(&out));
+        Ok(out)
+    }
+}
+
+impl Outputs for Backlogged {
+    async fn recv(&mut self) -> Option<celld::js::WsOut> {
+        let out = self.frames.recv().await?;
+        self.backlog.release(celld::js::ws_out_bytes(&out));
+        Some(out)
+    }
+
+    fn write_timeout(&self) -> Option<std::time::Duration> {
+        self.backlog
+            .is_overflowed()
+            .then_some(BACKLOGGED_WRITE_TIMEOUT)
+    }
+}
+
 /// The connector's channel, giving back the room a client reserved for each
-/// frame as the frame leaves the channel.
+/// frame as the frame leaves the channel, and the backlog the registry charged
+/// for it.
 struct Accounted {
     frames: mpsc::UnboundedReceiver<celld::js::WsOut>,
     room: std::sync::Arc<celld::js::WsRoom>,
+    backlog: std::sync::Arc<celld::js::WsBacklog>,
 }
 
 impl Outputs for Accounted {
     async fn recv(&mut self) -> Option<celld::js::WsOut> {
         let out = self.frames.recv().await?;
-        self.room.release(celld::js::ws_out_bytes(&out));
+        let bytes = celld::js::ws_out_bytes(&out);
+        self.room.release(bytes);
+        self.backlog.release(bytes);
         Some(out)
     }
 
     fn write_timeout(&self) -> Option<std::time::Duration> {
-        self.room.is_counting().then_some(UPSTREAM_WRITE_TIMEOUT)
+        (self.room.is_counting() || self.backlog.is_overflowed()).then_some(UPSTREAM_WRITE_TIMEOUT)
     }
 }
 
@@ -1434,7 +1485,8 @@ async fn worker_websocket_task<S>(
     socket.set_auto_close(false);
     let id = worker.id();
     let inbound = worker.inbound();
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, outputs) = mpsc::unbounded_channel();
+    let mut outputs = Backlogged::new(id, outputs);
     celld::js::ws_register(id, outbound);
     let (close, writer) = pump_cell_socket(socket, &mut outputs, true, move |data| {
         let inbound = inbound.clone();
@@ -1516,7 +1568,8 @@ pub(super) async fn websocket_task<S>(
 {
     socket.set_auto_close(false);
     let route = SocketRoute::of(&target);
-    let (outbound, mut outputs) = mpsc::unbounded_channel();
+    let (outbound, outputs) = mpsc::unbounded_channel();
+    let mut outputs = Backlogged::new(target.id, outputs);
     celld::js::ws_register(target.id, outbound);
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
