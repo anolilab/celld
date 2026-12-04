@@ -15,8 +15,7 @@ fn fresh_short_chain() -> HandoffChain {
         chain_from_txid1_journaled: true,
         percell_txid: 3,
         durable_txid: 3,
-        journal_len: 3,
-        journal_overflowed: false,
+        objects: 3,
     }
 }
 
@@ -30,7 +29,7 @@ fn a_residency_that_wrote_nothing_skips_the_snapshot() {
     let chain = HandoffChain {
         percell_txid: 0,
         durable_txid: 0,
-        journal_len: 0,
+        objects: 0,
         ..fresh_short_chain()
     };
     assert!(!handoff_snapshot_needed(&chain));
@@ -39,11 +38,11 @@ fn a_residency_that_wrote_nothing_skips_the_snapshot() {
 #[test]
 fn the_boundary_is_sixteen_objects() {
     let at_cap = HandoffChain {
-        journal_len: HANDOFF_CHAIN_MAX_OBJECTS,
+        objects: HANDOFF_CHAIN_MAX_OBJECTS,
         ..fresh_short_chain()
     };
     let over_cap = HandoffChain {
-        journal_len: HANDOFF_CHAIN_MAX_OBJECTS + 1,
+        objects: HANDOFF_CHAIN_MAX_OBJECTS + 1,
         ..fresh_short_chain()
     };
     assert_eq!(HANDOFF_CHAIN_MAX_OBJECTS, 16);
@@ -69,19 +68,4 @@ fn rows_outside_the_per_cell_prefix_keep_the_snapshot() {
         ..fresh_short_chain()
     };
     assert!(handoff_snapshot_needed(&chain));
-}
-
-#[test]
-fn an_overflowed_journal_keeps_the_snapshot_whatever_its_count() {
-    let short = HandoffChain {
-        journal_overflowed: true,
-        ..fresh_short_chain()
-    };
-    let full = HandoffChain {
-        journal_len: 8192,
-        journal_overflowed: true,
-        ..fresh_short_chain()
-    };
-    assert!(handoff_snapshot_needed(&short));
-    assert!(handoff_snapshot_needed(&full));
 }

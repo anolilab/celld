@@ -263,3 +263,94 @@ fn a_snapshot_free_eviction_is_counted_under_its_own_outcome() {
             .is_some_and(|chain| chain > 0));
     });
 }
+
+/// The next epoch reuses the image the first eviction kept on this node as its
+/// base, which opens a new writer generation at transaction 1. Its own chain is
+/// short and born in its epoch, so its eviction skips the snapshot too, and a
+/// successor restores both lifetimes' rows from the bucket alone.
+#[test]
+fn a_chain_born_on_a_reused_eviction_image_restores_from_the_bucket_alone() {
+    run(async {
+        let rig = rig();
+        lazy_lifetime(&rig).await;
+        synced(&rig).await;
+        let first = rig
+            .ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("first eviction");
+        assert_eq!(first, EvictionRestoreArtifact::L0Chain);
+
+        let second = rig
+            .ltx
+            .activate(options(2, false, false))
+            .await
+            .expect("the next epoch reuses the kept image");
+        assert_eq!(rows(&second.path), [1]);
+        write(&second.path, "INSERT INTO t VALUES (2);");
+        synced_at(&rig, 2).await;
+        let artifact = rig
+            .ltx
+            .evict(CELL, 2, Retained::Base, None)
+            .await
+            .expect("second eviction");
+
+        assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
+        assert!(level(&rig, 2, replica::SNAPSHOT_LEVEL).await.is_empty());
+        let successor = rig_over(&rig);
+        let next = successor
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(3, false, false)
+            })
+            .await
+            .expect("restore from the bucket alone");
+        assert_eq!(rows(&next.path), [1, 2]);
+    });
+}
+
+/// The object count is read once compaction is paused and no round is running.
+/// A round in flight when the eviction starts can add an object, and a chain at
+/// the bound that grows by one keeps its snapshot, so a successor never reads
+/// more than the bound.
+#[test]
+fn an_object_a_running_round_adds_is_counted_before_the_skip_is_decided() {
+    run(async {
+        let rig = rig_with(Some(EVERY_ROW));
+        lazy_lifetime(&rig).await;
+        synced(&rig).await;
+        let handle = resident(&rig, 1);
+        // The chain stands at the bound.
+        for _ in 1..celld_logic::handoff::HANDOFF_CHAIN_MAX_OBJECTS {
+            note_epoch_upload(&handle, 0, 1 << 40, 1 << 40);
+        }
+        assert_eq!(
+            handle.epoch_upload_count.load(Ordering::SeqCst) as usize,
+            celld_logic::handoff::HANDOFF_CHAIN_MAX_OBJECTS
+        );
+
+        // A round holds the run lock while the eviction starts, and adds its
+        // output object before it finishes.
+        let running = handle
+            .compaction
+            .as_ref()
+            .expect("compaction is on")
+            .run
+            .lock()
+            .await;
+        let evict = rig.ltx.evict(CELL, 1, Retained::Base, None);
+        let round = async {
+            asyncrt::sleep(Duration::from_millis(100)).await;
+            note_epoch_upload(&handle, 1, 1 << 40, 1 << 40);
+            drop(running);
+        };
+        let (artifact, ()) = futures_util::future::join(evict, round).await;
+
+        assert_eq!(
+            artifact.expect("eviction"),
+            EvictionRestoreArtifact::Snapshot,
+            "seventeen objects keep the snapshot"
+        );
+    });
+}

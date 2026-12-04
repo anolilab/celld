@@ -4,9 +4,8 @@
 //! MergeTree-style handoff policy: skip the eviction snapshot for a short
 //! chain born in this epoch.
 //!
-//! Every eviction today captures and PUTs a full-DB L9 handoff snapshot, then
-//! trims the journaled L0s it supersedes: an eager full merge on every
-//! eviction. In bucket posture without group commit every write is already a
+//! Every eviction today captures and PUTs a full-DB L9 handoff snapshot: an
+//! eager full merge on every eviction. In bucket posture without group commit every write is already a
 //! per-cell L0 under `cells/<cell>/ltx/e<epoch>/`, so a cell born in this
 //! epoch has a complete restorable chain from TXID 1 and the snapshot is pure
 //! overhead (measured: 200 of the 1934 Class A requests on the s3bench
@@ -24,14 +23,15 @@
 //! and the per-cell prefix covers the local position. Then the proof needs no
 //! `sync_wait`, which would mint a content-free txid or upload one more object
 //! after the bound below was judged. A cell with a commit the prefix lacks
-//! keeps its snapshot, which captures it. No trim runs without a published
-//! snapshot (`trim_max` stays `None`): the L0s are the data. Snapshot behaviour
-//! is byte-identical whenever the policy says a snapshot is needed.
+//! keeps its snapshot, which captures it. A skipped eviction publishes no
+//! snapshot, so nothing supersedes the cell's L0 objects and none is trimmed:
+//! they are the data. Snapshot behaviour is byte-identical whenever the policy
+//! says a snapshot is needed.
 //!
 //! The skip applies iff ALL of:
-//! 1. **Born in this epoch, journaled here.** The restorable chain starts at
-//!    TXID 1 in THIS epoch's per-cell prefix, and every object of it is in
-//!    this handle's upload journal. A successor's restore then lists exactly
+//! 1. **Born in this epoch, uploaded here.** The restorable chain starts at
+//!    TXID 1 in THIS epoch's per-cell prefix, and every object of it was
+//!    uploaded by this residency. A successor's restore then lists exactly
 //!    the epochs it would list with a snapshot (one). A cell carrying older
 //!    history (remote restore, paged continuation, resumed same-epoch prefix
 //!    with pre-resume uploads, uncertified local rows) keeps the snapshot:
@@ -40,13 +40,13 @@
 //!    (`percell_txid >= durable_txid`). Bundle-credited (group commit) or
 //!    fleet-credited rows not yet per-cell keep the snapshot, because the
 //!    fallback would drain them as extra PUTs.
-//! 3. **Bounded read amplification.** This epoch's upload journal holds at
-//!    most [`HANDOFF_CHAIN_MAX_OBJECTS`] entries, and the journal never hit
-//!    its cap. A successor restore is then at most 16 parallel GETs, two
-//!    rounds of the 10 download slots. An overflowed or longer journal keeps
-//!    the snapshot.
+//! 3. **Bounded read amplification.** This residency uploaded at most
+//!    [`HANDOFF_CHAIN_MAX_OBJECTS`] objects under this epoch's prefix, counted
+//!    whether or not their keys are journaled. A successor restore is then at
+//!    most 16 parallel GETs, two rounds of the 10 download slots. A longer
+//!    chain keeps the snapshot.
 
-/// Maximum per-cell objects in this epoch's journal for a snapshot skip: a
+/// Maximum per-cell objects in this epoch's chain for a snapshot skip: a
 /// successor restore then replays at most this many L0s.
 pub const HANDOFF_CHAIN_MAX_OBJECTS: usize = 16;
 
@@ -69,17 +69,15 @@ pub struct HandoffChain {
     /// Highest TXID credited by any path: per-cell uploads, bundle flushes,
     /// and fleet credits all move it.
     pub durable_txid: u64,
-    /// Entries in this epoch's per-cell upload journal at decision time.
-    pub journal_len: usize,
-    /// Whether the journal ever filled and dropped an entry: the chain is
-    /// then longer than `journal_len` says.
-    pub journal_overflowed: bool,
+    /// Objects this residency uploaded under this epoch's per-cell prefix,
+    /// at decision time.
+    pub objects: usize,
 }
 
 /// Whether eviction must publish the handoff snapshot for this chain. False
 /// only when the L0 chain alone is already the complete, bounded restore
-/// source: born in this epoch and journaled here, per-cell covered, and
-/// short with no overflow. Every uncertain fact keeps the snapshot: a leak
+/// source: born in this epoch and uploaded here, per-cell covered, and
+/// short. Every uncertain fact keeps the snapshot: a leak
 /// of one PUT costs less than a successor restore that lists extra epochs
 /// or replays an unbounded chain.
 pub fn handoff_snapshot_needed(chain: &HandoffChain) -> bool {
@@ -89,10 +87,7 @@ pub fn handoff_snapshot_needed(chain: &HandoffChain) -> bool {
     if chain.percell_txid < chain.durable_txid {
         return true;
     }
-    if chain.journal_overflowed {
-        return true;
-    }
-    if chain.journal_len > HANDOFF_CHAIN_MAX_OBJECTS {
+    if chain.objects > HANDOFF_CHAIN_MAX_OBJECTS {
         return true;
     }
     false

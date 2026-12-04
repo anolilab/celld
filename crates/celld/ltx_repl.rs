@@ -922,9 +922,6 @@ struct Cell {
     /// handoff bounds the successor restore by it, and the journal is kept
     /// only for a trim.
     epoch_upload_count: AtomicU64,
-    /// Whether the count passed `EPOCH_UPLOAD_JOURNAL_MAX`. The lazy handoff
-    /// keeps the snapshot of a chain that long, whatever its count says.
-    epoch_uploads_overflowed: AtomicBool,
     /// Whether this epoch's restorable chain starts at TXID 1 in this epoch's
     /// per-cell prefix with every object this residency uploaded, so
     /// an eviction may skip its handoff snapshot. Set once at activation:
@@ -1113,12 +1110,7 @@ const PENDING_TRIM_ENTRIES_MAX: usize = 1_000_000;
 fn note_epoch_upload(handle: &Cell, level: i32, min_txid: u64, max_txid: u64) {
     // The lazy handoff bounds the successor restore by the number of objects,
     // which it needs whether or not the keys are journaled for a trim.
-    let objects = handle.epoch_upload_count.fetch_add(1, Ordering::SeqCst) + 1;
-    if objects > EPOCH_UPLOAD_JOURNAL_MAX as u64 {
-        handle
-            .epoch_uploads_overflowed
-            .store(true, Ordering::SeqCst);
-    }
+    handle.epoch_upload_count.fetch_add(1, Ordering::SeqCst);
     if !handle.journal_uploads {
         return;
     }
@@ -3044,7 +3036,6 @@ impl LtxRepl {
             last_percell_file: Mutex::new(None),
             epoch_uploads: Mutex::new(Vec::new()),
             epoch_upload_count: AtomicU64::new(0),
-            epoch_uploads_overflowed: AtomicBool::new(false),
             // This epoch's chain is restorable from this handle's journal
             // alone iff no older history feeds it: no remote restore or paged
             // continuation (the seed would carry an older epoch's chain), no
@@ -3681,40 +3672,26 @@ impl LtxRepl {
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
-        // Lazy handoff: a cell whose restorable chain was born in this epoch,
-        // is fully per-cell covered, and fits in a short journal needs no
-        // handoff snapshot. The L0 chain below is already the complete
-        // restore source, and the snapshot PUT would rewrite the whole
-        // database at every eviction. The skip declines exactly like the
-        // over-budget path (compaction pause held, no trim, L0-chain fallback
-        // with its own proof), so refusal behaviour is unchanged.
-        let journal_len = handle.epoch_upload_count.load(Ordering::SeqCst) as usize;
-        let policy_skips =
-            !celld_logic::handoff::handoff_snapshot_needed(&celld_logic::handoff::HandoffChain {
-                chain_from_txid1_journaled: handle.chain_from_txid1_journaled,
-                percell_txid: percell_coverage(&handle),
-                durable_txid: handle.durable_txid.load(Ordering::SeqCst),
-                journal_len,
-                journal_overflowed: handle.epoch_uploads_overflowed.load(Ordering::SeqCst),
-            });
-        // The skip hands off with no capture of its own, so it also needs the
-        // local database to hold nothing the per-cell prefix lacks. A commit
-        // that is still in the WAL would be uploaded as one more object after
-        // the bound was judged, so a cell with one keeps its snapshot, which
-        // captures it. Any doubt answers "not clean".
-        let skip_snapshot = policy_skips && Self::local_chain_complete(&handle).await;
+        // Lazy handoff (decided inside, once compaction is paused, so no
+        // round in flight can add an object after the count is read): a cell
+        // whose restorable chain was born in this epoch, is fully per-cell
+        // covered, and is short needs no handoff snapshot. The L0 chain below
+        // is already the complete restore source, and the snapshot PUT would
+        // rewrite the whole database at every eviction. The skip declines
+        // exactly like the over-budget path (compaction pause held, no trim,
+        // L0-chain fallback with its own proof), so refusal behaviour is
+        // unchanged.
+        let (snapshot, compaction_pause, skip_snapshot) =
+            self.prepare_handoff_snapshot(&handle, true).await?;
         if skip_snapshot {
             info!(
                 event = "eviction_snapshot_skipped",
                 cell,
                 epoch,
-                objects = journal_len,
+                objects = handle.epoch_upload_count.load(Ordering::SeqCst),
                 "this epoch's L0 chain is the complete handoff; skipping the snapshot PUT"
             );
         }
-        let (snapshot, compaction_pause) = self
-            .prepare_handoff_snapshot(&handle, skip_snapshot)
-            .await?;
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
@@ -4583,15 +4560,19 @@ impl LtxRepl {
     async fn prepare_handoff_snapshot(
         &self,
         handle: &CellHandle,
-        skip_snapshot: bool,
-    ) -> anyhow::Result<(Option<HandoffSnapshot>, Option<HandoffCompactionPause>)> {
+        lazy_handoff: bool,
+    ) -> anyhow::Result<(
+        Option<HandoffSnapshot>,
+        Option<HandoffCompactionPause>,
+        bool,
+    )> {
         // A paged activation's local file is sparse. The snapshot page
         // collector reads non-WAL pages from the file directly, so a handoff
         // snapshot built here would publish hole-zeros as authoritative data.
         // Skip it; the eviction then proves durability through the L0 chain,
         // which is complete by construction (every write synced through WAL).
         if handle.paged_vfs.is_some() {
-            return Ok((None, None));
+            return Ok((None, None, false));
         }
         let pause = HandoffCompactionPause::new(handle);
         let _compaction_run = match &handle.compaction {
@@ -4605,13 +4586,29 @@ impl LtxRepl {
         // attempts. Returning before the run lock would let a round that was
         // already folding keep running into the L0-chain proof.
         if handle.snapshot_declined.load(Ordering::Relaxed) {
-            return Ok((None, pause));
+            return Ok((None, pause, false));
         }
-        // The eviction evaluated the lazy-handoff policy. Declining here
-        // keeps the declined path's semantics (compaction pause held, run
-        // lock taken) and flows into the existing L0-chain fallback.
-        if skip_snapshot {
-            return Ok((None, pause));
+        // The lazy-handoff policy, judged with compaction paused and no round
+        // running, so the object count it reads is the one a successor's
+        // restore will read. Declining here keeps the declined path's
+        // semantics (compaction pause held, run lock taken) and flows into the
+        // existing L0-chain fallback. The skip hands off with no capture of
+        // its own, so it also needs the local database to hold nothing the
+        // per-cell prefix lacks: a commit still in the WAL would be uploaded as
+        // one more object after the bound was judged, so a cell with one keeps
+        // its snapshot, which captures it. Any doubt answers "not clean".
+        if lazy_handoff {
+            let policy_skips = !celld_logic::handoff::handoff_snapshot_needed(
+                &celld_logic::handoff::HandoffChain {
+                    chain_from_txid1_journaled: handle.chain_from_txid1_journaled,
+                    percell_txid: percell_coverage(handle),
+                    durable_txid: handle.durable_txid.load(Ordering::SeqCst),
+                    objects: handle.epoch_upload_count.load(Ordering::SeqCst) as usize,
+                },
+            );
+            if policy_skips && Self::local_chain_complete(handle).await {
+                return Ok((None, pause, true));
+            }
         }
 
         let snapshot_handle = handle.clone();
@@ -4665,7 +4662,7 @@ impl LtxRepl {
         })
         .await
         .map_err(|error| anyhow!("join handoff snapshot task: {error}"))??;
-        Ok((snapshot, pause))
+        Ok((snapshot, pause, false))
     }
 
     /// Publish one full L9 snapshot of a closed cell. A successful visibility
