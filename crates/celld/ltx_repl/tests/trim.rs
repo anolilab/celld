@@ -608,7 +608,11 @@ fn the_held_key_count_follows_the_parked_entries() {
             .park_trim("a", 1, client(), vec![(0, 1, 1), (0, 2, 2)], None);
         rig.ltx.park_trim("a", 1, client(), vec![(0, 3, 3)], None);
         rig.ltx.park_trim("b", 1, client(), vec![(0, 1, 1)], None);
-        assert_eq!(rig.ltx.pending_trims.lock().unwrap().held, 4);
+        assert_eq!(
+            rig.ltx.pending_trims.lock().unwrap().held,
+            4 + 2,
+            "four keys and two entries"
+        );
 
         rig.ltx.trim_superseded(0, |_, _| async { Ok(false) }).await;
         assert_eq!(rig.ltx.pending_trims.lock().unwrap().held, 0);
@@ -808,8 +812,8 @@ fn repeated_evictions_of_one_epoch_cannot_exhaust_the_pending_list() {
         let entry = pending.by_stream.values().next().unwrap();
         assert_eq!(
             pending.held,
-            entry.files.len() + LATE_KEYS_MAX,
-            "the count is the files and one sink"
+            entry.files.len() + LATE_KEYS_MAX + PENDING_ENTRY_CHARGE,
+            "the count is the files, one sink and the entry"
         );
     });
 }
@@ -983,5 +987,48 @@ fn the_owner_prunes_a_superseded_snapshot_after_the_pass_confirms_it() {
         }
 
         assert_eq!(level(&rig, 1, replica::SNAPSHOT_LEVEL).await.len(), 1);
+    });
+}
+
+/// Entries that hold no keys and only wait to prune a snapshot count against the
+/// cap too. At the cap the snapshot stays, which is safe, and the map does not
+/// grow.
+#[test]
+fn prune_only_entries_count_against_the_cap() {
+    run(async {
+        let rig = rig_with_retention(Some(0));
+        let client = || SharedObjectStoreClient(Arc::new(rig.ltx.client_for(CELL, 1)));
+        rig.ltx.pending_trims.lock().unwrap().held = PENDING_TRIM_ENTRIES_MAX;
+
+        for index in 0..100 {
+            rig.ltx.park_prune(&format!("c{index:03}"), 1, client(), 10);
+        }
+
+        let pending = rig.ltx.pending_trims.lock().unwrap();
+        assert!(
+            pending.by_stream.is_empty(),
+            "no entry was added at the cap"
+        );
+        assert_eq!(pending.held, PENDING_TRIM_ENTRIES_MAX);
+        drop(pending);
+
+        // Below the cap each new entry is charged, and a second prune of the
+        // same entry is not.
+        rig.ltx.pending_trims.lock().unwrap().held = PENDING_TRIM_ENTRIES_MAX - 2;
+        rig.ltx.park_prune("a", 1, client(), 10);
+        rig.ltx.park_prune("a", 1, client(), 20);
+        rig.ltx.park_prune("b", 1, client(), 10);
+        rig.ltx.park_prune("c", 1, client(), 10);
+        let pending = rig.ltx.pending_trims.lock().unwrap();
+        assert_eq!(pending.by_stream.len(), 2, "the third entry did not fit");
+        assert_eq!(pending.held, PENDING_TRIM_ENTRIES_MAX);
+        assert_eq!(
+            pending
+                .by_stream
+                .get(&("a".to_string(), 1))
+                .unwrap()
+                .prune_end,
+            Some(20)
+        );
     });
 }
