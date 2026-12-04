@@ -55,6 +55,10 @@ const _TEE_OBJECT_BYTES = 64;
 // Reflect.apply inside try/catch, so the measurement is total and no trap
 // or Get runs on the chunk.
 const _teeApply = Reflect.apply;
+// Captured with the other intrinsics: a branch's size strategy runs through
+// the controller's enqueue, and Worker code that replaces `Number.isFinite`
+// must not be able to break every tee.
+const _isFinite = Number.isFinite;
 const _teeIsView = ArrayBuffer.isView;
 const _teeArrayBufferByteLength = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype, 'byteLength').get;
@@ -74,7 +78,7 @@ function _teeMeasuredBytes(getter, value) {
   if (getter === undefined) return undefined;
   try {
     const n = _teeApply(getter, value, []);
-    if (typeof n === 'number' && Number.isFinite(n) && n >= 0)
+    if (typeof n === 'number' && _isFinite(n) && n >= 0)
       return n;
   } catch (e) {
     // Not an instance of that builtin: fall through to the floor.
@@ -145,7 +149,7 @@ class ReadableStreamDefaultController {
         this.error(err);
         throw err;
       }
-      if (!Number.isFinite(size) || size < 0) {
+      if (!_isFinite(size) || size < 0) {
         const err = new RangeError(
           "invalid strategy size: " + size);
         this.error(err);
@@ -566,18 +570,14 @@ class ReadableStream {
     const live2 = () => !canceled2 && !failed2;
 
     // Both branches are gone (cancelled or failed), so nothing can read
-    // this tee again: cancel the source with the reason the last removed
-    // branch used, instead of holding its reader forever. Workerd's own
-    // tee passes that last reason through unchanged, not the spec's
-    // joined `[reason1, reason2]` array -- a source that branches on the
-    // cancellation reason would otherwise read "first,second" here and
-    // "second" there. Workerd's cancel settles a branch immediately
-    // rather than waiting for the other, and the source is cancelled only
-    // once both are gone -- the same here.
-    function release(reason) {
+    // this tee again: cancel the source with both reasons, as the spec's
+    // joined `[reason1, reason2]` array, instead of holding its reader
+    // forever. A branch's cancel settles at once rather than waiting for the
+    // other, and the source is cancelled only once both are gone.
+    function release() {
       if (closed || live1() || live2()) return;
       closed = true;
-      return reader.cancel(reason);
+      return reader.cancel([reason1, reason2]);
     }
 
     const makeBranch = (first) => {
@@ -586,7 +586,7 @@ class ReadableStream {
         cancel: (reason) => {
           if (first) { canceled1 = true; reason1 = reason; }
           else { canceled2 = true; reason2 = reason; }
-          return release(reason);
+          return release();
         },
       };
       if (isBytes) {
@@ -634,8 +634,7 @@ class ReadableStream {
     function failLagging() {
       for (;;) {
         if (!live1() && !live2()) {
-          const released = release(
-            reason2 !== undefined ? reason2 : reason1);
+          const released = release();
           if (released !== undefined) released.catch(() => {});
           return false;
         }

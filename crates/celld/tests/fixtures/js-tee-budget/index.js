@@ -120,6 +120,32 @@ const checks = {
     await second.cancel("b");
     equal(cancelled, true, "cancelled after both branches");
   },
+  // The source is cancelled with both reasons, as the spec's joined array.
+  async the_source_is_cancelled_with_both_reasons() {
+    let seen;
+    const stream = new ReadableStream({
+      cancel(reason) {
+        seen = reason;
+      },
+    });
+    const [first, second] = stream.tee();
+    await first.cancel("a");
+    await second.cancel("b");
+    equal(JSON.stringify(seen), '["a","b"]', "the source's cancel reason");
+  },
+  // Worker code may replace Number.isFinite; a tee must not depend on it.
+  async a_replaced_number_is_finite_does_not_break_a_tee() {
+    const original = Number.isFinite;
+    Number.isFinite = () => false;
+    try {
+      const [first, second] = source(3).tee();
+      const [a, b] = await Promise.all([drain(first.getReader()), drain(second.getReader())]);
+      equal(a, 3 * MIB, "first branch");
+      equal(b, 3 * MIB, "second branch");
+    } finally {
+      Number.isFinite = original;
+    }
+  },
   async a_source_error_reaches_both_branches() {
     const failing = new ReadableStream({
       pull(controller) {
