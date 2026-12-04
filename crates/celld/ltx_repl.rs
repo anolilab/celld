@@ -3686,7 +3686,7 @@ impl LtxRepl {
         // L0-chain fallback with its own proof), so refusal behaviour is
         // unchanged.
         let (snapshot, compaction_pause, skip_snapshot) =
-            self.prepare_handoff_snapshot(&handle, true).await?;
+            self.prepare_handoff_snapshot(&handle).await?;
         if skip_snapshot {
             info!(
                 event = "eviction_snapshot_skipped",
@@ -4579,7 +4579,6 @@ impl LtxRepl {
     async fn prepare_handoff_snapshot(
         &self,
         handle: &CellHandle,
-        lazy_handoff: bool,
     ) -> anyhow::Result<(
         Option<HandoffSnapshot>,
         Option<HandoffCompactionPause>,
@@ -4616,18 +4615,15 @@ impl LtxRepl {
         // per-cell prefix lacks: a commit still in the WAL would be uploaded as
         // one more object after the bound was judged, so a cell with one keeps
         // its snapshot, which captures it. Any doubt answers "not clean".
-        if lazy_handoff {
-            let policy_skips = !celld_logic::handoff::handoff_snapshot_needed(
-                &celld_logic::handoff::HandoffChain {
-                    chain_from_txid1_journaled: handle.chain_from_txid1_journaled,
-                    percell_txid: percell_coverage(handle),
-                    durable_txid: handle.durable_txid.load(Ordering::SeqCst),
-                    objects: handle.epoch_upload_count.load(Ordering::SeqCst) as usize,
-                },
-            );
-            if policy_skips && Self::local_chain_complete(handle).await {
-                return Ok((None, pause, true));
-            }
+        let policy_skips =
+            !celld_logic::handoff::handoff_snapshot_needed(&celld_logic::handoff::HandoffChain {
+                chain_from_txid1_journaled: handle.chain_from_txid1_journaled,
+                percell_txid: percell_coverage(handle),
+                durable_txid: handle.durable_txid.load(Ordering::SeqCst),
+                objects: handle.epoch_upload_count.load(Ordering::SeqCst) as usize,
+            });
+        if policy_skips && Self::local_chain_complete(handle).await {
+            return Ok((None, pause, true));
         }
 
         let snapshot_handle = handle.clone();
