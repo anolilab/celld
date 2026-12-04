@@ -63,6 +63,10 @@ pub(crate) struct TeeSkewBudget {
     /// How many items any consumer of this budget has taken: the isolate made
     /// progress when it moves.
     consumed: AtomicU64,
+    /// The stall window: how long this isolate's tee readers may take nothing
+    /// before a copy is failed. Read from `CELLD_TEE_STALL_MS` once, when the
+    /// budget is made.
+    stall: std::time::Duration,
 }
 
 struct TeeBudgetInner {
@@ -125,6 +129,11 @@ impl TeeBudgetInner {
 
 impl TeeSkewBudget {
     pub(crate) fn new() -> Self {
+        Self::with_stall(tee_stall())
+    }
+
+    /// A budget with its own stall window.
+    pub(crate) fn with_stall(stall: std::time::Duration) -> Self {
         Self {
             inner: std::sync::Mutex::new(TeeBudgetInner {
                 used: 0,
@@ -133,6 +142,7 @@ impl TeeSkewBudget {
             }),
             room: tokio::sync::Notify::new(),
             consumed: AtomicU64::new(0),
+            stall,
         }
     }
 }
@@ -2052,13 +2062,6 @@ struct TeeVictimCandidate {
 /// `CELLD_TEE_STALL_MS` says otherwise. A reader that merely pauses (a client
 /// on a slow link, a network stall) gets the whole window.
 fn tee_stall() -> std::time::Duration {
-    #[cfg(test)]
-    {
-        let millis = TEST_STALL_MS.load(Ordering::SeqCst);
-        if millis > 0 {
-            return std::time::Duration::from_millis(millis);
-        }
-    }
     static STALL: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *STALL.get_or_init(|| {
         let millis = std::env::var("CELLD_TEE_STALL_MS")
@@ -2069,10 +2072,6 @@ fn tee_stall() -> std::time::Duration {
         std::time::Duration::from_millis(millis)
     })
 }
-
-/// The stall window a test runs with, in milliseconds; 0 is the real one.
-#[cfg(test)]
-static TEST_STALL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The branch of one tee that the pump, blocked by the budget, fails, if any,
 /// given the bytes it has to get back (`excess`) to fit again. `None` means the
@@ -2203,7 +2202,7 @@ async fn send_http_tee_item(
                 let budget_idle = std::time::Duration::from_millis(
                     asyncrt::mono_ms().saturating_sub(budget_idle_since),
                 );
-                let window = tee_stall();
+                let window = branch.budget.stall;
                 let idle =
                     std::time::Duration::from_millis(asyncrt::mono_ms().saturating_sub(idle_since));
                 let stalled = idle >= window;
@@ -2438,7 +2437,7 @@ async fn fan_out_oversize_item(
             budget_seen = budget_now;
             budget_idle_since = asyncrt::mono_ms();
         }
-        let window = tee_stall();
+        let window = first.budget.stall;
         let idle = std::time::Duration::from_millis(asyncrt::mono_ms().saturating_sub(idle_since));
         let budget_idle =
             std::time::Duration::from_millis(asyncrt::mono_ms().saturating_sub(budget_idle_since));
@@ -2458,7 +2457,8 @@ async fn fan_out_oversize_item(
                 })
                 .collect();
             let mut victim = choose_tee_victim(&candidates, 1, idle >= window);
-            if victim.is_none() && inner.used > HTTP_TEE_MAX_SKEW_BYTES {
+            // The breaker only when the isolate is truly full.
+            if victim.is_none() && inner.used.saturating_add(bytes) > HTTP_TEE_ISOLATE_BYTES {
                 victim = break_isolate_deadlock(&mut inner, budget_idle, window);
             }
             if let Some(victim) = victim {
@@ -2471,6 +2471,14 @@ async fn fan_out_oversize_item(
             idle_since = asyncrt::mono_ms();
             budget_idle_since = asyncrt::mono_ms();
             continue;
+        }
+        // Nobody could be failed and nothing was taken for the whole window:
+        // give the chunk up loudly instead of waiting for good.
+        if idle >= window {
+            for branch in [first, second] {
+                send_tee_terminal_error(branch, HTTP_TEE_SKEW_MESSAGE);
+            }
+            return None;
         }
         let remaining = tee_wait_for(window, idle).min(std::time::Duration::from_millis(250));
         crate::asyncrt::select! {
@@ -2680,10 +2688,15 @@ mod tee_budget_tests {
     /// The stall window the tests run with.
     const WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 
+    /// A budget with the test window; every test has its own, so the windows of
+    /// tests running in parallel never touch each other.
+    fn test_budget() -> Arc<TeeSkewBudget> {
+        Arc::new(TeeSkewBudget::with_stall(WINDOW))
+    }
+
     /// A branch registered with `budget`, as `prepare_http_stream_tee` does,
     /// without a registry entry.
     fn branch(budget: &Arc<TeeSkewBudget>, id: u64) -> (HttpTeeBranch, TeeBranchState) {
-        TEST_STALL_MS.store(WINDOW.as_millis() as u64, Ordering::SeqCst);
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let counters = Arc::new(TeeBranchCounters::default());
         budget
@@ -2769,7 +2782,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn empty_chunks_are_charged_and_the_pump_waits_at_the_cap() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (slow, mut slow_state) = branch(&budget, 1);
         let limit = (HTTP_TEE_MAX_SKEW_BYTES / HTTP_TEE_ITEM_FLOOR_BYTES) as usize;
         for _ in 0..limit {
@@ -2793,7 +2806,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn one_chunk_over_the_cap_is_charged_at_its_real_size() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, mut a_state) = branch(&budget, 1);
         let (b, mut b_state) = branch(&budget, 2);
         let (other, mut other_state) = branch(&budget, 3);
@@ -2820,7 +2833,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn an_oversize_chunk_waits_for_its_tee_to_be_empty() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, mut a_state) = branch(&budget, 1);
         let (b, _b_state) = branch(&budget, 2);
         fill(&a, 1);
@@ -2864,7 +2877,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_slow_reader_makes_the_pump_wait_instead_of_failing() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (slow, mut slow_state) = branch(&budget, 1);
         let (fast, _fast_state) = branch(&budget, 2);
         fill(&slow, 32);
@@ -2881,7 +2894,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_reader_that_pauses_inside_the_window_keeps_its_copy() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (paused, mut paused_state) = branch(&budget, 1);
         let (fast, _fast_state) = branch(&budget, 2);
         fast.counters.waiting.store(true, Ordering::Release);
@@ -2903,7 +2916,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_copy_nobody_reads_is_failed_after_the_window() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (unread, unread_state) = branch(&budget, 1);
         let (reader, _reader_state) = branch(&budget, 2);
         reader.counters.waiting.store(true, Ordering::Release);
@@ -2936,7 +2949,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_lone_branch_over_the_cap_waits_for_its_consumer() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (only, mut state) = branch(&budget, 1);
         fill(&only, 32);
         let mut waiting = std::pin::pin!(send(&only, Ok(vec![0; MIB])));
@@ -2950,7 +2963,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn one_tee_cannot_hold_more_than_32_mib() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, mut a_state) = branch(&budget, 1);
         let (b, _b_state) = branch(&budget, 2);
         fill(&a, 20);
@@ -2968,7 +2981,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn tees_of_one_isolate_share_one_total() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a1, _a1_state) = branch(&budget, 1);
         let (b1, mut b1_state) = branch(&budget, 3);
         let (c1, _c1_state) = branch(&budget, 5);
@@ -2988,7 +3001,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_stuck_tee_never_fails_another_tees_copies() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (stuck_a, _stuck_a_state) = branch(&budget, 1);
         let (stuck_b, mut stuck_b_state) = branch(&budget, 2);
         let (full_a, _full_a_state) = branch(&budget, 3);
@@ -3021,7 +3034,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_consumer_that_starts_waiting_wakes_the_pump() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (unread, _unread_state) = branch(&budget, 1);
         let (reader, mut reader_state) = branch(&budget, 2);
         fill(&unread, 32);
@@ -3038,8 +3051,8 @@ mod tee_budget_tests {
     /// Two budgets are two totals.
     #[tokio::test]
     async fn separate_budgets_do_not_share_their_totals() {
-        let first = Arc::new(TeeSkewBudget::new());
-        let second = Arc::new(TeeSkewBudget::new());
+        let first = test_budget();
+        let second = test_budget();
         let (a, _a_state) = branch(&first, 1);
         let (b, _b_state) = branch(&second, 1);
         fill(&a, 30);
@@ -3090,7 +3103,7 @@ mod tee_budget_tests {
     /// the bytes it holds, and taking it gives back exactly what was charged.
     #[tokio::test]
     async fn a_terminal_error_is_charged_and_released_like_any_item() {
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (live, mut live_state) = branch(&budget, 1);
         let (revoked, _revoked_state) = branch(&budget, 2);
         budget.inner.lock().unwrap().revoke(2);
@@ -3119,7 +3132,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_source_cut_off_while_the_pump_waits_ends_its_branches_loudly() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (unread, _unread_state) = branch(&budget, 1);
         let (live, mut live_state) = branch(&budget, 2);
         fill(&unread, 32);
@@ -3148,7 +3161,7 @@ mod tee_budget_tests {
     /// A clean end stays clean.
     #[tokio::test]
     async fn a_source_that_finished_ends_its_branches_cleanly() {
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, mut a_state) = branch(&budget, 1);
         let (b, _b_state) = branch(&budget, 2);
         let termination = HttpStreamTermination::new();
@@ -3161,7 +3174,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn taking_an_empty_chunk_counts_as_reading() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, mut a_state) = branch(&budget, 1);
         assert_eq!(
             send(&a, Ok(Vec::new())).now_or_never(),
@@ -3179,7 +3192,7 @@ mod tee_budget_tests {
     async fn failing_an_available_branch_frees_its_queue_outside_the_registry_lock() {
         crate::asyncrt::install_test_host_runtime();
         let service = Arc::new(HttpStreamService::default());
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let counters = Arc::new(TeeBranchCounters::default());
         let id = 9_999_001;
@@ -3227,7 +3240,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_full_isolate_alone_never_fails_a_tees_own_copy() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, _a_state) = branch(&budget, 1);
         let (b, _b_state) = branch(&budget, 2);
         let (mine, _mine_state) = branch(&budget, 3);
@@ -3252,7 +3265,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn an_oversize_chunk_fails_this_tees_stalled_copy_after_the_window() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (stalled, _stalled_state) = branch(&budget, 1);
         let (reader, _reader_state) = branch(&budget, 2);
         reader.counters.waiting.store(true, Ordering::Release);
@@ -3282,7 +3295,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn an_oversize_chunk_blocked_only_by_the_isolate_fails_nothing() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, _a_state) = branch(&budget, 1);
         let (b, _b_state) = branch(&budget, 2);
         let (other_a, _other_a_state) = branch(&budget, 3);
@@ -3323,7 +3336,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn three_read_first_tees_that_fill_the_isolate_lose_one_copy_after_the_window() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let mut unread = Vec::new();
         let mut readers = Vec::new();
         for tee in 0..3_u64 {
@@ -3363,12 +3376,12 @@ mod tee_budget_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn room_freed_while_a_pump_checks_is_never_missed() {
         crate::asyncrt::install_test_host_runtime();
-        TEST_STALL_MS.store(30_000, Ordering::SeqCst);
         for _ in 0..200 {
-            let budget = Arc::new(TeeSkewBudget::new());
+            let budget = Arc::new(TeeSkewBudget::with_stall(std::time::Duration::from_secs(
+                30,
+            )));
             let (a, mut a_state) = branch(&budget, 1);
             let (b, _b_state) = branch(&budget, 2);
-            TEST_STALL_MS.store(30_000, Ordering::SeqCst);
             fill(&a, 32);
             let freer = crate::asyncrt::spawn(async move {
                 tokio::task::yield_now().await;
@@ -3383,7 +3396,6 @@ mod tee_budget_tests {
             assert_eq!(outcome, HttpTeeSendOutcome::Sent);
             let _ = freer.await;
         }
-        TEST_STALL_MS.store(WINDOW.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// A source that ended while the pump waited publishes nothing, even when
@@ -3391,7 +3403,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn an_expired_source_publishes_nothing_when_room_frees() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (a, mut a_state) = branch(&budget, 1);
         let (b, _b_state) = branch(&budget, 2);
         fill(&a, 32);
@@ -3420,7 +3432,7 @@ mod tee_budget_tests {
     #[test]
     fn a_dropped_branch_stream_is_not_a_waiting_reader() {
         use futures_util::StreamExt as _;
-        let budget = Arc::new(TeeSkewBudget::new());
+        let budget = test_budget();
         let (_a, state) = branch(&budget, 1);
         let counters = Arc::clone(&state.counters);
         let mut stream = TeeBranchStream { state };
@@ -3443,5 +3455,64 @@ mod tee_budget_tests {
             tee_wait_for(window, std::time::Duration::from_millis(29_990)),
             std::time::Duration::from_millis(50)
         );
+    }
+
+    /// An oversize chunk that nobody can be failed for still does not wait for
+    /// good: past the window with nothing taken, both branches end loudly.
+    #[tokio::test]
+    async fn an_oversize_chunk_nobody_can_be_failed_for_is_given_up_after_the_window() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (a, mut a_state) = branch(&budget, 1);
+        let (b, mut b_state) = branch(&budget, 2);
+        // The tee holds a copy but no reader is starved, and the isolate is not full.
+        fill(&a, 1);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let outcome = crate::asyncrt::timeout(
+            WINDOW * 5,
+            fan_out_http_tee_item(&service, &b, &a, 7, Ok(vec![0; 40 * MIB]), &termination),
+        )
+        .await
+        .expect("an oversize chunk waited for good");
+        assert_eq!(outcome, None);
+        let _ = a_state.recv().await;
+        assert_eq!(
+            a_state.recv().await,
+            Some(Err(HTTP_TEE_SKEW_MESSAGE.to_string()))
+        );
+        assert_eq!(
+            b_state.recv().await,
+            Some(Err(HTTP_TEE_SKEW_MESSAGE.to_string()))
+        );
+    }
+
+    /// The breaker is for a truly full isolate: an oversize chunk that waits
+    /// while the isolate still has room for it never makes it fail another
+    /// tee's copy, however long nothing is taken.
+    #[tokio::test]
+    async fn the_breaker_does_not_act_while_the_isolate_has_room_for_the_chunk() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (other, _other_state) = branch(&budget, 1);
+        let (other_two, _other_two_state) = branch(&budget, 4);
+        let (a, _a_state) = branch(&budget, 2);
+        let (b, _b_state) = branch(&budget, 3);
+        // Another tee holds 40 MiB unread. A 20 MiB chunk cannot be placed in
+        // this tee (the isolate is over one tee's cap), but 40 + 20 is under the
+        // 64 MiB the isolate may hold, so it is not a deadlock.
+        fill(&other, 32);
+        fill(&other_two, 8);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let outcome = crate::asyncrt::timeout(
+            WINDOW * 5,
+            fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 20 * MIB]), &termination),
+        )
+        .await
+        .expect("the oversize chunk waited for good");
+        assert_eq!(outcome, None, "it is given up, not placed");
+        assert!(!other.counters.revoked.load(Ordering::Acquire));
+        assert!(!other_two.counters.revoked.load(Ordering::Acquire));
     }
 }
