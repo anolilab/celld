@@ -4975,6 +4975,64 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
     Some(true)
 }
 
+/// Delete the local L0 files an L1 fold through `folded` has covered, so a
+/// resident cell's L0 directory stops growing with every sync.
+///
+/// Three local readers resume from a watermark and read `<txid>-<txid>` L0
+/// files above it: the per-cell capture from the replica's position, the
+/// bundle loop from the durable watermark, and the ship loop from the submitted
+/// watermark. The fold can cover rows that only a bundle holds, so `folded`
+/// alone is not a safe bound. Deleting through the lowest of the fold, the
+/// replica's position and the durable watermark keeps every row a local reader
+/// can still ask for, and the newest file always stays. A closed replica, a
+/// halted compaction (a handoff snapshot is reading the quiesced image) and
+/// any failure leave the files alone: a leftover file costs inodes, never
+/// correctness.
+async fn retain_local_l0(handle: &CellHandle, folded: u64) {
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    let (host, meta) = (compaction.host.clone(), compaction.local_path.clone());
+    let owned = handle.clone();
+    let result = asyncrt::blocking(move || {
+        let compaction = owned.compaction.as_ref()?;
+        if compaction.halted() {
+            return None;
+        }
+        // Held across the delete, so a capture cannot interleave with it.
+        let replica = owned.replica.lock().unwrap();
+        let through = folded
+            .min(replica.as_ref()?.pos().txid.0)
+            .min(owned.durable_txid.load(Ordering::SeqCst));
+        let deleted = celld_ltx::Db::retain_l0_through(&host, &meta, TXID(through));
+        Some((through, deleted))
+    })
+    .await;
+    let Ok(Some((through, deleted))) = result else {
+        return;
+    };
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    match deleted {
+        Ok(0) => {}
+        Ok(deleted) => info!(
+            event = "ltx_l0_retention",
+            cell = %compaction.cell,
+            epoch = compaction.epoch,
+            deleted,
+            through,
+            "deleted compacted local L0 files"
+        ),
+        Err(error) => warn!(
+            cell = %compaction.cell,
+            epoch = compaction.epoch,
+            %error,
+            "local L0 retention failed"
+        ),
+    }
+}
+
 fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
     let Some(compaction) = &handle.compaction else {
         return;
@@ -5149,6 +5207,7 @@ async fn compact_cell(
             // eviction trim can delete it from the journal alone. The trim
             // filter keeps only keys the handoff snapshot supersedes.
             note_epoch_upload(&handle, info.level, info.min_txid.0, info.max_txid.0);
+            retain_local_l0(&handle, info.max_txid.0).await;
             info!(
                 event = "ltx_compaction",
                 trigger,
