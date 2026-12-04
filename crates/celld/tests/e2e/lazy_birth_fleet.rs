@@ -1610,13 +1610,15 @@ fn requests_on(tally: &support::Tally, kind: &str, needle: &str) -> u64 {
 /// proxy: the window of the run minus an idle window of the same length, divided
 /// by the agents. Returns the class A and class B per agent, and the requests on
 /// `own.json` (all, and the GETs).
-async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
+/// Per agent: net class A, net class B, requests on `own.json`, GETs of
+/// `own.json`, and class B on keys that belong to one agent (no background).
+async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64, u64) {
     // The checkpoint interval is the default of 30 s, as in production.
     let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", mode), ("CELLD_TEST_TAGGED_IDS", "1")];
     let Some(fleet) = Fleet::start_counted("do-ids", 3, env).await else {
-        return (0.0, 0.0, 0, 0);
+        return (0.0, 0.0, 0, 0, 0);
     };
-    let result = std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0, 0, 0)));
+    let result = std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0, 0, 0, 0)));
     let out = result.clone();
     with_fleet(fleet, |fleet| async move {
         if mode == "off" {
@@ -1655,6 +1657,14 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
         let net_b = b as f64 - idle_b as f64 * scale;
         let own_get = requests_on(&load, "GET", "/own.json");
         let own_all = requests_on(&load, "", "/own.json");
+        let agent_b: u64 = load
+            .iter()
+            .filter(|((kind, _, part), _)| {
+                *part == support::Part::Agent
+                    && matches!(support::class_of(kind), support::Class::B)
+            })
+            .map(|(_, count)| count)
+            .sum();
         eprintln!(
             "S4 mode={mode} agents={n} window={secs:.0}s: all-in A={a} B={b}; idle-scaled A={:.1} B={:.1}; \
              net per agent A={:.3} B={:.3}; own.json requests={own_all} (GET {own_get})",
@@ -1666,7 +1676,7 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
         for ((kind, shape, part), count) in &load {
             eprintln!("  {kind} {shape} {part:?} {count}");
         }
-        *out.lock().unwrap() = (net_a / n as f64, net_b / n as f64, own_all, own_get);
+        *out.lock().unwrap() = (net_a / n as f64, net_b / n as f64, own_all, own_get, agent_b);
         fleet
     })
     .await;
@@ -1679,30 +1689,41 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
 /// class A and 1.05 class B per agent, and no GET of `own.json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
-    let (off_a, off_b, off_own, off_get) = requests_per_minted_agent("off").await;
+    let (off_a, off_b, off_own, off_get, off_agent_b) = requests_per_minted_agent("off").await;
     // `LAZY_FLEET_S4_OFF_ONLY=1`: only the run with the flag off, to compare builds.
     if std::env::var("LAZY_FLEET_S4_OFF_ONLY").is_ok() {
         eprintln!("S4 off-only: A {off_a:.3} B {off_b:.3}, own.json {off_own} (GET {off_get})");
         return;
     }
-    let (a, b, own_all, own_get) = requests_per_minted_agent("read").await;
+    let (a, b, own_all, own_get, agent_b) = requests_per_minted_agent("read").await;
     if a == 0.0 && b == 0.0 {
         return;
     }
     let n = agents() as u64;
-    eprintln!("S4 off:  A {off_a:.3} B {off_b:.3}, own.json {off_own} (GET {off_get})");
-    eprintln!("S4 read: A {a:.3} B {b:.3}, own.json {own_all} (GET {own_get})");
+    eprintln!(
+        "S4 off:  A {off_a:.3} B {off_b:.3}, own.json {off_own} (GET {off_get}), agent B {off_agent_b}"
+    );
+    eprintln!("S4 read: A {a:.3} B {b:.3}, own.json {own_all} (GET {own_get}), agent B {agent_b}");
     assert_eq!(own_get, 0, "read skips the read of own.json");
     assert_eq!(
         own_all, n,
         "one create-only write of own.json for each agent"
     );
     assert!(a <= 2.05 && b <= 1.05, "per agent A {a:.3} B {b:.3}");
-    // Class B per agent is not compared with off. Read's class B saving is the
-    // GET of own.json, which `own_get == 0` already pins. What is left of B in
-    // both modes is shared traffic (lease reads above all) scaled out of the
-    // window, about 1.0 per agent either way. Its noise flips a strict
-    // comparison between identical builds, so B is held to the cap above only.
+    // Class B is compared on the keys of the agents, not on the net total. The
+    // net also carries shared traffic scaled out of the window, and in `read`
+    // that includes the leases each node re-reads while grants are asked
+    // (`refresh_grant_gate`): a cost per node, not per agent, that puts read's
+    // net B a little above off's. On the agents' own keys `read` reads nothing,
+    // while off reads each record once.
+    assert_eq!(
+        agent_b, 0,
+        "read makes no class B request on an agent's keys"
+    );
+    assert!(
+        agent_b < off_agent_b,
+        "read reads less of the agents' keys than off: {agent_b} >= {off_agent_b}"
+    );
     assert!(
         a < off_a,
         "read costs less class A than off: {a:.3} >= {off_a:.3}"
