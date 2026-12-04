@@ -34,6 +34,7 @@ fn failed_renewal(result: Result<LeaseCasOutcome, Failure>) -> (Option<u64>, Vec
     });
     let effects = shell.send(Event::NodeLeaseCasCompleted {
         op,
+        now_ms: now,
         now_mono_ms: now,
         result,
         stamped_log_state: None,

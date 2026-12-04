@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The engine's single object-store client: the `object_store` crate
 //! `celld-ltx` already links, bound to one bucket. Replaces aws-sdk-s3.
@@ -213,16 +214,143 @@ pub(crate) struct ObjectPage {
     pub page_token: Option<String>,
 }
 
+/// A conditional write's verdict with its rejection kind attached.
+/// `Rejected.conflict` is a transient store conflict (HTTP 409,
+/// `AlreadyExists`): AWS documents a same-guard retry for it. A
+/// non-conflict rejection is a lost race (HTTP 412, `Precondition`)
+/// that needs a fresh read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CasPut {
+    Applied(String),
+    Rejected { conflict: bool },
+}
+
+impl CasPut {
+    /// The shape `put_cas` returns: every other caller treats both
+    /// rejection kinds as one lost race.
+    pub fn into_token(self) -> Option<String> {
+        match self {
+            CasPut::Applied(token) => Some(token),
+            CasPut::Rejected { .. } => None,
+        }
+    }
+}
+
 /// Whether a conditional write reached a provider-enforced conflict.
 /// Azure reports a failed `If-None-Match` as `Precondition`, while some
 /// stores report the same create conflict as `AlreadyExists`. Both are a
 /// clean lost race. Every other error remains ambiguous.
+///
+/// A 409 carrying `OperationAborted` is NOT a lost race even though
+/// `object_store` reports every 409 as `AlreadyExists`: some S3-compatible
+/// stores (OVH) hold a per-key lock while a write is in flight and abort
+/// concurrent writers transiently instead of serializing them into a
+/// deterministic winner and loser like AWS and R2 do. The conflict is
+/// detected here so neither this classifier nor any caller can mistake it
+/// for proof that someone else won; `put_cas` retries it, and anything it
+/// cannot retry stays an ambiguous error for the caller to reconcile.
 #[doc(hidden)]
 pub fn is_clean_cas_rejection(error: &Error) -> bool {
     matches!(
         error,
         Error::Precondition { .. } | Error::AlreadyExists { .. }
-    )
+    ) && !is_transient_write_conflict(error)
+}
+
+/// Whether a write failure is a transient per-key serialization conflict
+/// rather than a lost race (see [`is_clean_cas_rejection`]).
+///
+/// `object_store` 0.12 keeps its HTTP error type private, so the S3 code in
+/// the response body is only reachable through the error's `source`, which
+/// carries it. Neither `Display` text is in bounds: the outer one
+/// interpolates the object path, and the inner store errors (memory, local)
+/// interpolate it again, so a key containing `OperationAborted` would read
+/// as transient through either. The match is therefore the tagged service
+/// code `<Code>OperationAborted</Code>`, exactly as the S3 body carries it.
+/// This match is scoped to retry classification only: unlike the fence
+/// decisions in [`cas_write_did_not_commit`], a misclassification here
+/// costs at most a wasted retry or a reconciled write, never a fence.
+#[doc(hidden)]
+pub fn is_transient_write_conflict(error: &Error) -> bool {
+    matches!(error, Error::AlreadyExists { source, .. } if source.to_string().contains("<Code>OperationAborted</Code>"))
+}
+
+/// Retries for one write against a transient per-key conflict. Enough to
+/// ride out the holder's in-flight operation (a PUT is milliseconds)
+/// without turning a wedged key into a wedged caller: the backoff caps at
+/// ~200 ms total, after which the caller reconciles. Shared by
+/// `put_cas_verdict` and the unconditional writes, so both ride out the
+/// same abort.
+const PUT_CONFLICT_RETRIES: u32 = 4;
+
+/// The backoff between transient-conflict retries: 20 ms, 40 ms, ... — one
+/// schedule for conditional and unconditional writes alike.
+fn conflict_retry_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(20 * u64::from(attempt))
+}
+
+/// Retry an unconditional write against a transient per-key serialization
+/// conflict: some S3-compatible stores abort a plain PUT that races another
+/// PUT to the same key with 409 `OperationAborted` instead of serializing
+/// last-writer-wins.
+///
+/// Retrying is idempotent-safe: the same key always carries the same bytes
+/// here, and where two nodes race different bodies the store is
+/// last-writer-wins either way, so a retried PUT is indistinguishable from
+/// one that arrived later. Anything that is not the tagged transient
+/// conflict returns immediately, so a genuine failure never spends the
+/// retry budget.
+async fn put_with_conflict_retry(
+    store: &Arc<dyn ObjectStore>,
+    location: &Path,
+    body: PutPayload,
+    options: Option<PutOptions>,
+) -> object_store::Result<()> {
+    // `PutPayload` is `Arc`-backed and `PutOptions` is `Clone`, so retrying
+    // reuses both without re-encoding.
+    let mut attempt = 0;
+    loop {
+        let outcome = match &options {
+            Some(options) => store
+                .put_opts(location, body.clone(), options.clone())
+                .await
+                .map(|_| ()),
+            None => store.put(location, body.clone()).await.map(|_| ()),
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES => {
+                attempt += 1;
+                crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// `put_opts` that rides out a transient per-key write conflict, for the
+/// callers that write to the store directly. The aborted write did not
+/// apply, so repeating it is safe, and an exhausted budget returns the error
+/// as it came: neither a lost race nor a success.
+pub(crate) async fn put_opts_retrying(
+    store: &dyn ObjectStore,
+    location: &Path,
+    body: PutPayload,
+    options: PutOptions,
+) -> object_store::Result<object_store::PutResult> {
+    let mut attempt = 0;
+    loop {
+        match store
+            .put_opts(location, body.clone(), options.clone())
+            .await
+        {
+            Err(error) if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES => {
+                attempt += 1;
+                crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 /// Whether a failed conditional write proves that the store holds no new
@@ -915,8 +1043,7 @@ impl Bucket {
 
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
         let key = self.key(key);
-        self.store
-            .put(&Path::from(key.as_str()), body.into())
+        put_with_conflict_retry(&self.store, &Path::from(key.as_str()), body.into(), None)
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
@@ -974,10 +1101,14 @@ impl Bucket {
             attributes: attributes.write(self.backend),
             ..PutOptions::default()
         };
-        self.store
-            .put_opts(&Path::from(key.as_str()), body.into(), options)
-            .await
-            .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
+        put_with_conflict_retry(
+            &self.store,
+            &Path::from(key.as_str()),
+            body.into(),
+            Some(options),
+        )
+        .await
+        .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
     }
 
@@ -993,42 +1124,89 @@ impl Bucket {
         body: impl Into<PutPayload>,
         token: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
+        self.put_cas_verdict(key, body, token)
+            .await
+            .map(CasPut::into_token)
+    }
+
+    /// The conditional-write primitive with its rejection kind attached:
+    /// a 409-style transient conflict is not a lost race, and the lease
+    /// path retries it with the same guard instead of spending a readback.
+    pub async fn put_cas_verdict(
+        &self,
+        key: &str,
+        body: impl Into<PutPayload>,
+        token: Option<&str>,
+    ) -> anyhow::Result<CasPut> {
         let key = self.key(key);
         let mode = match token {
             None => PutMode::Create,
             Some(token) => PutMode::Update(self.backend.update(token)),
         };
-        match self
-            .cas_store
-            .put_opts(
-                &Path::from(key.as_str()),
-                body.into(),
-                PutOptions::from(mode),
-            )
-            .await
-        {
-            Ok(result) => {
-                // The write applied; a result without a usable token still
-                // surfaces as `Err`, which callers already treat as "may
-                // have committed" and reconcile.
-                let token = self
-                    .backend
-                    .token(result.e_tag, result.version)
-                    .with_context(|| {
-                        format!(
-                            "conditional write {}://{}/{key} applied without a CAS token",
-                            self.scheme(),
-                            self.name
-                        )
-                    })?;
-                Ok(Some(token))
+        // `PutPayload` is `Arc`-backed and `PutOptions` is `Clone`, so
+        // retrying a transient conflict reuses both without re-encoding.
+        let body: PutPayload = body.into();
+        let options = PutOptions::from(mode);
+        let mut attempt = 0;
+        loop {
+            match self
+                .cas_store
+                .put_opts(&Path::from(key.as_str()), body.clone(), options.clone())
+                .await
+            {
+                Ok(result) => {
+                    // The write applied; a result without a usable token still
+                    // surfaces as `Err`, which callers already treat as "may
+                    // have committed" and reconcile.
+                    let token = self
+                        .backend
+                        .token(result.e_tag, result.version)
+                        .with_context(|| {
+                            format!(
+                                "conditional write {}://{}/{key} applied without a CAS token",
+                                self.scheme(),
+                                self.name
+                            )
+                        })?;
+                    return Ok(CasPut::Applied(token));
+                }
+                // A store that serializes same-key writes behind a per-key
+                // lock aborts the loser transiently instead of reporting a
+                // lost race. Retry here, at the only layer that can tell the
+                // two apart; an exhausted budget falls through to the
+                // ambiguous error below, so the caller reconciles instead of
+                // acting on a loss that never happened.
+                Err(error)
+                    if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES =>
+                {
+                    attempt += 1;
+                    crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
+                }
+                Err(error) if is_clean_cas_rejection(&error) => {
+                    // Log the kind, not just the fact: a 409 `AlreadyExists`
+                    // on an update is a transient conflict a same-guard retry
+                    // may clear, while a 412 `Precondition` is a lost race that
+                    // needs a fresh read. A create has no guard to retry, and
+                    // S3 answers a lost create with a 412 that `object_store`
+                    // also maps to `AlreadyExists`, so a create is never a
+                    // conflict.
+                    let conflict = token.is_some() && matches!(error, Error::AlreadyExists { .. });
+                    tracing::debug!(
+                        key = key.as_str(),
+                        scheme = self.scheme(),
+                        conflict,
+                        "conditional write rejected"
+                    );
+                    return Ok(CasPut::Rejected { conflict });
+                }
+                Err(error) => {
+                    return Err(anyhow!(error).context(format!(
+                        "conditional write {}://{}/{key} may have committed",
+                        self.scheme(),
+                        self.name
+                    )));
+                }
             }
-            Err(error) if is_clean_cas_rejection(&error) => Ok(None),
-            Err(error) => Err(anyhow!(error).context(format!(
-                "conditional write {}://{}/{key} may have committed",
-                self.scheme(),
-                self.name
-            ))),
         }
     }
 
@@ -1393,7 +1571,7 @@ impl Bucket {
             attributes: attributes.write(self.backend),
             ..PutOptions::default()
         };
-        match store.put_opts(&self.blob_path(key), body, options).await {
+        match put_opts_retrying(store.as_ref(), &self.blob_path(key), body, options).await {
             Ok(result) => Ok(Some(BlobMeta {
                 size,
                 cas: self
