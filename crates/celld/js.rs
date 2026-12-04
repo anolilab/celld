@@ -9625,6 +9625,22 @@ fn op_asset_fetch(
     rv.set(promise_for(scope, id));
 }
 
+/// The skew budget a tee started now draws on: the one of the request whose
+/// turn is running. With no request installed there is none to charge, and
+/// the thread's fallback context is shared by everything that runs on the
+/// thread, so the tee gets a budget of its own instead: tees of different
+/// requests or tenants never share a total.
+fn tee_budget() -> Arc<TeeSkewBudget> {
+    CURRENT
+        .with(|current| {
+            current
+                .borrow()
+                .as_ref()
+                .map(|request| request.tee_skew_budget())
+        })
+        .unwrap_or_else(|| Arc::new(TeeSkewBudget::new()))
+}
+
 fn tee_http_stream(
     service: &Arc<HttpStreamService>,
     budget: Arc<TeeSkewBudget>,
@@ -9668,7 +9684,7 @@ fn op_http_stream_tee(
     };
     // Every tee of this request draws on the same skew budget, so a
     // tee-of-a-tee chain cannot amplify memory per tee.
-    let ids = match tee_http_stream(&service, current_context().tee_skew_budget(), source) {
+    let ids = match tee_http_stream(&service, tee_budget(), source) {
         Ok(ids) => ids,
         Err(error) => {
             let message = v8::String::new(scope, error).unwrap();
@@ -12762,6 +12778,29 @@ mod current_context_tests {
         }
         assert!(CURRENT.with(|current| current.borrow().is_none()));
         assert!(std::sync::Arc::ptr_eq(&default, &current_context()));
+    }
+
+    #[test]
+    fn tees_of_different_requests_do_not_share_a_skew_budget() {
+        let first = IoContext::new();
+        let second = IoContext::new();
+        let of = |request: &std::sync::Arc<IoContext>| {
+            let _guard = CurrentGuard::enter(request.clone());
+            super::tee_budget()
+        };
+        assert!(std::sync::Arc::ptr_eq(&of(&first), &of(&first)));
+        assert!(!std::sync::Arc::ptr_eq(&of(&first), &of(&second)));
+    }
+
+    #[test]
+    fn a_tee_with_no_request_installed_gets_a_budget_of_its_own() {
+        // The thread's fallback context is shared by whatever runs on the
+        // thread, so a tee started outside any request must not draw on it.
+        let fallback = current_context().tee_skew_budget();
+        let first = super::tee_budget();
+        let second = super::tee_budget();
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        assert!(!std::sync::Arc::ptr_eq(&first, &fallback));
     }
 }
 

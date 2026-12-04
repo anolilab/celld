@@ -56,6 +56,22 @@ async fn a_body_tee_read_concurrently_delivers_both_branches() {
     );
 }
 
+/// Each request has its own budget. The budget counts the bytes both branches
+/// hold, so one request teeing 12 MiB holds up to 24 MiB at once; two of them
+/// would pass 32 MiB between them if they shared a budget, and neither may
+/// fail for the other's bytes.
+#[tokio::test]
+async fn two_requests_do_not_share_a_tee_budget() {
+    let server = Server::start("host-tee", &[]).await;
+    let size = 12 << 20;
+    let (first, second) = tokio::join!(
+        post(&server, "/sequential", size),
+        post(&server, "/sequential", size)
+    );
+    assert_eq!(first, json!({ "a": size, "b": size }));
+    assert_eq!(second, json!({ "a": size, "b": size }));
+}
+
 /// The branch nobody read fails with the budget message once it is 32 MiB
 /// behind; the branch that was read still sees every byte.
 #[tokio::test]
@@ -78,6 +94,14 @@ async fn tees_of_one_request_share_one_budget() {
     let size = 24 << 20;
     let result = post(&server, "/chain", size).await;
     assert_eq!(result["a"], json!(size), "{result}");
+    // A copy either arrives whole or fails loudly; one never ends short as if
+    // it had finished.
+    for copy in [&result["b"], &result["c"]] {
+        assert!(
+            *copy == json!(size) || *copy == json!(MESSAGE),
+            "a copy ended short: {result}"
+        );
+    }
     let failed = [&result["b"], &result["c"]]
         .into_iter()
         .filter(|copy| **copy == json!(MESSAGE))

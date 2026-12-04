@@ -39,6 +39,8 @@ const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is alread
 /// of buffering without bound, so one request's tees can never amplify node
 /// memory past the cap in total.
 pub(crate) const HTTP_TEE_MAX_SKEW_BYTES: u64 = 32 << 20;
+/// The least a queued tee item is charged, whatever its length.
+const HTTP_TEE_ITEM_FLOOR_BYTES: u64 = 64;
 /// Rejection for a tee branch that fell past [`HTTP_TEE_MAX_SKEW_BYTES`].
 /// It names the fix (read both branches) because the failing read is the
 /// branch nobody drained, not the request that teed it.
@@ -58,7 +60,45 @@ struct TeeBudgetInner {
     /// Total sent-but-unreceived bytes across all of the request's tee branches.
     used: u64,
     /// Live branches by stream id, for failing the most-lagging one.
-    branches: HashMap<u64, Arc<AtomicU64>>,
+    branches: HashMap<u64, Arc<TeeBranchCounters>>,
+}
+
+/// What a tee branch has outstanding, shared by the pump that adds to it and
+/// the branch that receives from it. Every read and write of these happens
+/// under the budget's lock, so a revoke is atomic with the adds and receives
+/// around it.
+#[derive(Default)]
+struct TeeBranchCounters {
+    /// Charged-but-unreceived bytes of this branch.
+    buffered: AtomicU64,
+    /// Set when the branch was failed or dropped and its bytes were returned
+    /// to the budget: later sends are refused and later receives return
+    /// nothing, so a byte is never released twice.
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+/// What one queued item costs the budget. An empty chunk and an error still
+/// occupy a queue slot and an allocation, so no item is free; a stream of
+/// empty chunks cannot queue without end.
+fn tee_item_cost(item: &Result<Vec<u8>, String>) -> u64 {
+    let length = match item {
+        Ok(bytes) => bytes.len(),
+        Err(error) => error.len(),
+    } as u64;
+    length.max(HTTP_TEE_ITEM_FLOOR_BYTES)
+}
+
+impl TeeBudgetInner {
+    /// Return a branch's outstanding bytes to the total and take it out of
+    /// the budget, once: the counters read zero afterwards and a later drop,
+    /// receive or send of that branch finds it revoked.
+    fn revoke(&mut self, stream_id: u64) {
+        if let Some(counters) = self.branches.remove(&stream_id) {
+            counters.revoked.store(true, Ordering::Release);
+            let outstanding = counters.buffered.swap(0, Ordering::AcqRel);
+            self.used = self.used.saturating_sub(outstanding);
+        }
+    }
 }
 
 impl TeeSkewBudget {
@@ -79,23 +119,23 @@ impl TeeSkewBudget {
 pub(crate) struct TeeBranchState {
     receiver: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<u8>, String>>,
     stream_id: u64,
-    buffered: Arc<AtomicU64>,
+    counters: Arc<TeeBranchCounters>,
     budget: Arc<TeeSkewBudget>,
 }
 
 impl TeeBranchState {
-    /// Subtract one received item from both counters. Every subtracted byte
-    /// was added before its send, in branch order, so the counters cannot
+    /// Subtract one received item from both counters, unless the branch was
+    /// revoked: its bytes already went back to the budget. Every subtracted
+    /// byte was added before its send, in branch order, so the counters cannot
     /// underflow: only the pump adds, and this receive follows its send.
     fn received(&self, item: &Result<Vec<u8>, String>) {
-        if let Ok(bytes) = item {
-            let bytes = bytes.len() as u64;
-            self.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            // Lock-free would also be safe (only decreases), but sharing the
-            // lock with the pump keeps the total exactly accounted.
-            let mut inner = self.budget.inner.lock().unwrap();
-            inner.used = inner.used.saturating_sub(bytes);
+        let cost = tee_item_cost(item);
+        let mut inner = self.budget.inner.lock().unwrap();
+        if self.counters.revoked.load(Ordering::Acquire) {
+            return;
         }
+        self.counters.buffered.fetch_sub(cost, Ordering::AcqRel);
+        inner.used = inner.used.saturating_sub(cost);
     }
 
     async fn recv(&mut self) -> Option<Result<Vec<u8>, String>> {
@@ -109,11 +149,9 @@ impl Drop for TeeBranchState {
     fn drop(&mut self) {
         // Serialized against pump sends (which hold `inner` across
         // check-add-send), so no add can interleave the revoke below: the
-        // total stays exact and never underflows.
-        let mut guard = self.budget.inner.lock().unwrap();
-        let outstanding = self.buffered.swap(0, Ordering::AcqRel);
-        guard.used = guard.used.saturating_sub(outstanding);
-        guard.branches.remove(&self.stream_id);
+        // total stays exact and never underflows. A branch a kill already
+        // revoked has nothing left to return.
+        self.budget.inner.lock().unwrap().revoke(self.stream_id);
     }
 }
 
@@ -162,6 +200,9 @@ pub(crate) enum HttpStreamTerminationReason {
     Finished = 1,
     Cancelled = 2,
     Expired = 3,
+    /// A tee branch the skew budget failed while a read of it was in flight:
+    /// that read ends with the budget message, not with a clean end.
+    Skewed = 4,
 }
 
 impl HttpStreamTerminationReason {
@@ -171,6 +212,7 @@ impl HttpStreamTerminationReason {
             1 => Self::Finished,
             2 => Self::Cancelled,
             3 => Self::Expired,
+            4 => Self::Skewed,
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -516,6 +558,7 @@ impl HttpStreamService {
                 Ok(None)
             }
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
+            HttpStreamTerminationReason::Skewed => Err(HTTP_TEE_SKEW_MESSAGE.to_string()),
             HttpStreamTerminationReason::Live => Err(Self::unknown_error(stream_id)),
         }
     }
@@ -1082,7 +1125,7 @@ impl HttpStreamService {
                     Self::remove_locked(
                         &mut state,
                         stream_id,
-                        HttpStreamTerminationReason::Cancelled,
+                        HttpStreamTerminationReason::Skewed,
                         &mut drain,
                     );
                 }
@@ -1909,7 +1952,7 @@ enum HttpTeeSendOutcome {
 struct HttpTeeBranch {
     sender: tokio::sync::mpsc::UnboundedSender<Result<Vec<u8>, String>>,
     stream_id: u64,
-    buffered: Arc<AtomicU64>,
+    counters: Arc<TeeBranchCounters>,
     budget: Arc<TeeSkewBudget>,
 }
 
@@ -1920,7 +1963,7 @@ fn most_lagging_branch(inner: &TeeBudgetInner) -> Option<u64> {
     inner
         .branches
         .iter()
-        .max_by_key(|(_, buffered)| buffered.load(Ordering::Acquire))
+        .max_by_key(|(_, counters)| counters.buffered.load(Ordering::Acquire))
         .map(|(stream_id, _)| *stream_id)
 }
 
@@ -1936,10 +1979,7 @@ async fn send_http_tee_item(
     if termination.reason() != HttpStreamTerminationReason::Live {
         return HttpTeeSendOutcome::SourceTerminated;
     }
-    let bytes = match &item {
-        Ok(body) => body.len() as u64,
-        Err(_) => 0,
-    };
+    let bytes = tee_item_cost(&item);
     // The item moves into the send below, which always diverges, so the loop
     // can only retake it when a kill path left it untouched.
     let mut item = Some(item);
@@ -1953,9 +1993,12 @@ async fn send_http_tee_item(
     //
     // Past the cap the most-lagging branch of the owner is failed — which may
     // be this one — because killing a drained branch for another's skew would
-    // stall the only flowing copy. Each iteration kills a live branch or
-    // sends, so the loop terminates; the yield lets a killed in-flight pull
-    // settle and return its bytes before the re-check.
+    // stall the only flowing copy. A kill returns the victim's bytes to the
+    // total under the same lock that chose it, so the re-check never waits for
+    // an in-flight pull of the victim to settle, and a branch that is gone is
+    // no longer a candidate. Each iteration sends, gives up on this branch, or
+    // removes a branch from the budget, so the loop runs at most once per
+    // branch the budget holds.
     loop {
         enum Outcome {
             Sent,
@@ -1965,17 +2008,27 @@ async fn send_http_tee_item(
         }
         // One critical section per attempt: the check, the adds and the send
         // are atomic, so a revocation can never interleave the add with a
-        // failing send's take-back. Kills happen after the lock is released.
+        // failing send's take-back. The registry's own kill happens after the
+        // lock is released.
         let outcome = {
             let mut inner = branch.budget.inner.lock().unwrap();
-            if inner.used.saturating_add(bytes) > HTTP_TEE_MAX_SKEW_BYTES {
+            if branch.counters.revoked.load(Ordering::Acquire) {
+                // Failed or dropped already: nothing may be charged to it.
+                Outcome::Closed
+            } else if inner.used.saturating_add(bytes) > HTTP_TEE_MAX_SKEW_BYTES {
                 match most_lagging_branch(&inner) {
-                    Some(victim) if victim != branch.stream_id => Outcome::Kill(victim),
-                    _ => Outcome::KillSelf,
+                    Some(victim) if victim != branch.stream_id => {
+                        inner.revoke(victim);
+                        Outcome::Kill(victim)
+                    }
+                    _ => {
+                        inner.revoke(branch.stream_id);
+                        Outcome::KillSelf
+                    }
                 }
             } else {
                 inner.used += bytes;
-                branch.buffered.fetch_add(bytes, Ordering::AcqRel);
+                branch.counters.buffered.fetch_add(bytes, Ordering::AcqRel);
                 match branch
                     .sender
                     .send(item.take().expect("a tee item sends at most once"))
@@ -1986,7 +2039,7 @@ async fn send_http_tee_item(
                         // for it; take both adds back while still under the
                         // lock, where no Drop can interleave.
                         inner.used = inner.used.saturating_sub(bytes);
-                        branch.buffered.fetch_sub(bytes, Ordering::AcqRel);
+                        branch.counters.buffered.fetch_sub(bytes, Ordering::AcqRel);
                         Outcome::Closed
                     }
                 }
@@ -1997,7 +2050,6 @@ async fn send_http_tee_item(
             Outcome::Closed => return HttpTeeSendOutcome::BranchClosed,
             Outcome::Kill(victim) => {
                 service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
-                tokio::task::yield_now().await;
             }
             Outcome::KillSelf => {
                 service.fail_tee_branch(branch.stream_id, HTTP_TEE_SKEW_MESSAGE.to_string());
@@ -2046,12 +2098,12 @@ pub(crate) fn prepare_http_stream_tee(
 ) -> Result<((u64, u64), HttpTeePump), &'static str> {
     let (tx1, rx1) = tokio::sync::mpsc::unbounded_channel();
     let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
-    let buffered1 = Arc::new(AtomicU64::new(0));
-    let buffered2 = Arc::new(AtomicU64::new(0));
+    let counters1 = Arc::new(TeeBranchCounters::default());
+    let counters2 = Arc::new(TeeBranchCounters::default());
     let Some(id1) = service.register_source(HttpStreamSource::TeeBranch(TeeBranchState {
         receiver: rx1,
         stream_id: u64::MAX,
-        buffered: Arc::clone(&buffered1),
+        counters: Arc::clone(&counters1),
         budget: Arc::clone(&budget),
     })) else {
         return Err(HTTP_STREAM_REGISTRATION_CLOSED);
@@ -2059,7 +2111,7 @@ pub(crate) fn prepare_http_stream_tee(
     let Some(id2) = service.register_source(HttpStreamSource::TeeBranch(TeeBranchState {
         receiver: rx2,
         stream_id: u64::MAX,
-        buffered: Arc::clone(&buffered2),
+        counters: Arc::clone(&counters2),
         budget: Arc::clone(&budget),
     })) else {
         service.cancel_source(id1);
@@ -2071,8 +2123,8 @@ pub(crate) fn prepare_http_stream_tee(
     // can have touched these entries; a failure here cancels the tee.
     {
         let mut inner = budget.inner.lock().unwrap();
-        inner.branches.insert(id1, Arc::clone(&buffered1));
-        inner.branches.insert(id2, Arc::clone(&buffered2));
+        inner.branches.insert(id1, Arc::clone(&counters1));
+        inner.branches.insert(id2, Arc::clone(&counters2));
     }
     if !service.assign_tee_branch_id(id1) || !service.assign_tee_branch_id(id2) {
         service.cancel_source(id1);
@@ -2085,13 +2137,13 @@ pub(crate) fn prepare_http_stream_tee(
     let first = HttpTeeBranch {
         sender: tx1,
         stream_id: id1,
-        buffered: buffered1,
+        counters: counters1,
         budget: Arc::clone(&budget),
     };
     let second = HttpTeeBranch {
         sender: tx2,
         stream_id: id2,
-        buffered: buffered2,
+        counters: counters2,
         budget,
     };
     let termination = source.termination_handle();
@@ -2148,4 +2200,163 @@ pub(crate) fn prepare_http_stream_tee(
 pub fn register_body_stream(stream: HttpChunkStream) -> Result<u64, String> {
     register_http_stream(HttpStreamSource::Stream(stream))
         .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())
+}
+
+#[cfg(test)]
+mod tee_budget_tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    /// A branch registered with `budget`, as `prepare_http_stream_tee` does,
+    /// without a registry entry: a failed branch the registry cannot find
+    /// behaves like one whose pull is still in flight.
+    fn branch(budget: &Arc<TeeSkewBudget>, id: u64) -> (HttpTeeBranch, TeeBranchState) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let counters = Arc::new(TeeBranchCounters::default());
+        budget
+            .inner
+            .lock()
+            .unwrap()
+            .branches
+            .insert(id, Arc::clone(&counters));
+        (
+            HttpTeeBranch {
+                sender,
+                stream_id: id,
+                counters: Arc::clone(&counters),
+                budget: Arc::clone(budget),
+            },
+            TeeBranchState {
+                receiver,
+                stream_id: id,
+                counters,
+                budget: Arc::clone(budget),
+            },
+        )
+    }
+
+    async fn send(branch: &HttpTeeBranch, item: Result<Vec<u8>, String>) -> HttpTeeSendOutcome {
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        send_http_tee_item(&service, branch, item, &termination).await
+    }
+
+    fn used(budget: &TeeSkewBudget) -> u64 {
+        budget.inner.lock().unwrap().used
+    }
+
+    /// An empty chunk is not free: a source that never stops sending them
+    /// fills a slow branch's queue, so each costs a floor and the branch fails
+    /// at the cap instead of queueing without end.
+    #[tokio::test]
+    async fn empty_chunks_are_charged_and_a_slow_branch_fails_at_the_cap() {
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (slow, _slow_state) = branch(&budget, 1);
+        let (_other, _other_state) = branch(&budget, 2);
+        let limit = (HTTP_TEE_MAX_SKEW_BYTES / HTTP_TEE_ITEM_FLOOR_BYTES) as usize;
+        let mut queued = 0;
+        loop {
+            match send(&slow, Ok(Vec::new())).await {
+                HttpTeeSendOutcome::Sent => queued += 1,
+                HttpTeeSendOutcome::BranchClosed => break,
+                HttpTeeSendOutcome::SourceTerminated => unreachable!(),
+            }
+            assert!(queued <= limit, "{queued} empty chunks queued");
+        }
+        assert_eq!(queued, limit);
+        assert_eq!(used(&budget), 0, "the failed branch returned its charge");
+        assert!(slow.counters.revoked.load(Ordering::Acquire));
+    }
+
+    /// A read in flight when its branch is failed ends with the budget message,
+    /// not with a clean end that would hand the reader a truncated body.
+    #[test]
+    fn a_read_cut_off_by_the_budget_fails_instead_of_ending_cleanly() {
+        assert_eq!(
+            HttpStreamService::termination_result(1, HttpStreamTerminationReason::Skewed),
+            Err(HTTP_TEE_SKEW_MESSAGE.to_string())
+        );
+    }
+
+    /// An error item is charged too.
+    #[test]
+    fn an_item_costs_at_least_the_floor() {
+        assert_eq!(tee_item_cost(&Ok(Vec::new())), HTTP_TEE_ITEM_FLOOR_BYTES);
+        assert_eq!(
+            tee_item_cost(&Err(String::new())),
+            HTTP_TEE_ITEM_FLOOR_BYTES
+        );
+        assert_eq!(tee_item_cost(&Ok(vec![0; 4096])), 4096);
+    }
+
+    /// The victim's bytes go back at the kill, not when its in-flight pull
+    /// settles: the registry may not be able to drop it yet (here it cannot
+    /// find it at all), and the send must neither wait nor pick it again.
+    #[tokio::test]
+    async fn a_kill_returns_the_victims_bytes_at_once_and_does_not_spin() {
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (lagging, lagging_state) = branch(&budget, 1);
+        let (reader, _reader_state) = branch(&budget, 2);
+        for _ in 0..30 {
+            assert_eq!(
+                send(&lagging, Ok(vec![0; MIB])).await,
+                HttpTeeSendOutcome::Sent
+            );
+        }
+        for _ in 0..3 {
+            // The send finishes in one poll: it has nothing to wait for once
+            // the victim's bytes are back, where it used to yield and retry
+            // until the victim's pull settled.
+            let outcome = futures_util::FutureExt::now_or_never(send(&reader, Ok(vec![0; MIB])))
+                .expect("the send waited on a victim that was already failed");
+            assert_eq!(outcome, HttpTeeSendOutcome::Sent);
+        }
+        assert!(lagging.counters.revoked.load(Ordering::Acquire));
+        assert_eq!(used(&budget), 3 * MIB as u64);
+        // Nothing the failed branch does afterwards moves the total again: not
+        // a receive an in-flight pull completes, not its drop, not another
+        // send the pump aims at it.
+        lagging_state.received(&Ok(vec![0; MIB]));
+        assert_eq!(used(&budget), 3 * MIB as u64);
+        assert_eq!(
+            send(&lagging, Ok(vec![0; MIB])).await,
+            HttpTeeSendOutcome::BranchClosed
+        );
+        drop(lagging_state);
+        assert_eq!(used(&budget), 3 * MIB as u64);
+        assert!(!budget.inner.lock().unwrap().branches.contains_key(&1));
+    }
+
+    /// With no other live branch to fail, the branch being sent to fails.
+    #[tokio::test]
+    async fn the_sending_branch_fails_when_no_other_branch_is_left() {
+        let budget = Arc::new(TeeSkewBudget::new());
+        let (only, _state) = branch(&budget, 1);
+        let mut outcome = HttpTeeSendOutcome::Sent;
+        for _ in 0..40 {
+            outcome = send(&only, Ok(vec![0; MIB])).await;
+            if outcome != HttpTeeSendOutcome::Sent {
+                break;
+            }
+        }
+        assert_eq!(outcome, HttpTeeSendOutcome::BranchClosed);
+        assert_eq!(used(&budget), 0);
+    }
+
+    /// Two requests' tees draw on different budgets: one request's skew does
+    /// not fail another's branch.
+    #[tokio::test]
+    async fn separate_budgets_do_not_share_their_totals() {
+        let first = Arc::new(TeeSkewBudget::new());
+        let second = Arc::new(TeeSkewBudget::new());
+        let (a, _a_state) = branch(&first, 1);
+        let (b, _b_state) = branch(&second, 1);
+        for _ in 0..30 {
+            assert_eq!(send(&a, Ok(vec![0; MIB])).await, HttpTeeSendOutcome::Sent);
+            assert_eq!(send(&b, Ok(vec![0; MIB])).await, HttpTeeSendOutcome::Sent);
+        }
+        assert_eq!(used(&first), 30 * MIB as u64);
+        assert_eq!(used(&second), 30 * MIB as u64);
+    }
 }
