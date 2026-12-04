@@ -901,6 +901,22 @@ struct Cell {
     /// uploads far more rounds than the cap; once full, later uploads stay
     /// unjournaled and remain as restore-invisible garbage for epoch GC.
     epoch_uploads: Mutex<Vec<(i32, u64, u64)>>,
+    /// Whether the upload journal above ever filled and dropped an entry. The
+    /// lazy handoff counts journaled objects to bound the successor restore;
+    /// a filled journal makes that count a lie, so an overflowed journal keeps
+    /// the snapshot.
+    epoch_uploads_overflowed: AtomicBool,
+    /// Whether this epoch's restorable chain starts at TXID 1 in this epoch's
+    /// per-cell prefix with every object in this handle's upload journal, so
+    /// an eviction may skip its handoff snapshot. Set once at activation:
+    /// true for a fresh activation and for a reused `.evicted` image (an
+    /// eviction strips the LTX metadata, so the reopened image starts a new
+    /// writer generation at TXID 1 whose first L0 carries the full image,
+    /// exactly like a fresh cell), false for a remote restore or paged
+    /// continuation (txids continue an older epoch), a same-epoch resume
+    /// (the earlier residency's uploads are unjournaled), and uncertified
+    /// local rows clamped from a leftover database.
+    chain_from_txid1_journaled: bool,
     /// The newest handoff ticket (0: none). While `synced_seq` has not reached
     /// it, per-cell captures skip the time-based checkpoint
     /// (`Db::sync_before_close`): its sealing write would commit a
@@ -994,6 +1010,14 @@ fn note_epoch_upload(handle: &Cell, level: i32, min_txid: u64, max_txid: u64) {
         .expect("epoch upload journal poisoned");
     if journal.len() < EPOCH_UPLOAD_JOURNAL_MAX {
         journal.push((level, min_txid, max_txid));
+    } else {
+        // The journal stopped recording, so the chain is longer than the
+        // count says. The lazy handoff counts journaled objects to bound the
+        // successor restore; an overflowed journal keeps the snapshot
+        // instead of trusting that count.
+        handle
+            .epoch_uploads_overflowed
+            .store(true, Ordering::SeqCst);
     }
 }
 
@@ -2799,7 +2823,7 @@ impl LtxRepl {
         let db_open_us = asyncrt::mono_ms()
             .saturating_sub(db_open_started_mono_ms)
             .saturating_mul(1_000);
-        if let Some(timing) = remote_restore {
+        if let Some(timing) = &remote_restore {
             info!(
                 event = "restore_plan",
                 cell,
@@ -2878,6 +2902,15 @@ impl LtxRepl {
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_percell_file: Mutex::new(None),
             epoch_uploads: Mutex::new(Vec::new()),
+            epoch_uploads_overflowed: AtomicBool::new(false),
+            // This epoch's chain is restorable from this handle's journal
+            // alone iff no older history feeds it: no remote restore or paged
+            // continuation (the seed would carry an older epoch's chain), no
+            // same-epoch resume, and no uncertified leftover rows. A reused
+            // eviction image qualifies: its generation starts at TXID 1.
+            chain_from_txid1_journaled: remote_restore.is_none()
+                && !resume_local
+                && remote_seed.is_none(),
             handoff_ticket: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
@@ -3504,7 +3537,34 @@ impl LtxRepl {
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
-        let (snapshot, compaction_pause) = self.prepare_handoff_snapshot(&handle).await?;
+        // Lazy handoff: a cell whose restorable chain was born in this epoch,
+        // is fully per-cell covered, and fits in a short journal needs no
+        // handoff snapshot. The L0 chain below is already the complete
+        // restore source, and the snapshot PUT would rewrite the whole
+        // database at every eviction. The skip declines exactly like the
+        // over-budget path (compaction pause held, no trim, L0-chain fallback
+        // with its own proof), so refusal behaviour is unchanged.
+        let journal_len = handle.epoch_uploads.lock().unwrap().len();
+        let skip_snapshot =
+            !celld_logic::handoff::handoff_snapshot_needed(&celld_logic::handoff::HandoffChain {
+                chain_from_txid1_journaled: handle.chain_from_txid1_journaled,
+                percell_txid: percell_coverage(&handle),
+                durable_txid: handle.durable_txid.load(Ordering::SeqCst),
+                journal_len,
+                journal_overflowed: handle.epoch_uploads_overflowed.load(Ordering::SeqCst),
+            });
+        if skip_snapshot {
+            info!(
+                event = "eviction_snapshot_skipped",
+                cell,
+                epoch,
+                objects = journal_len,
+                "this epoch's L0 chain is the complete handoff; skipping the snapshot PUT"
+            );
+        }
+        let (snapshot, compaction_pause) = self
+            .prepare_handoff_snapshot(&handle, skip_snapshot)
+            .await?;
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
@@ -3559,15 +3619,44 @@ impl LtxRepl {
         let artifact = match artifact {
             Some(artifact) => artifact,
             None => {
-                let remaining_ms = deadline.saturating_sub(asyncrt::mono_ms());
-                if remaining_ms == 0
-                    || !matches!(
-                        self.sync_wait(cell, epoch, Duration::from_millis(remaining_ms))
-                            .await,
-                        SyncWait::Durable
-                    )
-                {
-                    return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+                // The skip declined the snapshot, so this final pass proves
+                // the L0 chain with no new image. Read the local position
+                // without syncing: the ordinary sync would mint a
+                // content-free txid (the due time-based checkpoint's sealing
+                // write, or `ensure_wal_exists` after the close) and upload
+                // it as its own L0 just to prove commits the per-cell prefix
+                // already covers. `Db::pos` cannot see a WAL-only tail, so
+                // ask `has_uncaptured_changes`: if the WAL holds nothing past
+                // the capture and the per-cell prefix covers every local
+                // commit, go straight to the confirm; a real pending commit
+                // runs `sync_wait` as before.
+                let local_covered = if skip_snapshot {
+                    let handle_ = handle.clone();
+                    let percell = percell_coverage(&handle);
+                    asyncrt::blocking(move || {
+                        let mut replica = handle_.replica.lock().unwrap();
+                        let db = replica.as_mut()?.db_mut()?;
+                        let clean = !db.has_uncaptured_changes().unwrap_or(true);
+                        let covered = db.pos().ok().is_some_and(|pos| pos.txid.0 <= percell);
+                        Some(clean && covered)
+                    })
+                    .await
+                    .unwrap_or(None)
+                    .is_some_and(|covered| covered)
+                } else {
+                    false
+                };
+                if !local_covered {
+                    let remaining_ms = deadline.saturating_sub(asyncrt::mono_ms());
+                    if remaining_ms == 0
+                        || !matches!(
+                            self.sync_wait(cell, epoch, Duration::from_millis(remaining_ms))
+                                .await,
+                            SyncWait::Durable
+                        )
+                    {
+                        return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+                    }
                 }
                 self.confirm_closed(cell, epoch, &handle).await?;
                 EvictionRestoreArtifact::L0Chain
@@ -4012,6 +4101,7 @@ impl LtxRepl {
     async fn prepare_handoff_snapshot(
         &self,
         handle: &CellHandle,
+        skip_snapshot: bool,
     ) -> anyhow::Result<(Option<HandoffSnapshot>, Option<HandoffCompactionPause>)> {
         // A paged activation's local file is sparse. The snapshot page
         // collector reads non-WAL pages from the file directly, so a handoff
@@ -4033,6 +4123,12 @@ impl LtxRepl {
         // attempts. Returning before the run lock would let a round that was
         // already folding keep running into the L0-chain proof.
         if handle.snapshot_declined.load(Ordering::Relaxed) {
+            return Ok((None, pause));
+        }
+        // The eviction evaluated the lazy-handoff policy. Declining here
+        // keeps the declined path's semantics (compaction pause held, run
+        // lock taken) and flows into the existing L0-chain fallback.
+        if skip_snapshot {
             return Ok((None, pause));
         }
 
