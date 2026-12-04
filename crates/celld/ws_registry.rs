@@ -744,6 +744,7 @@ impl WsRegistry {
                     }
                     Some(WsAdmit::Overflow) => {
                         let _ = tx.send(WsOut::Close(1011, WS_BACKLOG_FULL.into()));
+                        tracing::warn!(ws_id = id, "closed a WebSocket whose send backlog filled");
                     }
                     Some(WsAdmit::Drop) => {}
                 }
@@ -2237,5 +2238,34 @@ mod parked_worker_tests {
         consumer.join().unwrap();
         assert!(!backlog.is_overflowed());
         assert_eq!(backlog.queued(), 0);
+    }
+
+    /// The close queued for early frames that overflow is logged as the one
+    /// for later frames is; the frames past it are dropped.
+    #[test]
+    fn early_frames_past_the_cap_drop_what_follows_the_close() {
+        let id = 9_100_034;
+        ws_register_outbound(id, "", None);
+        let registry = ws_registry();
+        for _ in 0..20 {
+            registry
+                .lock()
+                .unwrap()
+                .emit(id, WsOut::Binary(vec![0; 1024 * 1024]));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _backlog = ws_backlog(id);
+        ws_register(id, tx);
+        let mut frames = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            frames.push(out);
+        }
+        let closes = frames
+            .iter()
+            .filter(|out| matches!(out, WsOut::Close(1011, _)))
+            .count();
+        assert_eq!(closes, 1, "{} frames", frames.len());
+        assert!(matches!(frames.last(), Some(WsOut::Close(1011, _))));
+        ws_unregister(id);
     }
 }
