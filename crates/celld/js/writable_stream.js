@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // WritableStream (WHATWG subset)
 //
 // The stream follows the spec state machine: 'writable' | 'erroring' |
@@ -180,6 +181,12 @@ class WritableStreamDefaultWriter {
     for (const entry of s._queue) entry.reject(err);
     s._queue = [];
     s._queueSize = 0;
+    // The queue is empty now, so the stream is no longer over its
+    // high-water mark. Recompute rather than leave the stale flag: a new
+    // writer's ready resolves on construction only when backpressure is
+    // clear, and nothing else re-runs the check while the start gate is
+    // still open.
+    s._backpressure = s._queueSize >= s._hwm;
     s._locked = false;
     s._writer = null;
     this.#released = true;
@@ -187,8 +194,9 @@ class WritableStreamDefaultWriter {
 
   get desiredSize() {
     const s = this.#stream;
-    if (s._state === 'errored' ||
-        s._state === 'erroring') return null;
+    // Only an errored stream reports null; while it is still erroring
+    // workerd keeps reporting the queue formula, which can go negative.
+    if (s._state === 'errored') return null;
     if (s._state === 'closed') return 0;
     return s._hwm - s._queueSize;
   }
