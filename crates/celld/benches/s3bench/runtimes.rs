@@ -160,7 +160,8 @@ pub struct Spec {
     /// How many nodes to start (celld only; the others run one).
     pub nodes: usize,
     /// The most rounds this runtime takes part in: the build under test and
-    /// main run every round, the runtimes shown for reference run once.
+    /// main run every round of each workload (`usize::MAX`), the runtimes
+    /// shown for reference run once.
     pub max_rounds: usize,
 }
 

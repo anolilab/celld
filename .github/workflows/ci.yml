@@ -15,6 +15,9 @@ on:
       s3bench_rounds:
         description: "s3bench rounds (a noise run needs at least 5)"
         default: "5"
+      s3bench_hot_rounds:
+        description: "s3bench rounds of the hot workload (its counts are noisier)"
+        default: "9"
       s3bench_levels:
         description: "s3bench sustained-churn levels, comma-separated awake actors"
         default: "256"
@@ -161,6 +164,7 @@ jobs:
       S3BENCH_OUT: ${{ github.workspace }}/target/s3bench
       S3BENCH_MODE: ${{ inputs.s3bench_mode == 'noise' && 'noise' || 'compare' }}
       S3BENCH_ROUNDS: ${{ inputs.s3bench_rounds || '3' }}
+      S3BENCH_HOT_ROUNDS: ${{ inputs.s3bench_hot_rounds || '9' }}
       S3BENCH_SUSTAINED_LEVELS: ${{ inputs.s3bench_levels || '256' }}
       S3BENCH_NODES: ${{ inputs.s3bench_nodes || '1' }}
       S3BENCH_PR_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
