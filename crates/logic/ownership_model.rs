@@ -544,7 +544,7 @@ impl Ownership {
                     result: Err(Failure::Definite),
                 });
             }
-            Effect::ReadSelfNodeLease { op } => {
+            Effect::ReadSelfNodeLease { op, .. } => {
                 let record = self.predecessor_lease(world, node);
                 queue.push(Event::SelfNodeLeaseRead {
                     op,

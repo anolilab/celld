@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 (function() {
 // ReadableStream (WHATWG subset)
 
@@ -19,6 +20,98 @@ function _readResult(value, done) {
 
 // Brand-check sentinel for internal construction.
 const _rsc_brand = Symbol("ReadableStreamController");
+
+// The skew budget one tee applies: bytes its branches may hold queued and
+// unconsumed between them before the lagging one fails.
+const _TEE_MAX_SKEW_BYTES = 33554432;
+const _TEE_SKEW_MESSAGE =
+  "tee branch fell more than 32 MiB behind its sibling; read both branches concurrently";
+
+// What one queued chunk costs the budget. Every chunk is charged, and no
+// chunk type is free:
+//  * a view (typed array or DataView): its visible `byteLength` -- the
+//    window it presents, not the backing buffer it keeps alive;
+//  * ArrayBuffer / SharedArrayBuffer: its `byteLength`;
+//  * string: 2 bytes per UTF-16 code unit, which is what V8 stores;
+//  * anything else (an object, an array, a number, ...): a fixed floor
+//    standing in for V8's object header plus the queue slots. Its contents
+//    are deliberately not sized: a tee must not run a chunk's getters or
+//    proxy traps, and a producer that wants to buffer a payload inside
+//    objects needs no tee to do it. The floor still caps a queue of small
+//    objects and primitives, and it applies to every chunk type, so empty
+//    strings and zero-length buffers are not free.
+//
+// The budget is a guard against accidental buffering by honest code, not
+// an isolate memory limit: this charge can be smaller than what a chunk
+// actually retains (a 1 MiB view over a 64 MiB buffer costs 1 MiB -- and a
+// 1-byte view the 64-byte floor -- and a payload hidden in an object costs
+// the floor).
+const _TEE_OBJECT_BYTES = 64;
+
+// The probe must never run chunk code: a chunk may be a Proxy, or an
+// object whose prototype is ArrayBuffer.prototype, and a native getter on
+// the wrong receiver throws. Capture the intrinsics once, at prelude
+// evaluation before any user code runs, and call them with the captured
+// Reflect.apply inside try/catch, so the measurement is total and no trap
+// or Get runs on the chunk.
+const _teeApply = Reflect.apply;
+// Captured with the other intrinsics: a branch's size strategy runs through
+// the controller's enqueue, and Worker code that replaces `Number.isFinite`
+// must not be able to break every tee.
+const _isFinite = Number.isFinite;
+const _teeIsView = ArrayBuffer.isView;
+const _teeArrayBufferByteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype, 'byteLength').get;
+const _teeTypedArrayByteLength = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+const _teeDataViewByteLength = Object.getOwnPropertyDescriptor(
+  DataView.prototype, 'byteLength').get;
+const _teeSharedArrayBufferByteLength =
+  typeof SharedArrayBuffer === 'undefined' ? undefined :
+    Object.getOwnPropertyDescriptor(
+      SharedArrayBuffer.prototype, 'byteLength').get;
+
+// The length a captured getter reports for `value`, or undefined when the
+// getter rejects the receiver (a fake ArrayBuffer, a Proxy, a revoked
+// Proxy) or reports something that is not a non-negative finite number.
+function _teeMeasuredBytes(getter, value) {
+  if (getter === undefined) return undefined;
+  try {
+    const n = _teeApply(getter, value, []);
+    if (typeof n === 'number' && _isFinite(n) && n >= 0)
+      return n;
+  } catch (e) {
+    // Not an instance of that builtin: fall through to the floor.
+  }
+  return undefined;
+}
+
+function _teeChunkBytes(chunk) {
+  let bytes = _TEE_OBJECT_BYTES;
+  if (typeof chunk === 'string') {
+    bytes = chunk.length * 2;
+  } else if (chunk !== null && typeof chunk === 'object') {
+    let measured;
+    try {
+      if (_teeApply(_teeIsView, undefined, [chunk])) {
+        // A typed array or DataView. A Proxy of one is not a view, so it
+        // never reaches these getters.
+        measured = _teeMeasuredBytes(_teeTypedArrayByteLength, chunk);
+        if (measured === undefined)
+          measured = _teeMeasuredBytes(_teeDataViewByteLength, chunk);
+      } else {
+        measured = _teeMeasuredBytes(_teeArrayBufferByteLength, chunk);
+        if (measured === undefined)
+          measured = _teeMeasuredBytes(
+            _teeSharedArrayBufferByteLength, chunk);
+      }
+    } catch (e) {
+      measured = undefined;
+    }
+    if (measured !== undefined) bytes = measured;
+  }
+  return bytes < _TEE_OBJECT_BYTES ? _TEE_OBJECT_BYTES : bytes;
+}
 
 const RELEASED =
   "This ReadableStream reader has been released.";
@@ -56,7 +149,7 @@ class ReadableStreamDefaultController {
         this.error(err);
         throw err;
       }
-      if (!Number.isFinite(size) || size < 0) {
+      if (!_isFinite(size) || size < 0) {
         const err = new RangeError(
           "invalid strategy size: " + size);
         this.error(err);
@@ -453,7 +546,7 @@ class ReadableStream {
     return this._cancel(reason);
   }
 
-  tee(cloneForBranch2 = false) {
+  tee() {
     // Branches of a byte stream are byte streams, so
     // they support BYOB reads; the source is still read
     // through a default reader (coalesced chunks).
@@ -461,25 +554,53 @@ class ReadableStream {
     const reader = this.getReader();
     let closed = false;
     let canceled1 = false, canceled2 = false;
+    // A branch the skew budget failed. It is not cancelled: its reads
+    // reject with the budget error, the other branch keeps flowing, and
+    // the source is not cancelled while that one is live.
+    let failed1 = false, failed2 = false;
     let reason1, reason2;
     let reading = false;
+    // The budget is checked from the first read of a branch on, not while
+    // the branches are still being built.
+    let ready = false;
+    // The charge of the chunk the in-flight pull is enqueuing, computed
+    // once per chunk before either enqueue (which may transfer a buffer).
+    // A default branch's size strategy reads it back, so the budget and
+    // the branch's `queueTotalSize` agree and a chunk is never measured
+    // twice.
+    let chunkCharge = _TEE_OBJECT_BYTES;
+    const live1 = () => !canceled1 && !failed1;
+    const live2 = () => !canceled2 && !failed2;
 
-    // Workerd deviation from spec tee: a branch's cancel
-    // settles immediately rather than waiting for the
-    // other branch; the source is cancelled (with the
-    // composite reason) once both have cancelled.
+    // Both branches are gone (cancelled or failed), so nothing can read
+    // this tee again: cancel the source with both reasons, as the spec's
+    // joined `[reason1, reason2]` array, instead of holding its reader
+    // forever. A branch's cancel settles at once rather than waiting for the
+    // other, and the source is cancelled only once both are gone.
+    function release() {
+      if (closed || live1() || live2()) return;
+      closed = true;
+      return reader.cancel([reason1, reason2]);
+    }
+
     const makeBranch = (first) => {
       const src = {
         pull: pullAlgorithm,
         cancel: (reason) => {
           if (first) { canceled1 = true; reason1 = reason; }
           else { canceled2 = true; reason2 = reason; }
-          if (canceled1 && canceled2)
-            return reader.cancel([reason1, reason2]);
+          return release();
         },
       };
-      if (isBytes) src.type = 'bytes';
-      return new ReadableStream(src);
+      if (isBytes) {
+        src.type = 'bytes';
+        return new ReadableStream(src);
+      }
+      // Size a default branch's chunks in the budget's own bytes, so its
+      // `queueTotalSize` -- which the reader maintains on every dequeue
+      // -- is exactly what the branch holds unconsumed. A bytes strategy
+      // may not carry size(), and a byte branch already counts bytes.
+      return new ReadableStream(src, { size: () => chunkCharge });
     };
     const branch1 = makeBranch(true);
     const branch2 = makeBranch(false);
@@ -487,38 +608,132 @@ class ReadableStream {
       branch1._controller,
       branch2._controller,
     ];
+    // What a branch holds queued and unconsumed, in the budget's units. A
+    // default branch's strategy already charges each chunk at least the
+    // floor. A byte branch keeps raw bytes, so each queued slice is charged
+    // the floor on top of its bytes, and what a pending read has already
+    // copied into its buffer counts too: it is held until the read settles.
+    const held = (branch) => {
+      const c = branch._byteCtl;
+      if (c === undefined) return branch._queueTotalSize;
+      let total = c._queueTotalSize + _TEE_OBJECT_BYTES * c._queue.length;
+      for (const d of c._pendingPullIntos) total += d.bytesFilled;
+      return total;
+    };
+
+    function failBranch(first) {
+      if (first) { failed1 = true; reason1 = _TEE_SKEW_MESSAGE; }
+      else { failed2 = true; reason2 = _TEE_SKEW_MESSAGE; }
+      // The read that fails is the branch nobody drained, not the code
+      // that teed, so the message names the fix.
+      (first ? controllers[0] : controllers[1])
+        .error(new Error(_TEE_SKEW_MESSAGE));
+    }
+
+    // Fail a branch only for actual lag: it holds more queued bytes than a
+    // live sibling and that difference, measured just after the chunk is
+    // queued, is past the budget. The leading branch is never failed and
+    // one chunk can fail at most one branch. The chunk size alone fails no
+    // branch, but a branch that has not read an oversize chunk yet holds
+    // all of it and fails for lag, so with chunks larger than the budget
+    // both branches must be read concurrently.
+    // Returns whether a branch is still live; with one branch left there is
+    // no sibling to be behind, so it keeps everything and the source is not
+    // cancelled.
+    function failLagging() {
+      for (;;) {
+        if (!live1() && !live2()) {
+          const released = release();
+          if (released !== undefined) released.catch(() => {});
+          return false;
+        }
+        if (!live1() || !live2()) return true;
+        const firstHeld = held(branch1);
+        const secondHeld = held(branch2);
+        if (firstHeld > secondHeld &&
+            firstHeld - secondHeld > _TEE_MAX_SKEW_BYTES) {
+          failBranch(true);
+          continue;
+        }
+        if (secondHeld > firstHeld &&
+            secondHeld - firstHeld > _TEE_MAX_SKEW_BYTES) {
+          failBranch(false);
+          continue;
+        }
+        return true;
+      }
+    }
 
     function pullAlgorithm() {
       if (reading || closed) return Promise.resolve();
+      // A branch's read has dequeued a chunk since the last enqueue, which
+      // can widen the gap to its sibling; the budget is checked then too.
+      if (ready) failLagging();
       reading = true;
       return reader.read().then(
         ({ value, done }) => {
           reading = false;
-          if (done) {
+          try {
+            if (done) {
+              if (closed) return;
+              // A branch that fell behind by more than the budget while the
+              // other was read to the end is failed before the source's end
+              // closes it: otherwise the last chunk would escape the limit.
+              failLagging();
+              // The source has ended: the tee is finished whatever a
+              // branch does next, and its `cancel` must not run.
+              closed = true;
+              // A close can throw for a branch only. A byte branch whose
+              // BYOB read left a partial element on an odd-length tail
+              // throws from close() (per spec); the sibling must still
+              // close, and only the throwing branch is errored.
+              try {
+                if (live1()) controllers[0].close();
+              } catch (e) {
+                if (live1()) controllers[0].error(e);
+              }
+              try {
+                if (live2()) controllers[1].close();
+              } catch (e) {
+                if (live2()) controllers[1].error(e);
+              }
+              return;
+            }
+            chunkCharge = _teeChunkBytes(value);
+            // Byte enqueue transfers the chunk's buffer,
+            // so when both branches are live the first
+            // gets a copy.
+            if (live1())
+              controllers[0].enqueue(isBytes && live2()
+                ? new Uint8Array(value) : value);
+            if (live2()) controllers[1].enqueue(value);
+            // Measure the lag after both enqueues: a branch whose reader
+            // was already waiting has drained the chunk synchronously, so
+            // the difference between the two totals is what the branches
+            // really hold, and an unread branch fails once it is past the
+            // budget even when the chunk that got it there is oversize.
+            failLagging();
+          } catch (e) {
+            // No chunk and no stream state may strand a branch: whatever
+            // threw (a byte enqueue rejecting a chunk, a controller
+            // closed underneath the tee, a failing strategy), both
+            // branches get the error, the tee is done, and the source
+            // reader is released.
             if (closed) return;
             closed = true;
-            if (!canceled1) controllers[0].close();
-            if (!canceled2) controllers[1].close();
-            return;
+            if (live1()) controllers[0].error(e);
+            if (live2()) controllers[1].error(e);
+            // One reason, as workerd's tee does: no composite array.
+            const released = reader.cancel(e);
+            if (released !== undefined) released.catch(() => {});
           }
-          // Byte enqueue transfers the chunk's buffer,
-          // so when both branches are live the first
-          // gets a copy.
-          if (!canceled1)
-            controllers[0].enqueue(isBytes && !canceled2
-              ? new Uint8Array(value) : value);
-          if (!canceled2)
-            controllers[1].enqueue(cloneForBranch2
-              ? structuredClone(value) : value);
         },
         (e) => {
           reading = false;
           if (!closed) {
             closed = true;
-            if (!canceled1)
-              controllers[0].error(e);
-            if (!canceled2)
-              controllers[1].error(e);
+            if (live1()) controllers[0].error(e);
+            if (live2()) controllers[1].error(e);
           }
         }
       );
@@ -528,11 +743,12 @@ class ReadableStream {
     reader.closed.catch(e => {
       if (!closed) {
         closed = true;
-        if (!canceled1) controllers[0].error(e);
-        if (!canceled2) controllers[1].error(e);
+        if (live1()) controllers[0].error(e);
+        if (live2()) controllers[1].error(e);
       }
     });
 
+    ready = true;
     return [branch1, branch2];
   }
 
