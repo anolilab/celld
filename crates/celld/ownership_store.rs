@@ -639,6 +639,14 @@ pub struct BucketOwnership {
     /// older build would misread.
     /// The lowest session format among the live leases, with the time it was read.
     records_gate: std::sync::Mutex<(u64, u32)>,
+    /// One read of the members' leases at a time for the marks answer, and one for
+    /// the records answer: a caller that finds its gate cold waits for the read
+    /// in flight and takes its answer, instead of reading every lease itself.
+    marks_flight: tokio::sync::Mutex<()>,
+    records_flight: tokio::sync::Mutex<()>,
+    /// How many leases the gates read, for the test of the single flight.
+    #[cfg(test)]
+    lease_reads: std::sync::atomic::AtomicU64,
     /// When a session last asked whether it may grant, for the refresh that keeps
     /// the answer warm. 0: never.
     last_grant_ask: std::sync::atomic::AtomicU64,
@@ -902,6 +910,10 @@ impl BucketOwnership {
             #[cfg(test)]
             chunk_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
             records_gate: std::sync::Mutex::new((0, 0)),
+            marks_flight: tokio::sync::Mutex::new(()),
+            records_flight: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            lease_reads: std::sync::atomic::AtomicU64::new(0),
             last_grant_ask: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1750,17 +1762,24 @@ impl BucketOwnership {
             return false;
         }
         let ensemble = ensemble.to_vec();
-        let now = crate::asyncrt::mono_ms();
-        {
+        let kept = |ensemble: &[String]| {
+            let now = crate::asyncrt::mono_ms();
             let gate = self.marks_gate.lock().unwrap();
-            if gate.0 != 0
+            (gate.0 != 0
                 && now.saturating_sub(gate.0) < MARKS_GATE_MS
                 && gate.2 == ensemble
-                && now_ms() < gate.3
-            {
-                return gate.1;
-            }
+                && now_ms() < gate.3)
+                .then_some(gate.1)
+        };
+        if let Some(answer) = kept(&ensemble) {
+            return answer;
         }
+        // One read at a time: callers that arrive while it runs take its answer.
+        let _flight = self.marks_flight.lock().await;
+        if let Some(answer) = kept(&ensemble) {
+            return answer;
+        }
+        let now = crate::asyncrt::mono_ms();
         // Every member must advertise the format and be live. The answer is kept
         // for a few seconds, but never past the soonest expiry it saw.
         let wall = now_ms();
@@ -1773,7 +1792,7 @@ impl BucketOwnership {
                 let delay = *self.lease_read_delay.lock().unwrap();
                 crate::asyncrt::sleep(delay).await;
             }
-            load_lease_wire(&self.bucket, member).await
+            self.read_lease(member).await
         });
         for lease in futures_util::future::join_all(reads).await {
             match lease {
@@ -1785,6 +1804,13 @@ impl BucketOwnership {
         }
         *self.marks_gate.lock().unwrap() = (now.max(1), allowed, ensemble, soonest);
         allowed
+    }
+
+    async fn read_lease(&self, node: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
+        #[cfg(test)]
+        self.lease_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        load_lease_wire(&self.bucket, node).await
     }
 
     /// Tell the store how to ask whether the node log's ensemble can prove a mark
@@ -1806,13 +1832,25 @@ impl BucketOwnership {
     /// be read counts as format 0. A kept answer older than `max_age_ms` is read
     /// again (0 always reads).
     pub(crate) async fn all_leases_at(&self, format: u32, max_age_ms: u64) -> bool {
-        let now = crate::asyncrt::mono_ms();
+        let arrived = crate::asyncrt::mono_ms();
         {
             let gate = self.records_gate.lock().unwrap();
-            if gate.0 != 0 && now.saturating_sub(gate.0) < max_age_ms {
+            if gate.0 != 0 && arrived.saturating_sub(gate.0) < max_age_ms {
                 return gate.1 >= format;
             }
         }
+        // One read at a time: a caller that waited takes the answer of a read that
+        // began after it arrived, so a read that must be fresh still is.
+        let _flight = self.records_flight.lock().await;
+        {
+            let gate = self.records_gate.lock().unwrap();
+            let now = crate::asyncrt::mono_ms();
+            if gate.0 != 0 && (gate.0 >= arrived.max(1) || now.saturating_sub(gate.0) < max_age_ms)
+            {
+                return gate.1 >= format;
+            }
+        }
+        let now = crate::asyncrt::mono_ms();
         // A read of the leases: a test makes it slow here, so that an answer that is
         // kept never pays it.
         #[cfg(test)]
@@ -1837,7 +1875,7 @@ impl BucketOwnership {
                             .map(str::to_string)
                     })
                     .collect();
-                let reads = nodes.iter().map(|node| load_lease_wire(&self.bucket, node));
+                let reads = nodes.iter().map(|node| self.read_lease(node));
                 for lease in futures_util::future::join_all(reads).await {
                     match lease {
                         Ok(Some(lease)) if lease.expires_ms > wall => {
@@ -2745,6 +2783,43 @@ mod grant_tests {
         *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
         ownership.refresh_grant_gate().await;
         assert_eq!(ownership.records_gate.lock().unwrap().1, SESSION_FORMAT);
+    }
+
+    /// Many first requests of minted agents ask for a grant at once, on a node
+    /// whose gates are cold. Each lease is read once for all of them, not once
+    /// for each caller.
+    #[tokio::test]
+    async fn concurrent_grant_asks_on_a_cold_gate_read_each_lease_once() {
+        let (_dir, bucket, ownership) = world();
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into(), "n".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        put_lease(&bucket, "n", &lease(future, Some(BIRTH_FORMAT))).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        // A read takes long enough for every caller to arrive while it is in flight.
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(100);
+        let asks = (0..200).map(|_| ownership.may_grant());
+        futures_util::future::join_all(asks).await;
+        // Two members for the marks gate, and the listing's two leases for the
+        // records gate.
+        let reads = ownership
+            .lease_reads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            reads, 4,
+            "each lease once for each gate, not once per caller"
+        );
     }
 
     /// The grant path reads only the answer it holds: while grants are being asked,
