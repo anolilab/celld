@@ -98,6 +98,7 @@ pub(crate) fn started(max_resident: usize) -> State {
         Event::NodeLeaseCasCompleted {
             op,
             now_mono_ms: 0,
+            now_ms: 0,
             result: Ok(LeaseCasOutcome::Applied { etag: "e".into() }),
             stamped_log_state: None,
         },

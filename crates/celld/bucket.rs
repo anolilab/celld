@@ -306,24 +306,51 @@ async fn put_with_conflict_retry(
     body: PutPayload,
     options: Option<PutOptions>,
 ) -> object_store::Result<()> {
-    // `PutPayload` is `Arc`-backed and `PutOptions` is `Clone`, so retrying
-    // reuses both without re-encoding.
+    match options {
+        Some(options) => put_opts_retrying(store.as_ref(), location, body, options)
+            .await
+            .map(|_| ()),
+        None => {
+            // `PutPayload` is `Arc`-backed, so retrying reuses it.
+            let mut attempt = 0;
+            loop {
+                match store.put(location, body.clone()).await {
+                    Ok(_) => return Ok(()),
+                    Err(error)
+                        if is_transient_write_conflict(&error)
+                            && attempt < PUT_CONFLICT_RETRIES =>
+                    {
+                        attempt += 1;
+                        crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// `put_opts` that rides out a transient per-key write conflict, for the
+/// callers that write to the store directly. The aborted write did not
+/// apply, so repeating it is safe, and an exhausted budget returns the error
+/// as it came: neither a lost race nor a success.
+pub(crate) async fn put_opts_retrying(
+    store: &dyn ObjectStore,
+    location: &Path,
+    body: PutPayload,
+    options: PutOptions,
+) -> object_store::Result<object_store::PutResult> {
     let mut attempt = 0;
     loop {
-        let outcome = match &options {
-            Some(options) => store
-                .put_opts(location, body.clone(), options.clone())
-                .await
-                .map(|_| ()),
-            None => store.put(location, body.clone()).await.map(|_| ()),
-        };
-        match outcome {
-            Ok(()) => return Ok(()),
+        match store
+            .put_opts(location, body.clone(), options.clone())
+            .await
+        {
             Err(error) if is_transient_write_conflict(&error) && attempt < PUT_CONFLICT_RETRIES => {
                 attempt += 1;
                 crate::asyncrt::sleep(conflict_retry_backoff(attempt)).await;
             }
-            Err(error) => return Err(error),
+            outcome => return outcome,
         }
     }
 }
@@ -1546,7 +1573,7 @@ impl Bucket {
             attributes: attributes.write(self.backend),
             ..PutOptions::default()
         };
-        match store.put_opts(&self.blob_path(key), body, options).await {
+        match put_opts_retrying(store.as_ref(), &self.blob_path(key), body, options).await {
             Ok(result) => Ok(Some(BlobMeta {
                 size,
                 cas: self

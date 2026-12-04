@@ -27,6 +27,7 @@ fn conflict(shell: &mut Shell, op: OpId) -> Vec<Effect> {
     shell.send(Event::NodeLeaseCasCompleted {
         op,
         now_mono_ms: now,
+        now_ms: now,
         result: Ok(LeaseCasOutcome::Conflict),
         stamped_log_state: None,
     })
@@ -75,6 +76,7 @@ fn a_lost_race_still_reads_back_at_once() {
     let effects = shell.send(Event::NodeLeaseCasCompleted {
         op,
         now_mono_ms: now,
+        now_ms: now,
         result: Ok(LeaseCasOutcome::Rejected),
         stamped_log_state: None,
     });
@@ -119,4 +121,31 @@ fn an_acquisition_conflict_reads_back() {
             .any(|effect| matches!(effect, Effect::ReadSelfNodeLease { .. })),
         "no prior authority means no same-guard retry: {effects:?}"
     );
+}
+
+/// A conflict that completes once the prior authority is over must not
+/// publish another lease: the node fences instead.
+#[test]
+fn a_conflict_at_expiry_fences_instead_of_retrying() {
+    let mut shell = Shell::leased(crate::test_support::config());
+    let (op, _) = renewal(&mut shell);
+    // The lease TTL the shell grants is 30 s from the last good write.
+    let late = shell.tick(31_000);
+    let effects = shell.send(Event::NodeLeaseCasCompleted {
+        op,
+        now_ms: late,
+        now_mono_ms: late,
+        result: Ok(LeaseCasOutcome::Conflict),
+        stamped_log_state: None,
+    });
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::CasNodeLease { .. })),
+        "no retry write once authority is over: {effects:?}"
+    );
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Halt { .. })));
+    assert!(!shell.state.node_authoritative());
 }

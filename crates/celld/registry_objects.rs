@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The objects of the birth registry in the bucket, under [`ROOT`]: their keys
 //! and how each is read and written. Every object except the root is
@@ -172,13 +173,13 @@ pub(crate) async fn write_root_versioned(
         None => PutMode::Create,
     };
     let key = root_key(prefix);
-    match store
-        .put_opts(
-            &Path::from(key.as_str()),
-            PutPayload::from_bytes(Bytes::from(reg::encode_root(root))),
-            PutOptions::from(mode),
-        )
-        .await
+    match crate::bucket::put_opts_retrying(
+        store,
+        &Path::from(key.as_str()),
+        PutPayload::from_bytes(Bytes::from(reg::encode_root(root))),
+        PutOptions::from(mode),
+    )
+    .await
     {
         Ok(result) => Ok(Some(UpdateVersion {
             e_tag: result.e_tag,

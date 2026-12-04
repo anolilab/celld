@@ -157,19 +157,6 @@ impl StepOutput {
                             .await
                     }
                 };
-                // A conflict means the store is still working on another
-                // operation: give it a moment before the core's same-guard
-                // retry lands. The wait is spent out of the authority the
-                // retry needs, so it only happens when that authority can
-                // cover the wait plus an attempt.
-                if let (Ok(LeaseCasOutcome::Conflict), Some(expires_ms)) =
-                    (&result, authority_expires_ms)
-                {
-                    let wait_ms = conflict_wait_ms(expires_ms.saturating_sub(now_ms()));
-                    if wait_ms > 0 {
-                        crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                    }
-                }
                 let completed_ms = now_ms();
                 let elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(attempt_started_mono_ms);
                 let prior_authority_headroom_ms = authority_expires_ms
@@ -211,8 +198,22 @@ impl StepOutput {
                         "node lease attempt did not apply"
                     );
                 }
+                // A conflict means the store is still working on another
+                // operation: give it a moment before the core's same-guard
+                // retry lands. The wait is spent out of the authority the
+                // retry needs, so it only happens when that authority can
+                // cover the wait plus an attempt.
+                if let (Ok(LeaseCasOutcome::Conflict), Some(expires_ms)) =
+                    (&result, authority_expires_ms)
+                {
+                    let wait_ms = conflict_wait_ms(expires_ms.saturating_sub(now_ms()));
+                    if wait_ms > 0 {
+                        crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    }
+                }
                 CompletedEffect::plain(Event::NodeLeaseCasCompleted {
                     op,
+                    now_ms: now_ms(),
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     result,
                     stamped_log_state,

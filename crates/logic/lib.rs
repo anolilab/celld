@@ -3080,6 +3080,7 @@ impl State {
     fn node_lease_cas_completed(
         &mut self,
         op: OpId,
+        now_ms: u64,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
         stamped_log_state: Option<crate::log_tier::LogState>,
@@ -3125,6 +3126,18 @@ impl State {
                     && pending.conflict_retries < MAX_SAME_GUARD_CONFLICT_RETRIES
                 {
                     if let Some(prior) = &pending.prior {
+                        // A retry is a write of a future-dated lease with the
+                        // old guard. Once the prior authority is over, by the
+                        // fence's own test, it must not go out: it would
+                        // keep the record looking alive to peers after this
+                        // node has to fence, and block their takeover.
+                        if now_ms >= prior.record.expires_ms
+                            || now_mono_ms.saturating_sub(prior.last_ok_mono_ms)
+                                >= prior.spec.ttl_ms
+                        {
+                            self.fence_node(HaltReason::NodeLeaseExpired, effects);
+                            return;
+                        }
                         let guard = CasGuard::Match(prior.record.etag.clone());
                         let mut pending = pending;
                         pending.conflict_retries += 1;
@@ -7574,12 +7587,18 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.read_self_node_lease(op, now_ms, now_mono_ms, result, &mut effects),
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms,
             now_mono_ms,
             result,
             stamped_log_state,
-        } => {
-            state.node_lease_cas_completed(op, now_mono_ms, result, stamped_log_state, &mut effects)
-        }
+        } => state.node_lease_cas_completed(
+            op,
+            now_ms,
+            now_mono_ms,
+            result,
+            stamped_log_state,
+            &mut effects,
+        ),
         Event::LocalCellsRead { result } => state.local_cells_read(result, &mut effects),
         Event::TimerFired {
             timer,

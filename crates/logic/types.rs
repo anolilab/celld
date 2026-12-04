@@ -579,6 +579,8 @@ pub enum Event {
     },
     NodeLeaseCasCompleted {
         op: OpId,
+        /// The wall clock at completion, for the fence's own expiry check.
+        now_ms: u64,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
         /// The folded log state the shell serialized into THIS attempt's

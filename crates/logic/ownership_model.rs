@@ -556,6 +556,7 @@ impl Ownership {
             Effect::CasNodeLease { op, .. } => queue.push(Event::NodeLeaseCasCompleted {
                 op,
                 now_mono_ms: era_ms(world.era),
+                now_ms: era_ms(world.era),
                 result: Ok(LeaseCasOutcome::Applied { etag: "e".into() }),
                 stamped_log_state: None,
             }),

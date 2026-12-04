@@ -141,6 +141,7 @@ fn a_session_whose_lease_was_sealed_under_it_fences_itself() {
     shell.send(Event::NodeLeaseCasCompleted {
         op: renewal,
         now_mono_ms: now,
+        now_ms: now,
         result: Ok(LeaseCasOutcome::Rejected),
         stamped_log_state: None,
     });
