@@ -147,6 +147,42 @@ const checks = {
     equal(await state(write), "rejected:reason", "parked write");
     equal(await state(writer.closed), "rejected:reason", "closed");
   },
+  // The readable's pull follows the queued weight, not the chunk count: with
+  // a sizing strategy and a high-water mark of 10, a write stays parked while
+  // what is queued still weighs 10 or more.
+  async a_weighted_readable_holds_writes_while_the_queue_is_heavy() {
+    const { readable, writable } = new TransformStream(
+      {},
+      undefined,
+      { highWaterMark: 10, size: (chunk) => chunk.length },
+    );
+    const writer = writable.getWriter();
+    const writes = [
+      writer.write("a"),
+      writer.write("bbbbbbbbbbbb"),
+      writer.write("c"),
+    ];
+    equal(await state(writes[0]), "resolved", "first write");
+    equal(await state(writes[1]), "resolved", "second write");
+    equal(await state(writes[2]), "pending", "third write while the queue weighs 13");
+    const reader = readable.getReader();
+    equal((await reader.read()).value, "a", "first chunk");
+    // 12 are left: still over the mark, so nothing pulls.
+    equal(await state(writes[2]), "pending", "third write while 12 remain");
+    equal((await reader.read()).value, "bbbbbbbbbbbb", "second chunk");
+    equal(await state(writes[2]), "resolved", "third write once the queue is light");
+  },
+  // `controller.error(null)` from flush is the stream's error like any other.
+  async a_null_error_from_flush_is_the_close_error() {
+    const { readable, writable } = new TransformStream({
+      flush(controller) {
+        controller.error(null);
+      },
+    });
+    const writer = writable.getWriter();
+    void readable.getReader().read().catch(() => {});
+    equal(await state(writer.close()), "rejected:null", "close");
+  },
   // A readable strategy whose size() throws errors the readable; the write
   // that enqueued it and the one parked behind it must not hang.
   async a_failing_size_releases_a_parked_write() {

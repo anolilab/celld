@@ -13,7 +13,7 @@ async fn a_transform_stream_write_waits_for_its_reader() {
     let results: BTreeMap<String, String> = server.get_json("/").await;
     assert_eq!(
         results.len(),
-        19,
+        21,
         "the fixture ran a different set of checks: {results:#?}"
     );
     let failed: Vec<_> = results
@@ -46,7 +46,9 @@ async fn a_client_that_stops_reading_holds_the_producer_of_a_streamed_response_b
         let (server, last) = (&server, &last);
         async move {
             let now: u32 = server.get_text("/progress").await.parse().expect("a count");
-            let settled = last.get() == Some(now) || now == 512;
+            // Two equal samples settle the producer only once it has completed
+            // a write: before that, nothing has been measured.
+            let settled = (now > 0 && last.get() == Some(now)) || now == 512;
             last.set(Some(now));
             settled.then_some(now)
         }

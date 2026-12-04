@@ -713,7 +713,10 @@ class TransformStream {
     // Track the first controller.error() so that
     // transformer.flush()'s side effect can be replayed
     // on writer.close() (rsc's error state is private).
-    let readableError = null;
+    // Whether the readable recorded an error, and the first one: a flag rather
+    // than a sentinel value, since `controller.error(null)` is a real reason.
+    let hasReadableError = false;
+    let readableError;
     // start() runs before the writable exists (the readable side is
     // constructed first), so a controller error or terminate from inside
     // start has nowhere to go yet. Stash it and apply it as soon as the
@@ -731,7 +734,10 @@ class TransformStream {
       }
     };
     const ctrl = new TransformStreamDefaultController(rsc, (e) => {
-      if (readableError === null) readableError = e;
+      if (!hasReadableError) {
+        hasReadableError = true;
+        readableError = e;
+      }
       // Spec: TransformStreamErrorWritableAndUnblockWrite.
       errorWritable(e);
     }, () => {
@@ -803,7 +809,7 @@ class TransformStream {
           // flush may have called controller.error;
           // propagate that to writer.close() so it
           // rejects with the original error.
-          if (readableError !== null) throw readableError;
+          if (hasReadableError) throw readableError;
           rsc.close();
         }, (e) => {
           rsc.error(e);
