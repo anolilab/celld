@@ -491,6 +491,9 @@ pub(crate) mod testing {
         pub delete_calls: AtomicUsize,
         /// Every delete fails, as when the bucket refuses them.
         pub failing_deletes: AtomicBool,
+        /// A delete answers one error and then ends without answering the
+        /// rest of its keys.
+        pub truncated_deletes: AtomicBool,
         /// Changes the bucket the first time a key is read, as another node
         /// does between a listing and the read that follows it.
         pub swap_on_first_get: std::sync::Mutex<Option<Swap>>,
@@ -702,6 +705,12 @@ pub(crate) mod testing {
                     }
                 })
                 .boxed();
+            if self.truncated_deletes.load(Ordering::SeqCst) {
+                return futures_util::stream::once(async {
+                    Err(refused("the bucket refuses deletes"))
+                })
+                .boxed();
+            }
             if self.failing_deletes.load(Ordering::SeqCst) {
                 return locations
                     .map(|_| Err(refused("the bucket refuses deletes")))

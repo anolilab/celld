@@ -325,7 +325,7 @@ monotonic clock, and the ownership record then shows that the cell has not
 moved: it still names this node at that epoch, or it is the released form this
 node wrote for that epoch (no node, the same epoch, this node's session tag). A
 record that names another node or another epoch drops the delete, and a failed
-read keeps it for the next pass. A cell evicted again during the read keeps its
+read keeps it and tries it again after a back-off. A cell evicted again during the read keeps its
 new objects for their own grace. The objects go in bulk requests of up to 1,000
 keys, at most four in flight on the node, and the rest are abandoned when the
 node stops. A restore anchors on the epoch's newest snapshot and reads only the

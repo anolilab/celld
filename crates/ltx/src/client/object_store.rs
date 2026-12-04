@@ -1164,9 +1164,9 @@ impl DeleteReport {
         }
     }
 
-    fn note(&mut self, kind: &'static str, message: String) {
+    fn note(&mut self, kind: &'static str, message: String, keys: usize) {
         self.first_error.get_or_insert(message);
-        *self.by_kind.entry(kind).or_default() += 1;
+        *self.by_kind.entry(kind).or_default() += keys;
     }
 }
 
@@ -1200,7 +1200,7 @@ impl ObjectStoreClient {
             Ok(store) => store,
             Err(error) => {
                 report.failed = files.len();
-                report.note("store", error.to_string());
+                report.note("store", error.to_string(), files.len());
                 return report;
             }
         };
@@ -1215,18 +1215,26 @@ impl ObjectStoreClient {
             })
             .collect();
         let mut confirmed = 0_usize;
+        let mut errors = 0_usize;
         let mut deleted = store.delete_stream(futures_util::stream::iter(keys).boxed());
         while let Some(result) = deleted.next().await {
             match result {
                 Ok(_) | Err(object_store::Error::NotFound { .. }) => confirmed += 1,
-                Err(error) => report.note(delete_error_kind(&error), error.to_string()),
+                Err(error) => {
+                    errors += 1;
+                    report.note(delete_error_kind(&error), error.to_string(), 1);
+                }
             }
         }
         report.failed = files.len().saturating_sub(confirmed);
-        if report.failed > 0 && report.by_kind.is_empty() {
+        // A key the stream neither confirmed nor named in an error was never
+        // answered, whatever else went wrong, and counts under its own kind.
+        let unanswered = report.failed.saturating_sub(errors);
+        if unanswered > 0 {
             report.note(
                 "incomplete",
                 "the delete stream ended before every key".into(),
+                unanswered,
             );
         }
         report
