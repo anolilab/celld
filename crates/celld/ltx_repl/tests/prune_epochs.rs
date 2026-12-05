@@ -54,6 +54,11 @@ fn an_activation_removes_the_older_live_epochs_of_its_cell() {
             .activate(options(3, true, false))
             .await
             .expect("activate");
+        assert!(
+            present(&rig, CELL, 1),
+            "the activation itself leaves the older epochs for the background prune"
+        );
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 3).await, 2);
 
         assert!(!present(&rig, CELL, 1), "e1 is superseded");
         assert!(!present(&rig, CELL, 2), "e2 is superseded");
@@ -77,6 +82,7 @@ fn an_epoch_whose_rows_the_bucket_lacks_survives() {
             .activate(options(3, true, false))
             .await
             .expect("activate");
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 3).await, 1);
         assert_eq!(rig.ltx.prune_superseded_epochs_all().await, 0);
 
         assert!(present(&rig, CELL, 1), "the bucket lacks txid 3");
@@ -91,16 +97,13 @@ fn an_epoch_whose_activation_is_in_flight_survives_a_prune() {
         let rig = rig();
         plant_live(&rig, CELL, 1, 2, 2).await;
         // The activation created its directory and has not installed a handle.
-        rig.ltx
-            .activating
-            .lock()
-            .unwrap()
-            .insert((CELL.to_owned(), 1));
+        let hold = rig.ltx.hold_epoch(CELL, 1);
 
         assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
         assert!(present(&rig, CELL, 1), "an activating epoch is held");
 
-        rig.ltx.activating.lock().unwrap().clear();
+        drop(hold);
+        assert!(rig.ltx.activating.lock().unwrap().is_empty());
         assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 1);
         assert!(!present(&rig, CELL, 1));
     });
@@ -152,6 +155,7 @@ fn an_activation_keeps_a_preserved_copy_of_an_older_epoch() {
             .activate(options(3, true, false))
             .await
             .expect("activate");
+        rig.ltx.prune_superseded_epochs(CELL, 3).await;
 
         assert!(
             rig.ltx.db_path(CELL, 2).with_extension("evicted").exists(),
@@ -200,5 +204,40 @@ fn a_clean_reload_inventory_survives_the_boot_sweep() {
         assert_eq!(rig.ltx.prune_superseded_epochs_all().await, 0);
         assert!(present(&rig, CELL, 5));
         assert!(present(&rig, "facet", 5));
+    });
+}
+
+#[test]
+fn an_epoch_whose_lowest_transaction_the_bucket_lacks_survives() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 3, 3).await;
+        let first = format!(
+            "{PREFIX}cells/{CELL}/ltx/e1/0000/{}",
+            celld_ltx::ltx::format_filename(TXID(1), TXID(1))
+        );
+        rig.store
+            .delete(&ObjPath::from(first))
+            .await
+            .expect("delete the first object");
+
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert!(present(&rig, CELL, 1), "txid 1 exists only locally");
+    });
+}
+
+#[test]
+fn an_epoch_a_removal_holds_survives_a_prune() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+        // `remove_local` and `close_for_reload` hold the epoch while they
+        // close the handle and rename its files.
+        let hold = rig.ltx.hold_epoch(CELL, 1);
+        let again = rig.ltx.hold_epoch(CELL, 1);
+        drop(hold);
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        drop(again);
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 1);
     });
 }

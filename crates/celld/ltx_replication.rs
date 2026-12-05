@@ -83,6 +83,9 @@ impl Replication {
             prior: spec.prior.clone(),
         };
         let activated = self.ltx.activate_with(options, allow_paged).await?;
+        // Older live-named epochs of this cell are superseded now; pruning
+        // them needs the bucket, so it runs after the activation is done.
+        self.ltx.spawn_prune_superseded(cell, spec.epoch);
         Ok((activated.path, activated.restored, activated.vfs))
     }
 

@@ -1390,7 +1390,7 @@ pub struct LtxRepl {
     /// Epochs whose activation has begun and has not installed its handle. Its
     /// directory exists before the handle does, so a prune must treat these as
     /// held. Read and written under `replica_close_gate`.
-    activating: Arc<Mutex<BTreeSet<(String, u64)>>>,
+    activating: Arc<Mutex<BTreeMap<(String, u64), usize>>>,
     /// Whether the boot sweep of superseded epochs has been started.
     boot_swept: AtomicBool,
     /// Keys whose owned blocking close failed before it proved that it took
@@ -1790,7 +1790,7 @@ impl LtxRepl {
             cells,
             stopped_cells: Arc::new(Mutex::new(BTreeMap::new())),
             replica_close_gate: Mutex::new(()),
-            activating: Arc::new(Mutex::new(BTreeSet::new())),
+            activating: Arc::new(Mutex::new(BTreeMap::new())),
             boot_swept: AtomicBool::new(false),
             failed_release_closes: Arc::new(Mutex::new(BTreeSet::new())),
             replica_close_stop,
@@ -2608,19 +2608,10 @@ impl LtxRepl {
                     .contains_key(&(cell.to_string(), epoch)),
                 "managed replica close is incomplete for {cell} epoch {epoch}"
             );
-            self.activating
-                .lock()
-                .unwrap()
-                .insert((cell.to_string(), epoch));
         }
-        // Held until the handle is installed (and the prune below has run), so
-        // a prune of this cell never sees the directory created next as
-        // abandoned. Removal takes the gate, like the prune's check does.
-        let _activating = ActivatingGuard {
-            gate: &self.replica_close_gate,
-            keys: &self.activating,
-            key: (cell.to_string(), epoch),
-        };
+        // Held until the handle is installed, so a prune never sees the
+        // directory created next as abandoned.
+        let _activating = self.hold_epoch(cell, epoch);
         // An activation that no claim preceded (a preserved restart) queues its
         // cell too; one a claim just queued is already there.
         if let Some(registry) = &self.registry {
@@ -3124,10 +3115,6 @@ impl LtxRepl {
         if let (Some(name), Some(hydration)) = (&paged_vfs_name, hydration) {
             self.spawn_hydration(cell, epoch, name.clone(), dst.clone(), hydration);
         }
-
-        // This epoch supersedes the cell's older live-named directories. The
-        // handle is installed, so the prune skips every epoch still held here.
-        self.prune_superseded_epochs(cell, epoch).await;
 
         Ok(ActivationResult {
             path: dst,
@@ -4377,6 +4364,7 @@ impl LtxRepl {
     /// recreated facet. [`Self::discard`] must not credit the same way: a reset
     /// cell's acknowledged rows still need that fold.
     pub(crate) fn delete_local(&self, cell: &str, epoch: u64) {
+        let _held = self.hold_epoch(cell, epoch);
         let removed = self
             .cells
             .lock()
@@ -4399,6 +4387,9 @@ impl LtxRepl {
     }
 
     fn remove_local(&self, cell: &str, epoch: u64, retained: Retained) {
+        // Held until the files have their final names: a prune must not delete
+        // the directory this is closing and renaming to `.evicted`.
+        let _held = self.hold_epoch(cell, epoch);
         let removed = self.remove_active_and_record_tail(cell, epoch);
         self.close_removed(cell, epoch, removed, retained);
     }
@@ -4754,6 +4745,7 @@ impl LtxRepl {
         // next activation trust a local position that the bucket cannot
         // restore, and an aggregate shipper watermark cannot detect that gap.
         self.final_durability_barrier(cell, epoch).await?;
+        let _held = self.hold_epoch(cell, epoch);
         // A paged cell's file is a sparse cache behind a VFS this process
         // registered; the next process has neither, so it cannot resume the
         // file in place (CelldPersistencePaged.tla, `BreakReloadKeepsPaged`).
@@ -4839,13 +4831,35 @@ impl LtxRepl {
         found
     }
 
+    /// List an epoch as held until the guard drops, so a prune leaves its
+    /// directory alone. Taken before a handle leaves `cells` or a directory is
+    /// created, under the gate an install takes, so no check sees a gap.
+    fn hold_epoch(&self, cell: &str, epoch: u64) -> ActivatingGuard<'_> {
+        let key = (cell.to_string(), epoch);
+        {
+            let _close_gate = self.replica_close_gate.lock().unwrap();
+            *self
+                .activating
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default() += 1;
+        }
+        ActivatingGuard {
+            gate: &self.replica_close_gate,
+            keys: &self.activating,
+            key,
+        }
+    }
+
     /// Delete the live-named epoch directories of `cell` below `keep_epoch`.
     ///
     /// A newer epoch supersedes them: ownership has moved on, so a later
     /// activation restores from the bucket and never reads an older live image.
-    /// An epoch goes only when the bucket already holds the newest transaction
-    /// its local L0 files reach, the same fail-closed question an eviction
-    /// asks, so a directory with rows the bucket lacks stays for recovery.
+    /// An epoch goes only when the bucket already holds the lowest and the
+    /// newest transaction its local L0 files name, the same fail-closed
+    /// question an eviction asks, so a directory with rows the bucket lacks
+    /// stays for recovery.
     /// Never touched: an epoch whose activation has begun, one this process
     /// holds a handle for, one whose replica is still closing, and any
     /// directory that holds only a preserved `.evicted` copy (the next epoch's
@@ -4858,13 +4872,19 @@ impl LtxRepl {
             if !local.live || local.epoch >= keep_epoch {
                 continue;
             }
-            let Some(position) = self.local_l0_position(cell, local.epoch) else {
+            let Some((low, high)) = self.local_l0_span(cell, local.epoch) else {
                 continue;
             };
-            if !self.epoch_covers(cell, local.epoch, position, None).await {
+            // Both ends: the bucket restores a contiguous chain from the
+            // epoch's base, so the lowest and highest local transactions being
+            // there means no local-only row sits between them. A row that
+            // exists only locally was never acknowledged.
+            if !self.epoch_covers(cell, local.epoch, low, None).await
+                || !self.epoch_covers(cell, local.epoch, high, None).await
+            {
                 continue;
             }
-            if self.remove_if_unheld(cell, local.epoch) {
+            if self.remove_if_unheld(cell, local.epoch).await {
                 pruned += 1;
             }
         }
@@ -4877,9 +4897,9 @@ impl LtxRepl {
         pruned
     }
 
-    /// The newest transaction the local L0 files of an epoch reach, or `None`
-    /// when there are none or they cannot be read.
-    fn local_l0_position(&self, cell: &str, epoch: u64) -> Option<u64> {
+    /// The lowest and highest transactions the local L0 files of an epoch
+    /// name, or `None` when there are none or they cannot be read.
+    fn local_l0_span(&self, cell: &str, epoch: u64) -> Option<(u64, u64)> {
         let meta = Db::meta_path_for_path(self.db_path(cell, epoch));
         let dir = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
         let entries = self.ltx_host.read_dir(Path::new(&dir)).ok()?;
@@ -4889,36 +4909,59 @@ impl LtxRepl {
             .filter_map(|entry| {
                 celld_ltx::ltx::parse_filename(&entry.file_name.to_string_lossy())
                     .ok()
-                    .map(|(_, max)| max.0)
+                    .map(|(min, max)| (min.0, max.0))
             })
-            .max()
+            .fold(None, |span, (min, max)| match span {
+                None => Some((min, max)),
+                Some((low, high)) => Some((low.min(min), high.max(max))),
+            })
     }
 
-    /// Remove one epoch directory unless an activation or a handle holds it.
-    /// The check and the delete share the gate an install takes, so an
-    /// activation cannot begin or install between them.
-    fn remove_if_unheld(&self, cell: &str, epoch: u64) -> bool {
+    /// Remove one epoch directory unless an activation, a removal or a handle
+    /// holds it. The check and the claim share the gate an install takes, so
+    /// nothing can begin or install in between; the delete itself runs on the
+    /// blocking pool with the gate released, under the claim.
+    async fn remove_if_unheld(&self, cell: &str, epoch: u64) -> bool {
         let key = (cell.to_owned(), epoch);
         let db = self.db_path(cell, epoch);
-        let Some(parent) = db.parent() else {
+        let Some(parent) = db.parent().map(Path::to_path_buf) else {
             return false;
         };
-        let _close_gate = self.replica_close_gate.lock().unwrap();
-        if self.activating.lock().unwrap().contains(&key)
-            || self.cells.lock().unwrap().contains_key(&key)
-            || self.stopped_cells.lock().unwrap().contains_key(&key)
-        {
-            return false;
-        }
-        match self.ltx_host.remove_dir_all(parent) {
-            Ok(()) => {
+        let _claim = {
+            let _close_gate = self.replica_close_gate.lock().unwrap();
+            if self.activating.lock().unwrap().contains_key(&key)
+                || self.cells.lock().unwrap().contains_key(&key)
+                || self.stopped_cells.lock().unwrap().contains_key(&key)
+            {
+                return false;
+            }
+            *self
+                .activating
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default() += 1;
+            ActivatingGuard {
+                gate: &self.replica_close_gate,
+                keys: &self.activating,
+                key,
+            }
+        };
+        let host = self.ltx_host.clone();
+        let removed = asyncrt::blocking(move || host.remove_dir_all(&parent)).await;
+        match removed {
+            Ok(Ok(())) => {
                 let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
                 preserved.forget(&evicted_path(&db));
                 preserved.forget(&db.with_extension("hibernated"));
                 true
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 warn!(cell, epoch, %error, "superseded epoch prune failed");
+                false
+            }
+            Err(error) => {
+                warn!(cell, epoch, %error, "superseded epoch prune task failed");
                 false
             }
         }
@@ -4940,6 +4983,16 @@ impl LtxRepl {
             pruned += self.prune_superseded_epochs(cell, *epoch).await;
         }
         pruned
+    }
+
+    /// Prune the cell's older epochs in the background, after an activation
+    /// has returned, so a wake never waits on the bucket for them.
+    pub fn spawn_prune_superseded(self: &Arc<Self>, cell: &str, epoch: u64) {
+        let repl = self.clone();
+        let cell = cell.to_owned();
+        self.tasks.spawn_owned("ltx_epoch_prune", async move {
+            repl.prune_superseded_epochs(&cell, epoch).await;
+        });
     }
 
     /// Start the boot sweep in the background, once per process.
@@ -6558,16 +6611,23 @@ fn birth_registry_mode() -> anyhow::Result<Option<()>> {
     }
 }
 
-/// Keeps an epoch listed as activating until its activation returns.
+/// Keeps an epoch listed as held until the activation, removal or prune that
+/// took it is done.
 struct ActivatingGuard<'a> {
     gate: &'a Mutex<()>,
-    keys: &'a Mutex<BTreeSet<(String, u64)>>,
+    keys: &'a Mutex<BTreeMap<(String, u64), usize>>,
     key: (String, u64),
 }
 
 impl Drop for ActivatingGuard<'_> {
     fn drop(&mut self) {
         let _close_gate = self.gate.lock().unwrap();
-        self.keys.lock().unwrap().remove(&self.key);
+        let mut keys = self.keys.lock().unwrap();
+        if let Some(count) = keys.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                keys.remove(&self.key);
+            }
+        }
     }
 }
