@@ -41,6 +41,17 @@ export class Cell extends DurableObject {
       return new Response("started");
     }
     if (mode === "stall-outcome") return new Response(stalled);
+    if (mode === "block-after-queued") {
+      // A block called after a queued transaction waits on that transaction.
+      const first = this.tx("first", log);
+      const second = this.tx("second", log);
+      await this.ctx.blockConcurrencyWhile(async () => {
+        await second;
+      });
+      await first;
+      const stored = Object.fromEntries(await this.ctx.storage.list());
+      return Response.json({ mode, log, stored });
+    }
     if (mode === "overlap-then-third") {
       // Two transactions start together; a third starts once the first has
       // settled, while the second still waits for its turn.

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::harness::{wait_until, Server};
+use super::harness::{wait_until, Server, ONE_ISOLATE};
 
 /// Run one mode and check every transaction ran once and committed.
 async fn assert_all_commit(mode: &str, labels: &[&str]) {
@@ -72,7 +72,9 @@ async fn a_background_transaction_and_the_handlers_all_commit() {
 /// ever, with no timeout of its own and a slot nobody released.
 #[tokio::test]
 async fn a_transaction_queued_behind_a_stalled_one_is_rejected_when_the_object_resets() {
-    let server = Server::start("transaction-overlap", &[]).await;
+    // The fixture keeps the outcome in a module global, so every request must
+    // run in the one isolate.
+    let server = Server::start("transaction-overlap", ONE_ISOLATE).await;
     assert_eq!(server.get_text("/?mode=stall-start").await, "started");
     // The block limit is 30 s; the reset then rejects what is queued.
     let outcome = wait_until(
@@ -88,4 +90,13 @@ async fn a_transaction_queued_behind_a_stalled_one_is_rejected_when_the_object_r
         outcome.starts_with("rejected: "),
         "the queued transaction ended as {outcome:?}"
     );
+}
+
+/// A `blockConcurrencyWhile` called after a transaction that still waits for
+/// its place waits for that transaction and does not take the gate ahead of
+/// it. Its body awaits the transaction, which would otherwise wait for the
+/// gate the body holds, until the reset 30 s later.
+#[tokio::test]
+async fn a_block_that_awaits_a_queued_transaction_completes() {
+    assert_all_commit("block-after-queued", &["first", "second"]).await;
 }
