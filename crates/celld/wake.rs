@@ -49,14 +49,20 @@ fn partition_minutes(minutes: Vec<String>, now_ms: i64) -> (Vec<String>, Option<
     (due, upcoming_ms)
 }
 
-/// How long the scanner sleeps after a pass: a tick, or less when the next
-/// not-yet-due alarm minute lands sooner (never zero, so a clock that is
-/// already past it cannot spin).
-fn scan_wait_ms(tick_ms: u64, upcoming_ms: Option<i64>, now_ms: i64) -> u64 {
-    match upcoming_ms {
-        Some(upcoming_ms) => tick_ms.min(upcoming_ms.saturating_sub(now_ms).max(1) as u64),
-        None => tick_ms,
-    }
+/// How long the scanner sleeps after a pass that began at `started_ms`. The
+/// deadline is measured from the pass start, not from its end: a tick after
+/// the start, or the next not-yet-due alarm minute when that lands sooner. A
+/// pass that ran past its deadline (a slow listing, owner probes, hint
+/// delivery) therefore scans again at once instead of waiting another tick.
+fn scan_wait_ms(tick_ms: u64, upcoming_ms: Option<i64>, started_ms: i64, now_ms: i64) -> u64 {
+    let tick_deadline = started_ms.saturating_add(i64::try_from(tick_ms).unwrap_or(i64::MAX));
+    let deadline = match upcoming_ms {
+        // At least 1 ms past the start, so a clock already past the minute
+        // cannot make consecutive passes spin on the same entry.
+        Some(upcoming_ms) => tick_deadline.min(upcoming_ms.max(started_ms.saturating_add(1))),
+        None => tick_deadline,
+    };
+    u64::try_from(deadline.saturating_sub(now_ms)).unwrap_or(0)
 }
 
 /// Scan the due wake buckets: used by the boot-time orphan scan and the
@@ -294,6 +300,7 @@ async fn run_due_scans(
 ) {
     let mut dead_node_gc = crate::dead_node_gc::DeadNodeGc::default();
     loop {
+        let started_ms = crate::asyncrt::wall_ms();
         let elected = dead_node_gc
             .run_elected_pass(&bucket, &node, hosts_cells, tick_ms)
             .await;
@@ -317,12 +324,14 @@ async fn run_due_scans(
                 return;
             }
         }
-        // Sleep until the next tick, or the next not-yet-due alarm minute if
-        // it lands sooner. An early scan is the same idempotent pass as a
-        // tick scan; a slow scan pushes the next pass out rather than
-        // stacking them, as the old delayed tick did.
-        let wait_ms = scan_wait_ms(tick_ms, upcoming_ms, crate::asyncrt::wall_ms());
-        crate::asyncrt::sleep(Duration::from_millis(wait_ms)).await;
+        // Sleep until the next tick after this pass began, or the next
+        // not-yet-due alarm minute if it lands sooner. An early scan is the
+        // same idempotent pass as a tick scan, and an overrun pass is followed
+        // at once, as the old interval did, never by a full extra tick.
+        let wait_ms = scan_wait_ms(tick_ms, upcoming_ms, started_ms, crate::asyncrt::wall_ms());
+        if wait_ms > 0 {
+            crate::asyncrt::sleep(Duration::from_millis(wait_ms)).await;
+        }
     }
 }
 
@@ -884,12 +893,38 @@ mod tests {
 
     #[test]
     fn the_scanner_sleeps_until_the_upcoming_minute_when_it_is_sooner_than_a_tick() {
-        let now = 1_000_000;
-        assert_eq!(scan_wait_ms(60_000, None, now), 60_000);
-        assert_eq!(scan_wait_ms(60_000, Some(now + 25_000), now), 25_000);
-        assert_eq!(scan_wait_ms(60_000, Some(now + 600_000), now), 60_000);
-        // A minute that already passed must not spin or underflow.
-        assert_eq!(scan_wait_ms(60_000, Some(now - 5), now), 1);
-        assert_eq!(scan_wait_ms(60_000, Some(i64::MIN), now), 1);
+        let start = 1_000_000;
+        assert_eq!(scan_wait_ms(60_000, None, start, start), 60_000);
+        assert_eq!(
+            scan_wait_ms(60_000, Some(start + 25_000), start, start),
+            25_000
+        );
+        assert_eq!(
+            scan_wait_ms(60_000, Some(start + 600_000), start, start),
+            60_000
+        );
+        // A minute that already passed waits one millisecond from the start,
+        // never zero and never an underflow.
+        assert_eq!(scan_wait_ms(60_000, Some(start - 5), start, start), 1);
+        assert_eq!(scan_wait_ms(60_000, Some(i64::MIN), start, start), 1);
+    }
+
+    /// The deadline counts from the pass start. A pass that took 70 s of a
+    /// 60 s tick is followed at once, and one that took 20 s waits the other
+    /// 40 s, not a whole tick after its end.
+    #[test]
+    fn a_slow_pass_does_not_wait_an_extra_tick() {
+        let start = 1_000_000;
+        assert_eq!(scan_wait_ms(60_000, None, start, start + 70_000), 0);
+        assert_eq!(scan_wait_ms(60_000, None, start, start + 20_000), 40_000);
+        assert_eq!(
+            scan_wait_ms(60_000, Some(start + 30_000), start, start + 40_000),
+            0,
+            "the upcoming minute passed while the pass ran"
+        );
+        assert_eq!(
+            scan_wait_ms(60_000, Some(start + 30_000), start, start + 10_000),
+            20_000
+        );
     }
 }
