@@ -311,7 +311,7 @@ pub(super) fn op_container_exec_write(
     let Some(bytes) = view_bytes(args.get(1)) else {
         return loader_throw(scope, "stdin write needs bytes");
     };
-    let async_id = asyncrt::enqueue_unrefed(async move {
+    let async_id = asyncrt::enqueue_unrefed_settled(async move {
         process?.write(&bytes).await?;
         Ok::<String, String>(String::new())
     });
@@ -328,7 +328,7 @@ pub(super) fn op_container_exec_close(
         process?.close_stdin().await;
         Ok::<String, String>(String::new())
     });
-    let async_id = asyncrt::enqueue_unrefed(effect);
+    let async_id = asyncrt::enqueue_unrefed_settled(effect);
     rv.set(promise_for(scope, async_id));
 }
 
@@ -362,7 +362,7 @@ pub(super) fn op_container_exec_kill(
             .map_err(|error| format!("{error:#}"))?;
         Ok::<String, String>(String::new())
     });
-    let async_id = asyncrt::enqueue_unrefed(effect);
+    let async_id = asyncrt::enqueue_unrefed_settled(effect);
     rv.set(promise_for(scope, async_id));
 }
 
@@ -392,7 +392,7 @@ pub(super) fn op_container_exec_resize(
     let process = process_arg(scope, &args);
     let cols = number_arg(scope, &args, 1).min(u64::from(u16::MAX)) as u16;
     let rows = number_arg(scope, &args, 2).min(u64::from(u16::MAX)) as u16;
-    let async_id = asyncrt::enqueue_unrefed(async move {
+    let async_id = asyncrt::enqueue_unrefed_settled(async move {
         process?
             .resize(cols, rows)
             .await

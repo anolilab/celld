@@ -2434,6 +2434,11 @@ struct ActorRuntimeState {
     tmp_tokens: AtomicBool,
     /// The stateless requests that hold a `/tmp` token, by that token.
     tmp_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// The cells (the empty name for stateless code) with a timer whose event
+    /// ended before its deadline, and the timer ops armed again that were lost
+    /// with their event. The next turn of a live event of the same cell arms
+    /// them again for the time they have left.
+    orphaned_timers: std::sync::Mutex<HashMap<String, Vec<u64>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -3422,6 +3427,9 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
+    /// The subset of `unrefed_ops` whose holder subscribes again in a later
+    /// event, so ending this one drops them where it rejects the rest.
+    retained_ops: std::collections::HashSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3946,6 +3954,7 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.retained_ops.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -3969,16 +3978,39 @@ impl InFlight {
     /// The event ends without driving them, and a promise another event holds
     /// for that work would otherwise stay pending for ever. Rejections nobody
     /// handles are silent, so the ones nobody awaits cost nothing.
+    ///
+    /// Unreferenced operations are dropped instead. They run only while the
+    /// event does, and whoever retains their promise subscribes again in a
+    /// later event, so rejecting one would settle that holder for good (a
+    /// retained exec read errors its stream). Their resolvers are purged, and
+    /// the next event's subscription replaces them.
     fn reject_ops(&mut self, tc: &mut v8::PinScope, message: &str) {
         self.context.end(message);
         let handed = self.context.close_handed_ops();
-        let ids: Vec<u64> = self
-            .ops
-            .drain()
-            .chain(handed.into_iter().map(|(id, _, _)| id))
-            .collect();
-        for id in ids {
+        let mut rejected = Vec::new();
+        let mut dropped = Vec::new();
+        for id in self.ops.drain() {
+            if self.retained_ops.contains(&id) {
+                dropped.push(id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        for (id, _, lifetime) in handed {
+            if lifetime == asyncrt::OpLifetime::Unrefed {
+                dropped.push(id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        for id in rejected {
             resolve_res(tc, id, Err(message.to_string()));
+        }
+        if !dropped.is_empty() {
+            let mut promises = self.runtime_state.promises.lock().unwrap();
+            for id in dropped {
+                promises.remove(&id);
+            }
         }
     }
 
@@ -4035,8 +4067,14 @@ impl InFlight {
             if lifetime == asyncrt::OpLifetime::IoContext {
                 self.io_context_ops.insert(id);
             }
-            if lifetime == asyncrt::OpLifetime::Unrefed {
+            if matches!(
+                lifetime,
+                asyncrt::OpLifetime::Unrefed | asyncrt::OpLifetime::UnrefedSettled
+            ) {
                 self.unrefed_ops.insert(id);
+            }
+            if lifetime == asyncrt::OpLifetime::Unrefed {
+                self.retained_ops.insert(id);
             }
             ops.push((id, future));
         }
@@ -4714,6 +4752,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     //    write rather than the turn owner, because the checkpoint can run a
     //    continuation from another event.
     ws_capture_flush_touched(tc, &entry.runtime_state);
+    rehome_orphaned_timers(tc, entry);
     let ops = adopt(tc, entry);
     // 7. **close the request's sockets** — see above.
     if entry.retired() {
@@ -4761,8 +4800,14 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         if lifetime == asyncrt::OpLifetime::IoContext {
             entry.io_context_ops.insert(id);
         }
-        if lifetime == asyncrt::OpLifetime::Unrefed {
+        if matches!(
+            lifetime,
+            asyncrt::OpLifetime::Unrefed | asyncrt::OpLifetime::UnrefedSettled
+        ) {
             entry.unrefed_ops.insert(id);
+        }
+        if lifetime == asyncrt::OpLifetime::Unrefed {
+            entry.retained_ops.insert(id);
         }
         ops.push((id, future));
     }
@@ -4920,6 +4965,7 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5017,6 +5063,7 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5086,6 +5133,7 @@ fn begin_tail(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5500,6 +5548,7 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5557,6 +5606,7 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    retained_ops: std::collections::HashSet::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5904,6 +5954,7 @@ fn deliver(
     entry.ops.remove(&op);
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
+    entry.retained_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -6561,6 +6612,31 @@ impl Worker {
         }
     }
 
+    /// Call a function of the harness's internals with numbers, for a test.
+    #[cfg(test)]
+    pub(crate) fn call_internal_for_test(&mut self, name: &str, numbers: &[f64]) -> f64 {
+        let Some(inner) = self.inner.as_mut() else {
+            return f64::NAN;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let function = internal_function(tc, name).expect("internal function");
+        let args: Vec<v8::Local<v8::Value>> = numbers
+            .iter()
+            .map(|number| v8::Number::new(tc, *number).into())
+            .collect();
+        let recv = v8::undefined(tc).into();
+        function
+            .call(tc, recv, &args)
+            .and_then(|value| value.number_value(tc))
+            .unwrap_or(f64::NAN)
+    }
+
     /// How many collections the backing-store budget has bought, for a test.
     #[cfg(test)]
     pub(crate) fn external_nudges_for_test(&self) -> Option<usize> {
@@ -7195,6 +7271,9 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__timer_origin" => op_timer_origin,
+        "__timer_now" => op_timer_now,
+        "__timers_orphaned" => op_timers_orphaned,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -10002,20 +10081,166 @@ fn op_timer(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    // A continuation of an event that has ended arms a timer nothing will
+    // drive. The timer of a pending wait fires early when its event ends, so
+    // the promises built on it settle; one armed afterwards must not fire too,
+    // or a loop that sleeps on a timer would wake once per turn of the
+    // isolate for as long as it lives. It stays pending, as it always did.
+    // Only a tracked continuation says so: untracked code runs under whichever
+    // entry's turn it is, which may be an ended one, and a live request
+    // resumed there must still get its timer.
+    if current_reaction_io_context(scope).is_some_and(|context| context.ended().is_some()) {
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            rv.set(resolver.get_promise(scope).into());
+        }
+        return;
+    }
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
-    let id = asyncrt::enqueue(async move {
+    // A timer armed again after its first event ended (the third argument)
+    // runs for whichever event is live, and must not hold that event open
+    // until its deadline. If that event ends first, the timer is lost with it,
+    // so the guard says so and the next live event of the cell arms it again.
+    let rehomed = args.get(2).boolean_value(scope);
+    let guard = TimerGuard {
+        timer_id,
+        rehomed: rehomed.then(|| {
+            (
+                args.get(3).to_rust_string_lossy(scope),
+                actor_runtime_state(scope),
+            )
+        }),
+        done: false,
+    };
+    let wait = async move {
+        let mut guard = guard;
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
+        guard.done = true;
         Ok(String::new())
-    });
+    };
+    let id = if rehomed {
+        asyncrt::enqueue_unrefed(wait)
+    } else {
+        asyncrt::enqueue(wait)
+    };
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// The cancel entry of a timer op, and what its end leaves to do. However the
+/// op ends, the entry goes with it: a timer op dropped with its event would
+/// otherwise leave its entry in the process-wide table for ever. One armed
+/// again for a live event also reports, if it is dropped before it fired, that
+/// its op was lost, and to which cell's next live event it goes.
+struct TimerGuard {
+    timer_id: u64,
+    rehomed: Option<(String, Arc<ActorRuntimeState>)>,
+    done: bool,
+}
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        timer_cancels().lock().unwrap().remove(&self.timer_id);
+        if let (Some((origin, state)), false) = (self.rehomed.take(), self.done) {
+            state
+                .orphaned_timers
+                .lock()
+                .unwrap()
+                .entry(origin)
+                .or_default()
+                .push(self.timer_id);
+        }
+    }
+}
+
+/// `__timer_now()`: milliseconds on the host's monotonic clock. A timer's
+/// time left is measured on it, since `Date.now` follows the system clock and
+/// a Worker can replace it.
+fn op_timer_now(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    rv.set(v8::Number::new(scope, elapsed.as_secs_f64() * 1000.0).into());
+}
+
+/// The cell the running event belongs to, or the empty string for stateless
+/// code. `__timer_origin()` names where a timer must be armed again if its
+/// event ends first.
+fn op_timer_origin(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = current_reaction_or_untracked_io_context(scope)
+        .and_then(|context| current_cell_event(&context))
+        .map(|frame| frame.storage)
+        .unwrap_or_default();
+    let origin = v8::String::new(scope, &origin).unwrap();
+    rv.set(origin.into());
+}
+
+/// `__timers_orphaned(origin)`: a timer lost its event before its deadline.
+/// The next turn of a live event of that cell arms it again.
+fn op_timers_orphaned(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = args.get(0).to_rust_string_lossy(scope);
+    let dropped = args.get(1).integer_value(scope).unwrap_or(0);
+    if dropped > 0 {
+        tracing::warn!(
+            event = "orphaned_timers_dropped",
+            dropped,
+            "a cell kept more timers from ended events than it may; the oldest were dropped"
+        );
+    }
+    actor_runtime_state(scope)
+        .orphaned_timers
+        .lock()
+        .unwrap()
+        .entry(origin)
+        .or_default();
+}
+
+/// Arm the timers an ended event left behind, from the first turn of a live
+/// event of the same cell. The callback then runs at its real deadline, and
+/// at once only if that has passed, never early.
+fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
+    if entry.context.ended().is_some() {
+        return;
+    }
+    let origin = current_cell_event(&entry.context)
+        .map(|frame| frame.storage)
+        .unwrap_or_default();
+    let Some(lost) = entry
+        .runtime_state
+        .orphaned_timers
+        .lock()
+        .unwrap()
+        .remove(&origin)
+    else {
+        return;
+    };
+    let Ok(function) = internal_function(tc, "__rehomeTimers") else {
+        return;
+    };
+    let origin = v8::String::new(tc, &origin).unwrap();
+    let lost: Vec<v8::Local<v8::Value>> = lost
+        .into_iter()
+        .map(|op| v8::Number::new(tc, op as f64).into())
+        .collect();
+    let lost = v8::Array::new_with_elements(tc, &lost);
+    let recv = v8::undefined(tc).into();
+    let _ = function.call(tc, recv, &[origin.into(), lost.into()]);
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.
@@ -10728,6 +10953,8 @@ fn op_heap_over_admission_share(
 // of the object record.
 mod ai_ops;
 mod array_buffer_budget;
+#[cfg(test)]
+mod event_settlement_tests;
 pub(crate) mod r2_ops;
 mod storage_ops;
 mod vfs;

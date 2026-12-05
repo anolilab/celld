@@ -37,7 +37,20 @@ APIs, and Wrangler configuration.
   client that hung up), the operations it still had pending are rejected with
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
-  rejects, not waits for ever. A write the ended event had not committed is
+  rejects, not waits for ever. A `setTimeout` or `setInterval` callback of the
+  ended event never runs before its deadline. The timer waits, and the next
+  turn of a live event of the same cell (any stateless request, for stateless
+  code) arms it again for the time it has left, so a promise built on it
+  settles at its deadline for whoever else awaits it. It runs for that event, as
+  that event's work: if it ends first, the next live event arms it again, and a
+  cell with no live event runs none. A cell keeps at most 1024 such timers, and
+  an isolate 16384; past that the oldest are dropped and the node logs
+  `orphaned_timers_dropped`. A timer that a Durable Object event's own
+  continuation starts after that event ended never fires. A stateless Worker's
+  code has no such continuation to check, so a timer it starts under an ended
+  request is held like the others and runs for the next live request. An operation that cannot keep an event alive, such as a
+  retained container read, is dropped with the event and not rejected, since
+  its holder subscribes again in a later event. A write the ended event had not committed is
   not acknowledged. The handlers that rejection runs cannot write: a storage
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing
