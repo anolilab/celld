@@ -55,6 +55,7 @@ mod e2e {
     pub mod secrets;
     pub mod secrets_store;
     pub mod send_email;
+    pub mod shared_waiter;
     pub mod sockets;
     pub mod telemetry_http;
     pub mod transform_backpressure;
