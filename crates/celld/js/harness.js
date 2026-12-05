@@ -2975,8 +2975,15 @@ class DurableObjectState {
     // before this call run before it, as they would if they had asked for the
     // gate in call order.
     if (!ownTransaction && (this._queuedTransactions ?? 0) > 0) {
-      return this._untilSlotOrReset(this._lastQueuedDone).then(
+      const delayed = this._untilSlotOrReset(this._lastQueuedDone).then(
         () => __with_input_gate_context(() => this._blockConcurrencyWhile(f)));
+      // A block a constructor takes runs inside the event being delivered, so
+      // only `_gate` holds that event back. It must see this block now, not
+      // when the transactions ahead of it are done, or the event is let in
+      // before the block starts.
+      this._gate = Promise.all([this._gate, delayed]).then(() => undefined);
+      this._gate.catch(() => {});
+      return delayed;
     }
     // The host owns the gate (celld_logic::gate::InputGate). It replaces a
     // promise chain that could only order blocks against each other; the

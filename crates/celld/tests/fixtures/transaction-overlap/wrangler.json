@@ -3,6 +3,11 @@
   "main": "index.js",
   "no_bundle": true,
   "compatibility_date": "2026-01-01",
-  "durable_objects": { "bindings": [{ "name": "CELL", "class_name": "Cell" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell"] }]
+  "durable_objects": {
+    "bindings": [
+      { "name": "CELL", "class_name": "Cell" },
+      { "name": "STARTER", "class_name": "Starter" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter"] }]
 }

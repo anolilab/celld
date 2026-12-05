@@ -80,8 +80,32 @@ export class Cell extends DurableObject {
 }
 
 // Each mode runs on its own object, so the two cannot share state.
+// The object whose constructor starts a transaction and then takes a block.
+export class Starter extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.order = [];
+    this.ctx.storage.transaction(async (t) => {
+      await t.put("starter", 1);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    this.ctx.blockConcurrencyWhile(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      this.order.push("block done");
+    });
+  }
+
+  async fetch() {
+    this.order.push("event ran");
+    return Response.json(this.order);
+  }
+}
+
 export default {
   fetch(request, env) {
+    if (new URL(request.url).pathname === "/starter") {
+      return env.STARTER.get(env.STARTER.idFromName("starter")).fetch(request);
+    }
     if (new URL(request.url).pathname === "/__ready") {
       return new Response("ready");
     }

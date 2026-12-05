@@ -100,3 +100,17 @@ async fn a_transaction_queued_behind_a_stalled_one_is_rejected_when_the_object_r
 async fn a_block_that_awaits_a_queued_transaction_completes() {
     assert_all_commit("block-after-queued", &["first", "second"]).await;
 }
+
+/// A constructor that starts a transaction and then takes a block holds the
+/// first event back until the block is done, though the block waits for the
+/// transaction ahead of it before it takes the gate.
+#[tokio::test]
+async fn a_constructor_block_queued_behind_a_transaction_still_holds_the_first_event() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    let order: Value = server.get_json("/starter").await;
+    assert_eq!(
+        order,
+        serde_json::json!(["block done", "event ran"]),
+        "{order}"
+    );
+}
