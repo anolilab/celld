@@ -304,6 +304,7 @@ impl NodeLeaseWire {
             rebalance_paused: self.load.rebalance_paused.unwrap_or(false),
             draining: self.load.draining.unwrap_or(false),
             ingress_only: self.load.ingress_only.unwrap_or(false),
+            registry_enforced: self.load.registry_enforced,
             generation: self.generation,
         }
     }
@@ -418,6 +419,11 @@ pub struct NodeLoadWire {
     /// registry's gate is open.
     #[serde(default)]
     pub registry: bool,
+    /// The node also enforces the rule (`CELLD_BIRTH_REGISTRY=on`): a first write
+    /// the registry does not cover fails. A lease without the key, or a `shadow`
+    /// node, reads `false`, and an `on` node does not trust `New` while one is live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registry_enforced: bool,
     pub resident_cells: usize,
     pub host_websockets: usize,
     pub rss_bytes: u64,
@@ -1046,6 +1052,10 @@ impl BucketOwnership {
         cell: &str,
     ) -> Option<tokio::sync::oneshot::Sender<ShadowVerdict>> {
         let registry = self.registry.clone()?;
+        // In `on` the registry decides: its lookup is the claim's own, not a shadow.
+        if registry.decides() {
+            return None;
+        }
         let slot = registry.shadow_slot()?;
         let (verdict, arrived) = tokio::sync::oneshot::channel::<ShadowVerdict>();
         let (this, cell) = (self.clone(), cell.to_owned());
@@ -1100,6 +1110,11 @@ impl BucketOwnership {
             }
         });
         Some(verdict)
+    }
+
+    /// The registry, when it decides claims (`CELLD_BIRTH_REGISTRY=on`).
+    pub(crate) fn deciding_registry(&self) -> Option<Arc<crate::registry::Registry>> {
+        self.registry.clone().filter(|registry| registry.decides())
     }
 
     /// Count one answer of the registry beside the listing of the same claim.
@@ -2523,6 +2538,7 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         placement_weight: placement_weight(live),
         bucket_format: Some(celld_logic::format::BUCKET_FORMAT),
         registry: crate::registry_seed::follows_rule(),
+        registry_enforced: crate::registry_seed::enforces_rule(),
         rss_bytes,
         in_use_bytes: Some(in_use_bytes),
         cgroup_working_set_bytes: sample.cgroup_working_set_bytes,

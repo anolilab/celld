@@ -249,6 +249,33 @@ fn opens_naming(nodes: &[Node], except: usize, name: &str) -> usize {
         .sum()
 }
 
+/// Delete every object of the run and return what is left. One batched delete
+/// leaves behind the keys of a batch that failed ("a key that fails stays listed
+/// for the next pass"), and a run with the registry on holds thousands of
+/// objects, so the pass is repeated on what a new listing shows.
+async fn empty_bucket(store: &Bucket) -> Vec<String> {
+    let mut left = Vec::new();
+    for _ in 0..5 {
+        let keys: Vec<String> = store
+            .list("")
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|meta| meta.location.to_string())
+            .collect();
+        let deleted: std::collections::BTreeSet<String> =
+            store.delete_many(&keys).await.into_iter().collect();
+        left = keys
+            .into_iter()
+            .filter(|key| !deleted.contains(key))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+    }
+    left
+}
+
 /// Stop the traffic task and wait for it; harmless when it has ended.
 async fn stop_traffic(stop: &AtomicBool, driver: &Mutex<Option<tokio::task::JoinHandle<()>>>) {
     stop.store(true, Ordering::SeqCst);
@@ -458,16 +485,7 @@ async fn a_rolling_restart_does_not_recruit_the_restarting_peer() {
         }
     }
     nodes.clear();
-    let keys: Vec<String> = store
-        .list("")
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|meta| meta.location.to_string())
-        .collect();
-    let deleted: std::collections::BTreeSet<String> =
-        store.delete_many(&keys).await.into_iter().collect();
-    let leftovers: Vec<&String> = keys.iter().filter(|key| !deleted.contains(*key)).collect();
+    let leftovers = empty_bucket(&store).await;
     // An earlier failure is reported first; the cleanup follows it.
     if let Err(panic) = outcome {
         if !leftovers.is_empty() {
@@ -768,16 +786,7 @@ async fn whole_fleet_kill(outage: Duration, restart: Restart) {
         }
     }
     nodes.clear();
-    let keys: Vec<String> = store
-        .list("")
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|meta| meta.location.to_string())
-        .collect();
-    let deleted: std::collections::BTreeSet<String> =
-        store.delete_many(&keys).await.into_iter().collect();
-    let leftovers: Vec<&String> = keys.iter().filter(|key| !deleted.contains(*key)).collect();
+    let leftovers = empty_bucket(&store).await;
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
