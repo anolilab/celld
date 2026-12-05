@@ -1989,7 +1989,16 @@ class DurableObjectStorage {
     const previous = root._transactionTail;
     let release;
     root._transactionTail = new Promise((resolve) => { release = resolve; });
-    await previous;
+    // The slot ahead can stay held past the block limit, which resets the
+    // object while its callback still runs. A caller queued behind it then has
+    // no timeout of its own, so the reset rejects it, and it frees its slot for
+    // the callers behind it.
+    try {
+      await root._state._untilSlotOrReset(previous);
+    } catch (error) {
+      release();
+      throw error;
+    }
     let control = null;
     let started = false;
     let abandoned = null;
@@ -3070,9 +3079,33 @@ class DurableObjectState {
       },
     );
   }
+  // Resolves when `slot` does, and rejects when the object is reset first.
+  _untilSlotOrReset(slot) {
+    if (this._aborted) {
+      return Promise.reject(new Error(
+        "the Durable Object was reset before the transaction started"));
+    }
+    return new Promise((resolve, reject) => {
+      const waiters = this._resetWaiters ??= new Set();
+      const fail = () => reject(new Error(
+        "the Durable Object was reset before the transaction started"));
+      waiters.add(fail);
+      slot.then(() => {
+        waiters.delete(fail);
+        resolve();
+      });
+    });
+  }
+  _rejectResetWaiters() {
+    const waiters = this._resetWaiters;
+    if (waiters === undefined) return;
+    this._resetWaiters = undefined;
+    for (const fail of waiters) fail();
+  }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
     this._aborted = true;
+    this._rejectResetWaiters();
     __storage_cancel_pending_puts(this._scope);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
@@ -3087,6 +3120,7 @@ class DurableObjectState {
   abort(reason) {
     if (this._aborted) return;
     this._aborted = true;
+    this._rejectResetWaiters();
     __storage_cancel_pending_puts(this._scope);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)

@@ -1,6 +1,10 @@
 // Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 import { DurableObject } from "cloudflare:workers";
 
+// What the second of two stalled transactions came to, kept where the object's
+// reset cannot clear it.
+let stalled = "none";
+
 export class Cell extends DurableObject {
   tx(label, log) {
     return this.ctx.storage
@@ -18,6 +22,25 @@ export class Cell extends DurableObject {
   async fetch(request) {
     const mode = new URL(request.url).searchParams.get("mode");
     const log = [];
+    if (mode === "stall-start") {
+      // The first transaction never settles. The second queues behind it.
+      stalled = "pending";
+      this.ctx.storage.transaction(() => new Promise(() => {})).catch(() => {});
+      this.ctx.storage
+        .transaction(async (t) => {
+          await t.put("second", 1);
+        })
+        .then(
+          () => {
+            stalled = "committed";
+          },
+          (error) => {
+            stalled = `rejected: ${error.message}`;
+          },
+        );
+      return new Response("started");
+    }
+    if (mode === "stall-outcome") return new Response(stalled);
     if (mode === "overlap-then-third") {
       // Two transactions start together; a third starts once the first has
       // settled, while the second still waits for its turn.

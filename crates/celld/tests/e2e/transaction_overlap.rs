@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::harness::Server;
+use super::harness::{wait_until, Server};
 
 /// Run one mode and check every transaction ran once and committed.
 async fn assert_all_commit(mode: &str, labels: &[&str]) {
@@ -65,4 +65,27 @@ async fn a_background_transaction_and_the_handlers_all_commit() {
         &["stage", "claim-next", "settle", "rearm"],
     )
     .await;
+}
+
+/// A transaction queued behind one whose callback never settles waits for the
+/// object's reset at the block limit, which rejects it. It used to wait for
+/// ever, with no timeout of its own and a slot nobody released.
+#[tokio::test]
+async fn a_transaction_queued_behind_a_stalled_one_is_rejected_when_the_object_resets() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    assert_eq!(server.get_text("/?mode=stall-start").await, "started");
+    // The block limit is 30 s; the reset then rejects what is queued.
+    let outcome = wait_until(
+        "the queued transaction to settle",
+        Duration::from_secs(60),
+        || async {
+            let outcome = server.get_text("/?mode=stall-outcome").await;
+            (outcome != "pending").then_some(outcome)
+        },
+    )
+    .await;
+    assert!(
+        outcome.starts_with("rejected: "),
+        "the queued transaction ended as {outcome:?}"
+    );
 }
