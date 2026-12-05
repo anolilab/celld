@@ -6,7 +6,7 @@ use super::*;
 
 /// Make the time-based checkpoint due, as it is for a cell that idled past
 /// the 60 s interval: the write left `synced_since_checkpoint` set.
-fn checkpoint_due(rig: &Rig, epoch: u64) {
+pub(super) fn checkpoint_due(rig: &Rig, epoch: u64) {
     let handle = resident(rig, epoch);
     let mut replica = handle.replica.lock().unwrap();
     managed_db_mut(&mut replica)

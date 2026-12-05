@@ -112,7 +112,7 @@ impl Model {
 
 /// The counters that are summed over the processes, with the path of each in
 /// `storage_counters`.
-const COUNTERS: [&str; 17] = [
+const COUNTERS: [&str; 18] = [
     "ids_minted",
     "claims",
     "first_claims",
@@ -130,6 +130,7 @@ const COUNTERS: [&str; 17] = [
     "evictions.over_budget",
     "evictions.publish_failed",
     "evictions.empty",
+    "evictions.chain",
 ];
 
 fn counter(counters: &Value, path: &str) -> u64 {
