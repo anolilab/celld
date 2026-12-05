@@ -2435,9 +2435,10 @@ struct ActorRuntimeState {
     /// The stateless requests that hold a `/tmp` token, by that token.
     tmp_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     /// The cells (the empty name for stateless code) with a timer whose event
-    /// ended before its deadline. The next turn of a live event of the same
-    /// cell arms them again for the time they have left.
-    orphaned_timers: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// ended before its deadline, and the timer ops armed again that were lost
+    /// with their event. The next turn of a live event of the same cell arms
+    /// them again for the time they have left.
+    orphaned_timers: std::sync::Mutex<HashMap<String, Vec<u64>>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -6611,6 +6612,31 @@ impl Worker {
         }
     }
 
+    /// Call a function of the harness's internals with numbers, for a test.
+    #[cfg(test)]
+    pub(crate) fn call_internal_for_test(&mut self, name: &str, numbers: &[f64]) -> f64 {
+        let Some(inner) = self.inner.as_mut() else {
+            return f64::NAN;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let function = internal_function(tc, name).expect("internal function");
+        let args: Vec<v8::Local<v8::Value>> = numbers
+            .iter()
+            .map(|number| v8::Number::new(tc, *number).into())
+            .collect();
+        let recv = v8::undefined(tc).into();
+        function
+            .call(tc, recv, &args)
+            .and_then(|value| value.number_value(tc))
+            .unwrap_or(f64::NAN)
+    }
+
     /// How many collections the backing-store budget has bought, for a test.
     #[cfg(test)]
     pub(crate) fn external_nudges_for_test(&self) -> Option<usize> {
@@ -7246,7 +7272,6 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
         "__timer_origin" => op_timer_origin,
-        "__timer_live" => op_timer_live,
         "__timer_now" => op_timer_now,
         "__timers_orphaned" => op_timers_orphaned,
         "__isolate_condemn" => op_isolate_condemn,
@@ -10110,8 +10135,8 @@ fn op_timer(
 /// The cancel entry of a timer op, and what its end leaves to do. However the
 /// op ends, the entry goes with it: a timer op dropped with its event would
 /// otherwise leave its entry in the process-wide table for ever. One armed
-/// again for a live event also names, if it is dropped before it fired, the
-/// cell whose next live event must arm it again.
+/// again for a live event also reports, if it is dropped before it fired, that
+/// its op was lost, and to which cell's next live event it goes.
 struct TimerGuard {
     timer_id: u64,
     rehomed: Option<(String, Arc<ActorRuntimeState>)>,
@@ -10122,24 +10147,15 @@ impl Drop for TimerGuard {
     fn drop(&mut self) {
         timer_cancels().lock().unwrap().remove(&self.timer_id);
         if let (Some((origin, state)), false) = (self.rehomed.take(), self.done) {
-            state.orphaned_timers.lock().unwrap().insert(origin);
+            state
+                .orphaned_timers
+                .lock()
+                .unwrap()
+                .entry(origin)
+                .or_default()
+                .push(self.timer_id);
         }
     }
-}
-
-/// `__timer_live(op)`: whether the timer op is still running for an event.
-fn op_timer_live(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let live = timer_cancels()
-        .lock()
-        .unwrap()
-        .get(&timer_id)
-        .is_some_and(|cancel| !cancel.is_closed());
-    rv.set(v8::Boolean::new(scope, live).into());
 }
 
 /// `__timer_now()`: milliseconds on the host's monotonic clock. A timer's
@@ -10191,7 +10207,8 @@ fn op_timers_orphaned(
         .orphaned_timers
         .lock()
         .unwrap()
-        .insert(origin);
+        .entry(origin)
+        .or_default();
 }
 
 /// Arm the timers an ended event left behind, from the first turn of a live
@@ -10204,21 +10221,26 @@ fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
     let origin = current_cell_event(&entry.context)
         .map(|frame| frame.storage)
         .unwrap_or_default();
-    if !entry
+    let Some(lost) = entry
         .runtime_state
         .orphaned_timers
         .lock()
         .unwrap()
         .remove(&origin)
-    {
+    else {
         return;
-    }
+    };
     let Ok(function) = internal_function(tc, "__rehomeTimers") else {
         return;
     };
     let origin = v8::String::new(tc, &origin).unwrap();
+    let lost: Vec<v8::Local<v8::Value>> = lost
+        .into_iter()
+        .map(|op| v8::Number::new(tc, op as f64).into())
+        .collect();
+    let lost = v8::Array::new_with_elements(tc, &lost);
     let recv = v8::undefined(tc).into();
-    let _ = function.call(tc, recv, &[origin.into()]);
+    let _ = function.call(tc, recv, &[origin.into(), lost.into()]);
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.

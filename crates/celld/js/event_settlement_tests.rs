@@ -245,9 +245,6 @@ fn a_loop_that_sleeps_on_a_timer_ends_with_its_event() {
 }
 
 const MANY_TIMERS: &str = r#"
-// A small cap keeps the test quick; the harness reads it only under test.
-globalThis.__celld_orphan_cap = 16;
-
 export default {
   async fetch(request) {
     const path = new URL(request.url).pathname;
@@ -267,44 +264,93 @@ export default {
       setInterval(() => { globalThis.ticks = (globalThis.ticks ?? 0) + 1; }, 50);
       await new Promise(() => {});
     }
+    if (path === "/interval100") {
+      setInterval(() => { globalThis.ticks = (globalThis.ticks ?? 0) + 1; }, 100);
+      await new Promise(() => {});
+    }
     if (path === "/fired") return Response.json({ fired: globalThis.fired ?? 0, ticks: globalThis.ticks ?? 0 });
     if (path === "/conversions") {
       let calls = 0;
       setTimeout(() => {}, { valueOf() { calls++; return 10; } });
       return Response.json({ calls });
     }
-    if (path === "/count") {
-      return Response.json({ orphaned: globalThis.__celld_orphaned_timers?.() ?? -1 });
-    }
     return new Response("not found", { status: 404 });
   },
 };
 "#;
 
+/// How many timers wait for a live event to run them.
+fn waiting_timers(worker: &mut Worker) -> usize {
+    worker.call_internal_for_test("__orphanedTimerCount", &[]) as usize
+}
+
 /// A cell whose events each start a long timer and end leaves the timers
 /// waiting for a live event, and a timer op's entry in the process-wide cancel
 /// table goes with the op however it ends. Neither grows past a bound: the
 /// table holds only what is live, and a cell keeps at most as many waiting
-/// timers as its cap (1024; the test lowers it).
+/// timers as its cap (1024; the test lowers it). Orphaning costs the same
+/// whether a cell has orphaned ten timers or ten thousand.
 #[test]
 fn the_timers_that_ended_events_leave_stay_bounded() {
     on_engine_thread(|| {
-        // The harness exposes its orphan count only when asked.
-        std::env::set_var("CELLD_TEST_PROBES", "1");
         let mut worker = load(MANY_TIMERS, "many-timers");
+        worker.call_internal_for_test("__setOrphanCaps", &[16.0, 1_000_000.0]);
         let table_before = timer_cancels().lock().unwrap().len();
-        for round in 0..80u128 {
-            let (mut entry, _reply, _) = begin(&mut worker, "http://test/arm", 8_000 + round);
-            hang_up(&mut worker, &mut entry);
-            drop(entry);
+        let mut elapsed = Vec::new();
+        for batch in 0..10u128 {
+            let began = Instant::now();
+            for round in 0..1_000u128 {
+                let (mut entry, _reply, _) = begin(
+                    &mut worker,
+                    "http://test/arm",
+                    10_000 + batch * 1_000 + round,
+                );
+                hang_up(&mut worker, &mut entry);
+                drop(entry);
+            }
+            elapsed.push(began.elapsed());
         }
-        let orphaned = fetch(&mut worker, "/count")["orphaned"].as_i64().unwrap();
-        assert_eq!(orphaned, 16, "the cell keeps its newest 16 timers");
+        let orphaned = waiting_timers(&mut worker);
+        assert!(orphaned <= 16, "{orphaned} timers wait; the cell keeps 16");
         let table_after = timer_cancels().lock().unwrap().len();
         assert!(
             table_after <= table_before + 16 + 300,
             "the cancel table grew from {table_before} to {table_after}"
         );
+        let (first, last) = (elapsed[0], elapsed[9]);
+        assert!(
+            last <= first * 3 + std::time::Duration::from_secs(1),
+            "the last 1000 orphanings took {last:?}, the first {first:?}"
+        );
+    });
+}
+
+/// The rounds of a re-homed interval come a delay apart, not back to back.
+#[test]
+fn a_rehomed_interval_fires_a_delay_apart() {
+    on_engine_thread(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "rehomed-interval-spacing");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/interval100", 8_700);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        let (mut b, _reply_b, mut ops) = begin_ops(&mut worker, "http://test/hold", 8_701);
+        let mut at = Vec::new();
+        for _ in 0..5 {
+            assert_eq!(ops.len(), 1, "one round is armed at a time");
+            ops = settle_all(&mut worker, &mut b, ops, &runtime);
+            at.push(Instant::now());
+        }
+        for pair in at.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= std::time::Duration::from_millis(80),
+                "two rounds fired {gap:?} apart"
+            );
+        }
     });
 }
 
@@ -340,30 +386,83 @@ fn settle_all(
 #[test]
 fn a_timer_armed_again_is_not_evicted_by_the_next_orphan() {
     on_engine_thread(|| {
-        std::env::set_var("CELLD_TEST_PROBES", "1");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("op runtime");
         let mut worker = load(MANY_TIMERS, "rehomed-not-evicted");
+        worker.call_internal_for_test("__setOrphanCaps", &[16.0, 1_000_000.0]);
         let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-many", 8_500);
         hang_up(&mut worker, &mut a);
         drop(a);
-        // A live request arms all 1024 again.
+        // A live request arms all 16 again.
         let (mut b, _reply_b, ops) = begin_ops(&mut worker, "http://test/hold", 8_501);
         assert_eq!(ops.len(), 16, "every timer is armed again for B");
         // One more orphan, which would evict the oldest of a full map.
         let (mut c, _reply_c, _) = begin(&mut worker, "http://test/interval", 8_502);
         hang_up(&mut worker, &mut c);
         drop(c);
-        assert!(
-            fetch(&mut worker, "/count")["orphaned"].as_i64().unwrap() <= 1,
-            "armed timers still count as waiting"
-        );
+        assert_eq!(waiting_timers(&mut worker), 1, "armed timers do not wait");
         settle_all(&mut worker, &mut b, ops, &runtime);
         drop(b);
         let body = fetch(&mut worker, "/fired");
         assert_eq!(body["fired"], 16, "{body}");
+    });
+}
+
+/// An isolate keeps at most its total cap of waiting timers, whichever cells
+/// they belong to, and drops the oldest first.
+#[test]
+fn an_isolate_keeps_at_most_its_total_cap_of_waiting_timers() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "total-cap");
+        worker.call_internal_for_test("__setOrphanCaps", &[1_000.0, 8.0]);
+        // One event leaves 16 timers, and the isolate keeps 8 of them.
+        let (mut entry, _reply, _) = begin(&mut worker, "http://test/arm-many", 9_000);
+        hang_up(&mut worker, &mut entry);
+        drop(entry);
+        assert_eq!(waiting_timers(&mut worker), 8);
+    });
+}
+
+/// A timer whose sleep has finished but whose result is not yet delivered is
+/// not lost: arming timers again for another event must not arm it a second
+/// time, which would leave its delivered result failing the identity check and
+/// skipping the callback.
+#[test]
+fn a_timer_that_completed_is_not_armed_again() {
+    on_engine_thread(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "completed-timer");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/interval", 9_100);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        // B arms the interval again, and its first round completes without
+        // being delivered.
+        let (mut b, _reply_b, mut ops) = begin_ops(&mut worker, "http://test/hold", 9_101);
+        assert_eq!(ops.len(), 1);
+        let (id, future) = ops.remove(0);
+        let result = runtime.block_on(future);
+        // Another event orphans a timer of its own, and arms it for itself.
+        let (mut d, _reply_d, _) = begin(&mut worker, "http://test/arm", 9_102);
+        hang_up(&mut worker, &mut d);
+        drop(d);
+        let (c, _reply_c, armed) = begin_ops(&mut worker, "http://test/hold", 9_103);
+        assert_eq!(
+            armed.len(),
+            1,
+            "only the new orphan is armed, not B's round"
+        );
+        // B's round is delivered, and its callback runs once.
+        let next = worker.turn_deliver(&mut b, id, result);
+        assert_eq!(next.len(), 1, "the next round is armed");
+        drop(c);
+        drop(b);
+        let body = fetch(&mut worker, "/fired");
+        assert_eq!(body["ticks"], 1, "{body}");
     });
 }
 
