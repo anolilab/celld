@@ -15,8 +15,10 @@ use celld_ltx::object_store::PutPayload;
 mod close;
 mod compaction;
 mod confirm;
+mod lazy;
 mod restore;
 mod retained;
+mod trim;
 
 const CELL: &str = "cell";
 const PREFIX: &str = "fleet/";
@@ -53,6 +55,28 @@ fn rig_configured(
     host: LtxHost,
     epoch_gc_grace_ms: Option<u64>,
 ) -> Rig {
+    // The trim follows epoch GC here; `rig_with_retention_only` is epoch GC
+    // without it.
+    rig_with_settings(
+        compaction,
+        host,
+        epoch_gc_grace_ms,
+        epoch_gc_grace_ms.is_some(),
+    )
+}
+
+/// A rig whose epoch GC runs with `grace_ms` and whose trim of superseded
+/// objects is off, as with `CELLD_LTX_RETENTION_SECS` alone.
+fn rig_with_retention_only(grace_ms: Option<u64>) -> Rig {
+    rig_with_settings(None, production_ltx_host(), grace_ms, false)
+}
+
+fn rig_with_settings(
+    compaction: Option<CompactionConfig>,
+    host: LtxHost,
+    epoch_gc_grace_ms: Option<u64>,
+    trim_superseded: bool,
+) -> Rig {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = Arc::new(Counting::default());
     let ltx = LtxRepl::assemble(
@@ -71,6 +95,7 @@ fn rig_configured(
         5_000,
         LtxConfig {
             epoch_gc_grace_ms,
+            trim_superseded,
             ..LtxConfig::from_lookup(|_| Ok(None))
         },
         None,
@@ -175,6 +200,30 @@ async fn synced(rig: &Rig) {
     ));
 }
 
+/// Await every background trim handed off so far. The spawn counts the trim
+/// before `evict` returns, and the last task to finish wakes waiters, so this
+/// needs no sleep and no polling.
+async fn trim_idle(rig: &Rig) {
+    loop {
+        // Register as a waiter before looking at the count, so a trim that
+        // finishes in between is not missed.
+        let changed = rig.ltx.trim_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if rig.ltx.trim_inflight.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        changed.await;
+    }
+}
+
+/// The maintenance pass that deletes superseded objects, with the ownership
+/// record naming this node, and then the deletes it started.
+async fn trim_as_owner(rig: &Rig) {
+    rig.ltx.trim_superseded(0, |_, _| async { Ok(true) }).await;
+    trim_idle(rig).await;
+}
+
 fn live(rig: &Rig, epoch: u64) -> PathBuf {
     rig.ltx.db_path(CELL, epoch)
 }
@@ -187,7 +236,17 @@ fn meta(rig: &Rig, epoch: u64) -> PathBuf {
     Db::meta_path_for_path(live(rig, epoch))
 }
 
+/// The first lifetime of the cell, with its database created and one row
+/// written. Its journal is padded past the lazy handoff's bound, so the
+/// eviction of this cell publishes the snapshot that most tests look at;
+/// `lazy_lifetime` leaves the journal as the uploads made it.
 async fn first_lifetime(rig: &Rig) -> PathBuf {
+    let path = lazy_lifetime(rig).await;
+    keep_snapshot(rig, 1);
+    path
+}
+
+async fn lazy_lifetime(rig: &Rig) -> PathBuf {
     let activated = rig
         .ltx
         .activate(options(1, true, false))
@@ -198,6 +257,16 @@ async fn first_lifetime(rig: &Rig) -> PathBuf {
         "CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);",
     );
     activated.path
+}
+
+/// Make the lazy handoff keep its snapshot for the cell's eviction: journal
+/// more objects than the policy allows. The padded keys name txids no
+/// transaction reaches, so the trim leaves them alone.
+fn keep_snapshot(rig: &Rig, epoch: u64) {
+    let handle = resident(rig, epoch);
+    for _ in 0..=celld_logic::handoff::HANDOFF_CHAIN_MAX_OBJECTS {
+        note_epoch_upload(&handle, 0, 1 << 40, 1 << 40);
+    }
 }
 
 const EVERY_ROW: CompactionConfig = CompactionConfig {

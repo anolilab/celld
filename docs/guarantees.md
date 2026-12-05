@@ -316,6 +316,47 @@ continues its predecessor from the cut it paged from, and a predecessor that
 does not end exactly at that cut is not part of the chain. A legacy
 `e<epoch>.seal.json` object does not limit the chain.
 
+With epoch GC on (`CELLD_LTX_RETENTION_SECS`) and `CELLD_LTX_TRIM_SUPERSEDED=1`,
+an eviction that publishes a handoff snapshot lets the node delete, later, the epoch's per-cell L0 and L1
+objects whose last transaction the snapshot covers. It names them from the keys
+this residency uploaded, so it lists nothing. The maintenance pass deletes them
+only when the retention grace has passed since the snapshot, measured on the
+monotonic clock, and the ownership record then shows that the cell has not
+moved: it still names this node at that epoch, or it is the released form this
+node wrote for that epoch (no node, the same epoch, this node's session tag or one
+it carries for the cell; without a session, no node at that epoch). The
+ownership reads run eight at a time, ten seconds each. A
+record that names another node or another epoch drops the delete, and a failed
+read keeps it and tries it again after a back-off. With the trim on, the epoch's
+older snapshot is deleted under the same grace and ownership check, so a
+successor's chain always keeps a base. A cell evicted again during the read
+keeps its new objects for their own grace. The objects go in bulk requests of up to 1,000
+keys, at most four in flight on the node, and the rest are abandoned when the
+node stops. A restore anchors on the epoch's newest snapshot and reads only the
+objects past it. While the cell has not moved, no restore plan reads a deleted
+object: a successor claims a higher epoch only after the record leaves this
+node, and it plans after the snapshot exists. A node that lost the cell and
+publishes a late snapshot above the position its successor's chain cuts the
+epoch at must not delete the objects below that snapshot, because a restore
+bounded to that cut reads them, and the ownership check is what prevents it. A
+restore that planned against the objects before the snapshot existed and reads
+them after the delete plans once more from a fresh listing. A failed or
+abandoned delete leaves garbage that no restore reads, is logged with its first
+cause and its count by kind, and never fails the eviction. Without both
+settings, for a facet stream, and for an eviction without a snapshot, nothing is
+deleted.
+
+An eviction publishes no snapshot for a short chain born in its epoch: one
+that starts at transaction 1 in this epoch's prefix with every object uploaded
+by this residency, that the per-cell prefix covers through every acknowledged
+row, and that holds at most 16 objects. The eviction then ends in its L0-chain
+proof, which reads the position without a capture because the WAL holds nothing
+the prefix lacks, so no row is given up that the bucket cannot restore. A cell
+restored from the bucket, paged in, resumed at its own epoch, or carrying rows
+the per-cell prefix lacks, in the WAL or otherwise, keeps the snapshot,
+as does a chain of more than 16 objects, so a restore reads a bounded number
+of objects. The decision is `celld_logic::handoff::handoff_snapshot_needed`.
+
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
 filled cell reads only its local file. A chain smaller than
