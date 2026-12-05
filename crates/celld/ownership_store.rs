@@ -644,6 +644,10 @@ pub struct BucketOwnership {
     /// in flight and takes its answer, instead of reading every lease itself.
     marks_flight: tokio::sync::Mutex<()>,
     records_flight: tokio::sync::Mutex<()>,
+    /// The reads of the records gate that have begun, and the number of the one
+    /// whose answer the gate holds.
+    records_started: AtomicU64,
+    records_done: AtomicU64,
     /// How many leases the gates read, for the test of the single flight.
     #[cfg(test)]
     lease_reads: std::sync::atomic::AtomicU64,
@@ -912,6 +916,8 @@ impl BucketOwnership {
             records_gate: std::sync::Mutex::new((0, 0)),
             marks_flight: tokio::sync::Mutex::new(()),
             records_flight: tokio::sync::Mutex::new(()),
+            records_started: AtomicU64::new(0),
+            records_done: AtomicU64::new(0),
             #[cfg(test)]
             lease_reads: std::sync::atomic::AtomicU64::new(0),
             last_grant_ask: std::sync::atomic::AtomicU64::new(0),
@@ -1832,24 +1838,39 @@ impl BucketOwnership {
     /// be read counts as format 0. A kept answer older than `max_age_ms` is read
     /// again (0 always reads).
     pub(crate) async fn all_leases_at(&self, format: u32, max_age_ms: u64) -> bool {
-        let arrived = crate::asyncrt::mono_ms();
+        let arrival_seq = self.records_started.load(Ordering::SeqCst);
+        let done_at_arrival = self.records_done.load(Ordering::SeqCst);
         {
+            let now = crate::asyncrt::mono_ms();
             let gate = self.records_gate.lock().unwrap();
-            if gate.0 != 0 && arrived.saturating_sub(gate.0) < max_age_ms {
+            if gate.0 != 0 && now.saturating_sub(gate.0) < max_age_ms {
                 return gate.1 >= format;
             }
         }
-        // One read at a time: a caller that waited takes the answer of a read that
-        // began after it arrived, so a read that must be fresh still is.
+        // One read at a time. A caller that waited takes the answer of a read that
+        // began after it arrived, by the sequence of the reads and not by the
+        // clock, so a read that must be fresh still is. A read that took longer
+        // than `max_age_ms` is too old to be taken: the caller declines, as the
+        // grant does for an answer it holds that is past the bound, and never
+        // reads again behind it.
         let _flight = self.records_flight.lock().await;
         {
-            let gate = self.records_gate.lock().unwrap();
             let now = crate::asyncrt::mono_ms();
-            if gate.0 != 0 && (gate.0 >= arrived.max(1) || now.saturating_sub(gate.0) < max_age_ms)
-            {
+            let gate = self.records_gate.lock().unwrap();
+            let done = self.records_done.load(Ordering::SeqCst);
+            if max_age_ms == 0 {
+                if done > arrival_seq {
+                    return gate.1 >= format;
+                }
+            } else if done > done_at_arrival {
+                // A read finished while this caller waited: take it if it is young
+                // enough, otherwise decline.
+                return now.saturating_sub(gate.0) < max_age_ms && gate.1 >= format;
+            } else if gate.0 != 0 && now.saturating_sub(gate.0) < max_age_ms {
                 return gate.1 >= format;
             }
         }
+        let seq = self.records_started.fetch_add(1, Ordering::SeqCst) + 1;
         let now = crate::asyncrt::mono_ms();
         // A read of the leases: a test makes it slow here, so that an answer that is
         // kept never pays it.
@@ -1889,6 +1910,7 @@ impl BucketOwnership {
             Err(_) => lowest = 0,
         }
         *self.records_gate.lock().unwrap() = (now.max(1), lowest);
+        self.records_done.store(seq, Ordering::SeqCst);
         lowest >= format
     }
 
@@ -2820,6 +2842,42 @@ mod grant_tests {
             reads, 4,
             "each lease once for each gate, not once per caller"
         );
+    }
+
+    /// A caller that needs a fresh answer never takes a read that began before it
+    /// arrived, even when both are in the same millisecond.
+    #[tokio::test]
+    async fn a_fresh_ask_does_not_take_a_read_that_began_before_it() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(&bucket, "m", &lease(now_ms() + 60_000, Some(BIRTH_FORMAT))).await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(100);
+        let mut first = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        // The first read has begun.
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let second = ownership.all_leases_at(BIRTH_FORMAT, 0);
+        let (_, _) = futures_util::future::join(first, second).await;
+        assert_eq!(
+            ownership.lease_reads.load(Ordering::Relaxed),
+            2,
+            "the fresh ask reads for itself"
+        );
+    }
+
+    /// A caller that waited on a read that took longer than the bound does not
+    /// take its answer.
+    #[tokio::test]
+    async fn a_caller_that_waited_does_not_take_a_read_past_the_bound() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(&bucket, "m", &lease(now_ms() + 60_000, Some(BIRTH_FORMAT))).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(1_500);
+        let mut first = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let second = ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS);
+        let (reader, waiter) = futures_util::future::join(first, second).await;
+        assert!(reader, "the reader has its own answer");
+        assert!(!waiter, "a read older than the bound is not taken");
+        assert_eq!(ownership.lease_reads.load(Ordering::Relaxed), 1);
     }
 
     /// The grant path reads only the answer it holds: while grants are being asked,
