@@ -119,6 +119,7 @@ pub(crate) use crate::http_streams::HttpStreamSource;
 pub(crate) use crate::http_streams::HttpTransferredStream;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
+pub(crate) use crate::http_streams::TeeSkewBudget;
 pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
 pub(crate) use crate::http_streams::HTTP_STREAM_REGISTRATION_CLOSED;
 pub use crate::wake_entry::forget_wake_entry;
@@ -2366,6 +2367,10 @@ struct HeapLimitState {
     /// When the budget may buy another collection before a turn.
     external_nudge: Mutex<array_buffer_budget::NudgeBackoff>,
     external_nudges: AtomicUsize,
+    /// What every host tee this isolate starts may hold between its branches,
+    /// in total. An isolate runs one tenant's script, so the isolate is the
+    /// boundary: requests inside it share the budget.
+    tee: Arc<TeeSkewBudget>,
     /// The limit V8 gave this isolate, before any emergency extension.
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
@@ -6198,6 +6203,7 @@ impl Worker {
             external: backing_stores,
             external_nudge: Mutex::new(array_buffer_budget::NudgeBackoff::default()),
             external_nudges: AtomicUsize::new(0),
+            tee: Arc::new(TeeSkewBudget::new()),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
         });
@@ -9833,11 +9839,22 @@ fn op_asset_fetch(
     rv.set(promise_for(scope, id));
 }
 
+/// The skew budget of the isolate this scope belongs to: every tee the isolate
+/// starts draws on it. A scope that is not on a Worker isolate has nothing to
+/// charge and tees under a budget of its own.
+fn tee_budget(scope: &mut v8::PinScope) -> Arc<TeeSkewBudget> {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .map(|state| state.tee.clone())
+        .unwrap_or_else(|| Arc::new(TeeSkewBudget::new()))
+}
+
 fn tee_http_stream(
     service: &Arc<HttpStreamService>,
+    budget: Arc<TeeSkewBudget>,
     source: HttpTransferredStream,
 ) -> Result<(u64, u64), &'static str> {
-    let (ids, pump) = prepare_http_stream_tee(service, source)?;
+    let (ids, pump) = prepare_http_stream_tee(service, budget, source)?;
     asyncrt::op_handle().spawn(pump);
     Ok(ids)
 }
@@ -9873,7 +9890,8 @@ fn op_http_stream_tee(
         scope.throw_exception(exception);
         return;
     };
-    let ids = match tee_http_stream(&service, source) {
+    let budget = tee_budget(scope);
+    let ids = match tee_http_stream(&service, budget, source) {
         Ok(ids) => ids,
         Err(error) => {
             let message = v8::String::new(scope, error).unwrap();

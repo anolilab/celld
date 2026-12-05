@@ -31,6 +31,7 @@ mod e2e {
     pub mod fake_engine;
     pub mod fetch_compat;
     pub mod harness;
+    pub mod host_tee;
     pub mod hyperdrive;
     pub mod inbound_email;
     pub mod invoke;
