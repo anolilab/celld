@@ -2437,13 +2437,20 @@ async fn drive_worker(
                     started
                 }
                 Wake::BackgroundExpired => {
-                    log_background_forced();
-                    let cause = js::CancelCause::BackgroundBudget;
-                    let started = slot
-                        .turn(|worker| worker.turn_cancel_for(&mut entry, cause))
-                        .await;
-                    entry.cancel_gated_reply(cause);
-                    started
+                    // Look in once before ending it: the work may have settled
+                    // since the last turn, which only a turn observes.
+                    let started = slot.turn(|worker| worker.turn_poll(&mut entry)).await;
+                    if entry.has_background() {
+                        log_background_forced();
+                        let cause = js::CancelCause::BackgroundBudget;
+                        let cancelled = slot
+                            .turn(|worker| worker.turn_cancel_for(&mut entry, cause))
+                            .await;
+                        entry.cancel_gated_reply(cause);
+                        cancelled
+                    } else {
+                        started
+                    }
                 }
                 Wake::Expired => {
                     let bounded = entry.lingering_left(budget).is_some();
@@ -2607,6 +2614,16 @@ async fn background_bell(left: Option<Duration>) {
     match left {
         Some(left) => tokio::time::sleep(left).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Resolves after one cancellation tick when `on`, and never otherwise: the
+/// interval at which an answered event looks in on its `waitUntil` work.
+async fn poll_tick(on: bool) {
+    if on {
+        asyncrt::sleep(CANCELLATION_TICK).await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -2782,6 +2799,10 @@ async fn wake(
                         }
                     } => return Wake::Expired,
                     _ = background_bell(background_left) => return Wake::BackgroundExpired,
+                    // `waitUntil` work can settle through another event while
+                    // an op of this one is still pending, and only a turn
+                    // observes that.
+                    _ = poll_tick(entry.has_background()) => None,
                 };
                 match next {
                     Some(Some((op, result))) => return Wake::Op(op, result),
@@ -2803,11 +2824,14 @@ async fn wake(
                         return retire_wake(retire).unwrap_or(Wake::Poll);
                     }
                     Some(None) => return Wake::Idle,
-                    // Handed over, or the retire deadline; the next pass
-                    // takes it.
+                    // Handed over, the poll tick, or the retire deadline; the
+                    // next pass takes the hand-off.
                     None => {
                         if let Some(wake) = retire_wake(retire) {
                             return wake;
+                        }
+                        if entry.has_background() {
+                            return Wake::Poll;
                         }
                         continue;
                     }
@@ -2839,9 +2863,10 @@ async fn wake(
                     return cancelled;
                 }
             }
-            // Nothing of its own is outstanding, but its `waitUntil` work can
-            // settle through another event, and only a turn observes that.
-            if ops.is_empty() && entry.has_background() {
+            // Its `waitUntil` work can settle through another event whether or
+            // not an op of its own is outstanding, and only a turn observes
+            // that.
+            if entry.has_background() {
                 return Wake::Poll;
             }
             continue;
@@ -3763,16 +3788,27 @@ async fn drive_cell_inner(
                     cancelled
                 }
                 Wake::BackgroundExpired => {
-                    log_background_forced();
-                    let cause = js::CancelCause::BackgroundBudget;
-                    let cancelled = slot
+                    // Look in once before ending it; see `drive_worker`.
+                    let polled = slot
                         .turn(|worker| {
-                            let started = worker.turn_cancel_for(&mut entry, cause);
+                            let started = worker.turn_poll(&mut entry);
                             (started, worker.take_alarm_moves())
                         })
                         .await;
-                    entry.cancel_gated_reply(cause);
-                    cancelled
+                    if entry.has_background() {
+                        log_background_forced();
+                        let cause = js::CancelCause::BackgroundBudget;
+                        let cancelled = slot
+                            .turn(|worker| {
+                                let started = worker.turn_cancel_for(&mut entry, cause);
+                                (started, worker.take_alarm_moves())
+                            })
+                            .await;
+                        entry.cancel_gated_reply(cause);
+                        cancelled
+                    } else {
+                        polled
+                    }
                 }
                 Wake::Expired => {
                     entry.time_out(budget);

@@ -335,6 +335,85 @@ async fn wait_until_work_that_never_ends_is_ended_at_the_background_budget() {
     )
     .await;
     assert_eq!(server.get_text("/version").await, "v1");
+    // The object the budget ended still serves.
+    let (status, body) =
+        get_within_budget(&reqwest::Client::new(), &server.url("/do-nap?n=budget")).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body, "napped");
+}
+
+/// `waitUntil` work an object event holds open a transaction for is ended
+/// with the event: the transaction rolls back, and the object keeps serving.
+#[tokio::test]
+async fn a_wait_until_transaction_open_at_the_budget_rolls_back() {
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/do-wu-tx").await, "tx");
+    wait_until(
+        "the budget to end the transaction",
+        Duration::from_secs(20),
+        || async {
+            server
+                .log_text()
+                .contains("background_budget_forced")
+                .then_some(())
+        },
+    )
+    .await;
+    let (status, body) =
+        get_within_budget(&reqwest::Client::new(), &server.url("/do-wu-value")).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body, "none");
+}
+
+/// An answered object event whose `waitUntil` work another event settles
+/// retires when that work settles, though a timer of its own is still
+/// pending. It is not ended by the budget as one whose work never settled.
+#[tokio::test]
+async fn an_object_event_with_a_pending_timer_retires_when_its_wait_until_work_settles() {
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            ("CELLD_BACKGROUND_BUDGET_S", "2"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/do-wu-hold").await, "held");
+    assert_eq!(server.get_text("/do-wu-release").await, "released");
+    // Past the budget, which it would have ended the event at.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        !server.log_text().contains("background_budget_forced"),
+        "the budget ended work that had settled: {}",
+        server.log_text()
+    );
+}
+
+/// A streamed response can be fed by `waitUntil` work for as long as the
+/// client reads, so the budget does not end it.
+#[tokio::test]
+async fn a_streamed_response_fed_by_wait_until_work_is_not_ended_by_the_budget() {
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/stream-wait-until").await, "abc");
+    assert!(
+        !server.log_text().contains("background_budget_forced"),
+        "{}",
+        server.log_text()
+    );
 }
 
 /// A request running when its object is moved to the new deployment by force
