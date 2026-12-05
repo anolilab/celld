@@ -2371,9 +2371,13 @@ async fn fan_out_http_tee_item(
 }
 
 /// An item whose two copies cannot fit under the tee's cap together: it goes
-/// through once, when this tee holds nothing and the isolate's total is no
-/// more than one tee's cap, and is charged at its real size to both branches,
-/// so every other pump waits until it has been read.
+/// through once, when this tee holds nothing and the isolate has room for the
+/// chunk (`used + bytes` within the isolate's total, the same test the deadlock
+/// breaker uses for a full isolate, so a chunk that is not admitted is exactly
+/// one the breaker may make room for). It is charged at its real size to both
+/// branches, so every other pump waits until it has been read. A tee that holds
+/// copies nobody takes gives the chunk up after the stall window; one that
+/// holds nothing keeps waiting.
 async fn fan_out_oversize_item(
     service: &Arc<HttpStreamService>,
     first: &HttpTeeBranch,
@@ -2408,7 +2412,7 @@ async fn fan_out_oversize_item(
             }
             let held = first.counters.buffered.load(Ordering::Acquire)
                 + second.counters.buffered.load(Ordering::Acquire);
-            if held == 0 && inner.used <= HTTP_TEE_MAX_SKEW_BYTES {
+            if held == 0 && inner.used.saturating_add(bytes) <= HTTP_TEE_ISOLATE_BYTES {
                 let mut sent = [false, false];
                 for (index, branch) in [first, second].into_iter().enumerate() {
                     if !live(branch) {
@@ -3493,34 +3497,28 @@ mod tee_budget_tests {
         );
     }
 
-    /// The breaker is for a truly full isolate: an oversize chunk that waits
-    /// while the isolate still has room for it never makes it fail another
-    /// tee's copy, however long nothing is taken.
+    /// Other tees hold 40 MiB unread. A 20 MiB chunk on an empty tee is admitted
+    /// and delivered: the isolate has room for it (40 + 20 is under 64 MiB), so
+    /// it is not blocked by a full isolate and the breaker has nothing to do.
     #[tokio::test]
-    async fn the_breaker_does_not_act_while_the_isolate_has_room_for_the_chunk() {
+    async fn an_oversize_chunk_is_admitted_when_the_isolate_has_room_for_it() {
         crate::asyncrt::install_test_host_runtime();
         let budget = test_budget();
         let (other, _other_state) = branch(&budget, 1);
         let (other_two, _other_two_state) = branch(&budget, 4);
-        let (a, _a_state) = branch(&budget, 2);
-        let (b, _b_state) = branch(&budget, 3);
-        // Another tee holds 40 MiB unread. A 20 MiB chunk cannot be placed in
-        // this tee (the isolate is over one tee's cap), but 40 + 20 is under the
-        // 64 MiB the isolate may hold, so it is not a deadlock.
+        let (a, mut a_state) = branch(&budget, 2);
+        let (b, mut b_state) = branch(&budget, 3);
         fill(&other, 32);
         fill(&other_two, 8);
         let service = Arc::new(HttpStreamService::default());
         let termination = HttpStreamTermination::new();
-        let outcome = crate::asyncrt::timeout(
-            WINDOW * 3,
-            fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 20 * MIB]), &termination),
-        )
-        .await
-        .map(|_| ())
-        .expect_err("a tee blocked only by the isolate was given up");
-        let _ = outcome;
-        assert!(!a.counters.revoked.load(Ordering::Acquire));
-        assert!(!b.counters.revoked.load(Ordering::Acquire));
+        let outcome =
+            fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 20 * MIB]), &termination)
+                .now_or_never()
+                .expect("an oversize chunk waited though the isolate had room");
+        assert_eq!(outcome, Some((true, true)));
+        assert!(matches!(a_state.recv().await, Some(Ok(bytes)) if bytes.len() == 20 * MIB));
+        assert!(matches!(b_state.recv().await, Some(Ok(bytes)) if bytes.len() == 20 * MIB));
         assert!(!other.counters.revoked.load(Ordering::Acquire));
         assert!(!other_two.counters.revoked.load(Ordering::Acquire));
     }
