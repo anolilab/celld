@@ -11,7 +11,7 @@ use crate::claim_provenance::{self, Claimed};
 static IDS_MINTED: AtomicU64 = AtomicU64::new(0);
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
 static FIRST_CLAIMS: AtomicU64 = AtomicU64::new(0);
-static EVICTIONS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static EVICTIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// How an eviction that passed its durability barrier left the cell's restore
 /// artifact.
@@ -28,6 +28,9 @@ pub(crate) enum EvictionOutcome {
     PublishFailed,
     /// The cell never committed a write, so there is nothing to snapshot.
     Empty,
+    /// The cell's L0 chain, born in its epoch and short, is the restore
+    /// artifact: no snapshot was attempted and the cell holds data.
+    Chain,
 }
 
 impl EvictionOutcome {
@@ -38,6 +41,7 @@ impl EvictionOutcome {
             Self::OverBudget => 2,
             Self::PublishFailed => 3,
             Self::Empty => 4,
+            Self::Chain => 5,
         }
     }
 }
@@ -75,6 +79,7 @@ pub(crate) fn to_json() -> serde_json::Value {
             "over_budget": count(EvictionOutcome::OverBudget.slot()),
             "publish_failed": count(EvictionOutcome::PublishFailed.slot()),
             "empty": count(EvictionOutcome::Empty.slot()),
+            "chain": count(EvictionOutcome::Chain.slot()),
         },
     });
     counters
@@ -93,7 +98,7 @@ pub(crate) struct Counts {
     pub claims: u64,
     pub first_claims: u64,
     /// In `EvictionOutcome::slot` order.
-    pub evictions: [u64; 5],
+    pub evictions: [u64; 6],
     pub provenance: claim_provenance::Counts,
 }
 

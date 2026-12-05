@@ -73,3 +73,61 @@ fn a_restore_whose_planned_snapshot_was_replaced_plans_again_and_succeeds() {
         assert_eq!(rows(&next.path), [1, 2]);
     });
 }
+
+fn l0_key(txid: u64) -> ObjPath {
+    ObjPath::from(format!(
+        "{PREFIX}cells/{CELL}/ltx/e1/0000/{}",
+        celld_ltx::ltx::format_filename(TXID(txid), TXID(txid))
+    ))
+}
+
+/// A restore that planned against the L0 objects of an epoch before its
+/// snapshot existed, and reads them after the maintenance pass deleted them,
+/// plans again from a fresh listing and restores from the snapshot.
+#[test]
+fn a_restore_planned_against_objects_a_trim_then_deletes_plans_again_and_succeeds() {
+    run(async {
+        let rig = rig();
+        let path = first_lifetime(&rig).await;
+        synced(&rig).await;
+        write(&path, "INSERT INTO t VALUES (2);");
+        synced(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        // The snapshot appears, and the objects it covers go, when the restore
+        // first reads one of them.
+        let snapshot = rig
+            .store
+            .inner
+            .get(&snapshot_key(2))
+            .await
+            .expect("the snapshot")
+            .bytes()
+            .await
+            .expect("its bytes");
+        rig.store
+            .inner
+            .delete(&snapshot_key(2))
+            .await
+            .expect("hide it");
+        *rig.store.swap_on_first_get.lock().unwrap() = Some(Swap {
+            trigger: l0_key(1),
+            puts: vec![(snapshot_key(2), snapshot)],
+            deletes: vec![l0_key(1), l0_key(2)],
+        });
+
+        let next = rig
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(2, false, false)
+            })
+            .await
+            .expect("the restore plans again from a fresh listing");
+
+        assert_eq!(rows(&next.path), [1, 2]);
+    });
+}
