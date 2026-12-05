@@ -114,11 +114,22 @@ fn tee_item_cost(item: &Result<Vec<u8>, String>) -> u64 {
     length.max(HTTP_TEE_ITEM_FLOOR_BYTES)
 }
 
+/// Test hook: called as a branch is revoked, with the budget lock held, so a
+/// test can look at the registry at that moment.
+#[cfg(test)]
+type TeeProbe = Box<dyn Fn(u64) + Send>;
+#[cfg(test)]
+static TEE_REVOKE_PROBE: std::sync::Mutex<Option<TeeProbe>> = std::sync::Mutex::new(None);
+
 impl TeeBudgetInner {
     /// Return a branch's outstanding bytes to the total and take it out of
     /// the budget, once: the counters read zero afterwards and a later drop,
     /// receive or send of that branch finds it revoked.
     fn revoke(&mut self, stream_id: u64) {
+        #[cfg(test)]
+        if let Some(probe) = TEE_REVOKE_PROBE.lock().unwrap().as_ref() {
+            probe(stream_id);
+        }
         if let Some(counters) = self.branches.remove(&stream_id) {
             counters.revoked.store(true, Ordering::Release);
             let outstanding = counters.buffered.swap(0, Ordering::AcqRel);
@@ -2234,14 +2245,11 @@ async fn send_http_tee_item(
                     if victim.is_none() && isolate_full {
                         victim = break_isolate_deadlock(&mut inner, budget_idle, window);
                     }
-                    if let Some(victim) = victim {
-                        inner.revoke(victim);
-                    }
                     victim
                 };
                 match act {
                     Some(victim) => {
-                        service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
+                        fail_tee_victim(service, &branch.budget, victim);
                         if victim == branch.stream_id {
                             return HttpTeeSendOutcome::BranchClosed;
                         }
@@ -2302,8 +2310,17 @@ fn break_isolate_deadlock(
         .max_by_key(|(id, counters)| (counters.buffered.load(Ordering::Acquire), u64::MAX - **id))
         .map(|(id, _)| *id)?;
     inner.last_break_ms = Some(now);
-    inner.revoke(victim);
     Some(victim)
+}
+
+/// Fail the victim a pump picked. The registry entry is replaced first, under
+/// the registry lock, so no new lease can see the branch as available and read
+/// data it holds; only then are its counters revoked and its bytes returned to
+/// the budget. Done the other way round, a concurrent checkout in between could
+/// complete a read of buffered data that should have been the skew error.
+fn fail_tee_victim(service: &HttpStreamService, budget: &TeeSkewBudget, victim: u64) {
+    service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
+    budget.inner.lock().unwrap().revoke(victim);
 }
 
 /// How long a blocked pump sleeps before it looks again. Until the stall window
@@ -2412,7 +2429,15 @@ async fn fan_out_oversize_item(
             }
             let held = first.counters.buffered.load(Ordering::Acquire)
                 + second.counters.buffered.load(Ordering::Acquire);
-            if held == 0 && inner.used.saturating_add(bytes) <= HTTP_TEE_ISOLATE_BYTES {
+            // A chunk the isolate could hold goes through when it has room for
+            // it. One larger than the whole isolate can never have room: it goes
+            // through, at full size, only when nothing else is held at all.
+            let room = if bytes > HTTP_TEE_ISOLATE_BYTES {
+                inner.used == 0
+            } else {
+                inner.used.saturating_add(bytes) <= HTTP_TEE_ISOLATE_BYTES
+            };
+            if held == 0 && room {
                 let mut sent = [false, false];
                 for (index, branch) in [first, second].into_iter().enumerate() {
                     if !live(branch) {
@@ -2462,16 +2487,18 @@ async fn fan_out_oversize_item(
                 .collect();
             let mut victim = choose_tee_victim(&candidates, 1, idle >= window);
             // The breaker only when the isolate is truly full.
-            if victim.is_none() && inner.used.saturating_add(bytes) > HTTP_TEE_ISOLATE_BYTES {
+            // The breaker makes room for a chunk that could fit; it never acts for
+            // one larger than the whole isolate, which no room can ever hold.
+            if victim.is_none()
+                && bytes <= HTTP_TEE_ISOLATE_BYTES
+                && inner.used.saturating_add(bytes) > HTTP_TEE_ISOLATE_BYTES
+            {
                 victim = break_isolate_deadlock(&mut inner, budget_idle, window);
-            }
-            if let Some(victim) = victim {
-                inner.revoke(victim);
             }
             victim
         };
         if let Some(victim) = victim {
-            service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
+            fail_tee_victim(service, &first.budget, victim);
             idle_since = asyncrt::mono_ms();
             budget_idle_since = asyncrt::mono_ms();
             continue;
@@ -3569,5 +3596,104 @@ mod tee_budget_tests {
             "the breaker failed none of A's copies"
         );
         assert!(matches!(b1_state.recv().await, Some(Ok(bytes)) if bytes.len() == 40 * MIB));
+    }
+
+    /// A copy that is being failed is already failed in the registry by the time
+    /// its counters are revoked: a read that gets in between sees the skew error,
+    /// never the data the branch still holds.
+    #[tokio::test]
+    async fn a_failed_copy_yields_the_skew_error_never_its_data() {
+        crate::asyncrt::install_test_host_runtime();
+        // The process's own service: it is bound to the test runtime's clock, so
+        // a checkout works.
+        let service = http_stream_service();
+        let budget = test_budget();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let counters = Arc::new(TeeBranchCounters::default());
+        let id = 9_999_002;
+        {
+            let mut state = service.state.lock().unwrap();
+            state.sources.insert(
+                id,
+                HttpStreamEntry::new(
+                    1,
+                    u64::MAX,
+                    HttpStreamSource::TeeBranch(TeeBranchState {
+                        receiver,
+                        stream_id: id,
+                        counters: Arc::clone(&counters),
+                        budget: Arc::clone(&budget),
+                    }),
+                ),
+            );
+        }
+        budget.inner.lock().unwrap().branches.insert(id, counters);
+        sender.send(Ok(vec![7; MIB])).unwrap();
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (service, reads) = (service.clone(), reads.clone());
+            *TEE_REVOKE_PROBE.lock().unwrap() = Some(Box::new(move |revoked| {
+                // The moment the counters go: a reader that checks the branch
+                // out now must not be handed its data.
+                if revoked == id {
+                    let read = http_stream_read(service.clone(), id).now_or_never();
+                    reads.lock().unwrap().push(read);
+                }
+            }));
+        }
+        fail_tee_victim(&service, &budget, id);
+        *TEE_REVOKE_PROBE.lock().unwrap() = None;
+        let reads = reads.lock().unwrap();
+        assert!(!reads.is_empty(), "the counters were never revoked");
+        for read in reads.iter() {
+            assert!(
+                !matches!(read, Some(Ok(Some(_)))),
+                "a failed copy yielded its data: {read:?}"
+            );
+        }
+    }
+
+    /// A chunk larger than the whole isolate goes through, at full size, on an
+    /// empty tee in an empty isolate.
+    #[tokio::test]
+    async fn a_chunk_larger_than_the_isolate_goes_through_an_empty_isolate() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (a, mut a_state) = branch(&budget, 1);
+        let (b, mut b_state) = branch(&budget, 2);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let outcome =
+            fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 100 * MIB]), &termination)
+                .now_or_never()
+                .expect("a chunk over the isolate total waited in an empty isolate");
+        assert_eq!(outcome, Some((true, true)));
+        assert_eq!(used(&budget), 200 * MIB as u64, "charged at full size");
+        assert!(matches!(a_state.recv().await, Some(Ok(bytes)) if bytes.len() == 100 * MIB));
+        assert!(matches!(b_state.recv().await, Some(Ok(bytes)) if bytes.len() == 100 * MIB));
+    }
+
+    /// While another tee holds 10 MiB unread, a chunk larger than the isolate
+    /// waits, and however long nothing is taken it never makes the breaker fail
+    /// that tee's copy: no room it could make would ever hold the chunk.
+    #[tokio::test]
+    async fn a_chunk_larger_than_the_isolate_never_makes_the_breaker_fail_a_copy() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (other, _other_state) = branch(&budget, 1);
+        let (a, _a_state) = branch(&budget, 2);
+        let (b, _b_state) = branch(&budget, 3);
+        fill(&other, 10);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let outcome = crate::asyncrt::timeout(
+            WINDOW * 3,
+            fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 100 * MIB]), &termination),
+        )
+        .await;
+        assert!(outcome.is_err(), "the chunk was placed or given up");
+        assert!(!other.counters.revoked.load(Ordering::Acquire));
+        assert!(!a.counters.revoked.load(Ordering::Acquire));
+        assert!(!b.counters.revoked.load(Ordering::Acquire));
     }
 }
