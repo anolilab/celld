@@ -1410,6 +1410,11 @@ pub struct LtxRepl {
     /// directory exists before the handle does, so a prune must treat these as
     /// held. Read and written under `replica_close_gate`.
     activating: Arc<Mutex<BTreeMap<(String, u64), usize>>>,
+    /// Epochs a prune is deleting right now. Exclusive, unlike `activating`:
+    /// an activation of one of these refuses instead of creating or installing
+    /// into a directory that is half removed. Read and written under
+    /// `replica_close_gate`.
+    pruning: Arc<Mutex<BTreeSet<(String, u64)>>>,
     /// Whether the boot sweep of superseded epochs has been started.
     boot_swept: AtomicBool,
     /// Keys whose owned blocking close failed before it proved that it took
@@ -1810,6 +1815,7 @@ impl LtxRepl {
             stopped_cells: Arc::new(Mutex::new(BTreeMap::new())),
             replica_close_gate: Mutex::new(()),
             activating: Arc::new(Mutex::new(BTreeMap::new())),
+            pruning: Arc::new(Mutex::new(BTreeSet::new())),
             boot_swept: AtomicBool::new(false),
             failed_release_closes: Arc::new(Mutex::new(BTreeSet::new())),
             replica_close_stop,
@@ -2627,10 +2633,29 @@ impl LtxRepl {
                     .contains_key(&(cell.to_string(), epoch)),
                 "managed replica close is incomplete for {cell} epoch {epoch}"
             );
+            anyhow::ensure!(
+                !self
+                    .pruning
+                    .lock()
+                    .unwrap()
+                    .contains(&(cell.to_string(), epoch)),
+                "epoch {epoch} of {cell} is being pruned; retry the activation"
+            );
+            // Listed before the gate opens, so a prune cannot claim it next.
+            *self
+                .activating
+                .lock()
+                .unwrap()
+                .entry((cell.to_string(), epoch))
+                .or_default() += 1;
         }
         // Held until the handle is installed, so a prune never sees the
         // directory created next as abandoned.
-        let _activating = self.hold_epoch(cell, epoch);
+        let _activating = ActivatingGuard {
+            gate: &self.replica_close_gate,
+            keys: &self.activating,
+            key: (cell.to_string(), epoch),
+        };
         // An activation that no claim preceded (a preserved restart) queues its
         // cell too; one a claim just queued is already there.
         if let Some(registry) = &self.registry {
@@ -5032,20 +5057,16 @@ impl LtxRepl {
         let _claim = {
             let _close_gate = self.replica_close_gate.lock().unwrap();
             if self.activating.lock().unwrap().contains_key(&key)
+                || self.pruning.lock().unwrap().contains(&key)
                 || self.cells.lock().unwrap().contains_key(&key)
                 || self.stopped_cells.lock().unwrap().contains_key(&key)
             {
                 return false;
             }
-            *self
-                .activating
-                .lock()
-                .unwrap()
-                .entry(key.clone())
-                .or_default() += 1;
-            ActivatingGuard {
+            self.pruning.lock().unwrap().insert(key.clone());
+            PruningGuard {
                 gate: &self.replica_close_gate,
-                keys: &self.activating,
+                keys: &self.pruning,
                 key,
             }
         };
@@ -6731,5 +6752,20 @@ impl Drop for ActivatingGuard<'_> {
                 keys.remove(&self.key);
             }
         }
+    }
+}
+
+/// The exclusive claim of a prune on an epoch, cleared once its delete has
+/// returned, whether it worked or not.
+struct PruningGuard<'a> {
+    gate: &'a Mutex<()>,
+    keys: &'a Mutex<BTreeSet<(String, u64)>>,
+    key: (String, u64),
+}
+
+impl Drop for PruningGuard<'_> {
+    fn drop(&mut self) {
+        let _close_gate = self.gate.lock().unwrap();
+        self.keys.lock().unwrap().remove(&self.key);
     }
 }

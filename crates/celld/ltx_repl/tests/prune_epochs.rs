@@ -241,3 +241,45 @@ fn an_epoch_a_removal_holds_survives_a_prune() {
         assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 1);
     });
 }
+
+#[test]
+fn an_activation_of_an_epoch_being_pruned_refuses_and_creates_nothing() {
+    run(async {
+        let rig = rig();
+        // A prune has claimed the epoch and its delete is in flight.
+        rig.ltx.pruning.lock().unwrap().insert((CELL.to_owned(), 4));
+
+        let refused = rig.ltx.activate(options(4, true, false)).await;
+        let message = format!("{:#}", refused.err().expect("the activation refuses"));
+        assert!(message.contains("being pruned"), "{message}");
+        assert!(!present(&rig, CELL, 4), "no directory is created under it");
+        assert!(rig.ltx.activating.lock().unwrap().is_empty());
+        assert!(rig.ltx.cells.lock().unwrap().is_empty());
+
+        // The claim ends with the delete, and the epoch activates again.
+        rig.ltx.pruning.lock().unwrap().clear();
+        rig.ltx
+            .activate(options(4, true, false))
+            .await
+            .expect("activate after the prune");
+        assert!(present(&rig, CELL, 4));
+    });
+}
+
+#[test]
+fn a_prune_skips_an_epoch_another_prune_is_deleting() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+        rig.ltx.pruning.lock().unwrap().insert((CELL.to_owned(), 1));
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert!(present(&rig, CELL, 1));
+
+        rig.ltx.pruning.lock().unwrap().clear();
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 1);
+        assert!(
+            rig.ltx.pruning.lock().unwrap().is_empty(),
+            "the claim is cleared after the delete"
+        );
+    });
+}
