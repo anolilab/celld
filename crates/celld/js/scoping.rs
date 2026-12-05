@@ -354,6 +354,7 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__op_timer",
     "__timer_origin",
     "__timer_live",
+    "__timer_now",
     "__timers_orphaned",
     "__isolate_condemn",
     "__timer_alloc",

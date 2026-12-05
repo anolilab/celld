@@ -93,6 +93,9 @@ export default {
     if (url.pathname === "/join") {
       const flight = flights.get("k");
       if (!flight) return Response.json({ error: "no-flight" });
+      // A Worker can replace the clock, and the system clock can move. The
+      // time the timer has left is measured on the host's monotonic clock.
+      Date.now = () => 4e15;
       await flight;
       // The waiter's own next timer, armed in the checkpoint that resumes it.
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -219,5 +222,65 @@ fn a_loop_that_sleeps_on_a_timer_ends_with_its_event() {
         }
         let later = fetch(&mut worker, "/ticks")["ticks"].as_u64().unwrap();
         assert_eq!(later, after_end, "the ended loop kept running");
+    });
+}
+
+const MANY_TIMERS: &str = r#"
+export default {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    // Starts a timer far past the test and never answers, so the request ends
+    // only when its client hangs up.
+    if (path === "/arm") {
+      setTimeout(() => {}, 3600000);
+      await new Promise(() => {});
+    }
+    if (path === "/conversions") {
+      let calls = 0;
+      setTimeout(() => {}, { valueOf() { calls++; return 10; } });
+      return Response.json({ calls });
+    }
+    if (path === "/count") {
+      return Response.json({ orphaned: globalThis.__celld_orphaned_timers?.() ?? -1 });
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
+"#;
+
+/// A cell whose events each start a long timer and end leaves the timers
+/// waiting for a live event, and a timer op's entry in the process-wide cancel
+/// table goes with the op however it ends. Neither grows past a bound: the
+/// table holds only what is live, and a cell keeps at most 1024 timers.
+#[test]
+fn the_timers_that_ended_events_leave_stay_bounded() {
+    on_engine_thread(|| {
+        // The harness exposes its orphan count only when asked.
+        std::env::set_var("CELLD_TEST_PROBES", "1");
+        let mut worker = load(MANY_TIMERS, "many-timers");
+        let table_before = timer_cancels().lock().unwrap().len();
+        for round in 0..1100u128 {
+            let (mut entry, _reply, _) = begin(&mut worker, "http://test/arm", 8_000 + round);
+            hang_up(&mut worker, &mut entry);
+            drop(entry);
+        }
+        let orphaned = fetch(&mut worker, "/count")["orphaned"].as_i64().unwrap();
+        assert_eq!(orphaned, 1024, "the cell keeps its newest 1024 timers");
+        let table_after = timer_cancels().lock().unwrap().len();
+        assert!(
+            table_after <= table_before + 1024,
+            "the cancel table grew from {table_before} to {table_after}"
+        );
+    });
+}
+
+/// The delay of a timer is converted once, whatever its type, and the number
+/// is what the timer is armed with.
+#[test]
+fn a_timer_delay_is_converted_once() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "delay-conversion");
+        let body = fetch(&mut worker, "/conversions");
+        assert_eq!(body["calls"], 1, "{body}");
     });
 }

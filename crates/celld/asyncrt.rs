@@ -489,7 +489,12 @@ pub type OpFuture = Pin<Box<dyn Future<Output = Result<OpOut, String>> + Send>>;
 pub enum OpLifetime {
     Handler,
     IoContext,
+    /// Runs while its event does but cannot keep it alive, and is dropped with
+    /// it: whoever holds its promise subscribes again in a later event.
     Unrefed,
+    /// Unreferenced like `Unrefed`, but its holder cannot subscribe again (a
+    /// write whose stream queues behind it), so ending its event rejects it.
+    UnrefedSettled,
 }
 
 /// One enqueued operation, waiting for a driver to take it.
@@ -572,6 +577,14 @@ pub(crate) fn enqueue_unrefed<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> u64 {
     enqueue_with_lifetime(future, OpLifetime::Unrefed)
+}
+
+/// Register an unreferenced operation that is rejected, not dropped, when its
+/// event ends.
+pub(crate) fn enqueue_unrefed_settled<T: Into<OpOut>>(
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue_with_lifetime(future, OpLifetime::UnrefedSettled)
 }
 
 pub fn drain_spawns() -> Vec<(u64, OpFuture, OpLifetime, Option<u64>)> {
