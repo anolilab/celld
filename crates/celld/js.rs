@@ -10030,9 +10030,10 @@ fn op_timer(
     // the promises built on it settle; one armed afterwards must not fire too,
     // or a loop that sleeps on a timer would wake once per turn of the
     // isolate for as long as it lives. It stays pending, as it always did.
-    if current_reaction_or_untracked_io_context(scope)
-        .is_some_and(|context| context.ended().is_some())
-    {
+    // Only a tracked continuation says so: untracked code runs under whichever
+    // entry's turn it is, which may be an ended one, and a live request
+    // resumed there must still get its timer.
+    if current_reaction_io_context(scope).is_some_and(|context| context.ended().is_some()) {
         if let Some(resolver) = v8::PromiseResolver::new(scope) {
             rv.set(resolver.get_promise(scope).into());
         }

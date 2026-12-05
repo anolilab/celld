@@ -94,6 +94,8 @@ export default {
       const flight = flights.get("k");
       if (!flight) return Response.json({ error: "no-flight" });
       await flight;
+      // The waiter's own next timer, armed in the checkpoint that resumes it.
+      await new Promise((resolve) => setTimeout(resolve, 10));
       outcomeB = "resolved";
       return Response.json({ outcomeB });
     }
