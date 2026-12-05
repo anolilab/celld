@@ -289,6 +289,54 @@ async fn an_answered_durable_object_event_with_a_leftover_timer_does_not_pin_a_s
     assert_eq!(server.get_text("/version").await, "v2");
 }
 
+/// A call another event's turn starts for an event that has retired cannot be
+/// handed back to it. It is rejected, so whoever awaits it is told, and does
+/// not vanish with its resolver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_started_for_a_retired_event_rejects_instead_of_vanishing() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    assert_eq!(server.get_text("/do-arm-stale").await, "armed");
+    assert_eq!(server.get_text("/do-release-stale").await, "released");
+    wait_until(
+        "the stale call to settle",
+        Duration::from_secs(10),
+        || async {
+            let outcome = server.get_text("/do-handoff-outcome").await;
+            (outcome != "unset").then_some(outcome)
+        },
+    )
+    .await
+    .split_once("rejected: ")
+    .map(|(_, reason)| assert!(reason.contains("has ended"), "{reason}"))
+    .expect("the call was rejected, not answered");
+}
+
+/// `waitUntil` work that never settles ends at the background budget, which
+/// the node logs, and the node keeps serving.
+#[tokio::test]
+async fn wait_until_work_that_never_ends_is_ended_at_the_background_budget() {
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/pin").await, "pinned");
+    assert_eq!(server.get_text("/do-hang?n=budget").await, "hung");
+    wait_until(
+        "the budget to end the work",
+        Duration::from_secs(20),
+        || async {
+            let log = server.log_text();
+            (log.matches("background_budget_forced").count() >= 2).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(server.get_text("/version").await, "v1");
+}
+
 /// A request running when its object is moved to the new deployment by force
 /// is ended, though its client is still connected: the node answers 503 with
 /// `Retry-After` and says why, and asking again is served.

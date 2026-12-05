@@ -42,7 +42,11 @@ APIs, and Wrangler configuration.
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing
   a cursor stay allowed, so the unwinding leaves nothing open. Work a client
-  hang-up leaves in `waitUntil` is not ended, so it keeps its access.
+  hang-up leaves in `waitUntil` is not ended, so it keeps its access. It is ended
+  by the background budget instead: `CELLD_BACKGROUND_BUDGET_S` (default 30)
+  after the handler answered, with a `background_budget_forced` log line. An
+  answered event whose `waitUntil` work waits only on a promise another request
+  resolves stays alive until that request settles it or the budget runs out.
   An isolate remembers the ids of the last 262144 events it ended; a
   continuation of an event that completed normally is never refused. Past that
   many in one isolate, the continuations of older events are refused as well,

@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 // RuntimeManager is the V8 cell-host arm, so its executor and observability
 // clocks remain ambient.
@@ -2405,64 +2406,98 @@ async fn drive_worker(
     }
     after_turn(&entry);
 
-    while !entry.finished() {
-        let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget, retire).await;
-        let started = match wake {
-            Wake::Op(op, result) => {
-                slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
-                    .await
-            }
-            Wake::GatedReply(completion) => {
-                entry.finish_gated_reply(completion);
-                Vec::new()
-            }
-            Wake::CancelGatedReply => {
-                entry.cancel_gated_reply(js::CancelCause::Client);
-                Vec::new()
-            }
-            Wake::CrossEntryGateChanged => {
-                entry.finish_cross_entry_gates();
-                Vec::new()
-            }
-            Wake::Cancelled { cause } => {
-                if cause == js::CancelCause::Superseded {
-                    retire = None;
+    loop {
+        while !entry.finished() {
+            let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget, retire).await;
+            let started = match wake {
+                Wake::Op(op, result) => {
+                    slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
+                        .await
                 }
-                let started = slot
-                    .turn(|worker| worker.turn_cancel_for(&mut entry, cause))
-                    .await;
-                entry.cancel_gated_reply(cause);
-                started
-            }
-            Wake::Expired => {
-                let bounded = entry.lingering_left(budget).is_some();
-                entry.time_out(budget);
-                // An event the budget bounds ends with it: its sockets are
-                // closed, as when an event retires, and the work that lives
-                // as long as the event is dropped.
-                if bounded {
+                Wake::GatedReply(completion) => {
+                    entry.finish_gated_reply(completion);
+                    Vec::new()
+                }
+                Wake::CancelGatedReply => {
+                    entry.cancel_gated_reply(js::CancelCause::Client);
+                    Vec::new()
+                }
+                Wake::CrossEntryGateChanged => {
                     entry.finish_cross_entry_gates();
-                    abort_ops(&mut ops, &mut entry);
+                    Vec::new()
                 }
-                Vec::new()
+                Wake::Cancelled { cause } => {
+                    if cause == js::CancelCause::Superseded {
+                        retire = None;
+                    }
+                    let started = slot
+                        .turn(|worker| worker.turn_cancel_for(&mut entry, cause))
+                        .await;
+                    entry.cancel_gated_reply(cause);
+                    started
+                }
+                Wake::BackgroundExpired => {
+                    log_background_forced();
+                    let cause = js::CancelCause::BackgroundBudget;
+                    let started = slot
+                        .turn(|worker| worker.turn_cancel_for(&mut entry, cause))
+                        .await;
+                    entry.cancel_gated_reply(cause);
+                    started
+                }
+                Wake::Expired => {
+                    let bounded = entry.lingering_left(budget).is_some();
+                    entry.time_out(budget);
+                    // An event the budget bounds ends with it: its sockets are
+                    // closed, as when an event retires, and the work that lives
+                    // as long as the event is dropped.
+                    if bounded {
+                        entry.finish_cross_entry_gates();
+                        abort_ops(&mut ops, &mut entry);
+                    }
+                    Vec::new()
+                }
+                Wake::Idle => {
+                    entry.stuck();
+                    Vec::new()
+                }
+                Wake::PendingEventIdle => {
+                    slot.turn(|worker| worker.turn_cancel_pending_events(&mut entry))
+                        .await
+                }
+                Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
+            };
+            if entry.keeps_native_ops() {
+                adopt(&mut ops, started);
+            } else {
+                drop(started);
+                abort_ops(&mut ops, &mut entry);
             }
-            Wake::Idle => {
-                entry.stuck();
-                Vec::new()
-            }
-            Wake::PendingEventIdle => {
-                slot.turn(|worker| worker.turn_cancel_pending_events(&mut entry))
-                    .await
-            }
-            Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
-        };
-        if entry.keeps_native_ops() {
-            adopt(&mut ops, started);
-        } else {
-            drop(started);
-            abort_ops(&mut ops, &mut entry);
+            after_turn(&entry);
         }
-        after_turn(&entry);
+        // Another event's turn can hand this one an op after the driver's
+        // last take and before it retires. Take once more: a finished event
+        // that keeps native work resumes the drive with it, and one that does
+        // not will never poll it, so its promise rejects instead of pending
+        // for ever.
+        if !entry.io_context().has_handed_ops() {
+            break;
+        }
+        if entry.keeps_native_ops() {
+            let trailing = entry.take_handed_ops();
+            if trailing.is_empty() {
+                break;
+            }
+            adopt(&mut ops, trailing);
+            after_turn(&entry);
+            continue;
+        }
+        if !slot
+            .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
+            .await
+        {
+            break;
+        }
     }
 
     on_finish(&entry);
@@ -2488,6 +2523,8 @@ enum Wake {
     Cancelled { cause: js::CancelCause },
     /// It ran past the handler budget without answering.
     Expired,
+    /// Its `waitUntil` work ran past the background budget after it answered.
+    BackgroundExpired,
     /// Nothing outstanding could ever move it.
     Idle,
     /// A nested Worker entrypoint is pending without native work. Reject that
@@ -2564,6 +2601,24 @@ async fn retire_bell(bell: Option<Notified<'_>>) {
     }
 }
 
+/// Resolves when the time `waitUntil` work has left is spent. Never resolves
+/// for an event with none.
+async fn background_bell(left: Option<Duration>) {
+    match left {
+        Some(left) => tokio::time::sleep(left).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Say that the background budget ended an event's `waitUntil` work.
+fn log_background_forced() {
+    tracing::warn!(
+        event = "background_budget_forced",
+        budget_s = js::background_budget().as_secs(),
+        "waitUntil work outlived its budget after the handler answered; ending the event"
+    );
+}
+
 /// Wait for whichever comes first, holding no isolate.
 ///
 /// This is the whole of what a request does between turns, and it is
@@ -2611,6 +2666,14 @@ async fn wake(
             // The handler settled, so neither its reply gate nor waitUntil
             // work is charged to the handler budget. Poll both because the
             // background can progress while the gate owns the reply.
+            //
+            // `waitUntil` work has its own, shorter budget, counted from the
+            // answer. Every wait below ends within a cancellation tick or
+            // listens for it, so this is read on each pass.
+            let background_left = entry.background_left(js::background_budget());
+            if background_left.is_some_and(|left| left.is_zero()) {
+                return Wake::BackgroundExpired;
+            }
             let request_id = entry.request_id();
             let (gated_reply, context) = entry.gated_reply_and_io_context();
             if let Some(gated_reply) = gated_reply {
@@ -2625,6 +2688,7 @@ async fn wake(
                             completion = gated_reply => Some(Wake::GatedReply(completion)),
                             _ = context.handed_ready() => None,
                             _ = retire_bell(retired) => None,
+                            _ = background_bell(background_left) => Some(Wake::BackgroundExpired),
                         }
                     } else {
                         asyncrt::select_biased! {
@@ -2633,6 +2697,7 @@ async fn wake(
                             result = ops.next() => result.map(|(op, result)| Wake::Op(op, result)),
                             _ = context.handed_ready() => None,
                             _ = retire_bell(retired) => None,
+                            _ = background_bell(background_left) => Some(Wake::BackgroundExpired),
                         }
                     };
                     match next {
@@ -2716,9 +2781,27 @@ async fn wake(
                             None => std::future::pending().await,
                         }
                     } => return Wake::Expired,
+                    _ = background_bell(background_left) => return Wake::BackgroundExpired,
                 };
                 match next {
                     Some(Some((op, result))) => return Wake::Op(op, result),
+                    // Answered, running `waitUntil` work, with no op of its
+                    // own: that work can settle through another event, so
+                    // look in on it instead of concluding the event waits on
+                    // nothing and abandoning the work.
+                    Some(None) if entry.has_background() => {
+                        let retired = match arm_retire(retire, true) {
+                            Ok(bell) => bell,
+                            Err(wake) => return wake,
+                        };
+                        asyncrt::select_biased! {
+                            "an op another turn hands over wins a tie with the poll tick";
+                            _ = context.handed_ready() => {},
+                            _ = retire_bell(retired) => {},
+                            _ = asyncrt::sleep(CANCELLATION_TICK) => {},
+                        }
+                        return retire_wake(retire).unwrap_or(Wake::Poll);
+                    }
                     Some(None) => return Wake::Idle,
                     // Handed over, or the retire deadline; the next pass
                     // takes it.
@@ -2755,6 +2838,11 @@ async fn wake(
                 ) {
                     return cancelled;
                 }
+            }
+            // Nothing of its own is outstanding, but its `waitUntil` work can
+            // settle through another event, and only a turn observes that.
+            if ops.is_empty() && entry.has_background() {
+                return Wake::Poll;
             }
             continue;
         };
@@ -3638,78 +3726,111 @@ async fn drive_cell_inner(
     }
 
     let mut retire = binds.then_some(&*slot);
-    while !entry.finished() {
-        let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget, retire).await;
-        let (started, moves) = match wake {
-            Wake::Op(op, result) => {
-                slot.turn(|worker| {
-                    let started = worker.turn_deliver(&mut entry, op, result);
-                    (started, worker.take_alarm_moves())
-                })
-                .await
-            }
-            Wake::GatedReply(completion) => {
-                entry.finish_gated_reply(completion);
-                (Vec::new(), Vec::new())
-            }
-            Wake::CancelGatedReply => {
-                entry.cancel_gated_reply(js::CancelCause::Client);
-                (Vec::new(), Vec::new())
-            }
-            Wake::CrossEntryGateChanged => {
-                entry.finish_cross_entry_gates();
-                (Vec::new(), Vec::new())
-            }
-            Wake::Cancelled { cause } => {
-                if cause == js::CancelCause::Superseded {
-                    retire = None;
-                }
-                let cancelled = slot
-                    .turn(|worker| {
-                        let started = worker.turn_cancel_for(&mut entry, cause);
+    loop {
+        while !entry.finished() {
+            let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget, retire).await;
+            let (started, moves) = match wake {
+                Wake::Op(op, result) => {
+                    slot.turn(|worker| {
+                        let started = worker.turn_deliver(&mut entry, op, result);
                         (started, worker.take_alarm_moves())
                     })
-                    .await;
-                entry.cancel_gated_reply(cause);
-                cancelled
+                    .await
+                }
+                Wake::GatedReply(completion) => {
+                    entry.finish_gated_reply(completion);
+                    (Vec::new(), Vec::new())
+                }
+                Wake::CancelGatedReply => {
+                    entry.cancel_gated_reply(js::CancelCause::Client);
+                    (Vec::new(), Vec::new())
+                }
+                Wake::CrossEntryGateChanged => {
+                    entry.finish_cross_entry_gates();
+                    (Vec::new(), Vec::new())
+                }
+                Wake::Cancelled { cause } => {
+                    if cause == js::CancelCause::Superseded {
+                        retire = None;
+                    }
+                    let cancelled = slot
+                        .turn(|worker| {
+                            let started = worker.turn_cancel_for(&mut entry, cause);
+                            (started, worker.take_alarm_moves())
+                        })
+                        .await;
+                    entry.cancel_gated_reply(cause);
+                    cancelled
+                }
+                Wake::BackgroundExpired => {
+                    log_background_forced();
+                    let cause = js::CancelCause::BackgroundBudget;
+                    let cancelled = slot
+                        .turn(|worker| {
+                            let started = worker.turn_cancel_for(&mut entry, cause);
+                            (started, worker.take_alarm_moves())
+                        })
+                        .await;
+                    entry.cancel_gated_reply(cause);
+                    cancelled
+                }
+                Wake::Expired => {
+                    entry.time_out(budget);
+                    slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                        .await;
+                    (Vec::new(), Vec::new())
+                }
+                Wake::Idle => {
+                    entry.stuck();
+                    slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                        .await;
+                    (Vec::new(), Vec::new())
+                }
+                Wake::PendingEventIdle => {
+                    slot.turn(|worker| {
+                        let started = worker.turn_cancel_pending_events(&mut entry);
+                        (started, worker.take_alarm_moves())
+                    })
+                    .await
+                }
+                Wake::Poll => {
+                    slot.turn(|worker| {
+                        let started = worker.turn_poll(&mut entry);
+                        (started, worker.take_alarm_moves())
+                    })
+                    .await
+                }
+            };
+            if entry.keeps_native_ops() {
+                adopt(&mut ops, started);
+            } else {
+                drop(started);
+                abort_ops(&mut ops, &mut entry);
             }
-            Wake::Expired => {
-                entry.time_out(budget);
-                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
-                    .await;
-                (Vec::new(), Vec::new())
-            }
-            Wake::Idle => {
-                entry.stuck();
-                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
-                    .await;
-                (Vec::new(), Vec::new())
-            }
-            Wake::PendingEventIdle => {
-                slot.turn(|worker| {
-                    let started = worker.turn_cancel_pending_events(&mut entry);
-                    (started, worker.take_alarm_moves())
-                })
-                .await
-            }
-            Wake::Poll => {
-                slot.turn(|worker| {
-                    let started = worker.turn_poll(&mut entry);
-                    (started, worker.take_alarm_moves())
-                })
-                .await
-            }
-        };
-        if entry.keeps_native_ops() {
-            adopt(&mut ops, started);
-        } else {
-            drop(started);
-            abort_ops(&mut ops, &mut entry);
+            // A turn that ran JS may have armed an alarm this very request is
+            // waiting on, so the host hears about it now rather than when the
+            // request ends.
+            report_alarm_moves(&report, moves);
         }
-        // A turn that ran JS may have armed an alarm this very request is
-        // waiting on, so the host hears about it now rather than when the
-        // request ends.
-        report_alarm_moves(&report, moves);
+        // Another event's turn can hand this one an op after the driver's
+        // last take and before it retires; see `drive_worker`.
+        if !entry.io_context().has_handed_ops() {
+            break;
+        }
+        if entry.keeps_native_ops() {
+            let trailing = entry.take_handed_ops();
+            if trailing.is_empty() {
+                break;
+            }
+            adopt(&mut ops, trailing);
+            continue;
+        }
+        if !slot
+            .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
+            .await
+        {
+            break;
+        }
     }
 
     // An alarm that ended without running JS again still owes its outcome —
@@ -3794,6 +3915,120 @@ mod tests {
     }
 
     use super::*;
+
+    const WAIT_UNTIL_SCRIPT: &str = r#"
+let release;
+const released = new Promise((resolve) => { release = resolve; });
+export default {
+  async fetch(request, env, ctx) {
+    const path = new URL(request.url).pathname;
+    if (path === "/hold") {
+      // Answers at once and leaves `waitUntil` work that waits on nothing
+      // this event can drive: only another request resolves it.
+      ctx.waitUntil(released);
+      return new Response("held");
+    }
+    if (path === "/release") {
+      release();
+      return new Response("released");
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
+"#;
+
+    fn fetch_job(
+        url: &str,
+        request_id: Option<u128>,
+    ) -> (
+        crate::WorkerJob,
+        tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>,
+    ) {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Fetch {
+            queued_at: Instant::now(),
+            entrypoint: None,
+            invocation_limits: None,
+            url: url.to_string(),
+            method: "GET".to_string(),
+            body: crate::js::RequestBody::Bytes(bytes::Bytes::new()),
+            headers: Vec::new(),
+            request_id,
+            tail_report: None,
+            reply,
+        };
+        (job, receive)
+    }
+
+    /// An event that answered and has only `waitUntil` work left, which
+    /// another request will settle, keeps looking in on it. It used to wait on
+    /// nothing observable: with a client to hang up on, the driver never
+    /// entered the isolate again, so the event never retired after the work
+    /// settled; without one, it concluded the event waited on nothing and
+    /// abandoned the work at once.
+    async fn answered_event_retires_after_its_wait_until_work_settles(request_id: Option<u128>) {
+        crate::asyncrt::install_test_host_runtime();
+        let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
+        let slot = crate::pool::tests::grown(&pool);
+
+        let (job, reply) = fetch_job("http://test/hold", request_id);
+        let holding = tokio::spawn(drive(slot.clone(), job, None));
+        let answered = reply.await.expect("answered").expect("ok answer");
+        assert_eq!(answered.body, b"held");
+        // Still waiting: nothing has settled its `waitUntil` work.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!holding.is_finished(), "the event ended with work pending");
+
+        let (job, reply) = fetch_job("http://test/release", Some(9_302));
+        drive(slot.clone(), job, None).await;
+        assert_eq!(
+            reply.await.expect("answered").expect("ok").body,
+            b"released"
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), holding)
+            .await
+            .expect("the answered event retires once its waitUntil work settled")
+            .expect("driver task");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answered_event_with_a_client_retires_once_its_wait_until_work_settles() {
+        answered_event_retires_after_its_wait_until_work_settles(Some(9_301)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answered_internal_event_keeps_its_wait_until_work_until_it_settles() {
+        answered_event_retires_after_its_wait_until_work_settles(None).await;
+    }
+
+    /// `waitUntil` work that nothing settles is ended at the background
+    /// budget, counted from the answer, so the event does not hold its slot
+    /// for ever.
+    #[tokio::test]
+    async fn wait_until_work_that_never_settles_is_ended_at_the_background_budget() {
+        crate::asyncrt::install_test_host_runtime();
+        js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(600))));
+        let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
+        let slot = crate::pool::tests::grown(&pool);
+
+        let (job, reply) = fetch_job("http://test/hold", Some(9_303));
+        let started = Instant::now();
+        let holding = tokio::spawn(drive(slot.clone(), job, None));
+        assert_eq!(reply.await.expect("answered").expect("ok").body, b"held");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!holding.is_finished(), "ended before the budget");
+
+        tokio::time::timeout(Duration::from_secs(10), holding)
+            .await
+            .expect("the budget ends the work")
+            .expect("driver task");
+        assert!(
+            started.elapsed() >= Duration::from_millis(600),
+            "ended before the budget: {:?}",
+            started.elapsed()
+        );
+    }
 
     /// A wait that parked while its generation served has no bell to be woken
     /// by unless it took one then. The unbounded post-answer waits take it

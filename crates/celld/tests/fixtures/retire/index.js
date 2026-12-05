@@ -164,6 +164,35 @@ export class Pinned extends DurableObject {
         .one().n;
       return new Response(JSON.stringify({ ...this.orphan, rows }));
     }
+    // Leaves a continuation that starts a call to another object once
+    // `/release-stale` runs in a later event. The event that armed it has
+    // retired by then, so the call cannot be handed back to it.
+    if (url.pathname === "/arm-stale") {
+      this.gate = new Promise((resolve) => {
+        this.releaseGate = resolve;
+      });
+      this.handoff = "unset";
+      this.gate.then(() => {
+        this.env.PIN.get(this.env.PIN.idFromName("nap-target"))
+          .fetch("http://do/nap")
+          .then(
+            () => {
+              this.handoff = "answered";
+            },
+            (error) => {
+              this.handoff = `rejected: ${error.message}`;
+            },
+          );
+      });
+      return new Response("armed");
+    }
+    if (url.pathname === "/release-stale") {
+      this.releaseGate?.();
+      return new Response("released");
+    }
+    if (url.pathname === "/handoff-outcome") {
+      return new Response(this.handoff ?? "none");
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -308,6 +337,12 @@ export default {
       case "/do-stay":
         return env.PIN.get(env.PIN.idFromName("stay")).fetch(
           new Request("http://do/stay"),
+        );
+      case "/do-arm-stale":
+      case "/do-release-stale":
+      case "/do-handoff-outcome":
+        return env.PIN.get(env.PIN.idFromName("stale")).fetch(
+          new Request(`http://do/${url.pathname.slice("/do-".length)}`),
         );
       case "/do-ticks":
         return env.PIN.get(env.PIN.idFromName("a")).fetch(
