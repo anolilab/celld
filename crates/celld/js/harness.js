@@ -1298,34 +1298,60 @@ const __timers = new Map();
 // waits. A cell keeps at most `__MAX_ORPHANED_TIMERS` of them; past that the
 // oldest is dropped and its callback never runs.
 const __MAX_ORPHANED_TIMERS = 1024;
+// A test that cannot afford 1024 timers lowers the cap through its probe.
+const __orphanCap = () =>
+  (__test_probes() && globalThis.__celld_orphan_cap) || __MAX_ORPHANED_TIMERS;
 const __orphanedTimers = new Map();
 if (__test_probes()) {
   globalThis.__celld_orphaned_timers = () => {
+    const origins = new Set(__orphanedTimers.keys());
+    for (const timer of __rehomedTimers.values()) origins.add(timer.origin);
     let count = 0;
-    for (const timers of __orphanedTimers.values()) count += timers.size;
+    for (const origin of origins) count += __waitingTimers(origin).length;
     return count;
   };
 }
+// Timers armed again for a live event, by id. They are not orphans: they hold
+// no place against the cap, and only stay here so that one whose op is lost
+// with that event, silently, is armed again by the next.
+const __rehomedTimers = new Map();
 const __forgetOrphan = (id) => {
+  __rehomedTimers.delete(id);
   for (const [origin, timers] of __orphanedTimers) {
     if (!timers.delete(id)) continue;
     if (timers.size === 0) __orphanedTimers.delete(origin);
     return;
   }
 };
+// The timers of a cell that wait for a live event to run them: the orphans,
+// and those armed again for an event that has since ended.
+const __waitingTimers = (origin) => {
+  const waiting = [...(__orphanedTimers.get(origin)?.values() ?? [])];
+  for (const timer of __rehomedTimers.values()) {
+    if (timer.origin === origin && !__timer_live(timer.op)) waiting.push(timer);
+  }
+  return waiting;
+};
 const __orphanTimer = (timer) => {
+  __rehomedTimers.delete(timer.id);
   let timers = __orphanedTimers.get(timer.origin);
   if (timers === undefined) __orphanedTimers.set(timer.origin, timers = new Map());
   timers.delete(timer.id);
   timers.set(timer.id, timer);
   let dropped = 0;
-  while (timers.size > __MAX_ORPHANED_TIMERS) {
-    const [oldest] = timers.keys();
-    timers.delete(oldest);
-    const op = __timers.get(oldest);
-    __timers.delete(oldest);
-    if (op !== undefined) __timer_cancel(op);
-    dropped++;
+  let waiting = __waitingTimers(timer.origin);
+  const cap = __orphanCap();
+  if (waiting.length > cap) {
+    // Drop the oldest. A timer a live event runs now does not count against
+    // the cap, so one that is running is never the one dropped.
+    waiting.sort((x, y) => x.id - y.id);
+    for (const old of waiting.slice(0, waiting.length - cap)) {
+      __forgetOrphan(old.id);
+      const op = __timers.get(old.id);
+      __timers.delete(old.id);
+      if (op !== undefined) __timer_cancel(op);
+      dropped++;
+    }
   }
   __timers_orphaned(timer.origin, dropped);
 };
@@ -1337,10 +1363,18 @@ const __clearTimer = (id) => {
   __timer_cancel(armed);
 };
 __celld.__rehomeTimers = (origin) => {
-  const timers = __orphanedTimers.get(origin);
-  if (timers === undefined) return;
-  for (const timer of [...timers.values()]) {
-    if (!__timer_live(timer.op)) timer.rearm(origin);
+  // Only the timers orphaned right now are in the map: they leave it as they
+  // are armed again.
+  const orphans = __orphanedTimers.get(origin);
+  if (orphans !== undefined) {
+    __orphanedTimers.delete(origin);
+    for (const timer of orphans.values()) {
+      __rehomedTimers.set(timer.id, timer);
+      timer.rearm(origin);
+    }
+  }
+  for (const timer of __rehomedTimers.values()) {
+    if (timer.origin === origin && !__timer_live(timer.op)) timer.rearm(origin);
   }
 };
 globalThis.setTimeout = (cb, ms, ...a) => {
@@ -1387,6 +1421,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
   };
   const arm = (armed, left, at) => {
     timer.op = armed;
+    timer.at = at;
     __timers.set(id, armed);
     __op_timer(armed, left, at !== undefined, at).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
@@ -1398,7 +1433,9 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // inside the callback must end the interval, and arming after the
       // callback would undo it.
       deadline = __timer_now() + delay;
-      arm(__timer_alloc(), delay);
+      // A round armed again for a live event keeps every later round
+      // unreferenced, or the interval would hold that event open.
+      arm(__timer_alloc(), delay, timer.at);
       cb(...a);
     }, () => {
       // The op died with its event: a live one arms the round again for the
