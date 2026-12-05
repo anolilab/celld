@@ -68,6 +68,7 @@ impl Sim {
                         result: Ok(CasOutcome::Applied),
                     }),
                     Effect::Restore { op, .. } => Some(Event::RestoreCompleted {
+                        now_mono_ms: 0,
                         op: *op,
                         result: Ok(RestoreOutcome {
                             restored: false,
@@ -75,6 +76,7 @@ impl Sim {
                         }),
                     }),
                     Effect::StartRuntime { op, .. } => Some(Event::RuntimeStarted {
+                        now_mono_ms: 0,
                         op: *op,
                         isolate: None,
                         generation: 0,

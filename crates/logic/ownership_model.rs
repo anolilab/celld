@@ -523,6 +523,7 @@ impl Ownership {
                 });
             }
             Effect::StartRuntime { op, .. } => queue.push(Event::RuntimeStarted {
+                now_mono_ms: 0,
                 op,
                 isolate: None,
                 generation: 0,
@@ -781,6 +782,7 @@ impl Ownership {
                 if spec.resume.is_some() {
                     labels.push("resumed");
                     Event::RestoreCompleted {
+                        now_mono_ms: 0,
                         op,
                         result: Ok(RestoreOutcome {
                             restored: false,
@@ -794,6 +796,7 @@ impl Ownership {
                         unproven: BTreeSet::new(),
                     });
                     Event::RestoreCompleted {
+                        now_mono_ms: 0,
                         op,
                         result: Ok(RestoreOutcome {
                             restored: false,
@@ -803,6 +806,7 @@ impl Ownership {
                 } else if max_used.is_some_and(|used| used >= spec.epoch) {
                     labels.push("restore_refused_used_epoch");
                     Event::RestoreCompleted {
+                        now_mono_ms: 0,
                         op,
                         result: Err(Failure::Definite),
                     }
@@ -836,6 +840,7 @@ impl Ownership {
                         unproven: BTreeSet::new(),
                     });
                     Event::RestoreCompleted {
+                        now_mono_ms: 0,
                         op,
                         result: Ok(RestoreOutcome {
                             restored: true,

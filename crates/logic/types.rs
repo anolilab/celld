@@ -848,10 +848,16 @@ pub enum Event {
     },
     RestoreCompleted {
         op: OpId,
+        /// The shell's monotonic clock when the effect finished, so a retry the
+        /// core schedules from this event counts from now.
+        now_mono_ms: u64,
         result: Result<RestoreOutcome, Failure>,
     },
     RuntimeStarted {
         op: OpId,
+        /// The shell's monotonic clock when the effect finished, so a retry the
+        /// core schedules from this event counts from now.
+        now_mono_ms: u64,
         /// The node-wide identity of the V8 heap now holding this cell's
         /// realm. Placement happens in the shell, so the core has to be told;
         /// the walk down groups on it to empty a heap rather than scatter its

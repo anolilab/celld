@@ -196,6 +196,7 @@ impl Shell {
                     }
                 }
                 Effect::Restore { op, cell, spec } => Event::RestoreCompleted {
+                    now_mono_ms: self.now,
                     op,
                     result: if self.failing_restores.contains(&cell)
                         || (spec.resume.is_some() && self.failing_resumes.contains(&cell))
@@ -209,6 +210,7 @@ impl Shell {
                     },
                 },
                 Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                    now_mono_ms: self.now,
                     op,
                     isolate: None,
                     generation: 0,
