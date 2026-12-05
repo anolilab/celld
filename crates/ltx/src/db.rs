@@ -922,6 +922,72 @@ impl Db {
         self.pos_cache = None;
     }
 
+    /// Delete the local L0 files whose transactions are all at or below
+    /// `through`, except the newest L0 file, which `pos`, `verify` and the next
+    /// capture read back. Returns how many files were deleted and how many could not
+    /// be (the first failure is logged).
+    ///
+    /// Every committed transaction leaves one `<min>-<max>.ltx` file in the
+    /// epoch's L0 directory until the cell is evicted, so a write-hot resident
+    /// cell grows the directory without bound. The caller owns the proof that
+    /// `through` is covered: durable in the bucket, and below every position a
+    /// local reader still resumes from.
+    ///
+    /// Best-effort: a file that does not parse, a subdirectory, and a file
+    /// that fails to delete are left in place. A capture only appends newer
+    /// transactions through an atomic rename, so it is either above `through`
+    /// or the newest file, and is never deleted.
+    pub fn retain_l0_through(
+        host: &crate::LtxHost,
+        meta_path: &Path,
+        through: TXID,
+    ) -> Result<(usize, usize)> {
+        let dir = ltx_level_dir(&meta_path.to_string_lossy(), 0);
+        let entries = match host.read_dir(Path::new(&dir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut newest = TXID(0);
+        let mut files = Vec::new();
+        for entry in &entries {
+            if entry.is_dir {
+                continue;
+            }
+            if let Ok((_, max)) = ltx::parse_filename(&entry.file_name.to_string_lossy()) {
+                newest = newest.max(max);
+                files.push((entry.path.clone(), max));
+            }
+        }
+        let mut deleted = 0;
+        let mut failed = 0;
+        let mut first_error = None;
+        for (path, max) in &files {
+            if *max > through || *max >= newest {
+                continue;
+            }
+            match host.remove_file(path) {
+                Ok(()) => deleted += 1,
+                // Already gone: someone else freed it, which is the goal.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    failed += 1;
+                    first_error.get_or_insert((path.clone(), e));
+                }
+            }
+        }
+        if let Some((path, error)) = first_error {
+            tracing::warn!(
+                failed,
+                deleted,
+                path = %path.display(),
+                %error,
+                "local L0 retention could not delete every covered file"
+            );
+        }
+        Ok((deleted, failed))
+    }
+
     /// Removes local LTX files, forcing a fresh snapshot on the next sync.
     /// Ported from `DB.ResetLocalState` (db.go:309-328).
     pub fn reset_local_state(&mut self) -> Result<()> {
