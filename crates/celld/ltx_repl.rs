@@ -1668,6 +1668,7 @@ impl LtxRepl {
             directory,
             registry.clone(),
         );
+        replicator.prune_superseded_epochs_all();
         if let Some(registry) = registry {
             let (flusher, compactor, stop) = (registry.clone(), registry, replicator.stop.clone());
             let flush_stop = stop.clone();
@@ -3104,6 +3105,10 @@ impl LtxRepl {
         if let (Some(name), Some(hydration)) = (&paged_vfs_name, hydration) {
             self.spawn_hydration(cell, epoch, name.clone(), dst.clone(), hydration);
         }
+
+        // This epoch supersedes the cell's older live-named directories. The
+        // handle is installed, so the prune skips every epoch still held here.
+        self.prune_superseded_epochs(cell, epoch);
 
         Ok(ActivationResult {
             path: dst,
@@ -4770,41 +4775,115 @@ impl LtxRepl {
             if !cell_dir.is_dir {
                 continue;
             }
-            let Some(cell) = cell_dir.file_name.to_str().map(str::to_owned) else {
+            let Some(cell) = cell_dir.file_name.to_str() else {
                 continue;
             };
-            let Ok(epochs) = filesystem.read_dir(&cell_dir.path.join("ltx")) else {
-                continue;
-            };
-            for epoch_dir in epochs {
-                let Some(epoch) = epoch_dir
-                    .file_name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix('e'))
-                    .and_then(|epoch| epoch.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                let is_file = |name: &str| {
-                    filesystem
-                        .metadata(&epoch_dir.path.join(name))
-                        .is_ok_and(|metadata| metadata.is_file)
-                };
-                // `.evicted` is what an eviction preserves; `.hibernated`
-                // is the pre-2026-08-05 name of the same copy.
-                let live = is_file("db.sqlite");
-                if live || is_file("db.evicted") || is_file("db.hibernated") {
-                    cells.push(celld_logic::LocalCell {
-                        id: cell.clone(),
-                        epoch,
-                        live,
-                    });
-                }
-            }
+            cells.extend(self.local_epochs(cell));
         }
         cells.sort();
         cells.dedup();
         cells
+    }
+
+    /// The epochs of one cell that hold a database on disk, live or preserved.
+    fn local_epochs(&self, cell: &str) -> Vec<celld_logic::LocalCell> {
+        let filesystem = self.ltx_host.filesystem();
+        let Ok(epochs) = filesystem.read_dir(&self.watch.join(cell).join("ltx")) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for epoch_dir in epochs {
+            let Some(epoch) = epoch_dir
+                .file_name
+                .to_str()
+                .and_then(|name| name.strip_prefix('e'))
+                .and_then(|epoch| epoch.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let is_file = |name: &str| {
+                filesystem
+                    .metadata(&epoch_dir.path.join(name))
+                    .is_ok_and(|metadata| metadata.is_file)
+            };
+            // `.evicted` is what an eviction preserves; `.hibernated`
+            // is the pre-2026-08-05 name of the same copy.
+            let live = is_file("db.sqlite");
+            if live || is_file("db.evicted") || is_file("db.hibernated") {
+                found.push(celld_logic::LocalCell {
+                    id: cell.to_owned(),
+                    epoch,
+                    live,
+                });
+            }
+        }
+        found
+    }
+
+    /// Delete the live-named epoch directories of `cell` below `keep_epoch`.
+    ///
+    /// A newer epoch supersedes them: ownership has moved on, so a later
+    /// activation restores from the bucket and never reads an older live image.
+    /// Never touched: an epoch this process holds a handle for, one whose
+    /// replica is still closing, and any epoch that holds only a preserved
+    /// `.evicted` copy (the next epoch's local base). Best-effort: a failure is
+    /// logged and skipped, since a leftover directory costs disk, never
+    /// correctness. Returns how many directories were removed.
+    pub fn prune_superseded_epochs(&self, cell: &str, keep_epoch: u64) -> usize {
+        let held = |epoch: u64| {
+            let key = (cell.to_owned(), epoch);
+            self.cells.lock().unwrap().contains_key(&key)
+                || self.stopped_cells.lock().unwrap().contains_key(&key)
+        };
+        let mut pruned = 0;
+        for local in self.local_epochs(cell) {
+            if !local.live || local.epoch >= keep_epoch || held(local.epoch) {
+                continue;
+            }
+            let db = self.db_path(cell, local.epoch);
+            let Some(parent) = db.parent() else {
+                continue;
+            };
+            match self.ltx_host.remove_dir_all(parent) {
+                Ok(()) => {
+                    pruned += 1;
+                    let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+                    preserved.forget(&evicted_path(&db));
+                    preserved.forget(&db.with_extension("hibernated"));
+                }
+                Err(error) => warn!(
+                    cell,
+                    epoch = local.epoch,
+                    %error,
+                    "superseded epoch prune failed"
+                ),
+            }
+        }
+        if pruned > 0 {
+            info!(
+                event = "ltx_epoch_prune",
+                cell, keep_epoch, pruned, "removed superseded live-named epoch directories"
+            );
+        }
+        pruned
+    }
+
+    /// Boot sweep: for every cell with several live-named epochs, drop all but
+    /// the newest. After a crash or a stop that kept its files, older images
+    /// sit outside the cache budget. Nothing is resident yet, and every wake
+    /// of an older epoch restores from the bucket, so a wrongly aged directory
+    /// costs a refetch. A clean reload already pruned to its exact resident
+    /// set, so the sweep finds nothing there.
+    pub fn prune_superseded_epochs_all(&self) -> usize {
+        let mut newest: BTreeMap<String, u64> = BTreeMap::new();
+        for local in self.local_cells().into_iter().filter(|local| local.live) {
+            let epoch = newest.entry(local.id).or_insert(local.epoch);
+            *epoch = (*epoch).max(local.epoch);
+        }
+        newest
+            .iter()
+            .map(|(cell, epoch)| self.prune_superseded_epochs(cell, *epoch))
+            .sum()
     }
 
     /// Delete stale live-named epochs after the runtime has identified and

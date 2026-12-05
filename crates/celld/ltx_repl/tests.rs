@@ -15,6 +15,7 @@ use celld_ltx::object_store::PutPayload;
 mod close;
 mod compaction;
 mod confirm;
+mod prune_epochs;
 mod restore;
 mod retained;
 mod trim;
