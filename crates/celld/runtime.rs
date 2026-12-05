@@ -3952,6 +3952,26 @@ mod tests {
 
     use super::*;
 
+    /// Runs `test` on a thread created after V8 initialised, with a runtime
+    /// built there: an isolate is entered on the thread that drives the task,
+    /// and the protection-key access it needs is inherited at thread creation.
+    fn run_on_engine_thread<Fut>(test: impl FnOnce() -> Fut + Send + 'static)
+    where
+        Fut: std::future::Future<Output = ()>,
+    {
+        init_v8();
+        crate::asyncrt::install_test_host_runtime();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(test());
+        })
+        .join()
+        .expect("engine thread");
+    }
+
     const WAIT_UNTIL_SCRIPT: &str = r#"
 let release;
 const released = new Promise((resolve) => { release = resolve; });
@@ -4003,7 +4023,6 @@ export default {
     /// settled; without one, it concluded the event waited on nothing and
     /// abandoned the work at once.
     async fn answered_event_retires_after_its_wait_until_work_settles(request_id: Option<u128>) {
-        crate::asyncrt::install_test_host_runtime();
         let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
         let slot = crate::pool::tests::grown(&pool);
 
@@ -4028,42 +4047,45 @@ export default {
             .expect("driver task");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_answered_event_with_a_client_retires_once_its_wait_until_work_settles() {
-        answered_event_retires_after_its_wait_until_work_settles(Some(9_301)).await;
+    #[test]
+    fn an_answered_event_with_a_client_retires_once_its_wait_until_work_settles() {
+        run_on_engine_thread(|| {
+            answered_event_retires_after_its_wait_until_work_settles(Some(9_301))
+        });
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_answered_internal_event_keeps_its_wait_until_work_until_it_settles() {
-        answered_event_retires_after_its_wait_until_work_settles(None).await;
+    #[test]
+    fn an_answered_internal_event_keeps_its_wait_until_work_until_it_settles() {
+        run_on_engine_thread(|| answered_event_retires_after_its_wait_until_work_settles(None));
     }
 
     /// `waitUntil` work that nothing settles is ended at the background
     /// budget, counted from the answer, so the event does not hold its slot
     /// for ever.
-    #[tokio::test]
-    async fn wait_until_work_that_never_settles_is_ended_at_the_background_budget() {
-        crate::asyncrt::install_test_host_runtime();
-        js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(600))));
-        let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
-        let slot = crate::pool::tests::grown(&pool);
+    #[test]
+    fn wait_until_work_that_never_settles_is_ended_at_the_background_budget() {
+        run_on_engine_thread(|| async {
+            js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(600))));
+            let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
 
-        let (job, reply) = fetch_job("http://test/hold", Some(9_303));
-        let started = Instant::now();
-        let holding = tokio::spawn(drive(slot.clone(), job, None));
-        assert_eq!(reply.await.expect("answered").expect("ok").body, b"held");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!holding.is_finished(), "ended before the budget");
+            let (job, reply) = fetch_job("http://test/hold", Some(9_303));
+            let started = Instant::now();
+            let holding = tokio::spawn(drive(slot.clone(), job, None));
+            assert_eq!(reply.await.expect("answered").expect("ok").body, b"held");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!holding.is_finished(), "ended before the budget");
 
-        tokio::time::timeout(Duration::from_secs(10), holding)
-            .await
-            .expect("the budget ends the work")
-            .expect("driver task");
-        assert!(
-            started.elapsed() >= Duration::from_millis(600),
-            "ended before the budget: {:?}",
-            started.elapsed()
-        );
+            tokio::time::timeout(Duration::from_secs(10), holding)
+                .await
+                .expect("the budget ends the work")
+                .expect("driver task");
+            assert!(
+                started.elapsed() >= Duration::from_millis(600),
+                "ended before the budget: {:?}",
+                started.elapsed()
+            );
+        });
     }
 
     /// A wait that parked while its generation served has no bell to be woken
