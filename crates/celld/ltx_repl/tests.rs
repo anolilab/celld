@@ -15,6 +15,8 @@ use celld_ltx::object_store::PutPayload;
 mod close;
 mod compaction;
 mod confirm;
+mod l0_retention;
+mod lazy;
 mod restore;
 mod retained;
 mod trim;
@@ -235,7 +237,17 @@ fn meta(rig: &Rig, epoch: u64) -> PathBuf {
     Db::meta_path_for_path(live(rig, epoch))
 }
 
+/// The first lifetime of the cell, with its database created and one row
+/// written. Its journal is padded past the lazy handoff's bound, so the
+/// eviction of this cell publishes the snapshot that most tests look at;
+/// `lazy_lifetime` leaves the journal as the uploads made it.
 async fn first_lifetime(rig: &Rig) -> PathBuf {
+    let path = lazy_lifetime(rig).await;
+    keep_snapshot(rig, 1);
+    path
+}
+
+async fn lazy_lifetime(rig: &Rig) -> PathBuf {
     let activated = rig
         .ltx
         .activate(options(1, true, false))
@@ -246,6 +258,16 @@ async fn first_lifetime(rig: &Rig) -> PathBuf {
         "CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);",
     );
     activated.path
+}
+
+/// Make the lazy handoff keep its snapshot for the cell's eviction: journal
+/// more objects than the policy allows. The padded keys name txids no
+/// transaction reaches, so the trim leaves them alone.
+fn keep_snapshot(rig: &Rig, epoch: u64) {
+    let handle = resident(rig, epoch);
+    for _ in 0..=celld_logic::handoff::HANDOFF_CHAIN_MAX_OBJECTS {
+        note_epoch_upload(&handle, 0, 1 << 40, 1 << 40);
+    }
 }
 
 const EVERY_ROW: CompactionConfig = CompactionConfig {

@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 //! paged_vfs.rs — a SQLite VFS that faults main-db pages in from the bucket.
 //!
 //! The fault-in model of paged restore. The main db is a real local file
@@ -72,6 +73,58 @@ impl PageReader for PageSource {
     }
 }
 
+/// The hydration set with an exact cut-relative count, so `hydration()` is
+/// O(1): a full walk of the cut per faulted read made a
+/// whale's fill quadratic in its size and stalled
+/// foreground reads behind the walk's mutex hold. The count tracks only
+/// pages inside the cut (`1..=commit`, never the lock page); the commit is
+/// fixed for the registration, so inserts and truncations keep it exact.
+#[derive(Default)]
+struct HydratedSet {
+    pages: HashSet<u32>,
+    counted: u32,
+}
+
+impl HydratedSet {
+    fn contains(&self, pgno: &u32) -> bool {
+        self.pages.contains(pgno)
+    }
+
+    /// Whether a page counts toward the cut's hydration.
+    fn in_cut(pgno: u32, commit: u32, lock: u32) -> bool {
+        (1..=commit).contains(&pgno) && pgno != lock
+    }
+
+    /// Mark one page resolved, counting it when it is inside the cut.
+    /// Past-cut pages (sparse zeros) and the lock page resolve without
+    /// counting, exactly as the set membership always did.
+    fn insert_counted(&mut self, pgno: u32, commit: u32, lock: u32) {
+        if self.pages.insert(pgno) && Self::in_cut(pgno, commit, lock) {
+            self.counted += 1;
+        }
+    }
+
+    /// Mark a written range resolved, counting the pages inside the cut.
+    fn mark_range(&mut self, first: u32, last: u32, commit: u32, lock: u32) {
+        for pgno in first..=last {
+            self.insert_counted(pgno, commit, lock);
+        }
+    }
+
+    /// Forget pages past a truncation, uncounting the ones inside the cut.
+    fn retain_above(&mut self, keep: u32, commit: u32, lock: u32) {
+        let mut uncounted = 0;
+        self.pages.retain(|pgno| {
+            let drop_page = *pgno > keep;
+            if drop_page && Self::in_cut(*pgno, commit, lock) {
+                uncounted += 1;
+            }
+            !drop_page
+        });
+        self.counted -= uncounted;
+    }
+}
+
 /// Per-registration state, hung off the VFS `pAppData`.
 struct VfsAppData {
     base: *mut ffi::sqlite3_vfs,
@@ -92,7 +145,7 @@ struct VfsAppData {
     /// page another connection already checkpointed — silent data rollback.
     /// One registration serves one database, so registration scope is
     /// database scope.
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<HydratedSet>>,
 }
 
 /// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
@@ -110,7 +163,7 @@ struct FileState {
     /// `Some` only for the main db; other files (WAL, journal) forward untouched.
     reader: Option<Arc<dyn PageReader>>,
     /// The registration's shared hydration set (see [`VfsAppData::hydrated`]).
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<HydratedSet>>,
     page_size: u32,
 }
 
@@ -179,11 +232,13 @@ unsafe fn x_read_inner(
             // and a snapshot carries every page — and zeros would go out as
             // data (a 2 GB opener two thirds holes, fleet 2026-09-02): fail
             // the read instead.
+            let commit = reader.commit();
+            let lock = lock_pgno(ps as u32);
             if run.is_empty() {
-                if pgno <= reader.commit() && pgno != lock_pgno(ps as u32) {
+                if pgno <= commit && pgno != lock {
                     return ffi::SQLITE_IOERR_READ;
                 }
-                hydrated.insert(pgno);
+                hydrated.insert_counted(pgno, commit, lock);
                 continue;
             }
             // Hydrate the whole run, except a page that already holds newer
@@ -203,7 +258,7 @@ unsafe fn x_read_inner(
                 if rc != ffi::SQLITE_OK {
                     return rc;
                 }
-                hydrated.insert(pgno_);
+                hydrated.insert_counted(pgno_, commit, lock);
             }
         }
     }
@@ -222,17 +277,19 @@ unsafe extern "C" fn x_write(
     // over them.
     let paged = file as *mut PagedFile;
     let state = &*(*paged).state;
-    if state.reader.is_some() {
+    if let Some(reader) = state.reader.as_ref() {
         let ps = state.page_size.max(1) as i64;
         let first = (ofst / ps) as u32 + 1;
         let last = ((ofst + amt as i64 - 1) / ps) as u32 + 1;
+        let commit = reader.commit();
+        let lock = lock_pgno(state.page_size.max(1));
         let mut hydrated = state.hydrated.lock().unwrap();
         let write = (*base_methods(file)).xWrite.unwrap();
         let rc = write((*paged).base, buf, amt, ofst);
         // Only bytes that landed count: a mark on a failed write would turn
         // the page into a hole the fault path never fills.
         if rc == ffi::SQLITE_OK {
-            hydrated.extend(first..=last);
+            hydrated.mark_range(first, last, commit, lock);
         }
         return rc;
     }
@@ -283,10 +340,16 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
     // the base file's zeros as hydrated data.
     let paged = file as *mut PagedFile;
     let state = &*(*paged).state;
-    if state.reader.is_some() {
+    if let Some(reader) = state.reader.as_ref() {
         let ps = state.page_size.max(1) as i64;
         let keep = ((size + ps - 1) / ps).max(0) as u32;
-        state.hydrated.lock().unwrap().retain(|pgno| *pgno <= keep);
+        let commit = reader.commit();
+        let lock = lock_pgno(state.page_size.max(1));
+        state
+            .hydrated
+            .lock()
+            .unwrap()
+            .retain_above(keep, commit, lock);
     }
     let truncate = (*base_methods(file)).xTruncate.unwrap();
     truncate((*paged).base, size)
@@ -491,7 +554,7 @@ pub fn register_paged_vfs(
             base,
             path,
             reader,
-            hydrated: Arc::new(Mutex::new(HashSet::new())),
+            hydrated: Arc::new(Mutex::new(HydratedSet::default())),
             open_files: std::sync::atomic::AtomicUsize::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }));
@@ -557,11 +620,9 @@ pub fn hydration(name: &str) -> Option<Hydration> {
         let app = &*((*vfs).pAppData as *mut VfsAppData);
         let commit = app.reader.commit();
         let lock = lock_pgno(app.reader.page_size());
-        let hydrated = app.hydrated.lock().unwrap();
+        let hydrated = app.hydrated.lock().unwrap().counted;
         Some(Hydration {
-            hydrated: (1..=commit)
-                .filter(|p| *p != lock && hydrated.contains(p))
-                .count() as u32,
+            hydrated,
             total: commit - u32::from(lock <= commit),
             faults: app.reader.faults(),
         })
@@ -626,10 +687,9 @@ impl Hydrator {
         let mut page = vec![0u8; page_size as usize];
         let gone = || crate::error::Error::Other("hydrator: vfs is gone".into());
         let start = hydration(&self.name).ok_or_else(gone)?.hydrated;
-        // The count is recomputed only after a read that faulted: a page the
-        // file already holds costs one set lookup, never a walk of the cut,
-        // or a whale's step would be quadratic in its pages (the fleet's fill
-        // made no progress in ten minutes).
+        // The count is exact and O(1): every mutation keeps it, so a
+        // faulted read costs one set lookup and a whale's step is linear
+        // in its faults, not quadratic in its pages.
         while self.cursor <= commit {
             let pgno = self.cursor;
             self.cursor += 1;
