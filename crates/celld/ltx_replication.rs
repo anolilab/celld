@@ -106,6 +106,12 @@ impl Replication {
         self.ltx.local_cells()
     }
 
+    /// Sweep superseded live-named epochs once, in the background. Call it
+    /// only after the node's lease is installed, when boot recovery is over.
+    pub fn start_boot_epoch_sweep(&self) {
+        self.ltx.spawn_boot_epoch_sweep();
+    }
+
     pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
         self.ltx.prune_stale_live(keep)
     }

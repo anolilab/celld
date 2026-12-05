@@ -1387,6 +1387,12 @@ pub struct LtxRepl {
     /// release that crosses shutdown must belong to either the retained close
     /// group or the stopped-cell snapshot, never neither and never both.
     replica_close_gate: Mutex<()>,
+    /// Epochs whose activation has begun and has not installed its handle. Its
+    /// directory exists before the handle does, so a prune must treat these as
+    /// held. Read and written under `replica_close_gate`.
+    activating: Arc<Mutex<BTreeSet<(String, u64)>>>,
+    /// Whether the boot sweep of superseded epochs has been started.
+    boot_swept: AtomicBool,
     /// Keys whose owned blocking close failed before it proved that it took
     /// the replica. A later release can admit one retry for the same handle.
     failed_release_closes: Arc<Mutex<BTreeSet<(String, u64)>>>,
@@ -1668,7 +1674,6 @@ impl LtxRepl {
             directory,
             registry.clone(),
         );
-        replicator.prune_superseded_epochs_all();
         if let Some(registry) = registry {
             let (flusher, compactor, stop) = (registry.clone(), registry, replicator.stop.clone());
             let flush_stop = stop.clone();
@@ -1785,6 +1790,8 @@ impl LtxRepl {
             cells,
             stopped_cells: Arc::new(Mutex::new(BTreeMap::new())),
             replica_close_gate: Mutex::new(()),
+            activating: Arc::new(Mutex::new(BTreeSet::new())),
+            boot_swept: AtomicBool::new(false),
             failed_release_closes: Arc::new(Mutex::new(BTreeSet::new())),
             replica_close_stop,
             replica_close_tasks: replica_close_tasks.clone(),
@@ -2601,7 +2608,19 @@ impl LtxRepl {
                     .contains_key(&(cell.to_string(), epoch)),
                 "managed replica close is incomplete for {cell} epoch {epoch}"
             );
+            self.activating
+                .lock()
+                .unwrap()
+                .insert((cell.to_string(), epoch));
         }
+        // Held until the handle is installed (and the prune below has run), so
+        // a prune of this cell never sees the directory created next as
+        // abandoned. Removal takes the gate, like the prune's check does.
+        let _activating = ActivatingGuard {
+            gate: &self.replica_close_gate,
+            keys: &self.activating,
+            key: (cell.to_string(), epoch),
+        };
         // An activation that no claim preceded (a preserved restart) queues its
         // cell too; one a claim just queued is already there.
         if let Some(registry) = &self.registry {
@@ -3108,7 +3127,7 @@ impl LtxRepl {
 
         // This epoch supersedes the cell's older live-named directories. The
         // handle is installed, so the prune skips every epoch still held here.
-        self.prune_superseded_epochs(cell, epoch);
+        self.prune_superseded_epochs(cell, epoch).await;
 
         Ok(ActivationResult {
             path: dst,
@@ -4824,39 +4843,29 @@ impl LtxRepl {
     ///
     /// A newer epoch supersedes them: ownership has moved on, so a later
     /// activation restores from the bucket and never reads an older live image.
-    /// Never touched: an epoch this process holds a handle for, one whose
-    /// replica is still closing, and any epoch that holds only a preserved
-    /// `.evicted` copy (the next epoch's local base). Best-effort: a failure is
-    /// logged and skipped, since a leftover directory costs disk, never
-    /// correctness. Returns how many directories were removed.
-    pub fn prune_superseded_epochs(&self, cell: &str, keep_epoch: u64) -> usize {
-        let held = |epoch: u64| {
-            let key = (cell.to_owned(), epoch);
-            self.cells.lock().unwrap().contains_key(&key)
-                || self.stopped_cells.lock().unwrap().contains_key(&key)
-        };
+    /// An epoch goes only when the bucket already holds the newest transaction
+    /// its local L0 files reach, the same fail-closed question an eviction
+    /// asks, so a directory with rows the bucket lacks stays for recovery.
+    /// Never touched: an epoch whose activation has begun, one this process
+    /// holds a handle for, one whose replica is still closing, and any
+    /// directory that holds only a preserved `.evicted` copy (the next epoch's
+    /// local base). Best-effort: a failure is logged and skipped, since a
+    /// leftover directory costs disk, never correctness. Returns how many
+    /// directories were removed.
+    pub async fn prune_superseded_epochs(&self, cell: &str, keep_epoch: u64) -> usize {
         let mut pruned = 0;
         for local in self.local_epochs(cell) {
-            if !local.live || local.epoch >= keep_epoch || held(local.epoch) {
+            if !local.live || local.epoch >= keep_epoch {
                 continue;
             }
-            let db = self.db_path(cell, local.epoch);
-            let Some(parent) = db.parent() else {
+            let Some(position) = self.local_l0_position(cell, local.epoch) else {
                 continue;
             };
-            match self.ltx_host.remove_dir_all(parent) {
-                Ok(()) => {
-                    pruned += 1;
-                    let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
-                    preserved.forget(&evicted_path(&db));
-                    preserved.forget(&db.with_extension("hibernated"));
-                }
-                Err(error) => warn!(
-                    cell,
-                    epoch = local.epoch,
-                    %error,
-                    "superseded epoch prune failed"
-                ),
+            if !self.epoch_covers(cell, local.epoch, position, None).await {
+                continue;
+            }
+            if self.remove_if_unheld(cell, local.epoch) {
+                pruned += 1;
             }
         }
         if pruned > 0 {
@@ -4868,22 +4877,80 @@ impl LtxRepl {
         pruned
     }
 
-    /// Boot sweep: for every cell with several live-named epochs, drop all but
-    /// the newest. After a crash or a stop that kept its files, older images
-    /// sit outside the cache budget. Nothing is resident yet, and every wake
-    /// of an older epoch restores from the bucket, so a wrongly aged directory
-    /// costs a refetch. A clean reload already pruned to its exact resident
-    /// set, so the sweep finds nothing there.
-    pub fn prune_superseded_epochs_all(&self) -> usize {
+    /// The newest transaction the local L0 files of an epoch reach, or `None`
+    /// when there are none or they cannot be read.
+    fn local_l0_position(&self, cell: &str, epoch: u64) -> Option<u64> {
+        let meta = Db::meta_path_for_path(self.db_path(cell, epoch));
+        let dir = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
+        let entries = self.ltx_host.read_dir(Path::new(&dir)).ok()?;
+        entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .filter_map(|entry| {
+                celld_ltx::ltx::parse_filename(&entry.file_name.to_string_lossy())
+                    .ok()
+                    .map(|(_, max)| max.0)
+            })
+            .max()
+    }
+
+    /// Remove one epoch directory unless an activation or a handle holds it.
+    /// The check and the delete share the gate an install takes, so an
+    /// activation cannot begin or install between them.
+    fn remove_if_unheld(&self, cell: &str, epoch: u64) -> bool {
+        let key = (cell.to_owned(), epoch);
+        let db = self.db_path(cell, epoch);
+        let Some(parent) = db.parent() else {
+            return false;
+        };
+        let _close_gate = self.replica_close_gate.lock().unwrap();
+        if self.activating.lock().unwrap().contains(&key)
+            || self.cells.lock().unwrap().contains_key(&key)
+            || self.stopped_cells.lock().unwrap().contains_key(&key)
+        {
+            return false;
+        }
+        match self.ltx_host.remove_dir_all(parent) {
+            Ok(()) => {
+                let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+                preserved.forget(&evicted_path(&db));
+                preserved.forget(&db.with_extension("hibernated"));
+                true
+            }
+            Err(error) => {
+                warn!(cell, epoch, %error, "superseded epoch prune failed");
+                false
+            }
+        }
+    }
+
+    /// Sweep every cell with several live-named epochs, keeping the newest.
+    /// It runs once, after the node's lease is installed (so boot recovery of
+    /// the predecessor's log is over and the reload inventory has been read),
+    /// never from the constructor. A clean reload already pruned to its exact
+    /// resident set, so the sweep finds nothing there.
+    pub async fn prune_superseded_epochs_all(&self) -> usize {
         let mut newest: BTreeMap<String, u64> = BTreeMap::new();
         for local in self.local_cells().into_iter().filter(|local| local.live) {
             let epoch = newest.entry(local.id).or_insert(local.epoch);
             *epoch = (*epoch).max(local.epoch);
         }
-        newest
-            .iter()
-            .map(|(cell, epoch)| self.prune_superseded_epochs(cell, *epoch))
-            .sum()
+        let mut pruned = 0;
+        for (cell, epoch) in &newest {
+            pruned += self.prune_superseded_epochs(cell, *epoch).await;
+        }
+        pruned
+    }
+
+    /// Start the boot sweep in the background, once per process.
+    pub fn spawn_boot_epoch_sweep(self: &Arc<Self>) {
+        if self.boot_swept.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let repl = self.clone();
+        self.tasks.spawn_owned("ltx_epoch_boot_sweep", async move {
+            repl.prune_superseded_epochs_all().await;
+        });
     }
 
     /// Delete stale live-named epochs after the runtime has identified and
@@ -6488,5 +6555,19 @@ fn birth_registry_mode() -> anyhow::Result<Option<()>> {
         Some(other) => {
             anyhow::bail!("CELLD_BIRTH_REGISTRY must be `off` or `shadow`, not {other:?}")
         }
+    }
+}
+
+/// Keeps an epoch listed as activating until its activation returns.
+struct ActivatingGuard<'a> {
+    gate: &'a Mutex<()>,
+    keys: &'a Mutex<BTreeSet<(String, u64)>>,
+    key: (String, u64),
+}
+
+impl Drop for ActivatingGuard<'_> {
+    fn drop(&mut self) {
+        let _close_gate = self.gate.lock().unwrap();
+        self.keys.lock().unwrap().remove(&self.key);
     }
 }

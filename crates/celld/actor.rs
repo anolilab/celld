@@ -3406,6 +3406,7 @@ impl Actor {
             Effect::ReadLocalCells => {
                 let runtime = self.host.clone();
                 out.spawn_scoped(async move {
+                    let sweep = runtime.clone();
                     let result = match runtime {
                         // The host runtime's blocking pool, not a second
                         // pool on the core's current-thread runtime.
@@ -3421,6 +3422,11 @@ impl Actor {
                     };
                     if let Some(session) = crate::session::current() {
                         session.settle_resumed(result.as_deref().ok());
+                    }
+                    // The lease is held (boot recovery is over) and the
+                    // inventory is read: older live epochs are now superseded.
+                    if let Some(runtime) = sweep {
+                        runtime.start_boot_epoch_sweep();
                     }
                     CompletedEffect::plain(Event::LocalCellsRead { result })
                 });
