@@ -1406,6 +1406,17 @@ pub struct LtxRepl {
     /// release that crosses shutdown must belong to either the retained close
     /// group or the stopped-cell snapshot, never neither and never both.
     replica_close_gate: Mutex<()>,
+    /// Epochs whose activation has begun and has not installed its handle. Its
+    /// directory exists before the handle does, so a prune must treat these as
+    /// held. Read and written under `replica_close_gate`.
+    activating: Arc<Mutex<BTreeMap<(String, u64), usize>>>,
+    /// Epochs a prune is deleting right now. Exclusive, unlike `activating`:
+    /// an activation of one of these refuses instead of creating or installing
+    /// into a directory that is half removed. Read and written under
+    /// `replica_close_gate`.
+    pruning: Arc<Mutex<BTreeSet<(String, u64)>>>,
+    /// Whether the boot sweep of superseded epochs has been started.
+    boot_swept: AtomicBool,
     /// Keys whose owned blocking close failed before it proved that it took
     /// the replica. A later release can admit one retry for the same handle.
     failed_release_closes: Arc<Mutex<BTreeSet<(String, u64)>>>,
@@ -1803,6 +1814,9 @@ impl LtxRepl {
             cells,
             stopped_cells: Arc::new(Mutex::new(BTreeMap::new())),
             replica_close_gate: Mutex::new(()),
+            activating: Arc::new(Mutex::new(BTreeMap::new())),
+            pruning: Arc::new(Mutex::new(BTreeSet::new())),
+            boot_swept: AtomicBool::new(false),
             failed_release_closes: Arc::new(Mutex::new(BTreeSet::new())),
             replica_close_stop,
             replica_close_tasks: replica_close_tasks.clone(),
@@ -2619,7 +2633,29 @@ impl LtxRepl {
                     .contains_key(&(cell.to_string(), epoch)),
                 "managed replica close is incomplete for {cell} epoch {epoch}"
             );
+            anyhow::ensure!(
+                !self
+                    .pruning
+                    .lock()
+                    .unwrap()
+                    .contains(&(cell.to_string(), epoch)),
+                "epoch {epoch} of {cell} is being pruned; retry the activation"
+            );
+            // Listed before the gate opens, so a prune cannot claim it next.
+            *self
+                .activating
+                .lock()
+                .unwrap()
+                .entry((cell.to_string(), epoch))
+                .or_default() += 1;
         }
+        // Held until the handle is installed, so a prune never sees the
+        // directory created next as abandoned.
+        let _activating = ActivatingGuard {
+            gate: &self.replica_close_gate,
+            keys: &self.activating,
+            key: (cell.to_string(), epoch),
+        };
         // An activation that no claim preceded (a preserved restart) queues its
         // cell too; one a claim just queued is already there.
         if let Some(registry) = &self.registry {
@@ -4432,6 +4468,7 @@ impl LtxRepl {
     /// recreated facet. [`Self::discard`] must not credit the same way: a reset
     /// cell's acknowledged rows still need that fold.
     pub(crate) fn delete_local(&self, cell: &str, epoch: u64) {
+        let _held = self.hold_epoch(cell, epoch);
         let removed = self
             .cells
             .lock()
@@ -4454,6 +4491,9 @@ impl LtxRepl {
     }
 
     fn remove_local(&self, cell: &str, epoch: u64, retained: Retained) {
+        // Held until the files have their final names: a prune must not delete
+        // the directory this is closing and renaming to `.evicted`.
+        let _held = self.hold_epoch(cell, epoch);
         let removed = self.remove_active_and_record_tail(cell, epoch);
         self.close_removed(cell, epoch, removed, retained);
     }
@@ -4832,6 +4872,7 @@ impl LtxRepl {
         // next activation trust a local position that the bucket cannot
         // restore, and an aggregate shipper watermark cannot detect that gap.
         self.final_durability_barrier(cell, epoch).await?;
+        let _held = self.hold_epoch(cell, epoch);
         // A paged cell's file is a sparse cache behind a VFS this process
         // registered; the next process has neither, so it cannot resume the
         // file in place (CelldPersistencePaged.tla, `BreakReloadKeepsPaged`).
@@ -4872,41 +4913,220 @@ impl LtxRepl {
             if !cell_dir.is_dir {
                 continue;
             }
-            let Some(cell) = cell_dir.file_name.to_str().map(str::to_owned) else {
+            let Some(cell) = cell_dir.file_name.to_str() else {
                 continue;
             };
-            let Ok(epochs) = filesystem.read_dir(&cell_dir.path.join("ltx")) else {
-                continue;
-            };
-            for epoch_dir in epochs {
-                let Some(epoch) = epoch_dir
-                    .file_name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix('e'))
-                    .and_then(|epoch| epoch.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                let is_file = |name: &str| {
-                    filesystem
-                        .metadata(&epoch_dir.path.join(name))
-                        .is_ok_and(|metadata| metadata.is_file)
-                };
-                // `.evicted` is what an eviction preserves; `.hibernated`
-                // is the pre-2026-08-05 name of the same copy.
-                let live = is_file("db.sqlite");
-                if live || is_file("db.evicted") || is_file("db.hibernated") {
-                    cells.push(celld_logic::LocalCell {
-                        id: cell.clone(),
-                        epoch,
-                        live,
-                    });
-                }
-            }
+            cells.extend(self.local_epochs(cell));
         }
         cells.sort();
         cells.dedup();
         cells
+    }
+
+    /// The epochs of one cell that hold a database on disk, live or preserved.
+    fn local_epochs(&self, cell: &str) -> Vec<celld_logic::LocalCell> {
+        let filesystem = self.ltx_host.filesystem();
+        let Ok(epochs) = filesystem.read_dir(&self.watch.join(cell).join("ltx")) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for epoch_dir in epochs {
+            let Some(epoch) = epoch_dir
+                .file_name
+                .to_str()
+                .and_then(|name| name.strip_prefix('e'))
+                .and_then(|epoch| epoch.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let is_file = |name: &str| {
+                filesystem
+                    .metadata(&epoch_dir.path.join(name))
+                    .is_ok_and(|metadata| metadata.is_file)
+            };
+            // `.evicted` is what an eviction preserves; `.hibernated`
+            // is the pre-2026-08-05 name of the same copy.
+            let live = is_file("db.sqlite");
+            if live || is_file("db.evicted") || is_file("db.hibernated") {
+                found.push(celld_logic::LocalCell {
+                    id: cell.to_owned(),
+                    epoch,
+                    live,
+                });
+            }
+        }
+        found
+    }
+
+    /// List an epoch as held until the guard drops, so a prune leaves its
+    /// directory alone. Taken before a handle leaves `cells` or a directory is
+    /// created, under the gate an install takes, so no check sees a gap.
+    fn hold_epoch(&self, cell: &str, epoch: u64) -> ActivatingGuard<'_> {
+        let key = (cell.to_string(), epoch);
+        {
+            let _close_gate = self.replica_close_gate.lock().unwrap();
+            *self
+                .activating
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default() += 1;
+        }
+        ActivatingGuard {
+            gate: &self.replica_close_gate,
+            keys: &self.activating,
+            key,
+        }
+    }
+
+    /// Delete the live-named epoch directories of `cell` below `keep_epoch`.
+    ///
+    /// A newer epoch supersedes them: ownership has moved on, so a later
+    /// activation restores from the bucket and never reads an older live image.
+    /// An epoch goes only when the bucket already holds the lowest and the
+    /// newest transaction its local L0 files name, the same fail-closed
+    /// question an eviction asks, so a directory with rows the bucket lacks
+    /// stays for recovery.
+    /// Never touched: an epoch whose activation has begun, one this process
+    /// holds a handle for, one whose replica is still closing, and any
+    /// directory that holds only a preserved `.evicted` copy (the next epoch's
+    /// local base). Best-effort: a failure is logged and skipped, since a
+    /// leftover directory costs disk, never correctness. Returns how many
+    /// directories were removed.
+    pub async fn prune_superseded_epochs(&self, cell: &str, keep_epoch: u64) -> usize {
+        let mut pruned = 0;
+        for local in self.local_epochs(cell) {
+            if !local.live || local.epoch >= keep_epoch {
+                continue;
+            }
+            let Some((low, high)) = self.local_l0_span(cell, local.epoch) else {
+                continue;
+            };
+            // Both ends: the bucket restores a contiguous chain from the
+            // epoch's base, so the lowest and highest local transactions being
+            // there means no local-only row sits between them. A row that
+            // exists only locally was never acknowledged.
+            if !self.epoch_covers(cell, local.epoch, low, None).await
+                || !self.epoch_covers(cell, local.epoch, high, None).await
+            {
+                continue;
+            }
+            if self.remove_if_unheld(cell, local.epoch).await {
+                pruned += 1;
+            }
+        }
+        if pruned > 0 {
+            info!(
+                event = "ltx_epoch_prune",
+                cell, keep_epoch, pruned, "removed superseded live-named epoch directories"
+            );
+        }
+        pruned
+    }
+
+    /// The lowest and highest transactions the local L0 files of an epoch
+    /// name, or `None` when there are none or they cannot be read.
+    fn local_l0_span(&self, cell: &str, epoch: u64) -> Option<(u64, u64)> {
+        let meta = Db::meta_path_for_path(self.db_path(cell, epoch));
+        let dir = celld_ltx::ltx_level_dir(&meta.to_string_lossy(), 0);
+        let entries = self.ltx_host.read_dir(Path::new(&dir)).ok()?;
+        entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .filter_map(|entry| {
+                celld_ltx::ltx::parse_filename(&entry.file_name.to_string_lossy())
+                    .ok()
+                    .map(|(min, max)| (min.0, max.0))
+            })
+            .fold(None, |span, (min, max)| match span {
+                None => Some((min, max)),
+                Some((low, high)) => Some((low.min(min), high.max(max))),
+            })
+    }
+
+    /// Remove one epoch directory unless an activation, a removal or a handle
+    /// holds it. The check and the claim share the gate an install takes, so
+    /// nothing can begin or install in between; the delete itself runs on the
+    /// blocking pool with the gate released, under the claim.
+    async fn remove_if_unheld(&self, cell: &str, epoch: u64) -> bool {
+        let key = (cell.to_owned(), epoch);
+        let db = self.db_path(cell, epoch);
+        let Some(parent) = db.parent().map(Path::to_path_buf) else {
+            return false;
+        };
+        let _claim = {
+            let _close_gate = self.replica_close_gate.lock().unwrap();
+            if self.activating.lock().unwrap().contains_key(&key)
+                || self.pruning.lock().unwrap().contains(&key)
+                || self.cells.lock().unwrap().contains_key(&key)
+                || self.stopped_cells.lock().unwrap().contains_key(&key)
+            {
+                return false;
+            }
+            self.pruning.lock().unwrap().insert(key.clone());
+            PruningGuard {
+                gate: &self.replica_close_gate,
+                keys: &self.pruning,
+                key,
+            }
+        };
+        let host = self.ltx_host.clone();
+        let removed = asyncrt::blocking(move || host.remove_dir_all(&parent)).await;
+        match removed {
+            Ok(Ok(())) => {
+                let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
+                preserved.forget(&evicted_path(&db));
+                preserved.forget(&db.with_extension("hibernated"));
+                true
+            }
+            Ok(Err(error)) => {
+                warn!(cell, epoch, %error, "superseded epoch prune failed");
+                false
+            }
+            Err(error) => {
+                warn!(cell, epoch, %error, "superseded epoch prune task failed");
+                false
+            }
+        }
+    }
+
+    /// Sweep every cell with several live-named epochs, keeping the newest.
+    /// It runs once, after the node's lease is installed (so boot recovery of
+    /// the predecessor's log is over and the reload inventory has been read),
+    /// never from the constructor. A clean reload already pruned to its exact
+    /// resident set, so the sweep finds nothing there.
+    pub async fn prune_superseded_epochs_all(&self) -> usize {
+        let mut newest: BTreeMap<String, u64> = BTreeMap::new();
+        for local in self.local_cells().into_iter().filter(|local| local.live) {
+            let epoch = newest.entry(local.id).or_insert(local.epoch);
+            *epoch = (*epoch).max(local.epoch);
+        }
+        let mut pruned = 0;
+        for (cell, epoch) in &newest {
+            pruned += self.prune_superseded_epochs(cell, *epoch).await;
+        }
+        pruned
+    }
+
+    /// Prune the cell's older epochs in the background, after an activation
+    /// has returned, so a wake never waits on the bucket for them.
+    pub fn spawn_prune_superseded(self: &Arc<Self>, cell: &str, epoch: u64) {
+        let repl = self.clone();
+        let cell = cell.to_owned();
+        self.tasks.spawn_owned("ltx_epoch_prune", async move {
+            repl.prune_superseded_epochs(&cell, epoch).await;
+        });
+    }
+
+    /// Start the boot sweep in the background, once per process.
+    pub fn spawn_boot_epoch_sweep(self: &Arc<Self>) {
+        if self.boot_swept.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let repl = self.clone();
+        self.tasks.spawn_owned("ltx_epoch_boot_sweep", async move {
+            repl.prune_superseded_epochs_all().await;
+        });
     }
 
     /// Delete stale live-named epochs after the runtime has identified and
@@ -6511,5 +6731,41 @@ fn birth_registry_mode() -> anyhow::Result<Option<()>> {
         Some(other) => {
             anyhow::bail!("CELLD_BIRTH_REGISTRY must be `off` or `shadow`, not {other:?}")
         }
+    }
+}
+
+/// Keeps an epoch listed as held until the activation, removal or prune that
+/// took it is done.
+struct ActivatingGuard<'a> {
+    gate: &'a Mutex<()>,
+    keys: &'a Mutex<BTreeMap<(String, u64), usize>>,
+    key: (String, u64),
+}
+
+impl Drop for ActivatingGuard<'_> {
+    fn drop(&mut self) {
+        let _close_gate = self.gate.lock().unwrap();
+        let mut keys = self.keys.lock().unwrap();
+        if let Some(count) = keys.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                keys.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The exclusive claim of a prune on an epoch, cleared once its delete has
+/// returned, whether it worked or not.
+struct PruningGuard<'a> {
+    gate: &'a Mutex<()>,
+    keys: &'a Mutex<BTreeSet<(String, u64)>>,
+    key: (String, u64),
+}
+
+impl Drop for PruningGuard<'_> {
+    fn drop(&mut self) {
+        let _close_gate = self.gate.lock().unwrap();
+        self.keys.lock().unwrap().remove(&self.key);
     }
 }

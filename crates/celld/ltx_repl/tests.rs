@@ -16,6 +16,7 @@ mod close;
 mod compaction;
 mod confirm;
 mod lazy;
+mod prune_epochs;
 mod restore;
 mod retained;
 mod trim;
