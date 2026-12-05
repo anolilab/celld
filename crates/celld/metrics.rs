@@ -401,6 +401,7 @@ const FAMILIES: &[Family] = &[
             ("over_budget", |r| n(r.store.evictions[2])),
             ("publish_failed", |r| n(r.store.evictions[3])),
             ("empty", |r| n(r.store.evictions[4])),
+            ("chain", |r| n(r.store.evictions[5])),
         ],
     ),
     counter(

@@ -142,7 +142,7 @@ fn a_delete_that_fails_is_counted() {
     use std::os::unix::fs::PermissionsExt;
 
     run(async {
-        let rig = rig_with(Some(EVERY_ROW));
+        let rig = rig();
         synced_rows(&rig, 4).await;
         let top = position(&rig, 1);
         let before = l0_files(&rig, 1).len();
