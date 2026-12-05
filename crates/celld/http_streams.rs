@@ -2080,8 +2080,28 @@ fn tee_stall() -> std::time::Duration {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|millis| *millis > 0)
             .unwrap_or(30_000);
-        std::time::Duration::from_millis(millis)
+        let wanted = std::time::Duration::from_millis(millis);
+        let window = clamp_tee_stall(wanted);
+        if window != wanted {
+            tracing::warn!(
+                wanted_ms = millis,
+                used_ms = window.as_millis() as u64,
+                "CELLD_TEE_STALL_MS is above half the stream idle timeout and was lowered: an \
+                 unread copy would expire from the registry before the window ended"
+            );
+        }
+        window
     })
+}
+
+/// The longest stall window: half the registry's idle timeout. An unread copy
+/// that the pump is waiting on is removed by the sweeper after the idle timeout,
+/// so a window at or past it would end with the stream-expiry error instead of
+/// the skew error; half leaves the copy time to be failed.
+fn clamp_tee_stall(window: std::time::Duration) -> std::time::Duration {
+    window.min(std::time::Duration::from_millis(
+        HTTP_STREAM_IDLE_TIMEOUT_MS / 2,
+    ))
 }
 
 /// The branch of one tee that the pump, blocked by the budget, fails, if any,
@@ -2321,6 +2341,9 @@ fn break_isolate_deadlock(
 fn fail_tee_victim(service: &HttpStreamService, budget: &TeeSkewBudget, victim: u64) {
     service.fail_tee_branch(victim, HTTP_TEE_SKEW_MESSAGE.to_string());
     budget.inner.lock().unwrap().revoke(victim);
+    // A leased victim is not dropped, so nothing else wakes the pumps that wait
+    // for the room its bytes just gave back.
+    budget.room.notify_waiters();
 }
 
 /// How long a blocked pump sleeps before it looks again. Until the stall window
@@ -3695,5 +3718,41 @@ mod tee_budget_tests {
         assert!(!other.counters.revoked.load(Ordering::Acquire));
         assert!(!a.counters.revoked.load(Ordering::Acquire));
         assert!(!b.counters.revoked.load(Ordering::Acquire));
+    }
+
+    /// The stall window never reaches the registry's idle timeout.
+    #[test]
+    fn the_stall_window_is_clamped_below_the_idle_timeout() {
+        let half = std::time::Duration::from_millis(HTTP_STREAM_IDLE_TIMEOUT_MS / 2);
+        assert_eq!(clamp_tee_stall(std::time::Duration::from_secs(120)), half);
+        assert_eq!(clamp_tee_stall(half), half);
+        let short = std::time::Duration::from_millis(500);
+        assert_eq!(clamp_tee_stall(short), short);
+        assert!(half < std::time::Duration::from_millis(HTTP_STREAM_IDLE_TIMEOUT_MS));
+    }
+
+    /// Failing a copy wakes the pumps that wait for its room, even when the copy
+    /// is leased and so never dropped: they do not sleep out a whole window.
+    #[tokio::test]
+    async fn failing_a_copy_wakes_the_pumps_waiting_for_its_room() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (a, _a_state) = branch(&budget, 1);
+        let (b, _b_state) = branch(&budget, 2);
+        let (c, _c_state) = branch(&budget, 3);
+        let (d, _d_state) = branch(&budget, 4);
+        fill(&a, 32);
+        fill(&b, 32);
+        let mut waiting = std::pin::pin!(send_to(&c, &d, Ok(vec![0; MIB])));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // Fail a copy the registry does not drop (it has no entry here, as a
+        // leased one has none to replace): only the notify can wake the pump.
+        let service = Arc::new(HttpStreamService::default());
+        fail_tee_victim(&service, &budget, 1);
+        let outcome = crate::asyncrt::timeout(WINDOW / 4, waiting)
+            .await
+            .expect("the pump slept through the room that was freed");
+        assert_eq!(outcome, HttpTeeSendOutcome::Sent);
+        drop(a);
     }
 }
