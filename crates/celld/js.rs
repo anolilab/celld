@@ -2434,6 +2434,10 @@ struct ActorRuntimeState {
     tmp_tokens: AtomicBool,
     /// The stateless requests that hold a `/tmp` token, by that token.
     tmp_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// The cells (the empty name for stateless code) with a timer whose event
+    /// ended before its deadline. The next turn of a live event of the same
+    /// cell arms them again for the time they have left.
+    orphaned_timers: std::sync::Mutex<std::collections::HashSet<String>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -4737,6 +4741,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     //    write rather than the turn owner, because the checkpoint can run a
     //    continuation from another event.
     ws_capture_flush_touched(tc, &entry.runtime_state);
+    rehome_orphaned_timers(tc, entry);
     let ops = adopt(tc, entry);
     // 7. **close the request's sockets** — see above.
     if entry.retired() {
@@ -7218,6 +7223,9 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__timer_origin" => op_timer_origin,
+        "__timer_live" => op_timer_live,
+        "__timers_orphaned" => op_timers_orphaned,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -10043,16 +10051,128 @@ fn op_timer(
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
-    let id = asyncrt::enqueue(async move {
+    // A timer armed again after its first event ended (the third argument)
+    // runs for whichever event is live, and must not hold that event open
+    // until its deadline. If that event ends first, the timer is lost with it,
+    // so the guard says so and the next live event of the cell arms it again.
+    let rehomed = args.get(2).boolean_value(scope);
+    let guard = rehomed.then(|| RehomedTimer {
+        origin: args.get(3).to_rust_string_lossy(scope),
+        state: actor_runtime_state(scope),
+        done: false,
+    });
+    let wait = async move {
+        let mut guard = guard;
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
         timer_cancels().lock().unwrap().remove(&timer_id);
+        if let Some(guard) = &mut guard {
+            guard.done = true;
+        }
         Ok(String::new())
-    });
+    };
+    let id = if rehomed {
+        asyncrt::enqueue_unrefed(wait)
+    } else {
+        asyncrt::enqueue(wait)
+    };
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// A timer armed again for a live event. Dropped before it fired, it names the
+/// cell whose next live event must arm it again.
+struct RehomedTimer {
+    origin: String,
+    state: Arc<ActorRuntimeState>,
+    done: bool,
+}
+
+impl Drop for RehomedTimer {
+    fn drop(&mut self) {
+        if !self.done {
+            self.state
+                .orphaned_timers
+                .lock()
+                .unwrap()
+                .insert(std::mem::take(&mut self.origin));
+        }
+    }
+}
+
+/// `__timer_live(op)`: whether the timer op is still running for an event.
+fn op_timer_live(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let live = timer_cancels()
+        .lock()
+        .unwrap()
+        .get(&timer_id)
+        .is_some_and(|cancel| !cancel.is_closed());
+    rv.set(v8::Boolean::new(scope, live).into());
+}
+
+/// The cell the running event belongs to, or the empty string for stateless
+/// code. `__timer_origin()` names where a timer must be armed again if its
+/// event ends first.
+fn op_timer_origin(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = current_reaction_or_untracked_io_context(scope)
+        .and_then(|context| current_cell_event(&context))
+        .map(|frame| frame.storage)
+        .unwrap_or_default();
+    let origin = v8::String::new(scope, &origin).unwrap();
+    rv.set(origin.into());
+}
+
+/// `__timers_orphaned(origin)`: a timer lost its event before its deadline.
+/// The next turn of a live event of that cell arms it again.
+fn op_timers_orphaned(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = args.get(0).to_rust_string_lossy(scope);
+    actor_runtime_state(scope)
+        .orphaned_timers
+        .lock()
+        .unwrap()
+        .insert(origin);
+}
+
+/// Arm the timers an ended event left behind, from the first turn of a live
+/// event of the same cell. The callback then runs at its real deadline, and
+/// at once only if that has passed, never early.
+fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
+    if entry.context.ended().is_some() {
+        return;
+    }
+    let origin = current_cell_event(&entry.context)
+        .map(|frame| frame.storage)
+        .unwrap_or_default();
+    if !entry
+        .runtime_state
+        .orphaned_timers
+        .lock()
+        .unwrap()
+        .remove(&origin)
+    {
+        return;
+    }
+    let Ok(function) = internal_function(tc, "__rehomeTimers") else {
+        return;
+    };
+    let origin = v8::String::new(tc, &origin).unwrap();
+    let recv = v8::undefined(tc).into();
+    let _ = function.call(tc, recv, &[origin.into()]);
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.

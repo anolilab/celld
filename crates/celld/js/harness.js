@@ -1288,33 +1288,70 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
+// Timers whose event ended before their deadline, by the id the caller holds.
+// A timer op belongs to the event that armed it and is rejected when that
+// event ends, but its callback must not run before its deadline, and a
+// promise built on it must not wait for ever. The record stays until the timer
+// fires or is cleared. From the first turn of a live event of the same cell
+// (`__rehomeTimers`) its timer is armed again for the time it has left, and
+// again if that event ends first. Until a live event runs, the timer waits.
+const __orphanedTimers = new Map();
 const __clearTimer = (id) => {
+  __orphanedTimers.delete(id);
   const armed = __timers.get(id);
   if (armed === undefined) return;
   __timers.delete(id);
   __timer_cancel(armed);
 };
+__celld.__rehomeTimers = (origin) => {
+  for (const orphan of __orphanedTimers.values()) {
+    if (orphan.origin !== origin || __timer_live(orphan.op)) continue;
+    orphan.rearm(origin);
+  }
+};
 globalThis.setTimeout = (cb, ms, ...a) => {
   const id = __timer_alloc();
-  __timers.set(id, id);
-  const fire = () => {
-    if (!__timers.delete(id)) return;
-    cb(...a);
+  const origin = __timer_origin();
+  const deadline = Date.now() + (ms | 0);
+  const timer = {
+    origin,
+    op: id,
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, deadline - Date.now()), at),
   };
-  // A rejected op died with its event: the deadline will never arrive, but
-  // the callback still runs, so a promise built on the timer settles for
-  // whoever else awaits it instead of staying pending for ever. The value the
-  // callback computes is the one a firing would produce; only the timing is
-  // early, and a timing guarantee is void for a dead event.
-  __op_timer(id, ms | 0).then(fire, fire);
+  // `at` names the cell whose live event arms the timer again, and is
+  // undefined for the first arming.
+  const arm = (op, left, at) => {
+    timer.op = op;
+    __timers.set(id, op);
+    __op_timer(op, left, at !== undefined, at).then(() => {
+      if (__timers.get(id) !== op) return;
+      __timers.delete(id);
+      __orphanedTimers.delete(id);
+      cb(...a);
+    }, () => {
+      // The op died with its event, not at its deadline.
+      if (__timers.get(id) !== op) return;
+      __orphanedTimers.set(id, timer);
+      __timers_orphaned(origin);
+    });
+  };
+  arm(id, ms | 0);
   return id;
 };
 globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
+  const origin = __timer_origin();
   const delay = ms | 0;
-  const arm = (armed) => {
+  let deadline = Date.now() + delay;
+  const timer = {
+    origin,
+    op: id,
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, deadline - Date.now()), at),
+  };
+  const arm = (armed, left, at) => {
+    timer.op = armed;
     __timers.set(id, armed);
-    __op_timer(armed, delay).then(() => {
+    __op_timer(armed, left, at !== undefined, at).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
@@ -1323,17 +1360,18 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // Arm the next round before the callback runs. A `clearInterval`
       // inside the callback must end the interval, and arming after the
       // callback would undo it.
-      arm(__timer_alloc());
+      deadline = Date.now() + delay;
+      arm(__timer_alloc(), delay);
       cb(...a);
     }, () => {
-      // The op died with its event (see `setTimeout`): run this round so
-      // waiters settle, then stop without arming one more under a dead event.
+      // The op died with its event: a live one arms the round again for the
+      // time it has left.
       if (__timers.get(id) !== armed) return;
-      __timers.delete(id);
-      cb(...a);
+      __orphanedTimers.set(id, timer);
+      __timers_orphaned(origin);
     });
   };
-  arm(id);
+  arm(id, delay);
   return id;
 };
 // One id space and one cancel, because a caller can cross the two.

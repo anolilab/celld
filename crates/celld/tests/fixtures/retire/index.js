@@ -165,14 +165,14 @@ export class Pinned extends DurableObject {
       return new Response(JSON.stringify({ ...this.orphan, rows }));
     }
     // Starts its readiness timer once, in whichever request comes first, and
-    // every request waits on it. An hour is far past any budget here, so a
-    // request answers only when the timer fires early.
+    // every request waits on it. It is 1.5 s long, more than the time the
+    // first request is given to hang up, and less than a request's budget.
     if (url.pathname === "/lazy-init") {
       request.signal.addEventListener("abort", () => {
         this.lazyAborted = true;
       });
       this.lazyStarted = true;
-      this.ready ??= new Promise((resolve) => setTimeout(resolve, HOUR));
+      this.ready ??= new Promise((resolve) => setTimeout(resolve, 1500));
       await this.ready;
       return new Response("ready");
     }

@@ -38,9 +38,13 @@ APIs, and Wrangler configuration.
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
   rejects, not waits for ever. A `setTimeout` or `setInterval` callback of the
-  ended event runs at once, not at its deadline, so a promise built on the
-  timer settles for whoever else awaits it; a timer started after the event
-  ended never fires. An operation that cannot keep an event alive, such as a
+  ended event never runs before its deadline. The timer waits, and the next
+  turn of a live event of the same cell (any stateless request, for stateless
+  code) arms it again for the time it has left, so a promise built on it
+  settles at its deadline for whoever else awaits it. It runs for that event, as
+  that event's work: if it ends first, the next live event arms it again, and a
+  cell with no live event runs none. A timer started after the event ended
+  never fires. An operation that cannot keep an event alive, such as a
   retained container read, is dropped with the event and not rejected, since
   its holder subscribes again in a later event. A write the ended event had not committed is
   not acknowledged. The handlers that rejection runs cannot write: a storage

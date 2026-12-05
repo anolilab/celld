@@ -78,9 +78,8 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/start") {
-      // Shared work: a timer this driver never lets fire, like an outbound
-      // fetch whose response never arrives.
-      const flight = new Promise((resolve) => setTimeout(resolve, 60000));
+      // Shared work: a timer of this request that another waits on.
+      const flight = new Promise((resolve) => setTimeout(resolve, 300));
       flights.set("k", flight);
       try {
         await flight;
@@ -90,6 +89,7 @@ export default {
       }
       return Response.json({ outcomeA });
     }
+    if (url.pathname === "/other") return Response.json({ ok: true });
     if (url.pathname === "/join") {
       const flight = flights.get("k");
       if (!flight) return Response.json({ error: "no-flight" });
@@ -104,30 +104,80 @@ export default {
 };
 "#;
 
-/// A request that hangs up must settle the timer it armed, so a request that
-/// awaits a promise built on it answers instead of waiting for its budget.
-/// The timer's rejection once had no handler: the callback never ran and the
-/// promise stayed pending for ever.
+/// Run an op's future the way its driver would and deliver the answer.
+fn finish_op(worker: &mut Worker, entry: &mut InFlight, (id, future): Op) -> Vec<Op> {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("op runtime")
+        .block_on(future);
+    worker.turn_deliver(entry, id, result)
+}
+
+/// A request that hangs up leaves a timer another request waits on. The timer
+/// must not fire when its event ends, which is before its deadline, and the
+/// other request must not wait for ever: a live event arms the timer again for
+/// the time it has left, and its callback runs then.
 #[test]
-fn a_hang_up_settles_the_timer_another_request_awaits() {
+fn a_timer_whose_event_ended_fires_at_its_deadline_for_the_request_that_waits() {
     on_engine_thread(|| {
-        let mut worker = load(SHARED_TIMER, "settle-shared-timer");
+        let mut worker = load(SHARED_TIMER, "rehome-shared-timer");
+        let began = Instant::now();
         let (mut a, _reply_a, started) = begin(&mut worker, "http://test/start", 7101);
         assert_eq!(started, 1, "A waits on its timer op");
         let (mut b, mut reply_b, started) = begin(&mut worker, "http://test/join", 7102);
         assert_eq!(started, 0, "B waits on A's promise and holds no op");
-        assert!(reply_b.try_recv().is_err(), "B is still suspended");
 
         hang_up(&mut worker, &mut a);
         drop(a);
 
-        drop(worker.turn_poll(&mut b));
-        let response = reply_b
-            .try_recv()
-            .expect("B answered once A was ended")
-            .unwrap_or_else(|error| panic!("B must answer, not fail: {error:#}"));
-        let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(body["outcomeB"], "resolved", "{body}");
+        // The deadline is 300 ms away, so B must still be waiting, with the
+        // timer armed again for the time it has left.
+        let mut ops = worker.turn_poll(&mut b);
+        assert!(
+            reply_b.try_recv().is_err(),
+            "the timer ran its callback before its deadline"
+        );
+        assert_eq!(ops.len(), 1, "the timer is armed again for B's turn");
+
+        for _ in 0..6 {
+            if let Ok(answer) = reply_b.try_recv() {
+                let response = answer.unwrap_or_else(|error| panic!("B failed: {error:#}"));
+                let body: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
+                assert_eq!(body["outcomeB"], "resolved", "{body}");
+                assert!(
+                    began.elapsed() >= std::time::Duration::from_millis(280),
+                    "B answered after {:?}, before the timer's deadline",
+                    began.elapsed()
+                );
+                return;
+            }
+            let mut next = Vec::new();
+            for op in ops.drain(..) {
+                next.extend(finish_op(&mut worker, &mut b, op));
+            }
+            ops = next;
+        }
+        panic!("B never answered");
+    });
+}
+
+/// A short request that takes the timer and ends first loses it with itself,
+/// and the timer is armed again by the next live event.
+#[test]
+fn a_timer_armed_again_for_a_request_that_ends_first_is_armed_for_the_next() {
+    on_engine_thread(|| {
+        let mut worker = load(SHARED_TIMER, "rehome-lost-timer");
+        let (mut a, _reply_a, _) = begin(&mut worker, "http://test/start", 7131);
+        let (mut b, mut reply_b, _) = begin(&mut worker, "http://test/join", 7132);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        // A request that answers at once is the first live event: the timer
+        // is armed for it, and dropped with it.
+        drop(fetch(&mut worker, "/other"));
+        let ops = worker.turn_poll(&mut b);
+        assert_eq!(ops.len(), 1, "the timer is armed again for B");
+        assert!(reply_b.try_recv().is_err());
     });
 }
 
