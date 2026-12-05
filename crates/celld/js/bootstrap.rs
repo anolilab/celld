@@ -1199,6 +1199,8 @@ pub(super) fn begin_job_event(
                 response_status: None,
                 tail_report,
                 ends_at_budget,
+                answered_at: None,
+                streaming_answer: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))

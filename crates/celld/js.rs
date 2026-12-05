@@ -3441,6 +3441,13 @@ pub struct InFlight {
     /// Whether the budget also bounds the work that outlives the answer, as it
     /// does for a `tail()` delivery, which the next one waits for.
     ends_at_budget: bool,
+    /// When the driver first saw the handler answered, which starts the clock
+    /// `waitUntil` work runs on. Unset until then.
+    answered_at: Option<Instant>,
+    /// The answer carries a streamed body or a WebSocket, which `waitUntil`
+    /// work can be feeding for as long as the client reads. Such an event is
+    /// not bounded by the background budget.
+    streaming_answer: bool,
     /// The isolate this entry's ops belong to, so `abandon` can drop their
     /// resolvers without a scope to reach the isolate through.
     runtime_state: Arc<ActorRuntimeState>,
@@ -3492,6 +3499,8 @@ impl InFlight {
                 });
                 if let Ok(response) = &read {
                     self.response_status = Some(sendable_status(response.status));
+                    self.streaming_answer =
+                        response.stream.is_some() || response.websocket.is_some();
                 }
                 if let (Some(report), Err(error)) = (&mut self.tail_report, &read) {
                     report.record_failure(format!("{error:#}"));
@@ -3874,6 +3883,24 @@ impl InFlight {
         self.reply.is_none() && self.gated_reply.is_none()
     }
 
+    /// Is `waitUntil` work still outstanding? The driver keeps looking in for
+    /// its settlement even when no native op of this event remains: that work
+    /// can settle through another event (a promise some other request
+    /// resolves), and concluding the event waits on nothing abandons it.
+    pub(crate) fn has_background(&self) -> bool {
+        self.background.is_some()
+    }
+
+    /// How long `waitUntil` work may still run, counted from the first time
+    /// the handler was seen answered. `None` while there is none.
+    pub fn background_left(&mut self, budget: Duration) -> Option<Duration> {
+        if self.reply.is_some() || self.background.is_none() || self.streaming_answer {
+            return None;
+        }
+        let answered = *self.answered_at.get_or_insert_with(Instant::now);
+        Some(budget.saturating_sub(answered.elapsed()))
+    }
+
     /// Whether a native operation can still resume JavaScript for this event.
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
@@ -4013,11 +4040,42 @@ impl InFlight {
             .runtime_state
             .io_context(owner)
             .is_some_and(|context| context.hand_op(id, future, lifetime));
-        if !delivered {
-            // Rejected, not dropped: the continuation that started the op
-            // ended, but a promise it left behind can still be awaited.
-            resolve_res(tc, id, Err(ENDED_EVENT_OP.to_string()));
+        if delivered {
+            return;
         }
+        // An unreferenced op dies with its subscribing event by design: its
+        // holder subscribes again in a later event, and rejecting it would
+        // settle that holder for good.
+        if lifetime == asyncrt::OpLifetime::Unrefed {
+            self.runtime_state.promises.lock().unwrap().remove(&id);
+            return;
+        }
+        // Rejected, not dropped: the continuation that started the op
+        // ended, but a promise it left behind can still be awaited.
+        resolve_res(tc, id, Err(ENDED_EVENT_OP.to_string()));
+    }
+
+    /// Settle the ops another turn handed this event after its driver's last
+    /// take, for an event that keeps no native work and so will never poll
+    /// them.
+    ///
+    /// `abandon` cannot reject, having no scope, and used to drop their
+    /// resolvers: whoever awaited the promise pended for ever. A referenced op
+    /// is rejected with the refused-handoff reason; an unreferenced one is
+    /// dropped, since its holder subscribes again in a later event. Closing
+    /// the mailbox here refuses any later handoff at its source, which rejects
+    /// it the same way.
+    fn reject_trailing_handed_ops(&mut self, tc: &mut v8::PinScope) -> bool {
+        let handed = self.context.close_handed_ops();
+        let found = !handed.is_empty();
+        for (id, _, lifetime) in handed {
+            if lifetime == asyncrt::OpLifetime::Unrefed {
+                self.runtime_state.promises.lock().unwrap().remove(&id);
+            } else {
+                resolve_res(tc, id, Err(ENDED_EVENT_OP.to_string()));
+            }
+        }
+        found
     }
 
     /// Take the ops another turn enqueued for this event, and record them as
@@ -4532,6 +4590,30 @@ impl Worker {
         self.cancel_turn(entry, cause)
     }
 
+    /// Settle what another event handed a finished event that keeps no
+    /// native work, before the driver retires it. Reports whether anything
+    /// was found. The caller checks the mailbox first, so a request that has
+    /// nothing in it pays no turn.
+    pub fn turn_reject_trailing_handed_ops(&mut self, entry: &mut InFlight) -> bool {
+        let Some(inner) = self.inner.as_mut() else {
+            return false;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+
+        let previous_io_context = install_io_context(tc, &entry.context);
+        let previous = install_trace(tc, entry.trace.as_ref());
+        let found = entry.reject_trailing_handed_ops(tc);
+        restore_trace(tc, previous);
+        restore_io_context(tc, previous_io_context);
+        found
+    }
+
     fn cancel_turn(&mut self, entry: &mut InFlight, cause: CancelCause) -> Vec<Op> {
         let Some(inner) = self.inner.as_mut() else {
             return Vec::new();
@@ -4927,6 +5009,8 @@ fn begin<'s>(
                 response_status: None,
                 tail_report,
                 ends_at_budget: false,
+                answered_at: None,
+                streaming_answer: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5024,6 +5108,8 @@ fn begin_entrypoint_rpc(
                 response_status: None,
                 tail_report: None,
                 ends_at_budget: false,
+                answered_at: None,
+                streaming_answer: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5093,6 +5179,8 @@ fn begin_tail(
                 response_status: None,
                 tail_report: None,
                 ends_at_budget: true,
+                answered_at: None,
+                streaming_answer: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5507,6 +5595,8 @@ fn start_cell_event<'s>(
                 response_status: None,
                 tail_report: None,
                 ends_at_budget: false,
+                answered_at: None,
+                streaming_answer: false,
             };
             restore_io_context(tc, previous_io_context);
             drop(guard);
@@ -5564,6 +5654,8 @@ fn start_cell_event<'s>(
                     response_status: None,
                     tail_report: None,
                     ends_at_budget: false,
+                    answered_at: None,
+                    streaming_answer: false,
                 }))
             };
             restore_io_context(tc, previous_io_context);
@@ -5927,6 +6019,32 @@ pub enum CancelCause {
     /// Its deployment outlived `CELLD_RETIRE_DEADLINE_S`. Ended as a shutdown
     /// ends it, and the client that still waits is told why.
     Superseded,
+    /// Its `waitUntil` work ran past `CELLD_BACKGROUND_BUDGET_S` after the
+    /// handler answered. Ended as a shutdown ends it; nobody is left to tell.
+    BackgroundBudget,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A budget a test sets for the driver tasks that run on its thread.
+    pub(crate) static TEST_BACKGROUND_BUDGET: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How long an event may keep running for `waitUntil` work after it has
+/// answered, `CELLD_BACKGROUND_BUDGET_S`.
+pub fn background_budget() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(budget) = TEST_BACKGROUND_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    static BUDGET: OnceLock<std::time::Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::time::Duration::from_secs(
+            crate::env_vars::positive_or("CELLD_BACKGROUND_BUDGET_S", 30)
+                .expect("validated CELLD_BACKGROUND_BUDGET_S"),
+        )
+    })
 }
 
 /// What the client is told when its event is ended from outside the handler.
@@ -5952,6 +6070,10 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
             crate::engine_api::CANCEL_RETRYABLE_ERROR_MARKER
         ),
         CancelCause::Client => anyhow!("The client has disconnected"),
+        CancelCause::BackgroundBudget => anyhow!(
+            "waitUntil work was still running {}s after the handler answered",
+            background_budget().as_secs()
+        ),
     }
 }
 
@@ -11615,7 +11737,7 @@ impl IoContext {
     /// that driver empties the queue, so nothing it must see can appear and
     /// vanish behind this read; a hand-off that lands immediately after it
     /// wakes the driver through `handed_ready` instead.
-    fn has_handed_ops(&self) -> bool {
+    pub(crate) fn has_handed_ops(&self) -> bool {
         self.handed_len.load(Ordering::Acquire) != 0
     }
 

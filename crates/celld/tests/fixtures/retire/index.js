@@ -164,6 +164,63 @@ export class Pinned extends DurableObject {
         .one().n;
       return new Response(JSON.stringify({ ...this.orphan, rows }));
     }
+    // Leaves a continuation that starts a call to another object once
+    // `/release-stale` runs in a later event. The event that armed it has
+    // retired by then, so the call cannot be handed back to it.
+    if (url.pathname === "/arm-stale") {
+      this.gate = new Promise((resolve) => {
+        this.releaseGate = resolve;
+      });
+      this.handoff = "unset";
+      this.gate.then(() => {
+        this.env.PIN.get(this.env.PIN.idFromName("nap-target"))
+          .fetch("http://do/nap")
+          .then(
+            () => {
+              this.handoff = "answered";
+            },
+            (error) => {
+              this.handoff = `rejected: ${error.message}`;
+            },
+          );
+      });
+      return new Response("armed");
+    }
+    if (url.pathname === "/release-stale") {
+      this.releaseGate?.();
+      return new Response("released");
+    }
+    if (url.pathname === "/handoff-outcome") {
+      return new Response(this.handoff ?? "none");
+    }
+    // Answers at once with `waitUntil` work that `/wu-release` settles from
+    // another event, and a leftover timer an answered object event keeps.
+    if (url.pathname === "/wu-hold") {
+      this.ctx.waitUntil(
+        new Promise((resolve) => {
+          this.wuRelease = resolve;
+        }),
+      );
+      setTimeout(() => {}, HOUR);
+      return new Response("held");
+    }
+    if (url.pathname === "/wu-release") {
+      this.wuRelease?.();
+      return new Response("released");
+    }
+    // `waitUntil` work that holds a transaction open for an hour.
+    if (url.pathname === "/wu-tx") {
+      this.ctx.waitUntil(
+        this.ctx.storage.transaction(async (txn) => {
+          await txn.put("wu", 1);
+          await new Promise((resolve) => setTimeout(resolve, HOUR));
+        }),
+      );
+      return new Response("tx");
+    }
+    if (url.pathname === "/wu-value") {
+      return new Response(String((await this.ctx.storage.get("wu")) ?? "none"));
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -308,6 +365,35 @@ export default {
       case "/do-stay":
         return env.PIN.get(env.PIN.idFromName("stay")).fetch(
           new Request("http://do/stay"),
+        );
+      case "/do-wu-hold":
+      case "/do-wu-release":
+      case "/do-wu-tx":
+      case "/do-wu-value":
+        return env.PIN.get(env.PIN.idFromName("wu")).fetch(
+          new Request(`http://do/${url.pathname.slice("/do-".length)}`),
+        );
+      // A streamed response whose chunks `waitUntil` work writes, one a
+      // second for three seconds.
+      case "/stream-wait-until": {
+        const { readable, writable } = new TransformStream();
+        const writer = writable.getWriter();
+        ctx.waitUntil(
+          (async () => {
+            for (const chunk of ["a", "b", "c"]) {
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+              await writer.write(new TextEncoder().encode(chunk));
+            }
+            await writer.close();
+          })(),
+        );
+        return new Response(readable);
+      }
+      case "/do-arm-stale":
+      case "/do-release-stale":
+      case "/do-handoff-outcome":
+        return env.PIN.get(env.PIN.idFromName("stale")).fetch(
+          new Request(`http://do/${url.pathname.slice("/do-".length)}`),
         );
       case "/do-ticks":
         return env.PIN.get(env.PIN.idFromName("a")).fetch(

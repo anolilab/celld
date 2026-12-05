@@ -941,9 +941,13 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn pool() -> Pool {
+        pool_running("export default { fetch() { return new Response('ok'); } };")
+    }
+
+    pub(crate) fn pool_running(src: &str) -> Pool {
         crate::runtime::init_v8();
         let config = Arc::new(js::WorkerConfig::new(js::WorkerConfigOptions {
-            src: "export default { fetch() { return new Response('ok'); } };".to_string(),
+            src: src.to_string(),
             script_name: "retire-test".to_string(),
             ..Default::default()
         }));
