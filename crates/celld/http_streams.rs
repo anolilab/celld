@@ -2472,9 +2472,15 @@ async fn fan_out_oversize_item(
             budget_idle_since = asyncrt::mono_ms();
             continue;
         }
-        // Nobody could be failed and nothing was taken for the whole window:
-        // give the chunk up loudly instead of waiting for good.
-        if idle >= window {
+        // Nobody could be failed and nothing was taken for the whole window: if
+        // this tee is the cause, because one of its branches buffers copies its
+        // reader never takes, give the chunk up loudly instead of waiting for
+        // good. A tee that holds nothing and is blocked only by the isolate's
+        // total keeps waiting: the others hold the bytes, and the deadlock
+        // breaker handles a stuck isolate.
+        let held = first.counters.buffered.load(Ordering::Acquire)
+            + second.counters.buffered.load(Ordering::Acquire);
+        if idle >= window && held > 0 {
             for branch in [first, second] {
                 send_tee_terminal_error(branch, HTTP_TEE_SKEW_MESSAGE);
             }
@@ -3506,13 +3512,64 @@ mod tee_budget_tests {
         let service = Arc::new(HttpStreamService::default());
         let termination = HttpStreamTermination::new();
         let outcome = crate::asyncrt::timeout(
-            WINDOW * 5,
+            WINDOW * 3,
             fan_out_http_tee_item(&service, &a, &b, 7, Ok(vec![0; 20 * MIB]), &termination),
         )
         .await
-        .expect("the oversize chunk waited for good");
-        assert_eq!(outcome, None, "it is given up, not placed");
+        .map(|_| ())
+        .expect_err("a tee blocked only by the isolate was given up");
+        let _ = outcome;
+        assert!(!a.counters.revoked.load(Ordering::Acquire));
+        assert!(!b.counters.revoked.load(Ordering::Acquire));
         assert!(!other.counters.revoked.load(Ordering::Acquire));
         assert!(!other_two.counters.revoked.load(Ordering::Acquire));
+    }
+
+    /// Tee A fills the isolate with unread copies; tee B holds nothing and waits
+    /// to send an oversize chunk. Past one window B is still alive: the breaker
+    /// fails one of A's copies, and B's chunk then goes through.
+    #[tokio::test]
+    async fn a_healthy_tee_waiting_on_a_full_isolate_survives_and_completes() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (a1, _a1_state) = branch(&budget, 1);
+        let (a2, _a2_state) = branch(&budget, 2);
+        let (b1, mut b1_state) = branch(&budget, 3);
+        let (b2, _b2_state) = branch(&budget, 4);
+        fill(&a1, 32);
+        fill(&a2, 32);
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let mut waiting = std::pin::pin!(fan_out_http_tee_item(
+            &service,
+            &b1,
+            &b2,
+            7,
+            Ok(vec![0; 40 * MIB]),
+            &termination,
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // Just past the window, B is waiting and alive.
+        let early = crate::asyncrt::timeout(WINDOW + WINDOW / 4, &mut waiting).await;
+        assert!(
+            early.is_err() || matches!(early, Ok(Some((true, true)))),
+            "B was failed for what A holds"
+        );
+        assert!(!b1.counters.revoked.load(Ordering::Acquire));
+        assert!(!b2.counters.revoked.load(Ordering::Acquire));
+        let outcome = match early {
+            Ok(done) => done,
+            Err(_) => crate::asyncrt::timeout(WINDOW * 5, waiting)
+                .await
+                .expect("B never completed"),
+        };
+        assert_eq!(outcome, Some((true, true)));
+        assert!(
+            a1.counters.revoked.load(Ordering::Acquire)
+                || a2.counters.revoked.load(Ordering::Acquire),
+            "the breaker failed none of A's copies"
+        );
+        assert!(matches!(b1_state.recv().await, Some(Ok(bytes)) if bytes.len() == 40 * MIB));
     }
 }
