@@ -5015,8 +5015,8 @@ async fn retain_local_l0(handle: &CellHandle, folded: u64) {
         return;
     };
     match deleted {
-        Ok(0) => {}
-        Ok(deleted) => info!(
+        Ok((0, _)) => {}
+        Ok((deleted, _)) => info!(
             event = "ltx_l0_retention",
             cell = %compaction.cell,
             epoch = compaction.epoch,

@@ -135,3 +135,32 @@ fn a_cell_resumes_after_its_l0_files_were_freed() {
         assert_eq!(rows(&live(&rig, 1)), [1, 2, 3, 4, 5]);
     });
 }
+
+/// A delete that fails is counted and returned, not reported as a success.
+#[test]
+fn a_delete_that_fails_is_counted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    run(async {
+        let rig = rig_with(Some(EVERY_ROW));
+        synced_rows(&rig, 4).await;
+        let top = position(&rig, 1);
+        let before = l0_files(&rig, 1).len();
+        assert!(before > 1, "a covered file is left to delete");
+        let dir = celld_ltx::ltx_level_dir(&meta(&rig, 1).to_string_lossy(), 0);
+        let writable = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A privileged user ignores the mode, so there is nothing to observe.
+        let probe = std::path::Path::new(&dir).join("probe");
+        let enforced = std::fs::write(&probe, b"x").is_err();
+        let _ = std::fs::remove_file(&probe);
+
+        let outcome = Db::retain_l0_through(&production_ltx_host(), &meta(&rig, 1), TXID(top));
+        std::fs::set_permissions(&dir, writable).unwrap();
+        let (deleted, failed) = outcome.expect("the directory lists");
+        if enforced {
+            assert_eq!((deleted, failed), (0, before - 1));
+            assert_eq!(l0_files(&rig, 1).len(), before, "nothing was removed");
+        }
+    });
+}
