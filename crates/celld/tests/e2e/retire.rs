@@ -329,6 +329,24 @@ async fn an_answered_durable_object_event_with_a_leftover_abort_timeout_does_not
     );
 }
 
+/// `AbortSignal.timeout` converts its delay as `setTimeout` does, so one that
+/// does not fit a signed 32-bit integer fires at once and not in weeks.
+#[tokio::test]
+async fn an_abort_timeout_whose_delay_overflows_fires_at_once() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(20),
+        get_within_budget(
+            &reqwest::Client::new(),
+            &server.url("/do-abort-timeout-big"),
+        ),
+    )
+    .await
+    .expect("the timeouts did not fire");
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body, "aborted,aborted");
+}
+
 /// The timeout still fires for a handler that waits on it alone.
 #[tokio::test]
 async fn an_abort_timeout_a_handler_waits_on_alone_still_fires() {

@@ -178,6 +178,19 @@ export class Pinned extends DurableObject {
       });
       return new Response("aborted");
     }
+    // The delay converts as `setTimeout`'s does, to a signed 32-bit integer, so
+    // one that does not fit fires at once instead of in weeks.
+    if (url.pathname === "/abort-timeout-big") {
+      const outcomes = [];
+      for (const ms of [2 ** 31, Infinity]) {
+        outcomes.push(
+          await new Promise((resolve) => {
+            AbortSignal.timeout(ms).addEventListener("abort", () => resolve("aborted"));
+          }),
+        );
+      }
+      return new Response(outcomes.join(","));
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -326,6 +339,10 @@ export default {
       case "/do-abort-timeout":
         return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
           new Request("http://do/abort-timeout"),
+        );
+      case "/do-abort-timeout-big":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout-big"),
         );
       case "/do-abort-timeout-fires":
         return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
