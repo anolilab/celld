@@ -48,6 +48,9 @@ export class Cell extends DurableObject {
 // Each mode runs on its own object, so the two cannot share state.
 export default {
   fetch(request, env) {
+    if (new URL(request.url).pathname === "/__ready") {
+      return new Response("ready");
+    }
     const mode = new URL(request.url).searchParams.get("mode") ?? "none";
     return env.CELL.get(env.CELL.idFromName(mode)).fetch(request);
   },
