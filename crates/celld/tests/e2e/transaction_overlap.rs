@@ -1,5 +1,9 @@
 // Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
+// A black-box test bounding a wait from the outside is not inside the
+// execution boundary that the disallowed-methods policy protects.
+#![allow(clippy::disallowed_methods)]
+
 //! Overlapping `storage.transaction()` calls from one event all run and
 //! commit. They used to wait on each other until the 30 s
 //! `blockConcurrencyWhile` limit reset the object.
