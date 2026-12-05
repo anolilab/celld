@@ -15,7 +15,7 @@ use serde_json::Value;
 use super::harness::Server;
 
 /// Run one mode and check every transaction ran once and committed.
-async fn assert_serializes(mode: &str, labels: &[&str]) {
+async fn assert_all_commit(mode: &str, labels: &[&str]) {
     let server = Server::start("transaction-overlap", &[]).await;
     // Well under the 30 s limit that used to end the stall, so a regression
     // fails here and not after it.
@@ -54,13 +54,13 @@ async fn assert_serializes(mode: &str, labels: &[&str]) {
 }
 
 #[tokio::test]
-async fn a_transaction_started_after_an_await_queues_behind_the_one_before_it() {
-    assert_serializes("overlap-then-third", &["a", "b", "c"]).await;
+async fn a_transaction_started_after_an_await_on_another_commits() {
+    assert_all_commit("overlap-then-third", &["a", "b", "c"]).await;
 }
 
 #[tokio::test]
-async fn a_background_transaction_and_the_handlers_serialize() {
-    assert_serializes(
+async fn a_background_transaction_and_the_handlers_all_commit() {
+    assert_all_commit(
         "background-settle",
         &["stage", "claim-next", "settle", "rearm"],
     )
