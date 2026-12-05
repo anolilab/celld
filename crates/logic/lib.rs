@@ -7596,6 +7596,8 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::AlarmBegun { now_mono_ms, .. }
         | Event::AlarmFinished { now_mono_ms, .. }
         | Event::LoadSampled { now_mono_ms, .. }
+        | Event::RestoreCompleted { now_mono_ms, .. }
+        | Event::RuntimeStarted { now_mono_ms, .. }
         | Event::RuntimeBroken { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
@@ -7769,12 +7771,15 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::OwnerReleased { op, result } => state.owner_released(op, result, &mut effects),
         Event::SuccessorAdopted { op, result } => state.successor_adopted(op, result, &mut effects),
-        Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
+        Event::RestoreCompleted { op, result, .. } => {
+            state.restore_completed(op, result, &mut effects)
+        }
         Event::RuntimeStarted {
             op,
             isolate,
             generation,
             result,
+            ..
         } => state.runtime_started(op, isolate, generation, result, &mut effects),
         Event::GenerationChanged {
             generation,

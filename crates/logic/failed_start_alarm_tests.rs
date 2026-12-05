@@ -15,6 +15,8 @@ struct Run {
     state: State,
     /// Every cell alarm timer the core scheduled, in order, with its due time.
     timers: Vec<(Timer, u64)>,
+    /// The shell's monotonic clock, carried by the effect-completion events.
+    clock: u64,
 }
 
 impl Run {
@@ -26,6 +28,7 @@ impl Run {
         Self {
             state: State::new("node", config),
             timers: Vec::new(),
+            clock: NOW_MS,
         }
     }
 
@@ -83,6 +86,7 @@ impl Run {
             })
             .expect("a restore");
         self.feed(Event::RestoreCompleted {
+            now_mono_ms: self.clock,
             op,
             result: Ok(RestoreOutcome {
                 restored: true,
@@ -103,6 +107,7 @@ impl Run {
             })
             .expect("a runtime start");
         self.feed(Event::RuntimeStarted {
+            now_mono_ms: self.clock,
             op,
             isolate: None,
             generation: 0,
@@ -217,6 +222,7 @@ fn a_wake_hint_still_reaches_a_cell_whose_covered_alarm_was_disarmed() {
         })
         .expect("the hint reactivates the dormant cell");
     let held = run.feed(Event::RestoreCompleted {
+        now_mono_ms: run.clock,
         op,
         result: Ok(RestoreOutcome {
             restored: true,
@@ -232,5 +238,24 @@ fn a_wake_hint_still_reaches_a_cell_whose_covered_alarm_was_disarmed() {
     assert!(
         !reactivates(&effects),
         "a second failed start must stay quiet: {effects:?}"
+    );
+}
+
+/// The retry counts from when the start failed, not from the last event the
+/// core saw before the restore began. A restore and a start that take time
+/// carry their own clock, and the re-armed timer waits a full backoff after it.
+#[test]
+fn a_retry_waits_a_full_backoff_after_the_failed_start() {
+    let mut run = Run::new();
+    run.clock = NOW_MS + 5_000;
+    let held = run.restore_with_overdue_alarm(false);
+    run.clock = NOW_MS + 12_000;
+    let effects = run.fail_start(&held);
+    assert!(request_failed(&effects), "{effects:?}");
+
+    let (_, due) = run.timers.last().cloned().expect("a re-armed timer");
+    assert!(
+        due >= NOW_MS + 12_000 + BACKOFF_MS,
+        "the retry fires no sooner than {BACKOFF_MS} ms after the failure: {due}"
     );
 }
