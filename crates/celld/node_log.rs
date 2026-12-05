@@ -7916,6 +7916,22 @@ impl NodeLogManager {
         ))
     }
 
+    /// May the superseded objects of `epoch` be deleted: the ownership record
+    /// still names this node at `epoch`, or is the released form this node wrote
+    /// for it. See [`crate::session::may_trim_epoch`].
+    async fn may_trim_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<bool> {
+        Ok(crate::session::may_trim_epoch(
+            crate::session::current(),
+            &self.node,
+            cell,
+            epoch,
+            self.ownership
+                .resolve_owner(cell, RecordReader::EpochGc { epoch })
+                .await?
+                .as_ref(),
+        ))
+    }
+
     /// The maintenance pass of epoch GC (denoland/celld#240): for each root
     /// cell this node holds, delete the epochs below its restore chain's
     /// base. Off unless `CELLD_LTX_RETENTION_SECS` is positive. A facet stream is
@@ -7926,6 +7942,13 @@ impl NodeLogManager {
         let Some(grace_ms) = self.ltx.epoch_gc_grace_ms() else {
             return Ok(());
         };
+        // The objects an eviction's snapshot superseded go first: they need
+        // only the grace and the ownership record, not a resident cell.
+        self.ltx
+            .trim_superseded(grace_ms, |cell, epoch| async move {
+                self.may_trim_epoch(&cell, epoch).await
+            })
+            .await;
         let resident: BTreeSet<(String, u64)> = self.ltx.resident_epochs().into_iter().collect();
         let now = mono_ms();
         // The cells that have been due longest go first. A cell this pass

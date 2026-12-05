@@ -21,6 +21,7 @@ pub mod durability;
 pub mod epoch_gc;
 pub mod format;
 pub mod gate;
+pub mod handoff;
 pub mod http;
 pub mod isolate;
 pub mod kv;
@@ -8035,6 +8036,8 @@ mod failed_restore_tests;
 mod failed_start_alarm_tests;
 #[cfg(test)]
 mod fence_confirming_tests;
+#[cfg(test)]
+mod handoff_tests;
 #[cfg(test)]
 mod imminent_alarm_tests;
 #[cfg(test)]
