@@ -121,6 +121,7 @@ fn prepare_upstream_websocket_handoff(caller: &WsCaller, id: u64) -> bool {
                 pull: queue.into_inner(),
                 outbound: registry.outputs.get(&id).cloned(),
                 room: registry.rooms.get(&id).cloned(),
+                backlog: registry.backlogs.get(&id).cloned(),
             };
             registry.upstream_handoffs.insert(id, handoff);
             true

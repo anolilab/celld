@@ -244,13 +244,15 @@ Each scenario of the JSON also carries:
     and `over_budget` are cells for which none is attempted, a paged cell and a
     cell whose image is over the snapshot budget. `publish_failed` is a
     snapshot that was attempted and not confirmed, on this pass or an earlier one
-    of the same cell. `empty` is a cell that never committed a write.
+    of the same cell. `empty` is a cell that never committed a write. `chain`
+    is a cell that holds data and was handed off through its short L0 chain,
+    with no snapshot attempted.
   - `evicted_share` is `evictions.total` over the agents. It is the share of
     agents ever evicted only while no cell is evicted twice and the nodes hold
     no cell but the agents: `evictions_exceed_agents` is true when that cannot
     hold, and facets are evicted through the same path. `packable_share` is
     `(snapshot + publish_failed) / (snapshot + publish_failed + paged +
-    over_budget)`: the evictions that wrote one full snapshot per cell, or tried
+    over_budget + chain)`: the evictions that wrote one full snapshot per cell, or tried
     to, over those that did not. `empty` evictions have nothing to pack and are
     left out.
 - `retained_bundles`: the node-log bundles each node still holds, read from
@@ -582,10 +584,11 @@ beside them for reference. A runtime that cannot be downloaded or started is a r
 evaluated" and never fails the job. The job fails when the build under test cannot be measured,
 or when its class A or class B (requests under the workload's key prefixes: `cells/`, `log/`,
 `wake/`, `v1/do/`, `v1/alarms/`) exceeds main's by more than 5 % **and** by more than 2 requests
-for any workload; identical builds vary by up to 2 requests on the smallest count. Each count is
-the median of `S3BENCH_ROUNDS` rounds (3), and of `S3BENCH_HOT_ROUNDS` (9) for `hot`: its counts
-depend on how many concurrent writes share one ownership read, and a median of three still
-moved by up to 5 requests between identical builds. Counts are
+(5 for `hot`) for any workload; identical builds vary by up to 2 requests on the smallest count.
+Each count is the median of `S3BENCH_ROUNDS` rounds (3), and of `S3BENCH_HOT_ROUNDS` (9) for
+`hot`. Hot's counts depend on how many concurrent writes share one ownership read, and its class B
+still moved by about 4 requests between identical builds as a median of nine, hence its wider
+floor. Counts are
 compared as integers; a missing or zero count for main is "not evaluated", not a pass. Latency is
 shown, never gated. Requests to shared keys (leases, the capacity record) are listed as "All A"
 and "All B" and are not gated.
