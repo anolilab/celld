@@ -11874,9 +11874,14 @@ impl IoContext {
         Some(RequestBodyGuard::transferred(claim))
     }
 
-    /// Replace one request-owned source with the two sources created by a
-    /// native tee. Response streams are not request-owned, so they keep the
-    /// registry's ordinary unowned lifecycle.
+    /// Replace the source a native tee consumed with the two sources it
+    /// created, and make this request own both. A source the request already
+    /// owned (a request body) is replaced; one it did not (a fetch response)
+    /// was unowned, but its copies are not: a copy the Worker abandons stays
+    /// charged to the isolate's tee budget, so it must end with the request
+    /// instead of waiting out the registry's idle timeout. Ownership is what
+    /// lets a branch still be handed on (as the Response, to another request or
+    /// to `waitUntil`): taking it moves the claim to its new holder.
     fn replace_body_stream(
         &self,
         stream_id: u64,
@@ -11884,10 +11889,9 @@ impl IoContext {
         branches: (u64, u64),
     ) {
         let original = self.body_streams.lock().unwrap().remove(&stream_id);
-        let Some(original) = original else {
-            return;
-        };
-        debug_assert!(Arc::ptr_eq(&original.service, service));
+        debug_assert!(original
+            .as_ref()
+            .is_none_or(|original| Arc::ptr_eq(&original.service, service)));
         let mut branch_claims = Vec::new();
         for branch in [branches.0, branches.1] {
             if let Some(claim) = service.claim(branch) {

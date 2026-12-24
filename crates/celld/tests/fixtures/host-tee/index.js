@@ -100,6 +100,35 @@ export default {
       const c = await message(count(third));
       return Response.json({ a, b, c });
     }
+    if (pathname === "/big") return new Response(new Uint8Array(8 << 20));
+    if (pathname === "/echo") return new Response(request.body);
+    if (pathname === "/abandon") {
+      // A fetch response is cloned and only the original is read: the copy
+      // is dropped unread, and must not outlive the request.
+      const res = await fetch(new URL("/big", request.url));
+      const copy = res.clone();
+      void copy;
+      return Response.json({ a: await count(res.body) });
+    }
+    if (pathname === "/handback") {
+      // One copy is the answer, the other is drained after it.
+      const res = await fetch(new URL("/big", request.url));
+      const copy = res.clone();
+      ctx.waitUntil(count(copy.body).catch(() => {}));
+      return new Response(res.body);
+    }
+    if (pathname === "/relay") {
+      // One copy goes on to another request while the original is read.
+      const res = await fetch(new URL("/big", request.url));
+      const copy = res.clone();
+      const echoed = await fetch(new URL("/echo", request.url), {
+        method: "POST",
+        body: copy.body,
+        duplex: "half",
+      });
+      const [a, b] = await Promise.all([count(res.body), count(echoed.body)]);
+      return Response.json({ a, b });
+    }
     return new Response("no route", { status: 404 });
   },
 };

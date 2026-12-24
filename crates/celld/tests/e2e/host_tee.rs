@@ -92,20 +92,70 @@ async fn a_body_tee_read_in_lockstep_passes_a_body_far_past_the_budget() {
     );
 }
 
-/// Requests in one isolate share the isolate's budget, which counts the bytes
-/// both branches hold: two requests teeing 12 MiB hold up to 24 MiB each, more
-/// than the cap between them, so the pumps wait for each other's readers and
-/// both bodies still arrive whole.
+/// Requests in one isolate share the isolate's 64 MiB budget: two requests that
+/// read one branch first each hold 30 MiB unread, 60 of the isolate's 64 MiB
+/// with what is in flight, so the pumps run against the shared total and both
+/// bodies still arrive whole. (Any more and every pump would wait for a reader
+/// that waits for a pump, which only the stall window ends.)
 #[tokio::test]
 async fn two_requests_in_one_isolate_share_the_budget_and_both_finish() {
     let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
-    let size = 12 << 20;
+    let size = 30 << 20;
     let (first, second) = tokio::join!(
         post(&server, "/sequential", size),
         post(&server, "/sequential", size)
     );
     assert_eq!(first, json!({ "a": size, "b": size }));
     assert_eq!(second, json!({ "a": size, "b": size }));
+}
+
+/// A fetch response is cloned and the copy dropped unread. Each such request
+/// leaves 8 MiB charged to the isolate's budget unless its end releases the
+/// copy; twelve of them would fill the 64 MiB isolate, and the tee after them
+/// would wait out the stall window (30 s here) instead of finishing.
+#[tokio::test]
+async fn abandoned_clones_of_fetch_responses_do_not_fill_the_isolate() {
+    let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
+    for _ in 0..12 {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            server.get_json::<Value>("/abandon").await,
+            json!({ "a": 8 << 20 })
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "an abandon request stalled"
+        );
+    }
+    let started = std::time::Instant::now();
+    let size = 8 << 20;
+    assert_eq!(
+        post(&server, "/concurrent", size).await,
+        json!({ "a": size, "b": size })
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "a tee was held up by copies of finished requests"
+    );
+}
+
+/// Owning the copies of a fetch response must not stop them being handed on: one
+/// as the answer with the other drained in `waitUntil`, one to another request.
+#[tokio::test]
+async fn copies_of_a_fetch_response_can_still_be_handed_on() {
+    let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
+    let size = 8 << 20;
+    let body = reqwest::get(server.url("/handback"))
+        .await
+        .expect("GET /handback")
+        .bytes()
+        .await
+        .expect("read body");
+    assert_eq!(body.len(), size);
+    assert_eq!(
+        server.get_json::<Value>("/relay").await,
+        json!({ "a": size, "b": size })
+    );
 }
 
 /// The branch nobody read fails with the budget message once it is 32 MiB
