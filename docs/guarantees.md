@@ -15,12 +15,14 @@ a supervisor that restarts the process.
   write.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
-- For epoch GC (`CELLD_LTX_RETENTION_SECS`) only, list-after-write consistency:
-  a listing after a successful write must include the written object. Amazon
-  S3, Cloudflare R2, Google Cloud Storage, and Azure Blob Storage provide it. A
-  Tigris Global or Dual-region bucket provides it only in the region of the
-  write, so do not enable epoch GC on one when fleet nodes are in more than one
-  region.
+- List-after-write consistency: a listing after a successful write must include
+  the written object. A takeover restores a cell by listing the bucket for its
+  epochs and files, and epoch GC (`CELLD_LTX_RETENTION_SECS`) deletes by what
+  it lists. Amazon S3, Cloudflare R2, Google Cloud Storage, and Azure Blob
+  Storage provide it. A Tigris Global or Dual-region bucket provides it only in
+  the region of the write, so a node in another region can restore from a
+  listing that misses a recent write. Do not enable epoch GC on one when fleet
+  nodes are in more than one region.
 - No dependence on a token that differs when the same bytes are written twice.
   A store whose token is a hash of the body (the same token for equal bytes) is
   supported: celld never writes one body twice to the same key, and a write that
