@@ -84,10 +84,13 @@ async fn a_cell_woken_from_idle_keeps_its_epoch_and_every_row() {
     );
 
     evictions(&server, 2).await;
+    // The first eviction handed off through the L0 chain its epoch began with,
+    // and the second, of a cell that woke at its own epoch, published the
+    // snapshot.
     assert_eq!(
         count(server.project(), "%cells/%/ltx/e1/0009/%"),
-        2,
-        "each eviction published its own snapshot"
+        1,
+        "the eviction of the resumed cell published its snapshot"
     );
 
     // A restart that keeps nothing local reads the bucket alone.

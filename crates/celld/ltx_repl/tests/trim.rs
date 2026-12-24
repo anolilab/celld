@@ -726,7 +726,16 @@ fn the_journal_is_kept_when_the_trim_is_on() {
     run(async {
         let rig = rig_with_retention(Some(0));
         three_synced_writes(&rig).await;
-        assert_eq!(resident(&rig, 1).epoch_uploads.lock().unwrap().len(), 3);
+        // The padding that keeps a first lifetime's snapshot names txids no
+        // transaction reaches; the three uploads are the keys below them.
+        let kept = resident(&rig, 1)
+            .epoch_uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, max_txid)| *max_txid < 1 << 40)
+            .count();
+        assert_eq!(kept, 3);
     });
 }
 

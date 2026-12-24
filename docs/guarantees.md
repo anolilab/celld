@@ -346,6 +346,17 @@ cause and its count by kind, and never fails the eviction. Without both
 settings, for a facet stream, and for an eviction without a snapshot, nothing is
 deleted.
 
+An eviction publishes no snapshot for a short chain born in its epoch: one
+that starts at transaction 1 in this epoch's prefix with every object uploaded
+by this residency, that the per-cell prefix covers through every acknowledged
+row, and that holds at most 16 objects. The eviction then ends in its L0-chain
+proof, which reads the position without a capture because the WAL holds nothing
+the prefix lacks, so no row is given up that the bucket cannot restore. A cell
+restored from the bucket, paged in, resumed at its own epoch, or carrying rows
+the per-cell prefix lacks, in the WAL or otherwise, keeps the snapshot,
+as does a chain of more than 16 objects, so a restore reads a bounded number
+of objects. The decision is `celld_logic::handoff::handoff_snapshot_needed`.
+
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
 filled cell reads only its local file. A chain smaller than
