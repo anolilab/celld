@@ -198,6 +198,53 @@ fn a_failed_start_rearms_an_uncovered_restored_alarm_at_scan_pace() {
     );
 }
 
+/// The retry of a restored alarm can fail in the restore itself, before any
+/// runtime start. The alarm then stays armed at the immediate timer the wake
+/// pushed (100 ms out), so the cell loops through restores at that pace for as
+/// long as the bucket fails. It waits the same backoff as after a failed start.
+#[test]
+fn a_failed_restore_of_a_woken_alarm_waits_the_backoff_of_a_failed_start() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(false);
+    run.fail_start(&held);
+    assert_eq!(run.timers.len(), 2, "the failed start re-armed it");
+
+    // The backoff passes and the re-armed timer wakes the cell.
+    run.clock = NOW_MS + 61_000;
+    let woken = run.fire(run.timers[1].0.clone());
+    let op = woken
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Restore { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("the timer wakes the cell with a restore");
+    let immediate = run.timers.last().cloned().expect("the wake's own timer");
+
+    // The restore fails: the bucket is down.
+    run.feed(Event::RestoreCompleted {
+        now_mono_ms: run.clock,
+        op,
+        result: Err(Failure::Definite),
+    });
+
+    let (_, due) = run.timers.last().cloned().expect("a timer");
+    assert!(
+        due >= run.clock + BACKOFF_MS,
+        "the retry waits a backoff after the failed restore: {due}"
+    );
+    let effects = run.fire(immediate.0);
+    assert!(
+        !reactivates(&effects),
+        "the immediate timer of the wake must not restore again: {effects:?}"
+    );
+    let effects = run.fire(run.timers.last().unwrap().0.clone());
+    assert!(
+        reactivates(&effects),
+        "the backed-off timer wakes the cell again: {effects:?}"
+    );
+}
+
 /// The production loop starts from a wake hint, not from a request. After a
 /// covered alarm is disarmed by a failed start, its wake entry still reaches
 /// the cell: a later hint reactivates it, and a second failed start stays as

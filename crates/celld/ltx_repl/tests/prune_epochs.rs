@@ -317,6 +317,55 @@ fn an_epoch_found_uncovered_is_not_asked_about_again() {
     });
 }
 
+/// A bucket error is not an answer: the epoch is asked about again once the
+/// bucket answers, and it is not remembered as uncovered until restart.
+#[test]
+fn an_epoch_the_bucket_could_not_be_asked_about_is_asked_again() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+
+        rig.store.down.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert!(present(&rig, CELL, 1), "an error never counts as covered");
+        assert!(
+            rig.ltx.prune_uncovered.lock().unwrap().is_empty(),
+            "an error is not a definite not-covered"
+        );
+
+        rig.store.down.store(false, Ordering::SeqCst);
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 1);
+        assert!(!present(&rig, CELL, 1), "the bucket covers it now");
+    });
+}
+
+/// What a prune remembered of a deleted stream, and of the streams below it, goes
+/// with them; a stream whose name only begins the same does not.
+#[test]
+fn deleting_a_stream_forgets_the_epochs_a_prune_found_uncovered() {
+    run(async {
+        let rig = rig();
+        let below = format!("{CELL}/facet");
+        let sibling = format!("{CELL}x");
+        {
+            let mut memo = rig.ltx.prune_uncovered.lock().unwrap();
+            for name in [CELL, below.as_str(), sibling.as_str(), "other"] {
+                memo.insert((name.to_owned(), 1));
+            }
+        }
+        rig.ltx.delete_streams(CELL).await.expect("delete");
+        let left: Vec<_> = rig
+            .ltx
+            .prune_uncovered
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(left, vec![sibling, "other".to_owned()]);
+    });
+}
+
 #[test]
 fn an_epoch_that_gained_a_preserved_copy_after_the_listing_survives() {
     run(async {
