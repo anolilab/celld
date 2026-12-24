@@ -1986,9 +1986,23 @@ class DurableObjectStorage {
     // outer hold as a nested block, and the outer block waits for nested
     // ones before it releases, so a slot held until the block's end would
     // wait on itself.
-    const previous = root._transactionTail;
+    //
+    // A caller whose event holds the gate by a block of its own is not queued
+    // behind callers that wait for the gate: they cannot start until it opens,
+    // and the block may wait for this very transaction. It waits only for the
+    // transactions that are running, and for the earlier ones of its own kind.
+    const holdsGate = root._state._heldBy(String(__io_context_id(true)));
     let release;
-    root._transactionTail = new Promise((resolve) => { release = resolve; });
+    const slot = new Promise((resolve) => { release = resolve; });
+    let previous;
+    if (holdsGate) {
+      previous = Promise.all([root._heldTail, root._transactionRunning]);
+      root._heldTail = slot;
+      root._transactionTail = Promise.all([root._transactionTail, slot]);
+    } else {
+      previous = root._transactionTail;
+      root._transactionTail = slot;
+    }
     // The slot ahead can stay held past the block limit, which resets the
     // object while its callback still runs. A caller queued behind it then has
     // no timeout of its own, so the reset rejects it, and it frees its slot for
@@ -2028,6 +2042,7 @@ class DurableObjectStorage {
           // the open transaction so only the callback's event takes the
           // savepoint path; another event still waits on the tail.
           root._transactionOwner = owner;
+          root._transactionRunning = slot;
           ownsTransaction = true;
           // The start is a host op that can fail like any other statement, and
           // a failure there is the transaction's to report, not the block's:
@@ -2044,6 +2059,8 @@ class DurableObjectStorage {
             root._activeTransaction = null;
             root._transactionOwner = "";
           }
+          if (root._transactionRunning === slot)
+            root._transactionRunning = undefined;
           release();
         }
       };
@@ -2946,7 +2963,13 @@ class DurableObjectState {
       throw new Error(
         "blockConcurrencyWhile() calls are nested too deeply.",
       );
-    if (this._blockDepth > 0) {
+    // A transaction must not ride the hold of a block another event owns: it
+    // would run inside that event's critical section without having waited for
+    // the gate. Only the event that holds the gate nests; any other queues for
+    // it. An id that cannot be read takes the nested path, which refuses it.
+    if (this._blockDepth > 0 &&
+        (!ownTransaction || this._heldBy(String(__io_context_id(true))) ||
+         this._gateOwner() === undefined || String(__io_context_id(true)) === "")) {
       // A stale reaction can run while an unrelated live block makes this
       // actor's depth nonzero. It cannot ride that hold when either half of
       // its retained [origin, driver] pair has already retired.
@@ -3067,6 +3090,15 @@ class DurableObjectState {
     this._gate.catch(() => {});
     next.then(record.settleReady, record.rejectReady);
     return next;
+  }
+  // The driver of the event whose block holds the gate now, if any.
+  _gateOwner() {
+    const block = __cellBlocks.get(this._scope);
+    return block?.events.get(block.holder)?.owner;
+  }
+  // Is `driver` the event whose block holds the gate now?
+  _heldBy(driver) {
+    return this._blockDepth > 0 && driver !== "" && this._gateOwner() === driver;
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
