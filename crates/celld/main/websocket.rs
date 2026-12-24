@@ -2825,12 +2825,12 @@ mod pipe_tests {
     }
 
     /// Runs the tail of a close, which has `limit` to finish, and says how long
-    /// it took.
+    /// it took and whether the deadline ended it.
     async fn timed_tail(
         writer: &SocketWriter<tokio::io::DuplexStream>,
         outputs: &mut Backlogged,
         limit: Duration,
-    ) -> Duration {
+    ) -> (Duration, bool) {
         let began = tokio::time::Instant::now();
         let finished = tokio::time::timeout(
             Duration::from_secs(5),
@@ -2838,9 +2838,7 @@ mod pipe_tests {
         )
         .await
         .expect("the close tail held the socket past its deadline");
-        // Past its own deadline, or finished: either way it returned.
-        let _ = finished;
-        began.elapsed()
+        (began.elapsed(), finished.is_err())
     }
 
     /// A peer that reads nothing holds the frames queued before the close: the
@@ -2853,7 +2851,8 @@ mod pipe_tests {
         let (tx, frames) = mpsc::unbounded_channel();
         let mut outputs = Backlogged::new(id, frames);
         tx.send(celld::js::WsOut::Binary(vec![0; 4096])).unwrap();
-        let took = timed_tail(&writer, &mut outputs, Duration::from_millis(300)).await;
+        let (took, timed_out) = timed_tail(&writer, &mut outputs, Duration::from_millis(300)).await;
+        assert!(timed_out, "the first frame is never taken");
         assert!(took < Duration::from_millis(900), "{took:?}");
         celld::js::ws_unregister(id);
     }
@@ -2866,7 +2865,7 @@ mod pipe_tests {
         let (writer, _reader) = tail_writer(near);
         let (_tx, frames) = mpsc::unbounded_channel();
         let mut outputs = Backlogged::new(id, frames);
-        let took = timed_tail(&writer, &mut outputs, Duration::from_millis(300)).await;
+        let (took, _) = timed_tail(&writer, &mut outputs, Duration::from_millis(300)).await;
         assert!(took < Duration::from_millis(900), "{took:?}");
         celld::js::ws_unregister(id);
     }
@@ -2896,7 +2895,8 @@ mod pipe_tests {
                 }
             }
         });
-        let took = timed_tail(&writer, &mut outputs, Duration::from_millis(400)).await;
+        let (took, timed_out) = timed_tail(&writer, &mut outputs, Duration::from_millis(400)).await;
+        assert!(timed_out, "30 frames at 150 ms each outlast the deadline");
         assert!(took < Duration::from_millis(900), "{took:?}");
         peer.abort();
         celld::js::ws_unregister(id);
