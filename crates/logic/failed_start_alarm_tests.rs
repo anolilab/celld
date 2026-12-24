@@ -245,6 +245,59 @@ fn a_failed_restore_of_a_woken_alarm_waits_the_backoff_of_a_failed_start() {
     );
 }
 
+/// A covered alarm of a dormant cell whose wake fails in the restore is dropped
+/// from the process, as after a failed start: the immediate timer of the wake
+/// does not restore again, and the wake entry still reaches the cell through a
+/// hint.
+#[test]
+fn a_failed_restore_of_a_woken_covered_alarm_leaves_it_to_the_wake_scan() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(true);
+    run.fail_start(&held);
+    // The cell is dormant with an overdue covered alarm armed in the process,
+    // as after an eviction.
+    const GENERATION: u64 = 9_999;
+    run.state.cells.get_mut(CELL).expect("the cell").alarm = Some(AlarmState::Armed {
+        at_ms: NOW_MS as i64 - 1_000,
+        generation: GENERATION,
+        covered: true,
+    });
+    let timer = Timer::CellAlarm {
+        cell: CELL.into(),
+        generation: GENERATION,
+    };
+
+    let woken = run.fire(timer.clone());
+    let op = woken
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Restore { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("the timer wakes the cell with a restore");
+    run.feed(Event::RestoreCompleted {
+        now_mono_ms: run.clock,
+        op,
+        result: Err(Failure::Definite),
+    });
+
+    let effects = run.fire(timer);
+    assert!(
+        !reactivates(&effects),
+        "the immediate timer of the wake must not restore again: {effects:?}"
+    );
+    let held = run.feed(Event::WakeHint {
+        cell: CELL.into(),
+        entry_ms: NOW_MS as i64 - 1_000,
+        scope: WakeHintScope::Owned,
+    });
+    assert!(
+        held.iter()
+            .any(|effect| matches!(effect, Effect::Restore { .. })),
+        "the wake entry still reaches the cell: {held:?}"
+    );
+}
+
 /// The production loop starts from a wake hint, not from a request. After a
 /// covered alarm is disarmed by a failed start, its wake entry still reaches
 /// the cell: a later hint reactivates it, and a second failed start stays as
