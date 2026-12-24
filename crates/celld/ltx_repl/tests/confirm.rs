@@ -172,7 +172,7 @@ async fn snapshots(rig: &Rig) -> Vec<(u64, u64)> {
 #[test]
 fn an_eviction_confirms_its_snapshot_with_one_head_and_lists_no_snapshot_level() {
     run(async {
-        let rig = rig_with_retention(None);
+        let rig = rig_with_retention_only(None);
         first_lifetime(&rig).await;
         rig.ltx
             .evict(CELL, 1, Retained::Resumable, None)
@@ -204,7 +204,7 @@ fn an_eviction_confirms_its_snapshot_with_one_head_and_lists_no_snapshot_level()
 #[test]
 fn an_eviction_deletes_the_snapshot_a_newer_one_replaced_once_the_grace_has_passed() {
     run(async {
-        let rig = rig_with_retention(Some(0));
+        let rig = rig_with_retention_only(Some(0));
 
         two_evictions(&rig).await;
 
@@ -233,7 +233,7 @@ fn an_eviction_deletes_the_snapshot_a_newer_one_replaced_once_the_grace_has_pass
 #[test]
 fn an_eviction_completes_while_the_bucket_stalls_the_snapshot_cleanup() {
     run(async {
-        let rig = rig_with_retention(Some(0));
+        let rig = rig_with_retention_only(Some(0));
         first_lifetime(&rig).await;
         rig.ltx
             .evict(CELL, 1, Retained::Resumable, None)
@@ -263,7 +263,7 @@ fn an_eviction_completes_while_the_bucket_stalls_the_snapshot_cleanup() {
 #[test]
 fn a_replaced_snapshot_stays_inside_the_grace() {
     run(async {
-        let rig = rig_with_retention(Some(3_600_000));
+        let rig = rig_with_retention_only(Some(3_600_000));
         two_evictions(&rig).await;
 
         prune_snapshots(
@@ -282,7 +282,7 @@ fn a_replaced_snapshot_stays_inside_the_grace() {
 #[test]
 fn an_eviction_keeps_every_snapshot_while_epoch_gc_is_off() {
     run(async {
-        let rig = rig_with_retention(None);
+        let rig = rig_with_retention_only(None);
 
         two_evictions(&rig).await;
 
