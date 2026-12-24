@@ -567,6 +567,7 @@ fn a_failed_resume_with_nobody_waiting_leaves_the_cell_dormant_and_claims_nothin
     });
 
     let effects = shell.send(Event::RestoreCompleted {
+        now_mono_ms: 0,
         op,
         result: Err(Failure::Definite),
     });

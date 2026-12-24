@@ -3913,7 +3913,11 @@ impl Actor {
                                 Failure::Definite
                             });
                         CompletedEffect::timed(
-                            Event::RestoreCompleted { op, result },
+                            Event::RestoreCompleted {
+                                op,
+                                now_mono_ms: crate::asyncrt::mono_ms(),
+                                result,
+                            },
                             timing_cell,
                             RouteStage::Restore,
                             started,
@@ -3927,6 +3931,7 @@ impl Actor {
                     });
                     immediate.push_back(Event::RestoreCompleted {
                         op,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
                         result: Ok(celld_logic::RestoreOutcome {
                             restored: false,
                             alarm: None,
@@ -3960,6 +3965,7 @@ impl Actor {
                         CompletedEffect::timed(
                             Event::RuntimeStarted {
                                 op,
+                                now_mono_ms: crate::asyncrt::mono_ms(),
                                 isolate,
                                 generation,
                                 result: placed.map(|_| ()),
@@ -3977,6 +3983,7 @@ impl Actor {
                     });
                     immediate.push_back(Event::RuntimeStarted {
                         op,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
                         isolate: None,
                         generation: 0,
                         result: Ok(()),
