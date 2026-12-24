@@ -1417,6 +1417,9 @@ pub struct LtxRepl {
     pruning: Arc<Mutex<BTreeSet<(String, u64)>>>,
     /// Whether the boot sweep of superseded epochs has been started.
     boot_swept: AtomicBool,
+    /// Epochs a prune found not covered by the bucket, for the life of the
+    /// process, so a later wake does not repeat the bucket checks.
+    prune_uncovered: Mutex<BTreeSet<(String, u64)>>,
     /// Keys whose owned blocking close failed before it proved that it took
     /// the replica. A later release can admit one retry for the same handle.
     failed_release_closes: Arc<Mutex<BTreeSet<(String, u64)>>>,
@@ -1817,6 +1820,7 @@ impl LtxRepl {
             activating: Arc::new(Mutex::new(BTreeMap::new())),
             pruning: Arc::new(Mutex::new(BTreeSet::new())),
             boot_swept: AtomicBool::new(false),
+            prune_uncovered: Mutex::new(BTreeSet::new()),
             failed_release_closes: Arc::new(Mutex::new(BTreeSet::new())),
             replica_close_stop,
             replica_close_tasks: replica_close_tasks.clone(),
@@ -4996,19 +5000,30 @@ impl LtxRepl {
     pub async fn prune_superseded_epochs(&self, cell: &str, keep_epoch: u64) -> usize {
         let mut pruned = 0;
         for local in self.local_epochs(cell) {
+            // Shutdown waits for this task group, so stop before the next
+            // bucket round trip.
+            if self.stop.is_stopped() {
+                break;
+            }
             if !local.live || local.epoch >= keep_epoch {
+                continue;
+            }
+            let key = (cell.to_owned(), local.epoch);
+            if self.prune_uncovered.lock().unwrap().contains(&key) {
                 continue;
             }
             let Some((low, high)) = self.local_l0_span(cell, local.epoch) else {
                 continue;
             };
-            // Both ends: the bucket restores a contiguous chain from the
-            // epoch's base, so the lowest and highest local transactions being
-            // there means no local-only row sits between them. A row that
-            // exists only locally was never acknowledged.
+            // Both ends, as a heuristic: the lowest and highest local
+            // transactions being in the bucket is weaker evidence than a
+            // contiguous chain, and a missing object between them is not
+            // detected. The newer epoch having taken over is what makes the
+            // older live image unneeded.
             if !self.epoch_covers(cell, local.epoch, low, None).await
                 || !self.epoch_covers(cell, local.epoch, high, None).await
             {
+                self.prune_uncovered.lock().unwrap().insert(key);
                 continue;
             }
             if self.remove_if_unheld(cell, local.epoch).await {
@@ -5070,6 +5085,14 @@ impl LtxRepl {
                 key,
             }
         };
+        // The listing that chose this epoch is older than the claim: a
+        // directory that lost its live image or gained a preserved copy since
+        // is no longer a plain superseded image.
+        let filesystem = self.ltx_host.filesystem();
+        let is_file = |path: &Path| filesystem.metadata(path).is_ok_and(|m| m.is_file);
+        if !is_file(&db) || is_file(&evicted_path(&db)) {
+            return false;
+        }
         let host = self.ltx_host.clone();
         let removed = asyncrt::blocking(move || host.remove_dir_all(&parent)).await;
         match removed {
@@ -5103,6 +5126,9 @@ impl LtxRepl {
         }
         let mut pruned = 0;
         for (cell, epoch) in &newest {
+            if self.stop.is_stopped() {
+                break;
+            }
             pruned += self.prune_superseded_epochs(cell, *epoch).await;
         }
         pruned
@@ -5143,7 +5169,11 @@ impl LtxRepl {
         for cell in &stale {
             let db = self.db_path(&cell.id, cell.epoch);
             if let Some(parent) = db.parent() {
-                self.ltx_host.remove_dir_all(parent)?;
+                // A background prune may have removed it already.
+                match self.ltx_host.remove_dir_all(parent) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    other => other?,
+                }
                 let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
                 preserved.forget(&evicted_path(&db));
                 preserved.forget(&db.with_extension("hibernated"));

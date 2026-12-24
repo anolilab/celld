@@ -283,3 +283,64 @@ fn a_prune_skips_an_epoch_another_prune_is_deleting() {
         );
     });
 }
+
+#[test]
+fn a_stopped_runtime_prunes_nothing_and_asks_the_bucket_nothing() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+        plant_live(&rig, CELL, 2, 2, 2).await;
+        plant_live(&rig, "other", 1, 2, 2).await;
+        plant_live(&rig, "other", 2, 2, 2).await;
+        let before = rig.store.requests.load(Ordering::SeqCst);
+
+        rig.ltx.stop.request_stop();
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert_eq!(rig.ltx.prune_superseded_epochs_all().await, 0);
+
+        assert!(present(&rig, CELL, 1) && present(&rig, "other", 1));
+        assert_eq!(rig.store.requests.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
+fn an_epoch_found_uncovered_is_not_asked_about_again() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 3, 2).await;
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        let asked = rig.store.requests.load(Ordering::SeqCst);
+        assert!(asked > 0);
+
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert_eq!(rig.store.requests.load(Ordering::SeqCst), asked);
+    });
+}
+
+#[test]
+fn an_epoch_that_gained_a_preserved_copy_after_the_listing_survives() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+        let db = rig.ltx.db_path(CELL, 1);
+        std::fs::write(db.with_extension("evicted"), b"image").expect("preserved copy");
+
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert!(present(&rig, CELL, 1));
+    });
+}
+
+#[test]
+fn a_clean_reload_prune_tolerates_a_directory_already_gone() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+        let keep = std::collections::BTreeSet::new();
+        let dir = rig.ltx.db_path(CELL, 1).parent().unwrap().to_path_buf();
+        // The listing sees it, then a background prune removes it first.
+        assert_eq!(rig.ltx.prune_stale_live(&keep).expect("prune"), 1);
+        std::fs::create_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(rig.ltx.prune_stale_live(&keep).expect("prune again"), 0);
+    });
+}
