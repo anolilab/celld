@@ -354,6 +354,25 @@ async fn an_abort_timeout_a_handler_waits_on_alone_still_fires() {
     assert_eq!(server.get_text("/do-abort-timeout-fires").await, "aborted");
 }
 
+/// A listener of an `AbortSignal.timeout` that throws does not stop the signal
+/// from aborting, and its error is reported.
+#[tokio::test]
+async fn an_abort_timeout_listener_that_throws_is_reported_and_the_signal_still_aborts() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    assert_eq!(server.get_text("/do-abort-timeout-throws").await, "true");
+    wait_until(
+        "the listener's error to be reported",
+        Duration::from_secs(10),
+        || async {
+            server
+                .log_text()
+                .contains("abort listener failed")
+                .then_some(())
+        },
+    )
+    .await;
+}
+
 /// A request running when its object is moved to the new deployment by force
 /// is ended, though its client is still connected: the node answers 503 with
 /// `Retry-After` and says why, and asking again is served.

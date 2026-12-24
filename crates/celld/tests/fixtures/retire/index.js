@@ -191,6 +191,16 @@ export class Pinned extends DurableObject {
       }
       return new Response(outcomes.join(","));
     }
+    // A listener that throws must not stop the signal from aborting, and its
+    // error must be reported, not dropped.
+    if (url.pathname === "/abort-timeout-throws") {
+      const signal = AbortSignal.timeout(50);
+      signal.addEventListener("abort", () => {
+        throw new Error("abort listener failed");
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return new Response(String(signal.aborted));
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -347,6 +357,10 @@ export default {
       case "/do-abort-timeout-fires":
         return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
           new Request("http://do/abort-timeout-fires"),
+        );
+      case "/do-abort-timeout-throws":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout-throws"),
         );
       case "/do-ticks":
         return env.PIN.get(env.PIN.idFromName("a")).fetch(
