@@ -229,6 +229,7 @@ fn restart_after_swap(shell: &mut Shell, stop: OpId) -> Vec<Effect> {
         _ => None,
     });
     effects.extend(shell.send(Event::RuntimeStarted {
+        now_mono_ms: 0,
         op: start,
         isolate: None,
         generation: 1,
@@ -321,6 +322,7 @@ fn a_swap_whose_restart_fails_during_a_drain_keeps_the_record() {
     });
 
     let effects = shell.send(Event::RuntimeStarted {
+        now_mono_ms: 0,
         op: start,
         isolate: None,
         generation: 1,

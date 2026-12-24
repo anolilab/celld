@@ -3406,6 +3406,7 @@ impl Actor {
             Effect::ReadLocalCells => {
                 let runtime = self.host.clone();
                 out.spawn_scoped(async move {
+                    let sweep = runtime.clone();
                     let result = match runtime {
                         // The host runtime's blocking pool, not a second
                         // pool on the core's current-thread runtime.
@@ -3421,6 +3422,11 @@ impl Actor {
                     };
                     if let Some(session) = crate::session::current() {
                         session.settle_resumed(result.as_deref().ok());
+                    }
+                    // The lease is held (boot recovery is over) and the
+                    // inventory is read: older live epochs are now superseded.
+                    if let Some(runtime) = sweep {
+                        runtime.start_boot_epoch_sweep();
                     }
                     CompletedEffect::plain(Event::LocalCellsRead { result })
                 });
@@ -3913,7 +3919,11 @@ impl Actor {
                                 Failure::Definite
                             });
                         CompletedEffect::timed(
-                            Event::RestoreCompleted { op, result },
+                            Event::RestoreCompleted {
+                                op,
+                                now_mono_ms: crate::asyncrt::mono_ms(),
+                                result,
+                            },
                             timing_cell,
                             RouteStage::Restore,
                             started,
@@ -3927,6 +3937,7 @@ impl Actor {
                     });
                     immediate.push_back(Event::RestoreCompleted {
                         op,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
                         result: Ok(celld_logic::RestoreOutcome {
                             restored: false,
                             alarm: None,
@@ -3960,6 +3971,7 @@ impl Actor {
                         CompletedEffect::timed(
                             Event::RuntimeStarted {
                                 op,
+                                now_mono_ms: crate::asyncrt::mono_ms(),
                                 isolate,
                                 generation,
                                 result: placed.map(|_| ()),
@@ -3977,6 +3989,7 @@ impl Actor {
                     });
                     immediate.push_back(Event::RuntimeStarted {
                         op,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
                         isolate: None,
                         generation: 0,
                         result: Ok(()),
