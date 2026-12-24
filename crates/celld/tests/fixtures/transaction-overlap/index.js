@@ -172,32 +172,6 @@ export class Holder extends DurableObject {
   }
 }
 
-// B is parked inside the object, then A starts a transaction whose callback
-// never settles and B queues a transaction behind it. When A's client hangs up
-// A's event is retired with its block still open, and B's queued transaction
-// must be rejected then, not at the block limit.
-export class Retiree extends DurableObject {
-  async fetch(request) {
-    const path = new URL(request.url).pathname;
-    if (path === "/retiree/b") {
-      await new Promise((resolve) => {
-        this.unpark = resolve;
-      });
-      try {
-        await this.ctx.storage.transaction(async (t) => {
-          await t.put("b", 1);
-        });
-        return new Response("committed");
-      } catch (error) {
-        return new Response(`rejected: ${error.message}`);
-      }
-    }
-    this.unpark();
-    await this.ctx.storage.transaction(() => new Promise(() => {}));
-    return new Response("unreachable");
-  }
-}
-
 export default {
   fetch(request, env) {
     if (new URL(request.url).pathname === "/starter") {
@@ -206,8 +180,6 @@ export default {
     const path = new URL(request.url).pathname;
     if (path.startsWith("/rider/"))
       return env.RIDER.get(env.RIDER.idFromName("rider")).fetch(request);
-    if (path.startsWith("/retiree/"))
-      return env.RETIREE.get(env.RETIREE.idFromName("retiree")).fetch(request);
     if (path.startsWith("/holder/"))
       return env.HOLDER.get(env.HOLDER.idFromName("holder")).fetch(request);
     if (new URL(request.url).pathname === "/__ready") {

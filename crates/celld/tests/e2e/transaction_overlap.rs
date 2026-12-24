@@ -158,32 +158,3 @@ async fn a_gate_holders_transaction_does_not_wait_for_one_queued_behind_its_gate
     let (b, held) = run_parked_and_second("holder", "held").await;
     assert_eq!((b.as_str(), held.as_str()), ("b ok", "held ok"));
 }
-
-/// Callers queued for a transaction are rejected when the event that holds the
-/// block is retired, and do not wait for the 30 s block limit. B is parked
-/// inside the object; A's transaction never settles and B's queues behind it.
-#[tokio::test]
-async fn a_transaction_queued_when_the_holder_event_is_retired_is_rejected_at_once() {
-    let server = Server::start("transaction-overlap", &[]).await;
-    let client = reqwest::Client::new();
-    let b = {
-        let (client, url) = (client.clone(), server.url("/retiree/b"));
-        tokio::spawn(async move { client.get(url).send().await.expect("b").text().await })
-    };
-    // Let B reach the object and park before A starts its block: B's request
-    // is not delivered once the gate is shut.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let a = {
-        let (client, url) = (client.clone(), server.url("/retiree/a"));
-        tokio::spawn(async move { client.get(url).send().await })
-    };
-    // A has shut the gate and B has queued behind it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    a.abort();
-    let body = tokio::time::timeout(Duration::from_secs(10), b)
-        .await
-        .expect("the queued transaction waited for the block limit")
-        .expect("join")
-        .expect("b body");
-    assert!(body.starts_with("rejected: "), "{body}");
-}

@@ -2020,6 +2020,13 @@ class DurableObjectStorage {
       } finally {
         state._queuedTransactions--;
       }
+      // Who the caller is is read here, outside the wrapper that binds the
+      // gate: inside it the driver is that of the turn which resumed this
+      // continuation, and a slot freed by another event's turn would name that
+      // event. An id that cannot be read takes the nested path, which refuses it.
+      const driver = String(__io_context_id(true));
+      const nests = driver === "" || state._gateOwner() === undefined ||
+        state._heldBy(driver);
       let control = null;
       let started = false;
       let abandoned = null;
@@ -2067,7 +2074,7 @@ class DurableObjectStorage {
       let outcome;
       try {
         outcome = await __with_input_gate_context(
-          () => root._state._blockConcurrencyWhile(guarded, true));
+          () => root._state._blockConcurrencyWhile(guarded, true, nests));
       } catch (error) {
         // The block itself failed: its limit ended the callback while it still
         // ran, or the block ahead of it failed and this one never started. A
@@ -2956,7 +2963,9 @@ class DurableObjectState {
     // Its async continuations keep that driver even inside a foreign turn.
     return __with_input_gate_context(() => this._blockConcurrencyWhile(f));
   }
-  _blockConcurrencyWhile(f, ownTransaction = false) {
+  // A transaction (`ownTransaction`) nests under an open block only when `nests`:
+  // its caller is the event that holds the gate.
+  _blockConcurrencyWhile(f, ownTransaction = false, nests = true) {
     if (typeof f !== "function")
       throw new TypeError("blockConcurrencyWhile() requires a function");
     if (this._blockDepth >= 64)
@@ -2966,10 +2975,8 @@ class DurableObjectState {
     // A transaction must not ride the hold of a block another event owns: it
     // would run inside that event's critical section without having waited for
     // the gate. Only the event that holds the gate nests; any other queues for
-    // it. An id that cannot be read takes the nested path, which refuses it.
-    if (this._blockDepth > 0 &&
-        (!ownTransaction || this._heldBy(String(__io_context_id(true))) ||
-         this._gateOwner() === undefined || String(__io_context_id(true)) === "")) {
+    // it.
+    if (this._blockDepth > 0 && (!ownTransaction || nests)) {
       // A stale reaction can run while an unrelated live block makes this
       // actor's depth nonzero. It cannot ride that hold when either half of
       // its retained [origin, driver] pair has already retired.
