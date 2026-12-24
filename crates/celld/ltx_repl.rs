@@ -3384,6 +3384,10 @@ impl LtxRepl {
     /// A drain passes `revocable: false`. It has nowhere to put a cell back,
     /// so the answer could change nothing, and a drain that spent one bucket
     /// LIST per resident cell would pay for it out of its shutdown budget.
+    ///
+    /// The gate keeps the position the bucket confirmed, so that a snapshot-free
+    /// `evict` of the same root cell does not ask for the same object again. A
+    /// facet stream keeps nothing: its eviction confirms for itself.
     pub async fn handoff_gate(
         &self,
         cell: &str,
@@ -3403,11 +3407,13 @@ impl LtxRepl {
                 .resident_handle(cell, epoch)
                 .ok_or_else(|| anyhow!("ltx cell not resident: {cell} epoch {epoch}"))?;
             let position = self.confirm_closed(cell, epoch, &handle).await?;
-            *handle.gate_confirm.lock().unwrap() = Some(GateConfirm {
-                epoch,
-                position,
-                confirmed_ms: asyncrt::mono_ms(),
-            });
+            if !crate::engine_api::is_facet_cell(cell) {
+                *handle.gate_confirm.lock().unwrap() = Some(GateConfirm {
+                    epoch,
+                    position,
+                    confirmed_ms: asyncrt::mono_ms(),
+                });
+            }
         }
         Ok(())
     }
@@ -3691,6 +3697,9 @@ impl LtxRepl {
     ///   runtime and its database are already closed by then, and undoing
     ///   that costs more than the wake that raced the eviction.
     ///
+    /// A pass that skips the snapshot confirms its L0 chain with one HEAD, or
+    /// with none when the gate's answer still stands (`gate_answer_stands`).
+    ///
     /// A request that arrives during those two round trips therefore waits
     /// for the cell to start again, at its own epoch when the stop kept the
     /// database and at a new epoch otherwise.
@@ -3825,9 +3834,11 @@ impl LtxRepl {
                     }
                 }
                 // The gate asked the bucket for this same position while the
-                // cell still served, so a database that has not moved since
-                // needs no second HEAD of the same object.
-                if !Self::gate_answer_stands(&handle, epoch, gate_answer).await {
+                // cell still served, so a skip over a database that has not
+                // moved since needs no second HEAD of the same object. The
+                // fallback after a failed snapshot asks again: the bucket just
+                // failed us.
+                if !(skip_snapshot && Self::gate_answer_stands(&handle, epoch, gate_answer).await) {
                     self.confirm_closed(cell, epoch, &handle).await?;
                 }
                 EvictionRestoreArtifact::L0Chain

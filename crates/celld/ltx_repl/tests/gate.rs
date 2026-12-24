@@ -63,14 +63,14 @@ fn a_write_between_the_gate_and_the_eviction_asks_again() {
     run(async {
         let rig = rig();
         let path = short_chain(&rig).await;
-        gate(&rig).await;
         let before = heads(&rig);
+        gate(&rig).await;
 
         write(&path, "INSERT INTO t VALUES (4);");
         synced(&rig).await;
         evict_l0(&rig).await;
 
-        assert_eq!(heads(&rig) - before, 1, "the eviction's own HEAD");
+        assert_eq!(heads(&rig) - before, 2);
         assert_eq!(successor_rows(&rig).await, [1, 2, 3, 4]);
     });
 }
@@ -166,6 +166,33 @@ fn an_expired_answer_is_not_used() {
         evict_l0(&rig).await;
 
         assert_eq!(heads(&rig) - before, 1);
+    });
+}
+
+#[test]
+fn the_fallback_after_a_failed_snapshot_asks_again() {
+    run(async {
+        let rig = rig();
+        first_lifetime(&rig).await;
+        synced(&rig).await;
+        gate(&rig).await;
+
+        // The snapshot is written and never lands, so the eviction falls back
+        // to its L0 chain, and the bucket that just failed is asked.
+        rig.store.dropping_puts.store(true, Ordering::SeqCst);
+        let before = heads(&rig);
+        let artifact = rig
+            .ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        assert_eq!(artifact, EvictionRestoreArtifact::L0Chain);
+        assert_eq!(
+            heads(&rig) - before,
+            2,
+            "the snapshot's HEAD, then the L0's"
+        );
     });
 }
 
