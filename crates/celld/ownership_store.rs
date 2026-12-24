@@ -600,6 +600,39 @@ struct RecordsReads {
     started: AtomicU64,
     /// The number of the last read that published.
     done: tokio::sync::watch::Sender<u64>,
+    /// The answers of the last few reads, by number. A caller that waited for
+    /// read N takes N's answer, not whatever a later read has since written to
+    /// the shared gate: reads run one at a time, so a later one can publish
+    /// before the caller is scheduled, and it may have failed.
+    recent: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u32)>>,
+}
+
+/// How many published reads are kept for the callers that waited for them.
+const RECORDS_RECENT_KEPT: usize = 16;
+
+impl RecordsReads {
+    /// Publish read `seq`: its answer to the gate and the ring, then its number.
+    fn publish(&self, gate: &std::sync::Mutex<(u64, u32)>, seq: u64, began: u64, lowest: u32) {
+        *gate.lock().unwrap() = (began, lowest);
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if recent.len() == RECORDS_RECENT_KEPT {
+                recent.pop_front();
+            }
+            recent.push_back((seq, began, lowest));
+        }
+        self.done.send_replace(seq);
+    }
+
+    /// The `(began, lowest format)` of read `seq`, or of the newest read when it
+    /// has left the ring (only a caller that was not scheduled for sixteen reads).
+    fn answer_of(&self, gate: &std::sync::Mutex<(u64, u32)>, seq: u64) -> (u64, u32) {
+        let recent = self.recent.lock().unwrap();
+        match recent.iter().find(|(number, ..)| *number == seq) {
+            Some(&(_, began, lowest)) => (began, lowest),
+            None => *gate.lock().unwrap(),
+        }
+    }
 }
 
 /// The answer is read again in the background when it is this old, so that a grant
@@ -972,6 +1005,7 @@ impl BucketOwnership {
             records: Arc::new(RecordsReads {
                 started: AtomicU64::new(0),
                 done: tokio::sync::watch::channel(0).0,
+                recent: std::sync::Mutex::default(),
             }),
             records_start: std::sync::Mutex::new(()),
             lease_reads: Arc::new(AtomicU64::new(0)),
@@ -1955,7 +1989,7 @@ impl BucketOwnership {
             }
             if needed {
                 let now = crate::asyncrt::mono_ms();
-                let gate = *self.records_gate.lock().unwrap();
+                let gate = self.records.answer_of(&self.records_gate, target);
                 return (fresh || now.saturating_sub(gate.0) < max_age_ms) && gate.1 >= format;
             }
         }
@@ -1983,8 +2017,7 @@ impl BucketOwnership {
             let lowest = crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read)
                 .await
                 .unwrap_or(0);
-            *gate.lock().unwrap() = (began, lowest);
-            records.done.send_replace(seq);
+            records.publish(&gate, seq, began, lowest);
         })
         .detach();
     }
@@ -2936,6 +2969,33 @@ mod grant_tests {
             2,
             "the fresh ask reads for itself"
         );
+    }
+
+    /// Reads run one at a time and a later one can publish before a waiting
+    /// caller is scheduled. The caller takes the answer of the read it waited for,
+    /// not the later read's, which here failed.
+    #[tokio::test]
+    async fn a_caller_takes_the_answer_of_the_read_it_waited_for() {
+        let (_dir, _bucket, ownership) = world();
+        // Read 1 is in flight: the caller waits for it.
+        ownership.records.started.store(1, Ordering::SeqCst);
+        let mut caller = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        assert!(futures_util::poll!(caller.as_mut()).is_pending());
+
+        let began = crate::asyncrt::mono_ms().max(1);
+        ownership
+            .records
+            .publish(&ownership.records_gate, 1, began, BIRTH_FORMAT);
+        ownership
+            .records
+            .publish(&ownership.records_gate, 2, began, 0);
+
+        assert_eq!(
+            ownership.records_gate.lock().unwrap().1,
+            0,
+            "later read failed"
+        );
+        assert!(caller.await, "the first read's answer, not the second's");
     }
 
     /// A caller that needs the answer within a bound does not take a read that
