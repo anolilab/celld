@@ -38,6 +38,12 @@ impl CellHost {
         }
     }
 
+    pub(crate) fn start_boot_epoch_sweep(&self) {
+        match self {
+            Self::Engine(runtime) => runtime.start_boot_epoch_sweep(),
+        }
+    }
+
     pub(crate) async fn restore_cell(
         &self,
         cell: &str,
