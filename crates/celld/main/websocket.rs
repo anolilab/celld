@@ -1174,18 +1174,45 @@ where
     }
 }
 
+/// How long the close of a socket may take after the pump is over: the frames
+/// queued meanwhile and the echo together. A peer that stopped reading at that
+/// moment would otherwise keep the connection, and for a Durable Object socket
+/// its registration, because the cleanup runs only after the tail.
+const CLOSE_TAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Write the close echo. False when it did not finish within `limit`: the
+/// write was dropped half done, so the writer must be dropped, not written to.
+async fn echo_websocket_close_within<S>(
+    writer: &SocketWriter<S>,
+    close: &CloseState,
+    application_sent_close: bool,
+    limit: std::time::Duration,
+) -> bool
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let Some(code) =
+        celld_logic::schedule::websocket_echo_close(close.0, close.2, application_sent_close)
+    else {
+        return true;
+    };
+    tokio::time::timeout(
+        limit,
+        write_ws_out(writer, celld::js::WsOut::Close(code, close.1.clone())),
+    )
+    .await
+    .is_ok()
+}
+
 async fn echo_websocket_close<S>(
     writer: &SocketWriter<S>,
     close: &CloseState,
     application_sent_close: bool,
-) where
+) -> bool
+where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    if let Some(code) =
-        celld_logic::schedule::websocket_echo_close(close.0, close.2, application_sent_close)
-    {
-        let _ = write_ws_out(writer, celld::js::WsOut::Close(code, close.1.clone())).await;
-    }
+    echo_websocket_close_within(writer, close, application_sent_close, CLOSE_TAIL_TIMEOUT).await
 }
 
 /// How long the connector of a returned socket waits for one write to its
@@ -1273,9 +1300,27 @@ impl Outputs for Backlogged {
     }
 
     async fn stalled(&self) {
-        self.backlog.wait_overflowed().await;
-        tokio::time::sleep(self.stall).await;
+        stalled_after_overflow(&self.backlog, self.stall).await;
     }
+}
+
+/// Resolves `stall` after the backlog filled.
+///
+/// One absolute deadline, counted from the overflow, not from the start of each
+/// write: the pump races each frame it writes against a new call of this, so a
+/// peer that takes one frame every few seconds, each inside the stall time, would
+/// otherwise get a full stall time per frame and never be given up.
+///
+/// Nothing clears the deadline when the backlog drains again. The overflow is
+/// final for the socket: the registry never resets it, drops every frame after
+/// it, and queues the 1011 close in the place of the frame that overflowed. The
+/// peer has to take what is left, the close included, by the deadline.
+async fn stalled_after_overflow(backlog: &celld::js::WsBacklog, stall: std::time::Duration) {
+    backlog.wait_overflowed().await;
+    let overflowed = backlog
+        .overflowed_at()
+        .unwrap_or_else(tokio::time::Instant::now);
+    tokio::time::sleep_until(overflowed + stall).await;
 }
 
 /// The connector's channel, giving back the room a client reserved for each
@@ -1301,8 +1346,7 @@ impl Outputs for Accounted {
     }
 
     async fn stalled(&self) {
-        self.backlog.wait_overflowed().await;
-        tokio::time::sleep(BACKLOGGED_WRITE_TIMEOUT).await;
+        stalled_after_overflow(&self.backlog, BACKLOGGED_WRITE_TIMEOUT).await;
     }
 }
 
@@ -1610,6 +1654,8 @@ async fn worker_websocket_task<S>(
     })
     .await;
     if close.initiator == CloseInitiator::Peer && !close.writer_dead {
+        // A peer that stopped reading ends the echo at its deadline, and the
+        // writer goes with the task either way.
         echo_websocket_close(&writer, &close.state, false).await;
     }
     let _ = worker
@@ -1655,8 +1701,12 @@ async fn upstream_websocket_task<S>(
     .await;
     match close.initiator {
         CloseInitiator::Peer => {
-            if !close.writer_dead {
-                echo_websocket_close(&writer, &close.state, false).await;
+            // An echo that did not finish may have left half a frame: the
+            // connection is dropped at once, and never held for the drain below.
+            let echoed =
+                close.writer_dead || echo_websocket_close(&writer, &close.state, false).await;
+            if !echoed {
+                drop(writer);
             }
             let code =
                 celld_logic::schedule::websocket_echo_close(close.state.0, close.state.2, false)
@@ -1754,7 +1804,18 @@ pub(super) async fn websocket_task<S>(
             );
         }
     }
-    write_close_tail(&writer, &mut outputs, &close).await;
+    // One deadline for the whole tail. A peer that stopped reading here must
+    // not hold the connection, nor the registration that is released below.
+    if write_close_tail(&writer, &mut outputs, &close)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            scope = %target.scope,
+            websocket = target.id,
+            "gave up writing the close of a socket whose peer stopped reading"
+        );
+    }
     // A writer that was given up on goes with the task: the connection closes
     // and what was still queued for it is dropped with the channel.
     drop(writer);
@@ -1770,21 +1831,43 @@ pub(super) async fn websocket_task<S>(
 /// message (no frame may follow a close on the wire), nor when it gave up on
 /// a write that may have left half a frame: the writer is dead then, and the
 /// connection is dropped rather than written to again.
-async fn write_close_tail<S>(writer: &SocketWriter<S>, outputs: &mut Backlogged, close: &PumpClose)
+///
+/// The whole tail has [`CLOSE_TAIL_TIMEOUT`]. `Err` when it ran out: a write was
+/// dropped half done, so the caller drops the writer without writing again.
+async fn write_close_tail<S>(
+    writer: &SocketWriter<S>,
+    outputs: &mut Backlogged,
+    close: &PumpClose,
+) -> Result<(), tokio::time::error::Elapsed>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    write_close_tail_within(writer, outputs, close, CLOSE_TAIL_TIMEOUT).await
+}
+
+async fn write_close_tail_within<S>(
+    writer: &SocketWriter<S>,
+    outputs: &mut Backlogged,
+    close: &PumpClose,
+    limit: std::time::Duration,
+) -> Result<(), tokio::time::error::Elapsed>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
     if close.is_message_too_big() || close.writer_dead {
-        return;
+        return Ok(());
     }
-    let mut handler_sent_close = false;
-    while let Ok(output) = outputs.try_recv() {
-        handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
-        if write_ws_out(writer, output).await != Written::Data {
-            break;
+    tokio::time::timeout(limit, async {
+        let mut handler_sent_close = false;
+        while let Ok(output) = outputs.try_recv() {
+            handler_sent_close |= matches!(output, celld::js::WsOut::Close(_, _));
+            if write_ws_out(writer, output).await != Written::Data {
+                break;
+            }
         }
-    }
-    echo_websocket_close(writer, &close.state, handler_sent_close).await;
+        echo_websocket_close_within(writer, &close.state, handler_sent_close, limit).await;
+    })
+    .await
 }
 
 /// Headers that the WebSocket server must compute or remove for a 101.
@@ -2711,12 +2794,178 @@ mod pipe_tests {
             write_close_tail(&writer, &mut outputs, &close),
         )
         .await
-        .expect("the tail blocked on a writer that was given up");
+        .expect("the tail blocked on a writer that was given up")
+        .expect("a writer that was given up has no tail to time out");
         assert_eq!(
             received(&mut far).await,
             0,
             "a frame followed the abandoned write"
         );
+        celld::js::ws_unregister(id);
+    }
+
+    fn peer_close() -> PumpClose {
+        PumpClose {
+            state: (1000, String::new(), true),
+            initiator: CloseInitiator::Peer,
+            writer_dead: false,
+        }
+    }
+
+    /// The write half of a socket whose far end is `pipe` bytes deep.
+    fn tail_writer(
+        near: tokio::io::DuplexStream,
+    ) -> (
+        SocketWriter<tokio::io::DuplexStream>,
+        fastwebsockets::WebSocketRead<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    ) {
+        let socket = fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        let (reader, writer) = socket.split(tokio::io::split);
+        (Arc::new(tokio::sync::Mutex::new(writer)), reader)
+    }
+
+    /// Runs the tail of a close, which has `limit` to finish, and says how long
+    /// it took.
+    async fn timed_tail(
+        writer: &SocketWriter<tokio::io::DuplexStream>,
+        outputs: &mut Backlogged,
+        limit: Duration,
+    ) -> Duration {
+        let began = tokio::time::Instant::now();
+        let finished = tokio::time::timeout(
+            Duration::from_secs(5),
+            write_close_tail_within(writer, outputs, &peer_close(), limit),
+        )
+        .await
+        .expect("the close tail held the socket past its deadline");
+        // Past its own deadline, or finished: either way it returned.
+        let _ = finished;
+        began.elapsed()
+    }
+
+    /// A peer that reads nothing holds the frames queued before the close: the
+    /// tail gives up at its deadline instead of waiting for the first frame.
+    #[tokio::test]
+    async fn the_close_tail_gives_up_on_a_peer_that_accepts_nothing() {
+        let id = 9_310_011;
+        let (near, _far) = tokio::io::duplex(16);
+        let (writer, _reader) = tail_writer(near);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        tx.send(celld::js::WsOut::Binary(vec![0; 4096])).unwrap();
+        let took = timed_tail(&writer, &mut outputs, Duration::from_millis(300)).await;
+        assert!(took < Duration::from_millis(900), "{took:?}");
+        celld::js::ws_unregister(id);
+    }
+
+    /// The same when nothing is queued and the peer stops at the close echo.
+    #[tokio::test]
+    async fn the_close_echo_gives_up_on_a_peer_that_accepts_nothing() {
+        let id = 9_310_012;
+        let (near, _far) = tokio::io::duplex(1);
+        let (writer, _reader) = tail_writer(near);
+        let (_tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        let took = timed_tail(&writer, &mut outputs, Duration::from_millis(300)).await;
+        assert!(took < Duration::from_millis(900), "{took:?}");
+        celld::js::ws_unregister(id);
+    }
+
+    /// A peer that takes one frame just before each per-frame timeout never
+    /// trips a limit that restarts for each frame: the one deadline of the whole
+    /// tail ends it.
+    #[tokio::test]
+    async fn the_close_tail_has_one_deadline_for_a_peer_that_takes_a_frame_at_a_time() {
+        use tokio::io::AsyncReadExt;
+        let id = 9_310_013;
+        let (near, mut far) = tokio::io::duplex(1100);
+        let (writer, _reader) = tail_writer(near);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        for _ in 0..30 {
+            tx.send(celld::js::WsOut::Binary(vec![0; 1000])).unwrap();
+        }
+        // One frame leaves the pipe every 150 ms, which is inside any
+        // per-frame limit and far outside the deadline of the whole tail.
+        let peer = tokio::spawn(async move {
+            let mut buffer = vec![0_u8; 1100];
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if far.read(&mut buffer).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+        });
+        let took = timed_tail(&writer, &mut outputs, Duration::from_millis(400)).await;
+        assert!(took < Duration::from_millis(900), "{took:?}");
+        peer.abort();
+        celld::js::ws_unregister(id);
+    }
+
+    /// The stall time counts from the moment the backlog filled, not from each
+    /// write: a write that starts later, because the peer took the one before it,
+    /// does not get a full stall time of its own.
+    #[tokio::test]
+    async fn the_stall_deadline_is_counted_from_the_overflow_not_from_each_write() {
+        let id = 9_310_014;
+        let (_near, _far) = tokio::io::duplex(1024);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.stall = Duration::from_millis(400);
+        celld::js::ws_register(id, tx);
+        for _ in 0..18 {
+            celld::js::ws_emit_batch(vec![(id, celld::js::WsOut::Binary(vec![0; 1024 * 1024]))]);
+        }
+        let overflowed = tokio::time::Instant::now();
+        // Each write the peer takes starts a new `stalled` race, as the pump does.
+        let mut writes = 0;
+        while tokio::time::timeout(Duration::from_millis(150), outputs.stalled())
+            .await
+            .is_err()
+        {
+            writes += 1;
+            assert!(writes < 20, "the stall never ended");
+        }
+        let took = overflowed.elapsed();
+        assert!(took < Duration::from_millis(800), "{took:?}");
+        celld::js::ws_unregister(id);
+    }
+
+    /// A peer that takes one 1 MiB frame every 400 ms, inside the stall time of
+    /// 600 ms, still has the connection given up once the stall time has passed
+    /// since the backlog filled.
+    #[tokio::test]
+    async fn a_peer_that_takes_a_frame_before_each_stall_is_still_given_up() {
+        use tokio::io::AsyncReadExt;
+        let id = 9_310_015;
+        let (near, mut far) = tokio::io::duplex(2 * 1024 * 1024);
+        let socket = fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.stall = Duration::from_millis(600);
+        celld::js::ws_register(id, tx);
+        for _ in 0..18 {
+            celld::js::ws_emit_batch(vec![(id, celld::js::WsOut::Binary(vec![0; 1024 * 1024]))]);
+        }
+        let peer = tokio::spawn(async move {
+            let mut buffer = vec![0_u8; 1024 * 1024 + 64];
+            loop {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if far.read(&mut buffer).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+        });
+        let began = tokio::time::Instant::now();
+        let (close, _writer) = tokio::time::timeout(
+            Duration::from_secs(3),
+            pump_cell_socket(socket, &mut outputs, true, |_| async { Ok(()) }),
+        )
+        .await
+        .expect("a peer that took a frame at a time held the pump");
+        assert!(close.writer_dead);
+        assert!(began.elapsed() < Duration::from_millis(2500));
+        peer.abort();
         celld::js::ws_unregister(id);
     }
 
