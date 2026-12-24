@@ -43,9 +43,12 @@ APIs, and Wrangler configuration.
   rejected. Rolling back an open transaction, dropping queued puts and closing
   a cursor stay allowed, so the unwinding leaves nothing open. Work a client
   hang-up leaves in `waitUntil` is not ended, so it keeps its access. It is ended
-  by the background budget instead: `CELLD_BACKGROUND_BUDGET_S` (default 30)
-  after the handler answered, with a `background_budget_forced` log line. An
-  answered event whose `waitUntil` work waits only on a promise another request
+  by the background budget instead, for an HTTP fetch and a Durable Object fetch or
+  RPC call: `CELLD_BACKGROUND_BUDGET_S` (default 30) after celld released the
+  reply to the client, with a `background_budget_forced` log line. A queue
+  batch, an inbound email, a Worker entrypoint RPC call and a tail delivery are
+  not bounded by it; they keep `CELLD_HANDLER_BUDGET_S` or their own limit. An
+  answered fetch whose `waitUntil` work waits only on a promise another request
   resolves stays alive until that request settles it or the budget runs out.
   An isolate remembers the ids of the last 262144 events it ended; a
   continuation of an event that completed normally is never refused. Past that

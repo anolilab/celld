@@ -2483,26 +2483,31 @@ async fn drive_worker(
             after_turn(&entry);
         }
         // Another event's turn can hand this one an op after the driver's
-        // last take and before it retires. Take once more: a finished event
-        // that keeps native work resumes the drive with it, and one that does
-        // not will never poll it, so its promise rejects instead of pending
-        // for ever.
-        if !entry.io_context().has_handed_ops() {
+        // last take and before it retires. Close the mailbox in the same step
+        // that finds it empty, so no hand-off lands between the check and the
+        // close. A finished event that keeps native work resumes the drive
+        // with what it finds; one that does not will never poll it, so its
+        // promise rejects instead of pending for ever.
+        if entry.close_mailbox_if_idle() {
             break;
         }
         if entry.keeps_native_ops() {
-            let trailing = entry.take_handed_ops();
-            if trailing.is_empty() {
-                break;
-            }
-            adopt(&mut ops, trailing);
+            adopt(&mut ops, entry.take_handed_ops());
             after_turn(&entry);
             continue;
         }
-        if !slot
+        let (found, started) = slot
             .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
-            .await
-        {
+            .await;
+        // The rejections ran their continuations, which can start work.
+        if entry.keeps_native_ops() {
+            adopt(&mut ops, started);
+        } else {
+            drop(started);
+            abort_ops(&mut ops, &mut entry);
+        }
+        after_turn(&entry);
+        if !found {
             break;
         }
     }
@@ -2617,11 +2622,11 @@ async fn background_bell(left: Option<Duration>) {
     }
 }
 
-/// Resolves after one cancellation tick when `on`, and never otherwise: the
-/// interval at which an answered event looks in on its `waitUntil` work.
-async fn poll_tick(on: bool) {
+/// Resolves when `on` and the event's `waitUntil` aggregate has settled, and
+/// never otherwise.
+async fn background_rung(context: &js::IoContext, on: bool) {
     if on {
-        asyncrt::sleep(CANCELLATION_TICK).await;
+        context.background_ready().await;
     } else {
         std::future::pending::<()>().await;
     }
@@ -2655,7 +2660,35 @@ async fn wake_with_cross_entry_gate(
         .await
     {
         js::input_gate_lifecycle::WaitOutcome::StateChanged => Wake::CrossEntryGateChanged,
-        js::input_gate_lifecycle::WaitOutcome::Ordinary(wake) => wake,
+        js::input_gate_lifecycle::WaitOutcome::Ordinary(wake) => {
+            lifecycle_before_budget(wake, retire, entry.request_id())
+        }
+    }
+}
+
+/// An event whose budget ran out in the same moment a shutdown or a
+/// supersession ended it is reported for the lifecycle reason, which carries
+/// the retryable marker, and not for the budget. A client's own disconnect is
+/// not a reason once the reply is out, so it does not take the budget's place.
+fn lifecycle_before_budget(
+    wake: Wake,
+    retire: Option<&crate::pool::Slot>,
+    request_id: Option<js::RequestId>,
+) -> Wake {
+    if !matches!(wake, Wake::BackgroundExpired) {
+        return wake;
+    }
+    match take_cancellation_wake(retire, request_id) {
+        Some(
+            lifecycle @ Wake::Cancelled {
+                cause:
+                    js::CancelCause::Moved
+                    | js::CancelCause::Restarted
+                    | js::CancelCause::Shutdown
+                    | js::CancelCause::Superseded,
+            },
+        ) => lifecycle,
+        _ => Wake::BackgroundExpired,
     }
 }
 
@@ -2684,9 +2717,12 @@ async fn wake(
             // work is charged to the handler budget. Poll both because the
             // background can progress while the gate owns the reply.
             //
-            // `waitUntil` work has its own, shorter budget, counted from the
-            // answer. Every wait below ends within a cancellation tick or
-            // listens for it, so this is read on each pass.
+            // `waitUntil` work of a fetch-style event has its own, shorter
+            // budget, counted from the moment the client's reply is released.
+            // While the output gate holds the reply there is none, so a slow
+            // gate cannot spend it. The waits below that run once the reply is
+            // out either listen for it or end within a cancellation tick, so
+            // this is read on each pass.
             let background_left = entry.background_left(js::background_budget());
             if background_left.is_some_and(|left| left.is_zero()) {
                 return Wake::BackgroundExpired;
@@ -2705,7 +2741,6 @@ async fn wake(
                             completion = gated_reply => Some(Wake::GatedReply(completion)),
                             _ = context.handed_ready() => None,
                             _ = retire_bell(retired) => None,
-                            _ = background_bell(background_left) => Some(Wake::BackgroundExpired),
                         }
                     } else {
                         asyncrt::select_biased! {
@@ -2714,7 +2749,6 @@ async fn wake(
                             result = ops.next() => result.map(|(op, result)| Wake::Op(op, result)),
                             _ = context.handed_ready() => None,
                             _ = retire_bell(retired) => None,
-                            _ = background_bell(background_left) => Some(Wake::BackgroundExpired),
                         }
                     };
                     match next {
@@ -2801,27 +2835,40 @@ async fn wake(
                     _ = background_bell(background_left) => return Wake::BackgroundExpired,
                     // `waitUntil` work can settle through another event while
                     // an op of this one is still pending, and only a turn
-                    // observes that.
-                    _ = poll_tick(entry.has_background()) => None,
+                    // observes that. The bell rings when it settles, so there
+                    // is no timer to take a turn on.
+                    _ = background_rung(context, entry.has_background()) => return Wake::Poll,
                 };
                 match next {
                     Some(Some((op, result))) => return Wake::Op(op, result),
                     // Answered, running `waitUntil` work, with no op of its
                     // own: that work can settle through another event, so
-                    // look in on it instead of concluding the event waits on
-                    // nothing and abandoning the work.
+                    // wait for it to settle instead of concluding the event
+                    // waits on nothing and abandoning the work. The bell
+                    // rings on the settlement, so this takes no turn on a
+                    // timer.
                     Some(None) if entry.has_background() => {
                         let retired = match arm_retire(retire, true) {
                             Ok(bell) => bell,
                             Err(wake) => return wake,
                         };
                         asyncrt::select_biased! {
-                            "an op another turn hands over wins a tie with the poll tick";
+                            "an op another turn hands over wins a tie with the bell";
                             _ = context.handed_ready() => {},
                             _ = retire_bell(retired) => {},
-                            _ = asyncrt::sleep(CANCELLATION_TICK) => {},
+                            _ = context.background_ready() => return Wake::Poll,
+                            _ = background_bell(background_left) => return Wake::BackgroundExpired,
+                            _ = async {
+                                match lingering {
+                                    Some(left) => tokio::time::sleep(left).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => return Wake::Expired,
                         }
-                        return retire_wake(retire).unwrap_or(Wake::Poll);
+                        if let Some(wake) = retire_wake(retire) {
+                            return wake;
+                        }
+                        continue;
                     }
                     Some(None) => return Wake::Idle,
                     // Handed over, the poll tick, or the retire deadline; the
@@ -2830,16 +2877,22 @@ async fn wake(
                         if let Some(wake) = retire_wake(retire) {
                             return wake;
                         }
-                        if entry.has_background() {
-                            return Wake::Poll;
-                        }
                         continue;
                     }
                 }
             };
+            // The tick only samples lifecycle cancellation, which is host state
+            // with nothing to wake this task. It enters the isolate for nothing
+            // else: `waitUntil` work settling rings the bell.
+            let context = entry.io_context();
+            let has_background = entry.has_background();
             let next = if ops.is_empty() {
-                asyncrt::sleep(CANCELLATION_TICK).await;
-                None
+                asyncrt::select_biased! {
+                    "a settled waitUntil aggregate wins a tie with lifecycle cancellation sampling";
+                    _ = background_rung(context, has_background) => Some(Wake::Poll),
+                    _ = background_bell(background_left) => Some(Wake::BackgroundExpired),
+                    _ = asyncrt::sleep(CANCELLATION_TICK) => None,
+                }
             } else {
                 asyncrt::select_biased! {
                     "completed waitUntil work wins a tie with periodic lifecycle cancellation sampling";
@@ -2847,6 +2900,8 @@ async fn wake(
                         Some((op, result)) => Wake::Op(op, result),
                         None => Wake::Idle,
                     }),
+                    _ = background_rung(context, has_background) => Some(Wake::Poll),
+                    _ = background_bell(background_left) => Some(Wake::BackgroundExpired),
                     _ = asyncrt::sleep(CANCELLATION_TICK) => None,
                 }
             };
@@ -2862,12 +2917,6 @@ async fn wake(
                 ) {
                     return cancelled;
                 }
-            }
-            // Its `waitUntil` work can settle through another event whether or
-            // not an op of its own is outstanding, and only a turn observes
-            // that.
-            if entry.has_background() {
-                return Wake::Poll;
             }
             continue;
         };
@@ -3850,21 +3899,27 @@ async fn drive_cell_inner(
         }
         // Another event's turn can hand this one an op after the driver's
         // last take and before it retires; see `drive_worker`.
-        if !entry.io_context().has_handed_ops() {
+        if entry.close_mailbox_if_idle() {
             break;
         }
         if entry.keeps_native_ops() {
-            let trailing = entry.take_handed_ops();
-            if trailing.is_empty() {
-                break;
-            }
-            adopt(&mut ops, trailing);
+            adopt(&mut ops, entry.take_handed_ops());
             continue;
         }
-        if !slot
-            .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut entry))
-            .await
-        {
+        let ((found, started), moves) = slot
+            .turn(|worker| {
+                let rejected = worker.turn_reject_trailing_handed_ops(&mut entry);
+                (rejected, worker.take_alarm_moves())
+            })
+            .await;
+        if entry.keeps_native_ops() {
+            adopt(&mut ops, started);
+        } else {
+            drop(started);
+            abort_ops(&mut ops, &mut entry);
+        }
+        report_alarm_moves(&report, moves);
+        if !found {
             break;
         }
     }
@@ -4086,6 +4141,256 @@ export default {
                 started.elapsed()
             );
         });
+    }
+
+    const BACKGROUND_SCOPE_SCRIPT: &str = r#"
+globalThis.finished = false;
+const work = () => new Promise((resolve) => setTimeout(() => {
+  globalThis.finished = true;
+  resolve();
+}, 1500));
+export default {
+  async fetch(request, env, ctx) {
+    const path = new URL(request.url).pathname;
+    if (path === "/work") {
+      ctx.waitUntil(work());
+      return new Response("answered");
+    }
+    if (path === "/socket-without-upgrade") {
+      ctx.waitUntil(new Promise(() => {}));
+      const pair = new WebSocketPair();
+      pair[1].accept();
+      return new Response(null, { status: 101, webSocket: pair[0] });
+    }
+    if (path === "/finished") return new Response(String(globalThis.finished));
+    return new Response("not found", { status: 404 });
+  },
+  async queue(batch, env, ctx) {
+    ctx.waitUntil(work());
+  },
+};
+"#;
+
+    /// The owner scoped the budget to fetch-style events. A queue batch keeps
+    /// the limits it had: its `waitUntil` work, here 1.5 s against a 0.4 s
+    /// background budget, runs to its end.
+    #[test]
+    fn a_queue_events_wait_until_work_outlives_the_background_budget() {
+        run_on_engine_thread(|| async {
+            js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(400))));
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+
+            let (reply, answered) = tokio::sync::oneshot::channel();
+            let job = crate::WorkerJob::Queue {
+                queued_at: Instant::now(),
+                batch: crate::engine_api::QueueBatch {
+                    queue: "q".to_string(),
+                    messages: Vec::new(),
+                    metrics: crate::engine_api::QueueMetrics {
+                        backlog_count: 0.0,
+                        backlog_bytes: 0.0,
+                        oldest_message_timestamp_ms: None,
+                    },
+                },
+                reply,
+            };
+            let started = Instant::now();
+            let driving = tokio::spawn(drive(slot.clone(), job, None));
+            answered.await.expect("answered").expect("queue answered");
+            tokio::time::timeout(Duration::from_secs(10), driving)
+                .await
+                .expect("the queue event retires")
+                .expect("driver task");
+            assert!(
+                started.elapsed() >= Duration::from_millis(1400),
+                "the queue event was ended early: {:?}",
+                started.elapsed()
+            );
+
+            let (job, reply) = fetch_job("http://test/finished", None);
+            drive(slot.clone(), job, None).await;
+            assert_eq!(reply.await.expect("answered").expect("ok").body, b"true");
+        });
+    }
+
+    /// The same work after a fetch answer is cut at the budget.
+    #[test]
+    fn a_fetch_events_wait_until_work_is_cut_at_the_background_budget() {
+        run_on_engine_thread(|| async {
+            js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(400))));
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+
+            let (job, reply) = fetch_job("http://test/work", Some(9_311));
+            let driving = tokio::spawn(drive(slot.clone(), job, None));
+            assert_eq!(
+                reply.await.expect("answered").expect("ok").body,
+                b"answered"
+            );
+            tokio::time::timeout(Duration::from_secs(10), driving)
+                .await
+                .expect("the budget ends the event")
+                .expect("driver task");
+
+            let (job, reply) = fetch_job("http://test/finished", None);
+            drive(slot.clone(), job, None).await;
+            assert_eq!(reply.await.expect("answered").expect("ok").body, b"false");
+        });
+    }
+
+    /// A socket on a request that did not ask for an upgrade is refused by the
+    /// caller, so it earns no exemption from the budget. One the request asked
+    /// for does.
+    #[test]
+    fn only_an_accepted_upgrade_is_exempt_from_the_background_budget() {
+        run_on_engine_thread(|| async {
+            js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(400))));
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+
+            let (job, reply) = fetch_job("http://test/socket-without-upgrade", Some(9_312));
+            let refused = tokio::spawn(drive(slot.clone(), job, None));
+            let _ = reply.await.expect("answered");
+            tokio::time::timeout(Duration::from_secs(10), refused)
+                .await
+                .expect("a refused upgrade is bounded by the budget")
+                .expect("driver task");
+
+            let (mut job, reply) = fetch_job("http://test/socket-without-upgrade", Some(9_313));
+            if let crate::WorkerJob::Fetch { headers, .. } = &mut job {
+                headers.push(("Upgrade".to_string(), "websocket".to_string()));
+            }
+            let accepted = tokio::spawn(drive(slot.clone(), job, None));
+            let _ = reply.await.expect("answered");
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(!accepted.is_finished(), "an accepted upgrade was cut");
+            accepted.abort();
+        });
+    }
+
+    /// The budget is counted from the moment the client's reply is released,
+    /// not from when the handler produced it: an output gate can hold it for
+    /// as long as storage takes.
+    #[test]
+    fn the_background_budget_starts_when_the_output_gate_releases_the_reply() {
+        run_on_engine_thread(|| async {
+            let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+            let (job, _reply) = fetch_job("http://test/hold", None);
+            let (begun, _started) = slot.turn(|worker| worker.turn_begin(job, None)).await;
+            let mut entry = begun.expect("in flight");
+            let budget = Duration::from_secs(1);
+
+            let gate = entry.hold_reply_at_gate_for_test();
+            assert_eq!(entry.background_left(budget), None, "gated");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            entry.finish_gated_reply(Ok(js::GatedReplyCompletion::Sent { failure: None }));
+            drop(gate);
+
+            let left = entry.background_left(budget).expect("released");
+            assert!(
+                left > Duration::from_millis(900),
+                "the gate's time was charged to the work: {left:?}"
+            );
+            entry.abandon();
+        });
+    }
+
+    const TRAILING_SCRIPT: &str = r#"
+globalThis.caught = "no";
+export default {
+  async fetch(request, env, ctx) {
+    const path = new URL(request.url).pathname;
+    if (path === "/trail") {
+      ctx.waitUntil((async () => {
+        try {
+          // An op whose promise a rejected op rejects.
+          await fetch("http://93.184.216.34/");
+        } catch (error) {
+          globalThis.caught = "yes";
+        }
+      })());
+      return new Response("trailing");
+    }
+    return new Response(globalThis.caught);
+  },
+};
+"#;
+
+    /// An op another event's turn hands a finished event is rejected, and the
+    /// rejection must run the `catch` that waits on it in the same turn.
+    /// Rejected without a checkpoint, it waited for some later turn's.
+    #[test]
+    fn rejecting_a_trailing_handed_op_runs_the_continuations_waiting_on_it() {
+        run_on_engine_thread(|| async {
+            let pool = crate::pool::tests::pool_running(TRAILING_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+
+            let (job, _reply) = fetch_job("http://test/trail", None);
+            let (begun, started) = slot.turn(|worker| worker.turn_begin(job, None)).await;
+            let mut trailing = begun.expect("in flight");
+            assert!(!started.is_empty(), "the handler started a fetch");
+            let (job, reply) = fetch_job("http://test/caught", None);
+            drive(slot.clone(), job, None).await;
+            assert_eq!(reply.await.expect("answered").expect("ok").body, b"no");
+            trailing.hand_trailing_ops_for_test(started);
+            assert!(trailing.io_context().has_handed_ops());
+
+            let (found, _started) = slot
+                .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut trailing))
+                .await;
+            assert!(found);
+
+            let (job, reply) = fetch_job("http://test/caught", None);
+            drive(slot.clone(), job, None).await;
+            assert_eq!(reply.await.expect("answered").expect("ok").body, b"yes");
+        });
+    }
+
+    /// An answered event with `waitUntil` work and no op of its own is woken
+    /// by the work settling, not by a timer: it takes no isolate turn while it
+    /// waits.
+    #[test]
+    fn an_idle_answered_event_takes_no_turn_while_it_waits() {
+        for request_id in [None, Some(9_321)] {
+            run_on_engine_thread(move || async move {
+                js::POLL_TURNS.with(|turns| turns.set(0));
+                let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
+                let slot = crate::pool::tests::grown(&pool);
+                let (job, reply) = fetch_job("http://test/hold", request_id);
+                let holding = tokio::spawn(drive(slot.clone(), job, None));
+                reply.await.expect("answered").expect("ok");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let turns = js::POLL_TURNS.with(std::cell::Cell::get);
+                assert!(turns <= 2, "{turns} look-in turns in 400 ms");
+                holding.abort();
+            });
+        }
+    }
+
+    #[test]
+    fn a_shutdown_that_lands_with_the_budget_is_reported_for_the_shutdown() {
+        let id: js::RequestId = 0x5eed_0001;
+        js::abort_request_for(id, js::CancelCause::Shutdown);
+        let wake = lifecycle_before_budget(Wake::BackgroundExpired, None, Some(id));
+        assert!(matches!(
+            wake,
+            Wake::Cancelled {
+                cause: js::CancelCause::Shutdown
+            }
+        ));
+        js::clear_request_cancellation(id);
+
+        let wake = lifecycle_before_budget(Wake::BackgroundExpired, None, Some(id));
+        assert!(matches!(wake, Wake::BackgroundExpired));
+
+        // A client that hung up is no reason once the reply is out.
+        let other: js::RequestId = 0x5eed_0002;
+        js::abort_request(other);
+        let wake = lifecycle_before_budget(Wake::BackgroundExpired, None, Some(other));
+        assert!(matches!(wake, Wake::BackgroundExpired));
+        js::clear_request_cancellation(other);
     }
 
     /// A wait that parked while its generation served has no bell to be woken

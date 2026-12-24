@@ -2425,6 +2425,10 @@ struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// The bells of answered events waiting on `waitUntil` work, by the id
+    /// the settling reaction carries. A stateless event has no continuation
+    /// token to find its context by, so the reaction finds the bell here.
+    background_bells: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Notify>>>,
     /// The events that ended, by context id. A continuation keeps its id
     /// after its `IoContext` is dropped, so the record outlives the context.
     ended_contexts: EndedContexts,
@@ -3444,10 +3448,18 @@ pub struct InFlight {
     /// When the driver first saw the handler answered, which starts the clock
     /// `waitUntil` work runs on. Unset until then.
     answered_at: Option<Instant>,
-    /// The answer carries a streamed body or a WebSocket, which `waitUntil`
-    /// work can be feeding for as long as the client reads. Such an event is
-    /// not bounded by the background budget.
-    streaming_answer: bool,
+    /// The background budget bounds this event's `waitUntil` work. Set when
+    /// the handler answers, and only for a fetch-style reply (an HTTP or
+    /// Durable Object fetch, a Durable Object RPC), matching the Workers limit
+    /// for those. A queue batch, an inbound email or another job, a tail
+    /// delivery and an alarm keep their own limits. A streamed body or an
+    /// accepted WebSocket is not bounded either: `waitUntil` work can be
+    /// feeding it for as long as the client reads.
+    background_bounded: bool,
+    /// The request asked for a WebSocket (`Upgrade: websocket`), which is the
+    /// condition for a response to carry one. A socket on a request that did
+    /// not ask is refused by the caller, so it earns no exemption.
+    upgrade_requested: bool,
     /// The isolate this entry's ops belong to, so `abandon` can drop their
     /// resolvers without a scope to reach the isolate through.
     runtime_state: Arc<ActorRuntimeState>,
@@ -3499,9 +3511,14 @@ impl InFlight {
                 });
                 if let Ok(response) = &read {
                     self.response_status = Some(sendable_status(response.status));
-                    self.streaming_answer =
-                        response.stream.is_some() || response.websocket.is_some();
                 }
+                // The socket counts only when the request asked for one: the
+                // caller refuses any other, and a refused response must not
+                // leave its `waitUntil` work unbounded.
+                self.background_bounded = read.as_ref().map_or(true, |response| {
+                    response.stream.is_none()
+                        && !(response.websocket.is_some() && self.upgrade_requested)
+                });
                 if let (Some(report), Err(error)) = (&mut self.tail_report, &read) {
                     report.record_failure(format!("{error:#}"));
                 }
@@ -3549,6 +3566,7 @@ impl InFlight {
                         write_position,
                         observed_position,
                     });
+                self.background_bounded = true;
                 send_and_end(tc, &self.context, reply, outcome)
             }
             Answer::WsMessage(reply) => {
@@ -3600,6 +3618,7 @@ impl InFlight {
             }
         };
         self.background = background;
+        self.ring_when_background_settles(tc);
         self.gated_reply = gated_reply;
     }
 
@@ -3883,6 +3902,48 @@ impl InFlight {
         self.reply.is_none() && self.gated_reply.is_none()
     }
 
+    /// Ring the context's background bell when the `waitUntil` aggregate
+    /// settles. Its reactions run in whichever turn settles it, often another
+    /// event's, and only this reaction can tell the driver, which holds no op
+    /// to wake on.
+    fn ring_when_background_settles(&self, tc: &mut v8::PinScope) {
+        let Some(background) = &self.background else {
+            return;
+        };
+        fn ring(
+            scope: &mut v8::PinScope,
+            args: v8::FunctionCallbackArguments,
+            _rv: v8::ReturnValue<v8::Value>,
+        ) {
+            let id = args.data().number_value(scope).unwrap_or_default() as u64;
+            let bell = actor_runtime_state(scope)
+                .background_bells
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned();
+            if let Some(bell) = bell {
+                bell.notify_one();
+            }
+        }
+        static NEXT_BELL: AtomicU64 = AtomicU64::new(1);
+        let id = *self.context.background_bell_id.get_or_init(|| {
+            let id = NEXT_BELL.fetch_add(1, Ordering::Relaxed);
+            self.runtime_state
+                .background_bells
+                .lock()
+                .unwrap()
+                .insert(id, self.context.background_wake.clone());
+            id
+        });
+        let data = v8::Number::new(tc, id as f64);
+        let Some(callback) = v8::Function::builder(ring).data(data.into()).build(tc) else {
+            return;
+        };
+        let promise = v8::Local::new(tc, background);
+        let _ = promise.then2(tc, callback, callback);
+    }
+
     /// Is `waitUntil` work still outstanding? The driver keeps looking in for
     /// its settlement even when no native op of this event remains: that work
     /// can settle through another event (a promise some other request
@@ -3892,9 +3953,12 @@ impl InFlight {
     }
 
     /// How long `waitUntil` work may still run, counted from the first time
-    /// the handler was seen answered. `None` while there is none.
+    /// the client's reply was seen released. `None` while the work has no such
+    /// bound: no work, an event that is not a bounded fetch-style one, a reply
+    /// not yet answered, or one the output gate still holds. A slow gate is
+    /// not the work's time.
     pub fn background_left(&mut self, budget: Duration) -> Option<Duration> {
-        if self.reply.is_some() || self.background.is_none() || self.streaming_answer {
+        if !self.answered() || self.background.is_none() || !self.background_bounded {
             return None;
         }
         let answered = *self.answered_at.get_or_insert_with(Instant::now);
@@ -3970,6 +4034,13 @@ impl InFlight {
     /// isolate lives. A request that drives itself has to purge them on its
     /// own way out.
     pub fn abandon(&mut self) {
+        if let Some(id) = self.context.background_bell_id.get() {
+            self.runtime_state
+                .background_bells
+                .lock()
+                .unwrap()
+                .remove(id);
+        }
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
@@ -4076,6 +4147,13 @@ impl InFlight {
             }
         }
         found
+    }
+
+    /// Close the mailbox when no op waits in it, so a later hand-off is
+    /// refused at its source and rejected there. `false` means an op is
+    /// waiting, which the driver must take or reject before it retires.
+    pub(crate) fn close_mailbox_if_idle(&self) -> bool {
+        self.context.close_handed_ops_if_idle()
     }
 
     /// Take the ops another turn enqueued for this event, and record them as
@@ -4594,9 +4672,13 @@ impl Worker {
     /// native work, before the driver retires it. Reports whether anything
     /// was found. The caller checks the mailbox first, so a request that has
     /// nothing in it pays no turn.
-    pub fn turn_reject_trailing_handed_ops(&mut self, entry: &mut InFlight) -> bool {
+    ///
+    /// The rejections are microtasks: a `catch` or `finally` continuation
+    /// waits behind them, so the turn runs the checkpoint and closes as every
+    /// turn does. The ops those continuations start come back to the driver.
+    pub fn turn_reject_trailing_handed_ops(&mut self, entry: &mut InFlight) -> (bool, Vec<Op>) {
         let Some(inner) = self.inner.as_mut() else {
-            return false;
+            return (false, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
         v8::scope!(let hs, &mut *locker);
@@ -4606,12 +4688,19 @@ impl Worker {
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
 
+        advance_io_time(tc);
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
+        entry.context.begin_cpu_turn();
         let found = entry.reject_trailing_handed_ops(tc);
+        let ops = if found {
+            finish_turn(tc, entry)
+        } else {
+            Vec::new()
+        };
         restore_trace(tc, previous);
         restore_io_context(tc, previous_io_context);
-        found
+        (found, ops)
     }
 
     fn cancel_turn(&mut self, entry: &mut InFlight, cause: CancelCause) -> Vec<Op> {
@@ -5010,7 +5099,8 @@ fn begin<'s>(
                 tail_report,
                 ends_at_budget: false,
                 answered_at: None,
-                streaming_answer: false,
+                background_bounded: false,
+                upgrade_requested: crate::cell_dispatch::requests_websocket_upgrade(&headers),
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5109,7 +5199,8 @@ fn begin_entrypoint_rpc(
                 tail_report: None,
                 ends_at_budget: false,
                 answered_at: None,
-                streaming_answer: false,
+                background_bounded: false,
+                upgrade_requested: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5180,7 +5271,8 @@ fn begin_tail(
                 tail_report: None,
                 ends_at_budget: true,
                 answered_at: None,
-                streaming_answer: false,
+                background_bounded: false,
+                upgrade_requested: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5596,7 +5688,8 @@ fn start_cell_event<'s>(
                 tail_report: None,
                 ends_at_budget: false,
                 answered_at: None,
-                streaming_answer: false,
+                background_bounded: false,
+                upgrade_requested: false,
             };
             restore_io_context(tc, previous_io_context);
             drop(guard);
@@ -5655,7 +5748,8 @@ fn start_cell_event<'s>(
                     tail_report: None,
                     ends_at_budget: false,
                     answered_at: None,
-                    streaming_answer: false,
+                    background_bounded: false,
+                    upgrade_requested: false,
                 }))
             };
             restore_io_context(tc, previous_io_context);
@@ -5709,7 +5803,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 return Begun::Nothing;
             }
             let body_stream_id = body.stream_id();
-            start_cell_event(
+            let upgrade_requested = crate::cell_dispatch::requests_websocket_upgrade(&headers);
+            let begun = start_cell_event(
                 tc,
                 &scope,
                 Answer::Fetch(reply),
@@ -5749,7 +5844,14 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                     f.call(tc, recv, &arguments)
                         .ok_or_else(|| anyhow!("dispatchTo threw"))
                 },
-            )
+            );
+            match begun {
+                Begun::Running(mut entry) => {
+                    entry.upgrade_requested = upgrade_requested;
+                    Begun::Running(entry)
+                }
+                other => other,
+            }
         }
         CellJob::Rpc {
             request_id,
@@ -6026,6 +6128,12 @@ pub enum CancelCause {
 
 #[cfg(test)]
 thread_local! {
+    /// How many look-in turns the drivers on this thread have taken.
+    pub(crate) static POLL_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// A budget a test sets for the driver tasks that run on its thread.
     pub(crate) static TEST_BACKGROUND_BUDGET: std::cell::Cell<Option<std::time::Duration>> =
         const { std::cell::Cell::new(None) };
@@ -6179,6 +6287,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             let late = entry.context.take_late_wait_until();
             entry.background =
                 wait_until_aggregate(tc, &late).map(|promise| v8::Global::new(tc, promise));
+            entry.ring_when_background_settles(tc);
             if !late.is_empty() && entry.background.is_none() {
                 entry.context.seal_wait_until();
             }
@@ -6880,6 +6989,8 @@ impl Worker {
         let previous_io_context = install_io_context(tc, &entry.context);
         let previous = install_trace(tc, entry.trace.as_ref());
         entry.context.begin_cpu_turn();
+        #[cfg(test)]
+        POLL_TURNS.with(|turns| turns.set(turns.get() + 1));
         let ops = finish_turn(tc, entry);
         restore_trace(tc, previous);
         restore_io_context(tc, previous_io_context);
@@ -9477,16 +9588,15 @@ fn op_rpc_signal_poll(
     }
 }
 
-fn op_rpc_signal_wait(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
-    let signal_text = args.get(0).to_rust_string_lossy(scope);
-    let Some(signal) = parse_request_id(&signal_text) else {
-        return loader_throw(scope, "invalid RPC AbortSignal id");
-    };
-    let subscription = next_request_id();
+/// Subscribe to an RPC signal and return the future that waits for its abort.
+///
+/// The cleanup guard is built with the subscription, not on the future's first
+/// poll: an op dropped before it is polled (handed to a finished event, or
+/// rejected as trailing) must still take its subscriber out.
+fn rpc_signal_wait(
+    signal: RequestId,
+    subscription: RequestId,
+) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let immediate = {
         let mut signals = rpc_signals().lock().unwrap();
@@ -9499,21 +9609,35 @@ fn op_rpc_signal_wait(
             None => Some(None),
         }
     };
-    // The subscription must receive aborts while the handler or `waitUntil`
-    // work is live, but a listener alone is not pending application work. An
-    // ordinary handler op pins every successful Durable Object event until
-    // the source aborts, including events unrelated to the retained signal.
-    let id = asyncrt::enqueue_unrefed(async move {
-        let _guard = RpcSignalSubscriptionGuard {
-            signal,
-            subscription,
-        };
+    let guard = RpcSignalSubscriptionGuard {
+        signal,
+        subscription,
+    };
+    async move {
+        let _guard = guard;
         let reason = match immediate {
             Some(reason) => reason,
             None => rx.await.unwrap_or(None),
         };
         Ok(reason.unwrap_or_default())
-    });
+    }
+}
+
+fn op_rpc_signal_wait(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let signal_text = args.get(0).to_rust_string_lossy(scope);
+    let Some(signal) = parse_request_id(&signal_text) else {
+        return loader_throw(scope, "invalid RPC AbortSignal id");
+    };
+    let subscription = next_request_id();
+    // The subscription must receive aborts while the handler or `waitUntil`
+    // work is live, but a listener alone is not pending application work. An
+    // ordinary handler op pins every successful Durable Object event until
+    // the source aborts, including events unrelated to the retained signal.
+    let id = asyncrt::enqueue_unrefed(rpc_signal_wait(signal, subscription));
     let promise = promise_for(scope, id);
     if let Some(object) = promise.to_object(scope) {
         let key = v8::String::new(scope, "__celldRpcSignalSubscription").unwrap();
@@ -11404,6 +11528,12 @@ pub struct IoContext {
     /// Wakes this event's driver when `handed` grows or a pending entrypoint
     /// starts. Both changes can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
+    /// Rung when this event's `waitUntil` aggregate settles, which can happen
+    /// in another event's turn. The driver of an answered event with no op of
+    /// its own waits on it instead of looking in on a timer.
+    background_wake: Arc<tokio::sync::Notify>,
+    /// The id the bell is registered under in `ActorRuntimeState`, once it is.
+    background_bell_id: OnceLock<u64>,
     /// Why this event ended with its operations rejected, once it has. See
     /// [`IoContext::end`]: from then on the event starts no operation and
     /// makes no synchronous storage call.
@@ -11641,6 +11771,8 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            background_wake: Arc::new(tokio::sync::Notify::new()),
+            background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
@@ -11681,6 +11813,8 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            background_wake: Arc::new(tokio::sync::Notify::new()),
+            background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: runtime_state
@@ -11783,6 +11917,13 @@ impl IoContext {
         self.handed_wake.notified().await;
     }
 
+    /// Resolve once the `waitUntil` aggregate this event waits on has
+    /// settled. A settlement that landed before the wait leaves a permit, so
+    /// it is not missed; the driver treats an early wake as a poll.
+    pub(crate) async fn background_ready(&self) {
+        self.background_wake.notified().await;
+    }
+
     /// Hand this event's driver everything a foreign turn left for it.
     fn take_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
@@ -11795,6 +11936,21 @@ impl IoContext {
     /// Called when the event retires. The caller drops the resolvers of the
     /// ops that come back, and every later hand-off is refused at the source,
     /// so no op can sit here waiting for a driver that will never run again.
+    /// Close the mailbox if nothing waits in it, deciding under its lock.
+    /// Reports whether it is now closed. A hand-off cannot slip between a
+    /// check and the close, which is what a separate `has_handed_ops` read
+    /// before an eventual close allowed: the op arrived in the gap, the
+    /// mailbox then closed, and nobody rejected its resolver.
+    fn close_handed_ops_if_idle(&self) -> bool {
+        let mut handed = self.handed.lock().unwrap();
+        if handed.as_ref().is_some_and(|queue| !queue.is_empty()) {
+            return false;
+        }
+        handed.take();
+        self.handed_len.store(0, Ordering::Release);
+        true
+    }
+
     #[must_use]
     fn close_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
@@ -13620,5 +13776,84 @@ mod storage_guard_tests {
         assert!(!is_cleanup_op(control, action("start")));
         assert!(!is_cleanup_op(control, action("commit")));
         assert!(!is_cleanup_op("__storage_put", action("rollback")));
+    }
+}
+
+#[cfg(test)]
+impl InFlight {
+    /// Hold the reply at an output gate that stays pending until the returned
+    /// sender completes it.
+    pub(crate) fn hold_reply_at_gate_for_test(
+        &mut self,
+    ) -> tokio::sync::oneshot::Sender<GatedReplyCompletion> {
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        self.gated_reply = Some(GatedReplyRx {
+            completion,
+            cancel: None,
+        });
+        completed
+    }
+
+    /// Put ops in this event's mailbox as another event's turn does, for an
+    /// event whose driver has already taken its last look.
+    pub(crate) fn hand_trailing_ops_for_test(&mut self, ops: Vec<Op>) {
+        for (id, future) in ops {
+            self.ops.remove(&id);
+            assert!(self
+                .context
+                .hand_op(id, future, asyncrt::OpLifetime::Handler));
+        }
+    }
+}
+
+#[cfg(test)]
+mod trailing_handoff_tests {
+    use super::*;
+
+    fn op() -> asyncrt::OpFuture {
+        Box::pin(async { Ok(asyncrt::OpOut::Str(String::new())) })
+    }
+
+    /// The driver used to read `has_handed_ops` and close the mailbox later.
+    /// A hand-off between the two was accepted into a mailbox nobody read, and
+    /// `abandon` then dropped its resolver. Closing is now decided under the
+    /// mailbox's lock.
+    #[test]
+    fn closing_an_idle_mailbox_refuses_every_later_handoff() {
+        let context = IoContext::new();
+        assert!(context.close_handed_ops_if_idle());
+        assert!(!context.hand_op(1, op(), asyncrt::OpLifetime::Handler));
+    }
+
+    #[test]
+    fn a_mailbox_that_holds_an_op_stays_open_for_the_driver_to_take() {
+        let context = IoContext::new();
+        assert!(context.hand_op(1, op(), asyncrt::OpLifetime::Handler));
+        assert!(!context.close_handed_ops_if_idle());
+        assert!(context.hand_op(2, op(), asyncrt::OpLifetime::Handler));
+        assert_eq!(context.take_handed_ops().len(), 2);
+        assert!(context.close_handed_ops_if_idle());
+        assert!(!context.hand_op(3, op(), asyncrt::OpLifetime::Handler));
+    }
+
+    /// The subscription is taken when the wait is made. An op dropped before
+    /// its first poll, as one handed to a finished event is, takes it out.
+    #[test]
+    fn an_rpc_signal_wait_dropped_before_its_first_poll_leaves_no_subscriber() {
+        let signal = next_request_id();
+        rpc_signals()
+            .lock()
+            .unwrap()
+            .insert(signal, RpcSignalState::Live(HashMap::new()));
+        let subscribers = || match rpc_signals().lock().unwrap().get(&signal) {
+            Some(RpcSignalState::Live(subscribers)) => subscribers.len(),
+            _ => panic!("the signal is live"),
+        };
+
+        let wait = rpc_signal_wait(signal, next_request_id());
+        assert_eq!(subscribers(), 1);
+        drop(wait);
+        assert_eq!(subscribers(), 0);
+        rpc_signals().lock().unwrap().remove(&signal);
     }
 }
