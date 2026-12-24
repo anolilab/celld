@@ -2560,10 +2560,12 @@ fn tee_over(
 /// caps, victim rule and deadlock breaker apply to a 100 MiB chunk as to
 /// sixteen kilobytes at a time. The pieces are slices of the chunk, shared by
 /// both branches: no byte is copied for the second one. A slice keeps its whole
-/// chunk alive until every piece of it is dropped, so memory can exceed what
-/// is charged, but only by the unfinished chunk of each branch: the queue is
-/// first-in first-out, so only the oldest chunk a branch still holds can be
-/// partly read, and every later one is charged in full.
+/// chunk's allocation alive until every piece of it is dropped, so real memory
+/// can exceed what is charged by at most one chunk per tee copy (two per tee):
+/// the queue is first-in first-out, so only the oldest chunk a branch still
+/// holds can be partly read, and every later one is charged in full. The bound
+/// is per tee, not per isolate, and is not accounted: celld's sources send small
+/// chunks (network reads, 64 KiB pieces from JS), so it stays small.
 const HTTP_TEE_PIECE_BYTES: usize = 1 << 20;
 
 /// Send one chunk or error to both branches, in pieces of at most

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::harness::Server;
+use super::harness::{Server, ONE_ISOLATE};
 
 const MESSAGE: &str =
     "tee branch failed: its copy went unread for the stall window while tee buffers were over budget (32 MiB per tee, 64 MiB per isolate); read both branches concurrently";
@@ -255,4 +255,69 @@ async fn a_body_that_came_back_from_a_durable_object_can_be_teed() {
         post(&server, "/do-tee", size).await,
         json!({ "a": size, "b": size })
     );
+}
+
+/// Request A parks on a gate that request B opens, so A's code (here: the tee of
+/// its fetch response) runs inside B's microtask checkpoint, then B goes on.
+/// Returns A's answer and B's.
+// Drives a server from the outside, like the harness; the boundary policy on
+// `tokio::spawn` is for code inside celld.
+#[allow(clippy::disallowed_methods)]
+async fn interleave(mode: &str, after: &str) -> (Value, Value) {
+    let server = std::sync::Arc::new(Server::start("host-tee", ONE_ISOLATE).await);
+    let parking = tokio::spawn({
+        let server = server.clone();
+        let path = format!("/x/park?name=n&mode={mode}");
+        async move { server.get_json::<Value>(&path).await }
+    });
+    super::harness::wait_until("request a parks", Duration::from_secs(10), || async {
+        (server.get_text("/x/parked?name=n").await == "true").then_some(())
+    })
+    .await;
+    let released = server
+        .get_json::<Value>(&format!("/x/release?name=n&after={after}"))
+        .await;
+    if mode == "read" {
+        // B has ended; A still has a copy to read.
+        server.get_json::<Value>("/x/second?name=n").await;
+    }
+    let parked = tokio::time::timeout(Duration::from_secs(20), parking)
+        .await
+        .expect("the parked request never answered")
+        .expect("the request task panicked");
+    if mode == "retire" {
+        let late = server.get_json::<Value>("/x/stash?name=n").await;
+        return (parked, late);
+    }
+    (parked, released)
+}
+
+/// A tees a fetch response inside B's turn. The copies are A's: B ending must
+/// not cut A's reads of them.
+#[tokio::test]
+async fn a_tee_made_in_another_requests_turn_belongs_to_its_own_request() {
+    let (a, _) = interleave("read", "none").await;
+    let size: u64 = 8 << 20;
+    assert_eq!(a, json!({ "a": size, "b": size }));
+}
+
+/// The mirror: A ends (answering at once) while B still runs; A's unread copy
+/// is released with A, not kept alive by B.
+#[tokio::test]
+async fn a_copy_teed_in_another_requests_turn_is_released_when_its_own_request_ends() {
+    let (_, b) = interleave("stash", "stash").await;
+    assert!(
+        b["read"].is_string(),
+        "the copy of an ended request was still readable from another request: {b}"
+    );
+}
+
+/// A reaction of a request that has already ended tees: nobody owns the copies
+/// (as on a fetch response in general), so the request that runs the checkpoint
+/// ending does not release them, and a later request reads both whole.
+#[tokio::test]
+async fn a_tee_made_by_a_retired_request_is_left_unowned() {
+    let (_, late) = interleave("retire", "none").await;
+    let size: u64 = 8 << 20;
+    assert_eq!(late, json!({ "a": size, "b": size }));
 }

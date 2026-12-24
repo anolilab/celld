@@ -7493,7 +7493,9 @@ fn op_svc_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match body_owner_context(scope)
+            .and_then(|context| context.transfer_body_stream(stream_id))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "service binding: the body stream is not owned"),
         },
@@ -8108,7 +8110,9 @@ fn op_loader_fetch(
         (None, None)
     };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match body_owner_context(scope)
+            .and_then(|context| context.transfer_body_stream(stream_id))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "worker loader: the body stream is not owned"),
         },
@@ -8801,7 +8805,9 @@ fn op_facet_fetch(
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match body_owner_context(scope)
+            .and_then(|context| context.transfer_body_stream(stream_id))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "facet: the body stream is not owned"),
         },
@@ -9193,7 +9199,9 @@ fn op_do_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match body_owner_context(scope)
+            .and_then(|context| context.transfer_body_stream(stream_id))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "durable object: the body stream is not owned"),
         },
@@ -9516,7 +9524,9 @@ fn op_fetch(
     // `encodeResponseBody: "manual"`: the Worker gets the encoded bytes.
     let manual_encoding = args.get(7).boolean_value(scope);
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match body_owner_context(scope)
+            .and_then(|context| context.transfer_body_stream(stream_id))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "fetch: the body stream is not owned"),
         },
@@ -9900,7 +9910,13 @@ fn op_http_stream_tee(
             return;
         }
     };
-    current_context().replace_body_stream(stream_id, &service, ids);
+    // The copies belong to the request whose code is running, which in a
+    // reaction is not the request driving this microtask checkpoint. A request
+    // that has retired owns nothing: its copies stay unowned, as a fetch
+    // response is, and the registry's idle expiry reclaims them.
+    if let Some(context) = body_owner_context(scope) {
+        context.replace_body_stream(stream_id, &service, ids);
+    }
     let json = serde_json::to_string(&ids).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
@@ -12074,6 +12090,20 @@ fn op_event_end<'s>(
 /// is retired, so it must not fall back to the request driving this turn.
 fn reaction_or_current_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     reaction_context_or(scope, || Some(current_context()))
+}
+
+/// The request that owns the body streams of the code running now: the one
+/// whose reaction this is, even inside another request's microtask checkpoint
+/// (a stateless request is named by its `/tmp` token, a cell event by its
+/// continuation). `None` when that request has retired; it must not fall back to
+/// the request driving the turn. Code that carries no token at all (a stateless
+/// request before `node:fs` loaded) cannot be told apart and takes the current
+/// request.
+fn body_owner_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    if let Some(id) = tmp_token_id(scope) {
+        return actor_runtime_state(scope).tmp_context(id);
+    }
+    reaction_or_current_context(scope)
 }
 
 fn op_pending_event_begin(

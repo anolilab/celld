@@ -1,4 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
+// Loading node:fs gives every request a token that names it inside another
+// request's microtask checkpoint (see /x/*).
+import fs from "node:fs";
+void fs;
 
 // A Durable Object that answers with the body it was sent.
 export class Echo extends DurableObject {
@@ -27,6 +31,19 @@ async function message(promise) {
     return error instanceof Error ? error.message : String(error);
   }
 }
+
+// Two requests in one isolate: A parks on a gate that B opens, so A's code
+// runs inside B's microtask checkpoint.
+const cross = { gates: {}, parked: {}, stash: {} };
+function gateFor(name) {
+  if (!cross.gates[name]) {
+    let open;
+    const promise = new Promise((resolve) => (open = resolve));
+    cross.gates[name] = { promise, open };
+  }
+  return cross.gates[name];
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default {
   async fetch(request, env, ctx) {
@@ -99,6 +116,60 @@ export default {
       const b = await message(count(second));
       const c = await message(count(third));
       return Response.json({ a, b, c });
+    }
+    if (pathname === "/x/park") {
+      const name = new URL(request.url).searchParams.get("name");
+      const mode = new URL(request.url).searchParams.get("mode");
+      const gate = gateFor(name);
+      const res = await fetch(new URL("/big", request.url));
+      if (mode === "retire") {
+        // The reaction outlives this request: it tees after the request ended.
+        gate.promise.then(() => {
+          cross.stash[name] = res.body.tee();
+        });
+        cross.parked[name] = true;
+        return Response.json({ armed: true });
+      }
+      cross.parked[name] = true;
+      await gate.promise;
+      const [x, y] = res.body.tee();
+      if (mode === "stash") {
+        cross.stash[name] = [x];
+        return Response.json({ ended: true });
+      }
+      // Read one copy, then wait for a later request (after the one that ran
+      // this checkpoint has ended) before reading the other.
+      const a = await count(x);
+      await gateFor(name + "-second").promise;
+      const b = await message(count(y));
+      return Response.json({ a, b });
+    }
+    if (pathname === "/x/parked") {
+      const name = new URL(request.url).searchParams.get("name");
+      return new Response(String(cross.parked[name] === true));
+    }
+    if (pathname === "/x/release") {
+      const name = new URL(request.url).searchParams.get("name");
+      const after = new URL(request.url).searchParams.get("after");
+      gateFor(name).open();
+      // B ends soon after the release unless it still has something to read.
+      await sleep(after === "stash" ? 400 : 50);
+      if (after === "stash") {
+        return Response.json({ read: await message(count(cross.stash[name][0])) });
+      }
+      return Response.json({ released: true });
+    }
+    if (pathname === "/x/second") {
+      const name = new URL(request.url).searchParams.get("name");
+      gateFor(name + "-second").open();
+      // Parked requests resumed here are driven by this turn: stay up for them.
+      await sleep(1500);
+      return Response.json({ opened: true });
+    }
+    if (pathname === "/x/stash") {
+      const name = new URL(request.url).searchParams.get("name");
+      const [x, y] = cross.stash[name];
+      return Response.json({ a: await message(count(x)), b: await message(count(y)) });
     }
     if (pathname === "/big") return new Response(new Uint8Array(8 << 20));
     if (pathname === "/echo") return new Response(request.body);
