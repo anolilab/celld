@@ -437,6 +437,7 @@ fn an_upgraded_swap_starts_the_recycle_back_off() {
         _ => None,
     });
     shell.send(Event::RuntimeStarted {
+        now_mono_ms: 0,
         op: start,
         isolate: None,
         generation: 1,

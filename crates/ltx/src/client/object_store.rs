@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 //! client::object_store — S3/R2/MinIO `ReplicaClient` via the `object_store` crate.
 //!
 //! Ported (behavior only) from litestream@v0.5.11 `s3/replica_client.go`. We do
@@ -1134,6 +1135,109 @@ impl ReplicaClient for ObjectStoreClient {
             delete_batch(store.as_ref(), batch, /*ignore_missing=*/ true).await?;
         }
         Ok(())
+    }
+}
+
+/// The most keys one bulk delete request carries (the S3 `DeleteObjects` limit).
+pub const DELETE_BATCH_KEYS: usize = 1000;
+
+/// What a bulk delete of LTX objects left undone, and why.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    /// Keys the store did not confirm deleted.
+    pub failed: usize,
+    /// The first failure's message.
+    pub first_error: Option<String>,
+    /// The failures by kind.
+    pub by_kind: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl DeleteReport {
+    /// Fold the report of another batch into this one.
+    pub fn merge(&mut self, other: DeleteReport) {
+        self.failed += other.failed;
+        if self.first_error.is_none() {
+            self.first_error = other.first_error;
+        }
+        for (kind, count) in other.by_kind {
+            *self.by_kind.entry(kind).or_default() += count;
+        }
+    }
+
+    fn note(&mut self, kind: &'static str, message: String, keys: usize) {
+        self.first_error.get_or_insert(message);
+        *self.by_kind.entry(kind).or_default() += keys;
+    }
+}
+
+fn delete_error_kind(error: &object_store::Error) -> &'static str {
+    match error {
+        object_store::Error::PermissionDenied { .. } => "permission_denied",
+        object_store::Error::Unauthenticated { .. } => "unauthenticated",
+        object_store::Error::Precondition { .. } => "precondition",
+        object_store::Error::NotSupported { .. } => "not_supported",
+        object_store::Error::Generic { .. } => "generic",
+        _ => "other",
+    }
+}
+
+impl ObjectStoreClient {
+    /// Delete the LTX objects named by `files` (at most [`DELETE_BATCH_KEYS`])
+    /// in one `delete_stream` call, which an S3-family store sends as one bulk
+    /// `DeleteObjects` request. One request per batch, not one per key: the
+    /// store's single `delete` is the same bulk request with one key, so a key
+    /// at a time would be a request per object. A missing key is not a
+    /// failure (delete is idempotent). The report says how many keys the store
+    /// did not confirm, the first cause, and the failures by kind, and a
+    /// failure never stops the caller's remaining batches.
+    pub async fn delete_ltx_keys(&self, files: &[FileInfo]) -> DeleteReport {
+        let mut report = DeleteReport::default();
+        if files.is_empty() {
+            return report;
+        }
+        debug_assert!(files.len() <= DELETE_BATCH_KEYS);
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(error) => {
+                report.failed = files.len();
+                report.note("store", error.to_string(), files.len());
+                return report;
+            }
+        };
+        let keys: Vec<std::result::Result<ObjPath, object_store::Error>> = files
+            .iter()
+            .map(|info| {
+                Ok(ObjPath::from(self.ltx_key(
+                    info.level,
+                    info.min_txid,
+                    info.max_txid,
+                )))
+            })
+            .collect();
+        let mut confirmed = 0_usize;
+        let mut errors = 0_usize;
+        let mut deleted = store.delete_stream(futures_util::stream::iter(keys).boxed());
+        while let Some(result) = deleted.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => confirmed += 1,
+                Err(error) => {
+                    errors += 1;
+                    report.note(delete_error_kind(&error), error.to_string(), 1);
+                }
+            }
+        }
+        report.failed = files.len().saturating_sub(confirmed);
+        // A key the stream neither confirmed nor named in an error was never
+        // answered, whatever else went wrong, and counts under its own kind.
+        let unanswered = report.failed.saturating_sub(errors);
+        if unanswered > 0 {
+            report.note(
+                "incomplete",
+                "the delete stream ended before every key".into(),
+                unanswered,
+            );
+        }
+        report
     }
 }
 
