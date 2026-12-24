@@ -195,6 +195,15 @@ impl CellRuntime {
         Ok(replication.local_cells())
     }
 
+    /// Sweep superseded live-named epochs in the background. The inventory the
+    /// core resumes from has been read by the time this runs, and the node's
+    /// lease, hence boot recovery, precedes that read.
+    pub fn start_boot_epoch_sweep(&self) {
+        if let Some(replication) = &self.replication {
+            replication.start_boot_epoch_sweep();
+        }
+    }
+
     pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match &self.replication {
             Some(replication) => replication.process_status(),
