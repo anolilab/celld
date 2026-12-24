@@ -6,8 +6,11 @@
   "durable_objects": {
     "bindings": [
       { "name": "CELL", "class_name": "Cell" },
-      { "name": "STARTER", "class_name": "Starter" }
+      { "name": "STARTER", "class_name": "Starter" },
+      { "name": "RIDER", "class_name": "Rider" },
+      { "name": "HOLDER", "class_name": "Holder" },
+      { "name": "RETIREE", "class_name": "Retiree" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter", "Rider", "Holder", "Retiree"] }]
 }

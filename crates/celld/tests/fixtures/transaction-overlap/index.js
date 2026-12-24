@@ -101,11 +101,115 @@ export class Starter extends DurableObject {
   }
 }
 
+// Two events, B already inside the object. B's transaction takes its slot
+// behind A's before A's block has begun, and B's callback needs something A
+// does only after A's own transaction has returned. B must not run under A's
+// gate: A's block would wait for B, and A's transaction for its block.
+export class Rider extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.aDone = new Promise((resolve) => {
+      this.resolveADone = resolve;
+    });
+    this.parked = false;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/rider/parked") return new Response(String(this.parked));
+    if (path === "/rider/b") {
+      await new Promise((resolve) => {
+        this.unpark = resolve;
+        this.parked = true;
+      });
+      await this.ctx.storage.transaction(async (t) => {
+        await this.aDone;
+        await t.put("b", 1);
+      });
+      return new Response("b ok");
+    }
+    // A takes its slot in the same turn that lets B go on, so B's is behind it.
+    this.unpark();
+    await this.ctx.storage.transaction(async (t) => {
+      await t.put("a", 1);
+    });
+    this.resolveADone();
+    return new Response("a ok");
+  }
+}
+
+// A plain block holds the gate while another event, already inside, asks for a
+// transaction. The block then runs a transaction of its own, which comes later
+// in call order but belongs to the event that holds the gate, so it cannot
+// wait for the one queued behind the gate.
+export class Holder extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.parked = false;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/holder/parked") return new Response(String(this.parked));
+    if (path === "/holder/b") {
+      await new Promise((resolve) => {
+        this.unpark = resolve;
+        this.parked = true;
+      });
+      await this.ctx.storage.transaction(async (t) => {
+        await t.put("b", 1);
+      });
+      return new Response("b ok");
+    }
+    await this.ctx.blockConcurrencyWhile(async () => {
+      this.unpark();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await this.ctx.storage.transaction(async (t) => {
+        await t.put("held", 1);
+      });
+    });
+    return new Response("held ok");
+  }
+}
+
+// B is parked inside the object, then A starts a transaction whose callback
+// never settles and B queues a transaction behind it. When A's client hangs up
+// A's event is retired with its block still open, and B's queued transaction
+// must be rejected then, not at the block limit.
+export class Retiree extends DurableObject {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/retiree/b") {
+      await new Promise((resolve) => {
+        this.unpark = resolve;
+      });
+      try {
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("b", 1);
+        });
+        return new Response("committed");
+      } catch (error) {
+        return new Response(`rejected: ${error.message}`);
+      }
+    }
+    this.unpark();
+    await this.ctx.storage.transaction(() => new Promise(() => {}));
+    return new Response("unreachable");
+  }
+}
+
 export default {
   fetch(request, env) {
     if (new URL(request.url).pathname === "/starter") {
       return env.STARTER.get(env.STARTER.idFromName("starter")).fetch(request);
     }
+    const path = new URL(request.url).pathname;
+    if (path.startsWith("/rider/"))
+      return env.RIDER.get(env.RIDER.idFromName("rider")).fetch(request);
+    if (path.startsWith("/retiree/"))
+      return env.RETIREE.get(env.RETIREE.idFromName("retiree")).fetch(request);
+    if (path.startsWith("/holder/"))
+      return env.HOLDER.get(env.HOLDER.idFromName("holder")).fetch(request);
     if (new URL(request.url).pathname === "/__ready") {
       return new Response("ready");
     }
