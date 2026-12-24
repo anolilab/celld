@@ -2023,10 +2023,15 @@ class DurableObjectStorage {
       // Who the caller is is read here, outside the wrapper that binds the
       // gate: inside it the driver is that of the turn which resumed this
       // continuation, and a slot freed by another event's turn would name that
-      // event. An id that cannot be read takes the nested path, which refuses it.
+      // event. A caller whose own id cannot be read has ended, and is refused
+      // while a block is open: it must not ride that block.
       const driver = String(__io_context_id(true));
-      const nests = driver === "" || state._gateOwner() === undefined ||
-        state._heldBy(driver);
+      if (driver === "" && state._blockDepth > 0) {
+        release();
+        throw new Error(
+          "the cell event ended before it could acquire an input gate");
+      }
+      const nests = state._gateOwner() === undefined || state._heldBy(driver);
       let control = null;
       let started = false;
       let abandoned = null;
