@@ -21,8 +21,8 @@ a supervisor that restarts the process.
   it lists. Amazon S3, Cloudflare R2, Google Cloud Storage, and Azure Blob
   Storage provide it. A Tigris Global or Dual-region bucket provides it only in
   the region of the write, so a node in another region can restore from a
-  listing that misses a recent write. Do not enable epoch GC on one when fleet
-  nodes are in more than one region.
+  listing that misses a recent write. Such a bucket is supported only when all
+  fleet nodes are in one region.
 - No dependence on a token that differs when the same bytes are written twice.
   A store whose token is a hash of the body (the same token for equal bytes) is
   supported: celld never writes one body twice to the same key, and a write that
@@ -32,8 +32,9 @@ a supervisor that restarts the process.
   information, not a failure.
 
 The qualified stores are Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage,
-and Azure Blob Storage. The release tests run against R2; the S3 path uses the
-same client and headers. Azure was qualified on 2026-08-18, single-node, under
+and Azure Blob Storage; a Tigris Global or Dual-region bucket only with all
+fleet nodes in one region. The release tests run against R2; the S3 path uses
+the same client and headers. Azure was qualified on 2026-08-18, single-node, under
 an account key, a VM managed identity, and an AKS workload identity. A managed
 identity on Azure App Service or Azure Container Apps does not work; see
 [limitations](limitations.md).
@@ -445,8 +446,9 @@ publications do not block an alarm response.
 Each cleanup pass lists at most 128 objects and processes at most eight cells
 concurrently, continuing the listing on the next pass and restarting after the
 last page. A failed DELETE or a late PUT can need another full scan. The
-interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it and the due-scan
-interval. A large inventory can take many intervals, and each extra node can
+interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it. The same value is
+the longest gap between due scans: a scan runs sooner when the next alarm minute
+comes first. A large inventory can take many intervals, and each extra node can
 repeat the same reads and deletes.
 
 `wake/format.json` selects format 2; `wake/waker.json` holds the advisory lease
