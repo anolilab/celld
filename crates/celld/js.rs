@@ -2977,6 +2977,35 @@ pub enum Answer {
     Alarm(tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>),
 }
 
+/// What bounds the `waitUntil` work of an answered event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundLimit {
+    /// `CELLD_BACKGROUND_BUDGET_S` from the moment the client's reply is
+    /// released: an HTTP fetch, a Durable Object fetch or RPC call, and a
+    /// Worker entrypoint RPC call, which the Workers runtime limits the same
+    /// way.
+    Fetch,
+    /// The handler budget from the same moment: a queue batch, an inbound
+    /// email, a WebSocket message or other cell event, an alarm. A tail
+    /// delivery is bounded to the handler budget from its start instead
+    /// (`lingering_left`).
+    Handler,
+    /// Nothing but the work itself: the answer carries a streamed body or a
+    /// WebSocket the request asked for, which `waitUntil` work can be feeding
+    /// for as long as the client reads.
+    Unbounded,
+}
+
+impl BackgroundLimit {
+    /// The limit a cell event starts with, by the shape of its answer.
+    fn of_cell_answer(answer: &Answer) -> Self {
+        match answer {
+            Answer::Fetch(_) | Answer::CellRpc(_) => Self::Fetch,
+            _ => Self::Handler,
+        }
+    }
+}
+
 /// The invocation data that becomes one Tail Worker event after all referenced
 /// work finishes. The response sender stays independent, so tail delivery
 /// cannot delay or replace the Dynamic Worker response.
@@ -3448,14 +3477,10 @@ pub struct InFlight {
     /// When the driver first saw the handler answered, which starts the clock
     /// `waitUntil` work runs on. Unset until then.
     answered_at: Option<Instant>,
-    /// The background budget bounds this event's `waitUntil` work. Set when
-    /// the handler answers, and only for a fetch-style reply (an HTTP or
-    /// Durable Object fetch, a Durable Object RPC), matching the Workers limit
-    /// for those. A queue batch, an inbound email or another job, a tail
-    /// delivery and an alarm keep their own limits. A streamed body or an
-    /// accepted WebSocket is not bounded either: `waitUntil` work can be
-    /// feeding it for as long as the client reads.
-    background_bounded: bool,
+    /// What bounds this event's `waitUntil` work once it has answered. Decided
+    /// when the event starts, so an event that ends in any way, a client
+    /// disconnect before the answer included, is bounded the same.
+    background_limit: BackgroundLimit,
     /// The request asked for a WebSocket (`Upgrade: websocket`), which is the
     /// condition for a response to carry one. A socket on a request that did
     /// not ask is refused by the caller, so it earns no exemption.
@@ -3515,10 +3540,12 @@ impl InFlight {
                 // The socket counts only when the request asked for one: the
                 // caller refuses any other, and a refused response must not
                 // leave its `waitUntil` work unbounded.
-                self.background_bounded = read.as_ref().map_or(true, |response| {
-                    response.stream.is_none()
-                        && !(response.websocket.is_some() && self.upgrade_requested)
-                });
+                if read.as_ref().is_ok_and(|response| {
+                    response.stream.is_some()
+                        || (response.websocket.is_some() && self.upgrade_requested)
+                }) {
+                    self.background_limit = BackgroundLimit::Unbounded;
+                }
                 if let (Some(report), Err(error)) = (&mut self.tail_report, &read) {
                     report.record_failure(format!("{error:#}"));
                 }
@@ -3566,7 +3593,6 @@ impl InFlight {
                         write_position,
                         observed_position,
                     });
-                self.background_bounded = true;
                 send_and_end(tc, &self.context, reply, outcome)
             }
             Answer::WsMessage(reply) => {
@@ -3952,17 +3978,31 @@ impl InFlight {
         self.background.is_some()
     }
 
+    /// The most `waitUntil` work may run after the reply is released, for
+    /// the event it is bounded for. `None` for an event bounded elsewhere or
+    /// not at all.
+    pub fn background_limit(&self, background: Duration, handler: Duration) -> Option<Duration> {
+        match self.background_limit {
+            BackgroundLimit::Fetch => Some(background),
+            // A tail delivery is ended by the handler budget counted from its
+            // start, which `lingering_left` reads.
+            BackgroundLimit::Handler => (!self.ends_at_budget).then_some(handler),
+            BackgroundLimit::Unbounded => None,
+        }
+    }
+
     /// How long `waitUntil` work may still run, counted from the first time
     /// the client's reply was seen released. `None` while the work has no such
-    /// bound: no work, an event that is not a bounded fetch-style one, a reply
-    /// not yet answered, or one the output gate still holds. A slow gate is
-    /// not the work's time.
-    pub fn background_left(&mut self, budget: Duration) -> Option<Duration> {
-        if !self.answered() || self.background.is_none() || !self.background_bounded {
+    /// bound: no work, an event bounded elsewhere or not at all, a reply not
+    /// yet answered, or one the output gate still holds. A slow gate is not
+    /// the work's time.
+    pub fn background_left(&mut self, background: Duration, handler: Duration) -> Option<Duration> {
+        if !self.answered() || self.background.is_none() {
             return None;
         }
+        let limit = self.background_limit(background, handler)?;
         let answered = *self.answered_at.get_or_insert_with(Instant::now);
-        Some(budget.saturating_sub(answered.elapsed()))
+        Some(limit.saturating_sub(answered.elapsed()))
     }
 
     /// Whether a native operation can still resume JavaScript for this event.
@@ -5099,7 +5139,7 @@ fn begin<'s>(
                 tail_report,
                 ends_at_budget: false,
                 answered_at: None,
-                background_bounded: false,
+                background_limit: BackgroundLimit::Fetch,
                 upgrade_requested: crate::cell_dispatch::requests_websocket_upgrade(&headers),
             };
             drop(guard);
@@ -5199,7 +5239,7 @@ fn begin_entrypoint_rpc(
                 tail_report: None,
                 ends_at_budget: false,
                 answered_at: None,
-                background_bounded: false,
+                background_limit: BackgroundLimit::Fetch,
                 upgrade_requested: false,
             };
             drop(guard);
@@ -5271,7 +5311,7 @@ fn begin_tail(
                 tail_report: None,
                 ends_at_budget: true,
                 answered_at: None,
-                background_bounded: false,
+                background_limit: BackgroundLimit::Handler,
                 upgrade_requested: false,
             };
             drop(guard);
@@ -5622,6 +5662,7 @@ fn start_cell_event<'s>(
     capture_frames: bool,
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
+    let cell_limit = BackgroundLimit::of_cell_answer(&answer);
     let runtime_state = actor_runtime_state(tc);
     let context = IoContext::tracked(&runtime_state);
     if let Some(stream_id) = body_stream_id {
@@ -5688,7 +5729,7 @@ fn start_cell_event<'s>(
                 tail_report: None,
                 ends_at_budget: false,
                 answered_at: None,
-                background_bounded: false,
+                background_limit: cell_limit,
                 upgrade_requested: false,
             };
             restore_io_context(tc, previous_io_context);
@@ -5748,7 +5789,7 @@ fn start_cell_event<'s>(
                     tail_report: None,
                     ends_at_budget: false,
                     answered_at: None,
-                    background_bounded: false,
+                    background_limit: cell_limit,
                     upgrade_requested: false,
                 }))
             };
@@ -6121,8 +6162,9 @@ pub enum CancelCause {
     /// Its deployment outlived `CELLD_RETIRE_DEADLINE_S`. Ended as a shutdown
     /// ends it, and the client that still waits is told why.
     Superseded,
-    /// Its `waitUntil` work ran past `CELLD_BACKGROUND_BUDGET_S` after the
-    /// handler answered. Ended as a shutdown ends it; nobody is left to tell.
+    /// Its `waitUntil` work ran past its limit after the handler answered:
+    /// `CELLD_BACKGROUND_BUDGET_S` for a fetch-style event, the handler budget
+    /// for any other. Ended as a shutdown ends it; nobody is left to tell.
     BackgroundBudget,
 }
 
@@ -6178,10 +6220,11 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
             crate::engine_api::CANCEL_RETRYABLE_ERROR_MARKER
         ),
         CancelCause::Client => anyhow!("The client has disconnected"),
-        CancelCause::BackgroundBudget => anyhow!(
-            "waitUntil work was still running {}s after the handler answered",
-            background_budget().as_secs()
-        ),
+        CancelCause::BackgroundBudget => {
+            anyhow!(
+                "waitUntil work was still running past its time limit after the handler answered"
+            )
+        }
     }
 }
 
@@ -13855,5 +13898,35 @@ mod trailing_handoff_tests {
         drop(wait);
         assert_eq!(subscribers(), 0);
         rpc_signals().lock().unwrap().remove(&signal);
+    }
+}
+
+#[cfg(test)]
+mod background_limit_tests {
+    use super::*;
+
+    /// What bounds an answered event's `waitUntil` work is decided by the shape
+    /// of its answer, when the event starts.
+    #[test]
+    fn only_fetch_style_cell_answers_take_the_background_budget() {
+        let fetch = Answer::Fetch(tokio::sync::oneshot::channel().0);
+        let rpc = Answer::CellRpc(tokio::sync::oneshot::channel().0);
+        let message = Answer::WsMessage(tokio::sync::oneshot::channel().0);
+        let ack = Answer::Ack(tokio::sync::oneshot::channel().0);
+        let alarm = Answer::Alarm(tokio::sync::oneshot::channel().0);
+        assert_eq!(
+            BackgroundLimit::of_cell_answer(&fetch),
+            BackgroundLimit::Fetch
+        );
+        assert_eq!(
+            BackgroundLimit::of_cell_answer(&rpc),
+            BackgroundLimit::Fetch
+        );
+        for answer in [&message, &ack, &alarm] {
+            assert_eq!(
+                BackgroundLimit::of_cell_answer(answer),
+                BackgroundLimit::Handler
+            );
+        }
     }
 }

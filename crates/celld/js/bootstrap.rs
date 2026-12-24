@@ -1200,7 +1200,7 @@ pub(super) fn begin_job_event(
                 tail_report,
                 ends_at_budget,
                 answered_at: None,
-                background_bounded: false,
+                background_limit: BackgroundLimit::Handler,
                 upgrade_requested: false,
             };
             drop(guard);

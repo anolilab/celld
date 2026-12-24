@@ -248,8 +248,8 @@ pub fn validate() -> anyhow::Result<()> {
     for name in [
         "CELLD_ACTIVATIONS",
         // Bounds `waitUntil` work after a fetch-style reply only (HTTP fetch,
-        // Durable Object fetch or RPC); queue, email and tail events keep
-        // `CELLD_HANDLER_BUDGET_S`.
+        // Durable Object fetch or RPC, entrypoint RPC); queue, email, tail,
+        // WebSocket message and alarm events keep `CELLD_HANDLER_BUDGET_S`.
         "CELLD_BACKGROUND_BUDGET_S",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",

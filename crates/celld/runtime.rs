@@ -2441,7 +2441,7 @@ async fn drive_worker(
                     // since the last turn, which only a turn observes.
                     let started = slot.turn(|worker| worker.turn_poll(&mut entry)).await;
                     if entry.has_background() {
-                        log_background_forced();
+                        log_background_forced(&entry, budget);
                         let cause = js::CancelCause::BackgroundBudget;
                         let cancelled = slot
                             .turn(|worker| worker.turn_cancel_for(&mut entry, cause))
@@ -2633,10 +2633,11 @@ async fn background_rung(context: &js::IoContext, on: bool) {
 }
 
 /// Say that the background budget ended an event's `waitUntil` work.
-fn log_background_forced() {
+fn log_background_forced(entry: &js::InFlight, handler_budget: Duration) {
+    let limit = entry.background_limit(js::background_budget(), handler_budget);
     tracing::warn!(
         event = "background_budget_forced",
-        budget_s = js::background_budget().as_secs(),
+        budget_s = limit.map_or(0, |limit| limit.as_secs()),
         "waitUntil work outlived its budget after the handler answered; ending the event"
     );
 }
@@ -2723,7 +2724,7 @@ async fn wake(
             // gate cannot spend it. The waits below that run once the reply is
             // out either listen for it or end within a cancellation tick, so
             // this is read on each pass.
-            let background_left = entry.background_left(js::background_budget());
+            let background_left = entry.background_left(js::background_budget(), budget);
             if background_left.is_some_and(|left| left.is_zero()) {
                 return Wake::BackgroundExpired;
             }
@@ -3845,7 +3846,7 @@ async fn drive_cell_inner(
                         })
                         .await;
                     if entry.has_background() {
-                        log_background_forced();
+                        log_background_forced(&entry, budget);
                         let cause = js::CancelCause::BackgroundBudget;
                         let cancelled = slot
                             .turn(|worker| {
@@ -4163,13 +4164,47 @@ export default {
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
     if (path === "/finished") return new Response(String(globalThis.finished));
+    if (path === "/never") {
+      // Never answers and leaves `waitUntil` work that nothing settles.
+      ctx.waitUntil(new Promise(() => {}));
+      await new Promise(() => {});
+    }
     return new Response("not found", { status: 404 });
   },
   async queue(batch, env, ctx) {
-    ctx.waitUntil(work());
+    ctx.waitUntil(batch.queue === "stuck" ? new Promise(() => {}) : work());
   },
 };
+
+import { WorkerEntrypoint } from "cloudflare:workers";
+export class Probe extends WorkerEntrypoint {
+  ping() {
+    this.ctx.waitUntil(new Promise(() => {}));
+    return 1;
+  }
+}
 "#;
+
+    fn queue_job() -> (
+        crate::WorkerJob,
+        tokio::sync::oneshot::Receiver<anyhow::Result<crate::engine_api::QueueDispatchResult>>,
+    ) {
+        let (reply, answered) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Queue {
+            queued_at: Instant::now(),
+            batch: crate::engine_api::QueueBatch {
+                queue: "q".to_string(),
+                messages: Vec::new(),
+                metrics: crate::engine_api::QueueMetrics {
+                    backlog_count: 0.0,
+                    backlog_bytes: 0.0,
+                    oldest_message_timestamp_ms: None,
+                },
+            },
+            reply,
+        };
+        (job, answered)
+    }
 
     /// The owner scoped the budget to fetch-style events. A queue batch keeps
     /// the limits it had: its `waitUntil` work, here 1.5 s against a 0.4 s
@@ -4181,20 +4216,7 @@ export default {
             let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
             let slot = crate::pool::tests::grown(&pool);
 
-            let (reply, answered) = tokio::sync::oneshot::channel();
-            let job = crate::WorkerJob::Queue {
-                queued_at: Instant::now(),
-                batch: crate::engine_api::QueueBatch {
-                    queue: "q".to_string(),
-                    messages: Vec::new(),
-                    metrics: crate::engine_api::QueueMetrics {
-                        backlog_count: 0.0,
-                        backlog_bytes: 0.0,
-                        oldest_message_timestamp_ms: None,
-                    },
-                },
-                reply,
-            };
+            let (job, answered) = queue_job();
             let started = Instant::now();
             let driving = tokio::spawn(drive(slot.clone(), job, None));
             answered.await.expect("answered").expect("queue answered");
@@ -4236,6 +4258,84 @@ export default {
             let (job, reply) = fetch_job("http://test/finished", None);
             drive(slot.clone(), job, None).await;
             assert_eq!(reply.await.expect("answered").expect("ok").body, b"false");
+        });
+    }
+
+    /// The other events keep a bound too: the handler budget, counted from
+    /// the answer, which is what a queue batch's `waitUntil` work had.
+    #[test]
+    fn a_queue_events_work_that_never_settles_ends_at_the_handler_budget() {
+        run_on_engine_thread(|| async {
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+            let (mut job, answered) = queue_job();
+            if let crate::WorkerJob::Queue { batch, .. } = &mut job {
+                batch.queue = "stuck".to_string();
+            }
+            let started = Instant::now();
+            let driving = tokio::spawn(drive_affiliated_with_budget(
+                slot.affiliate(),
+                StatelessWorkerJob::driver_owned(job),
+                None,
+                Duration::from_millis(500),
+            ));
+            let _ = answered.await.expect("answered");
+            tokio::time::timeout(Duration::from_secs(10), driving)
+                .await
+                .expect("the handler budget ends the event")
+                .expect("driver task");
+            assert!(started.elapsed() >= Duration::from_millis(450));
+        });
+    }
+
+    /// A Worker entrypoint RPC reply is fetch-style: its `waitUntil` work is
+    /// bounded by the background budget from the start, as a fetch's is.
+    #[test]
+    fn an_entrypoint_rpc_event_takes_the_background_budget() {
+        run_on_engine_thread(|| async {
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+            let (reply, _answered) = tokio::sync::oneshot::channel();
+            let job = crate::WorkerJob::Rpc {
+                entrypoint: "Probe".to_string(),
+                operation: crate::WorkerRpcOperation::Call {
+                    path: vec!["ping".to_string()],
+                    // `[]` in V8's structured-clone encoding.
+                    args: vec![0xFF, 0x0F, 0x41, 0x00, 0x24, 0x00, 0x00],
+                },
+                props: Vec::new(),
+                invocation_limits: None,
+                reply,
+            };
+            let (begun, _started) = slot.turn(|worker| worker.turn_begin(job, None)).await;
+            let mut entry = begun.expect("in flight");
+            let (background, handler) = (Duration::from_secs(30), Duration::from_secs(300));
+            assert_eq!(
+                entry.background_limit(background, handler),
+                Some(background)
+            );
+            entry.abandon();
+        });
+    }
+
+    /// A client that hangs up before the answer leaves the `waitUntil` work
+    /// that the handler registered, and the budget ends it: the flag that
+    /// scopes the budget is decided when the event starts, not when it answers.
+    #[test]
+    fn a_disconnect_before_the_answer_ends_the_events_wait_until_work() {
+        run_on_engine_thread(|| async {
+            js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(400))));
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+            let (job, _reply) = fetch_job("http://test/never", Some(9_331));
+            let driving = tokio::spawn(drive(slot.clone(), job, None));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!driving.is_finished());
+            js::abort_request(9_331);
+            tokio::time::timeout(Duration::from_secs(10), driving)
+                .await
+                .expect("the budget ends the event the client left")
+                .expect("driver task");
         });
     }
 
@@ -4283,12 +4383,18 @@ export default {
             let budget = Duration::from_secs(1);
 
             let gate = entry.hold_reply_at_gate_for_test();
-            assert_eq!(entry.background_left(budget), None, "gated");
+            assert_eq!(
+                entry.background_left(budget, Duration::from_secs(300)),
+                None,
+                "gated"
+            );
             tokio::time::sleep(Duration::from_millis(300)).await;
             entry.finish_gated_reply(Ok(js::GatedReplyCompletion::Sent { failure: None }));
             drop(gate);
 
-            let left = entry.background_left(budget).expect("released");
+            let left = entry
+                .background_left(budget, Duration::from_secs(300))
+                .expect("released");
             assert!(
                 left > Duration::from_millis(900),
                 "the gate's time was charged to the work: {left:?}"
@@ -4309,6 +4415,9 @@ export default {
           await fetch("http://93.184.216.34/");
         } catch (error) {
           globalThis.caught = "yes";
+          // The continuation starts work of its own, which the turn that ran
+          // it must hand back to the driver.
+          fetch("http://93.184.216.34/again").catch(() => {});
         }
       })());
       return new Response("trailing");
@@ -4337,10 +4446,11 @@ export default {
             trailing.hand_trailing_ops_for_test(started);
             assert!(trailing.io_context().has_handed_ops());
 
-            let (found, _started) = slot
+            let (found, continued) = slot
                 .turn(|worker| worker.turn_reject_trailing_handed_ops(&mut trailing))
                 .await;
             assert!(found);
+            assert!(!continued.is_empty(), "the catch ran in the rejecting turn");
 
             let (job, reply) = fetch_job("http://test/caught", None);
             drive(slot.clone(), job, None).await;
