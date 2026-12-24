@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::harness::Server;
 
 const MESSAGE: &str =
-    "tee branch fell more than 32 MiB behind its sibling; read both branches concurrently";
+    "tee branch failed: its copy went unread for the stall window while tee buffers were over budget (32 MiB per tee, 64 MiB per isolate); read both branches concurrently";
 
 /// The size of each piece the client sends. Small pieces make the Worker see
 /// many chunks, which is what a tee's per-branch queue is counted in.
