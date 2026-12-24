@@ -23,7 +23,16 @@ async fn a_constructor_task_loop_resumed_by_a_later_event_runs_to_its_end() {
         Duration::from_secs(20),
         || async {
             let log: Value = server.get_json("/log").await;
-            (log.as_array().is_some_and(|steps| steps.len() >= 3)).then_some(log)
+            // A failed step records one `error:` entry and stops, so it ends
+            // the wait too, and the assertion below shows its message.
+            log.as_array()
+                .is_some_and(|steps| {
+                    steps.len() >= 3
+                        || steps.iter().any(|step| {
+                            step.as_str().is_some_and(|step| step.starts_with("error:"))
+                        })
+                })
+                .then_some(log)
         },
     )
     .await;
