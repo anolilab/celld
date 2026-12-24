@@ -458,6 +458,10 @@ pub(crate) mod testing {
         pub whole_gets: AtomicUsize,
         pub lists: AtomicUsize,
         pub puts: AtomicUsize,
+        /// Requests for an object's metadata alone.
+        pub heads: AtomicUsize,
+        /// Such a request never answers, as when the bucket stalls it.
+        pub hanging_heads: AtomicBool,
         /// Every key a request named, whatever the request: a write, a read, a
         /// listing's prefix or a delete.
         pub touched: Arc<std::sync::Mutex<Vec<String>>>,
@@ -641,6 +645,12 @@ pub(crate) mod testing {
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
             self.begin()?;
+            if options.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+                if self.hanging_heads.load(Ordering::SeqCst) {
+                    return std::future::pending().await;
+                }
+            }
             self.touch(location.as_ref());
             self.note_born(location.as_ref());
             let swap = {

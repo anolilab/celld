@@ -907,6 +907,10 @@ struct Cell {
     /// eviction's confirm asks the bucket for exactly this file with one HEAD
     /// when the position it closed is this file's end.
     last_percell_file: Mutex<Option<(u64, u64)>>,
+    /// What the eviction gate's own confirm found, for the confirm that
+    /// `evict` would otherwise repeat. Cleared when a gate starts and taken
+    /// by `evict`, so one answer serves one eviction at most.
+    gate_confirm: Mutex<Option<GateConfirm>>,
     /// Every per-cell object key this residency itself uploaded under this
     /// cell epoch's prefix (level, min txid, max txid), in upload order,
     /// capped at `EPOCH_UPLOAD_JOURNAL_MAX`. The eviction trim deletes the
@@ -973,6 +977,20 @@ struct Cell {
     compaction: Option<CellCompaction>,
 }
 type CellHandle = Arc<Cell>;
+
+/// How long `evict` may rely on the bucket's answer to the gate's confirm. The
+/// close and the eviction that follow the gate take milliseconds, so this only
+/// bounds how stale a "the bucket holds it" answer can get: an eviction that is
+/// delayed (a retry, a slow close) asks the bucket again instead of trusting an
+/// object that something else may have deleted since.
+const GATE_CONFIRM_TTL_MS: u64 = 5_000;
+
+/// A position the bucket held when the eviction gate asked.
+struct GateConfirm {
+    epoch: u64,
+    position: u64,
+    confirmed_ms: u64,
+}
 
 /// The successor still needs a per-cell fold, but epoch replacement needs
 /// only bucket coverage. Keep the ending bound and both live proofs together:
@@ -2541,12 +2559,13 @@ impl LtxRepl {
     /// Whether the bucket holds the position this closed cell's per-cell
     /// watermark stands at, asking for the newest file the node wrote first.
     /// Fails with the refusal an eviction returns.
-    async fn confirm_closed(&self, cell: &str, epoch: u64, handle: &Cell) -> anyhow::Result<()> {
+    /// Returns the position the bucket confirmed.
+    async fn confirm_closed(&self, cell: &str, epoch: u64, handle: &Cell) -> anyhow::Result<u64> {
         let position = percell_coverage(handle);
         let newest =
             (*handle.last_percell_file.lock().unwrap()).filter(|(_, max)| *max == position);
         if self.epoch_covers(cell, epoch, position, newest).await {
-            return Ok(());
+            return Ok(position);
         }
         Err(anyhow!(
             "no replica objects through txid {position} for {cell} epoch {epoch}; \
@@ -3038,6 +3057,7 @@ impl LtxRepl {
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_percell_file: Mutex::new(None),
+            gate_confirm: Mutex::new(None),
             epoch_uploads: Mutex::new(Vec::new()),
             epoch_upload_count: AtomicU64::new(0),
             // This epoch's chain is restorable from this handle's journal
@@ -3370,20 +3390,52 @@ impl LtxRepl {
         epoch: u64,
         revocable: bool,
     ) -> anyhow::Result<()> {
+        // An answer an earlier gate left says nothing about this one, and a
+        // gate that is cancelled or fails must leave none behind.
+        if let Some(handle) = self.resident_handle(cell, epoch) {
+            handle.gate_confirm.lock().unwrap().take();
+        }
         let proof = self.handoff_wait(cell, epoch).await?;
         if revocable && matches!(proof, celld_logic::ProofSource::Bucket) {
             // The per-cell watermark, not `durable_txid`: a bundle flush
             // credits that one without writing anything under this prefix.
             let handle = self
-                .cells
-                .lock()
-                .unwrap()
-                .get(&(cell.to_string(), epoch))
-                .cloned()
+                .resident_handle(cell, epoch)
                 .ok_or_else(|| anyhow!("ltx cell not resident: {cell} epoch {epoch}"))?;
-            self.confirm_closed(cell, epoch, &handle).await?;
+            let position = self.confirm_closed(cell, epoch, &handle).await?;
+            *handle.gate_confirm.lock().unwrap() = Some(GateConfirm {
+                epoch,
+                position,
+                confirmed_ms: asyncrt::mono_ms(),
+            });
         }
         Ok(())
+    }
+
+    fn resident_handle(&self, cell: &str, epoch: u64) -> Option<CellHandle> {
+        self.cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
+    }
+
+    /// Whether the gate's answer still stands for the confirm `evict` is about
+    /// to send: the same epoch, the same position, inside its lifetime, and a
+    /// closed database that holds nothing past that position. Anything else
+    /// asks the bucket.
+    async fn gate_answer_stands(
+        handle: &CellHandle,
+        epoch: u64,
+        answer: Option<GateConfirm>,
+    ) -> bool {
+        let Some(answer) = answer else {
+            return false;
+        };
+        answer.epoch == epoch
+            && asyncrt::mono_ms().saturating_sub(answer.confirmed_ms) < GATE_CONFIRM_TTL_MS
+            && answer.position == percell_coverage(handle)
+            && Self::local_chain_complete(handle).await
     }
 
     async fn wait_for_durability_ticket(
@@ -3667,6 +3719,8 @@ impl LtxRepl {
             .get(&(cell.to_string(), epoch))
             .cloned()
             .ok_or_else(|| anyhow!("ltx cell not resident: {cell} epoch {epoch}"))?;
+        // Taken here, so an eviction that fails and is retried asks again.
+        let gate_answer = handle.gate_confirm.lock().unwrap().take();
         let abandoned = || {
             anyhow::Error::new(crate::replication::EvictionAbandoned {
                 cell: cell.to_string(),
@@ -3770,7 +3824,12 @@ impl LtxRepl {
                         return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
                     }
                 }
-                self.confirm_closed(cell, epoch, &handle).await?;
+                // The gate asked the bucket for this same position while the
+                // cell still served, so a database that has not moved since
+                // needs no second HEAD of the same object.
+                if !Self::gate_answer_stands(&handle, epoch, gate_answer).await {
+                    self.confirm_closed(cell, epoch, &handle).await?;
+                }
                 EvictionRestoreArtifact::L0Chain
             }
         };
