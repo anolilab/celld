@@ -195,6 +195,9 @@ pub struct Slot {
     /// The slot holds a Worker Loader's Worker, so the facets it runs belong
     /// to the root that started them rather than to this isolate.
     loaded_worker: bool,
+    /// What builds this Worker again when its isolate was reset, for a loaded
+    /// Worker. Weak: the loader's entry owns it.
+    rebuild: Option<std::sync::Weak<js::LoadedRebuild>>,
     /// Cells whose realm lives in this isolate. Not a count of live work: a
     /// cell stays until it is evicted or handed to another node, which is
     /// why `retire` refuses an isolate holding any.
@@ -324,15 +327,21 @@ impl Slot {
     }
 
     /// A slot holding a Worker Loader's Worker.
-    pub(crate) fn loaded_worker(worker: js::Worker) -> Arc<Self> {
-        Self::outside_pool(worker, true)
+    pub(crate) fn loaded_worker(
+        worker: js::Worker,
+        rebuild: std::sync::Weak<js::LoadedRebuild>,
+    ) -> Arc<Self> {
+        Self::outside_pool(worker, Some(rebuild))
     }
 
     /// A slot holding a Worker outside a placement pool.
     ///
     /// A dynamic Worker owns exactly one isolate, so it needs no
     /// admission, growth, or retirement policy.
-    fn outside_pool(worker: js::Worker, loaded_worker: bool) -> Arc<Self> {
+    fn outside_pool(
+        worker: js::Worker,
+        loaded: Option<std::sync::Weak<js::LoadedRebuild>>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Slot {
             me: me.clone(),
             id: 0,
@@ -344,7 +353,8 @@ impl Slot {
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
-            loaded_worker,
+            loaded_worker: loaded.is_some(),
+            rebuild: loaded,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
@@ -424,9 +434,13 @@ impl Slot {
         true
     }
 
-    /// Whether [`Slot::condemn`] applies: a pool can replace this isolate.
-    pub(crate) fn condemnable(&self) -> bool {
-        self.reclaim.is_some()
+    /// Have the loader build this Worker again, for a loaded Worker whose
+    /// isolate was reset. Does nothing for a pooled one, which `condemn`
+    /// replaces.
+    pub(crate) fn replace_loaded_worker(&self) {
+        if let Some(rebuild) = self.rebuild.as_ref().and_then(std::sync::Weak::upgrade) {
+            rebuild.replace();
+        }
     }
 
     /// End the events this isolate still holds: its script was stopped for the
@@ -645,6 +659,7 @@ impl Pool {
             freed: self.freed.clone(),
             reclaim: Some(self.reclaim.clone()),
             loaded_worker: false,
+            rebuild: None,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),

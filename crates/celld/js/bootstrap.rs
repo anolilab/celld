@@ -1206,7 +1206,7 @@ pub(super) fn begin_job_event(
                 context,
                 scope: None,
                 writes_before: None,
-                memory_stopped: false,
+                limit_stopped: false,
                 request_id,
                 active_request_id: None,
                 reply: Some(answer),

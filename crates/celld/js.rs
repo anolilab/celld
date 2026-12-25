@@ -2337,7 +2337,7 @@ impl WorkerIsolate {
             backoff.drained();
         }
         if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
-            reset_isolate(locker, &self.runtime_state, &state);
+            reset_isolate(&self.runtime_state, &state, None);
         }
         if state.reset.load(Ordering::Relaxed) {
             return Some(refusal_error(&state));
@@ -2345,30 +2345,19 @@ impl WorkerIsolate {
         if !state.excessively_exceeded.load(Ordering::Relaxed) {
             return None;
         }
-        // The stop `near_heap_limit` raised belongs to the script that was
-        // running then. One raised during host work, after that turn's last
-        // script, is still pending now and would end this turn's script.
-        let stale = self.runtime_state.termination.lock().is_ok_and(|mut held| {
-            let ours = held
-                .as_ref()
-                .is_some_and(|held| held.error == HEAP_LIMIT_ERROR);
-            if ours {
-                *held = None;
-            }
-            ours
-        });
-        if stale {
-            locker.cancel_terminate_execution();
-        }
+        // The callback fired without the script being stopped: the heap was not
+        // what was full, or it was and a collection has freed it. A heap that
+        // still is over its line after one is the script's own state, and the
+        // isolate is reset like any other whose script was stopped.
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
             if state.due_for_gc_nudge() {
-                reset_isolate(locker, &self.runtime_state, &state);
+                reset_isolate(&self.runtime_state, &state, None);
             }
-            return (state.reset.load(Ordering::Relaxed)
-                || state.refuse_turns.load(Ordering::Relaxed))
-            .then(|| refusal_error(&state));
+            return state
+                .reset
+                .load(Ordering::Relaxed)
+                .then(|| refusal_error(&state));
         }
-        state.refuse_turns.store(false, Ordering::Relaxed);
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
         locker.remove_near_heap_limit_callback(near_heap_limit, state.limit);
@@ -2386,9 +2375,11 @@ impl WorkerIsolate {
     fn script_refusal(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
         let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
         if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
-            reset_isolate(locker, &self.runtime_state, &state);
+            reset_isolate(&self.runtime_state, &state, None);
         }
-        (state.reset.load(Ordering::Relaxed) || state.refuse_turns.load(Ordering::Relaxed))
+        state
+            .reset
+            .load(Ordering::Relaxed)
             .then(|| refusal_error(&state))
     }
 
@@ -2475,18 +2466,12 @@ struct HeapLimitState {
     /// next point the isolate is entered, which resets it (`reset_isolate`),
     /// wherever the stop was taken.
     stopped: AtomicBool,
-    /// The isolate was reset and is condemned: it runs no script again, and the
-    /// pool and the actor move what it holds to a fresh one. Never cleared.
+    /// The isolate was reset: it runs no script again, and the pool or the
+    /// loader replaces it while the actor moves what it held. Never cleared.
     reset: AtomicBool,
     /// Durable Objects were open in the isolate when it was reset, so what
     /// the events it ended are told is the objects' text.
     hosted_cells: AtomicBool,
-    /// An isolate with no pool to replace it (a Worker Loader's) that stayed
-    /// over its line after a stop: its turns end at once while its own state
-    /// holds the heap, because another overrun would raise the limit again
-    /// and an isolate that is never replaced would grow without bound.
-    /// Cleared when the heap drains.
-    refuse_turns: AtomicBool,
 }
 
 /// The two things `near_heap_limit` needs to end the script that filled the
@@ -2525,18 +2510,23 @@ fn end_event_without_script(entry: &mut InFlight, error: anyhow::Error) {
     entry.abandon();
 }
 
-/// The error of the script that was stopped for the heap limit, kept apart from
-/// the same text given to the events that were ended with it.
-#[derive(Debug)]
-struct MemoryStop(String);
+/// The error of a script that ran past its CPU limit, as a stop.
+fn limit_error(message: String) -> anyhow::Error {
+    anyhow::Error::new(LimitStop(message))
+}
 
-impl std::fmt::Display for MemoryStop {
+/// The error of the script that was stopped for the heap or CPU limit, kept
+/// apart from the same text given to the events that were ended with it.
+#[derive(Debug)]
+struct LimitStop(String);
+
+impl std::fmt::Display for LimitStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for MemoryStop {}
+impl std::error::Error for LimitStop {}
 
 /// What the Durable Objects in an isolate that was reset for its heap are told,
 /// as Workers words it.
@@ -2805,6 +2795,15 @@ struct ExecutionTermination {
     error: String,
     actor_scope: Option<String>,
     context_id: Option<u64>,
+    /// The limit that ended the script, when one did.
+    limit: Option<StopLimit>,
+}
+
+/// Which limit ended a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopLimit {
+    Cpu,
+    Heap,
 }
 
 fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), String> {
@@ -2952,6 +2951,7 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
                     error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
                     actor_scope: None,
                     context_id: None,
+                    limit: Some(StopLimit::Cpu),
                 });
                 drop(termination);
                 watch.isolate.terminate_execution();
@@ -3048,26 +3048,28 @@ fn take_execution_termination_in_context(
         scope.cancel_terminate_execution();
     }
     let mut termination = termination;
-    if let (Some(state), true) = (
-        state.as_deref(),
-        termination
-            .as_ref()
-            .is_some_and(|termination| termination.error.starts_with("Worker exceeded CPU limit")),
-    ) {
-        end_cells_after_cpu_stop(state);
+    let limit = termination
+        .as_ref()
+        .and_then(|termination| termination.limit);
+    if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+        match context {
+            Some(context) => end_cell_after_cpu_stop(scope, context, state),
+            None => end_cell_after_cpu_stop(scope, &current_context(), state),
+        }
     }
     if let (Some(state), Some(heap)) = (
         state.as_deref(),
         scope.get_slot::<Arc<HeapLimitState>>().cloned(),
     ) {
         if heap.stopped.load(Ordering::Relaxed) {
-            reset_isolate(scope, state, &heap);
+            let culprit = match context {
+                Some(context) => context.event_cell(),
+                None => current_context().event_cell(),
+            };
+            reset_isolate(state, &heap, culprit);
         }
-        if heap.hosted_cells.load(Ordering::Relaxed) {
-            if let Some(termination) = termination
-                .as_mut()
-                .filter(|termination| termination.error == HEAP_LIMIT_ERROR)
-            {
+        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
+            if let Some(termination) = termination.as_mut() {
                 termination.error = OBJECT_RESET_ERROR.to_string();
             }
         }
@@ -3087,10 +3089,8 @@ fn take_execution_termination_in_context(
                 finish_terminated_actor_event(scope, &current_context());
             }
         }
-        let memory =
-            termination.error == HEAP_LIMIT_ERROR || termination.error == OBJECT_RESET_ERROR;
-        return Some(if memory {
-            anyhow::Error::new(MemoryStop(termination.error))
+        return Some(if termination.limit.is_some() {
+            anyhow::Error::new(LimitStop(termination.error))
         } else {
             anyhow!(termination.error)
         });
@@ -3098,21 +3098,22 @@ fn take_execution_termination_in_context(
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
 }
 
-/// End what the cells of this isolate have open, from the host, for a script
-/// that was stopped and will not run its own cleanup: a termination skips the
-/// `catch` and `finally` that roll a transaction back and release a gate.
-///
-/// The open transactions roll back, the queued puts are dropped and the input
-/// gates of the live events are retired, so no write is acknowledged from a
-/// transaction the stop left open. Answers the root cells that held a
-/// connection and the instance of each, for the actor to restart.
-fn end_open_work(runtime_state: &ActorRuntimeState) -> Vec<(String, u64)> {
-    let roots = storage::reset_open_cells();
-    runtime_state
-        .pending_puts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+/// Retire the input gates of every live event of this isolate and drop the
+/// queued puts of `cell`, or of every cell when it is `None`, from the host,
+/// for a script that was stopped and will not run its own cleanup.
+fn end_gates_and_puts(runtime_state: &ActorRuntimeState, cell: Option<&str>) {
+    {
+        let mut puts = runtime_state
+            .pending_puts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cell {
+            Some(cell) => {
+                puts.remove(cell);
+            }
+            None => puts.clear(),
+        }
+    }
     let contexts: Vec<Arc<IoContext>> = runtime_state
         .io_contexts
         .lock()
@@ -3124,17 +3125,39 @@ fn end_open_work(runtime_state: &ActorRuntimeState) -> Vec<(String, u64)> {
         context.force_retire_cross_entry_gates();
         let _ = abandon_context_input_gates(context);
     }
-    roots
 }
 
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
-/// facet, leaves its transaction open and its gates held as a stopped script
-/// for the heap limit does. The objects restart, as an object whose SQL latched
-/// an error does, and their isolate goes on.
-fn end_cells_after_cpu_stop(runtime_state: &ActorRuntimeState) {
-    for (cell, instance) in end_open_work(runtime_state) {
-        crate::host_channels::report_runtime_broken(cell, instance);
+/// facet, does not run its `catch` and `finally`, so the transaction it held is
+/// still open and the gates it held are still shut. The isolate is healthy, so
+/// the harness ends that one object's storage as `_discard` does for a reset,
+/// and the gates of the event are retired. Nothing else restarts: the neighbours
+/// in the isolate go on, and the caller keeps the error of the limit.
+///
+/// Should the harness not answer, the host rolls the object's connection back,
+/// latches it and has the actor restart the object.
+fn end_cell_after_cpu_stop(
+    scope: &mut v8::PinScope,
+    context: &IoContext,
+    runtime_state: &ActorRuntimeState,
+) {
+    if let Some(cell) = context.event_cell() {
+        end_gates_and_puts(runtime_state, Some(&cell));
+        let discarded = internal_function(scope, "__discardAfterStop")
+            .ok()
+            .and_then(|discard| {
+                let cell = v8::String::new(scope, &cell)?;
+                let recv = v8::undefined(scope).into();
+                discard.call(scope, recv, &[cell.into()])
+            })
+            .is_some_and(|discarded| discarded.is_true());
+        if !discarded {
+            if let Some((root, instance)) = storage::reset_cell(&cell) {
+                crate::host_channels::report_runtime_broken(root, instance, true);
+            }
+        }
     }
+    finish_terminated_actor_event(scope, context);
 }
 
 /// Reset an isolate whose script was stopped for the heap limit, or whose heap
@@ -3143,56 +3166,41 @@ fn end_cells_after_cpu_stop(runtime_state: &ActorRuntimeState) {
 /// The reset is the host's, inside the turn that found the stop, with the
 /// cells installed, because the script's own cleanup (`finally`, the harness's
 /// `_endStorage`) does not run after a termination and must not run in a full
-/// heap. It ends what each Durable Object left open on its connection, so no
-/// later write is acknowledged from a transaction the stop left open: the
-/// transactions roll back, the queued puts are dropped, and the input gates
-/// of the live events are retired. The pool is asked to replace the isolate
-/// (placement skips a condemned one), the events it still holds are ended by
-/// the retire bell, and the actor restarts each object on a fresh isolate,
-/// as it does when an object's SQL latches an error.
-///
-/// An isolate with no pool (a Worker Loader's) cannot be replaced. It serves
-/// again once a collection frees its heap, and ends its turns while its own
-/// state holds it.
+/// heap. Every open transaction rolls back and every scope latches, so no write
+/// is acknowledged from a transaction the stop left open; the queued puts are
+/// dropped and the input gates of the live events are retired. The pool is
+/// asked to replace the isolate (placement skips a condemned one), or the
+/// loader builds the Worker again for its next call. The events it still holds
+/// are ended without running the script, and the actor restarts each object on
+/// a fresh isolate, as it does when an object's SQL latches an error. The
+/// object whose event overran keeps the restart back-off; the others do not.
 fn reset_isolate(
-    isolate: &mut v8::Isolate,
     runtime_state: &ActorRuntimeState,
     heap: &HeapLimitState,
+    culprit: Option<String>,
 ) {
-    if heap.reset.load(Ordering::Relaxed) {
+    if heap.reset.swap(true, Ordering::Relaxed) {
         return;
     }
-    let roots = end_open_work(runtime_state);
-    let slot = crate::pool::current_slot();
-    if !slot.as_ref().is_some_and(|slot| slot.condemnable()) {
-        heap.stopped.store(false, Ordering::Relaxed);
-        isolate.low_memory_notification();
-        if heap_share(isolate, heap.limit) >= HEAP_RECOVERY_SHARE
-            && !heap.refuse_turns.swap(true, Ordering::Relaxed)
-        {
-            tracing::warn!(
-                event = "isolate_heap_full",
-                limit_bytes = heap.limit,
-                "isolate heap stayed over its limit after a collection, so its turns end at once"
-            );
-        }
-        return;
-    }
+    let roots = storage::reset_open_cells();
+    end_gates_and_puts(runtime_state, None);
     heap.hosted_cells
         .store(!roots.is_empty(), Ordering::Relaxed);
-    heap.reset.store(true, Ordering::Relaxed);
     tracing::warn!(
         event = "isolate_reset",
         limit_bytes = heap.limit,
         cells = roots.len(),
         "isolate reached its heap limit and was reset: it is replaced and its objects restart"
     );
-    if let Some(slot) = slot {
+    if let Some(slot) = crate::pool::current_slot() {
         slot.condemn("the heap reached its limit");
+        slot.replace_loaded_worker();
         slot.reset_events();
     }
+    let culprit = culprit.map(|cell| storage::root_of(&cell));
     for (cell, instance) in roots {
-        crate::host_channels::report_runtime_broken(cell, instance);
+        let backoff = culprit.as_deref() == Some(cell.as_str());
+        crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
 
@@ -3261,6 +3269,7 @@ unsafe extern "C" fn stop_script_over_heap_limit(
                 error: HEAP_LIMIT_ERROR.to_string(),
                 actor_scope: None,
                 context_id: None,
+                limit: Some(StopLimit::Heap),
             });
         }
     }
@@ -3803,10 +3812,10 @@ pub struct InFlight {
     /// so the output gate sees a write this event made and ignores celld's
     /// own activation writes (the actor name, alarm bookkeeping).
     writes_before: Option<u64>,
-    /// The handler's own script was stopped for the heap limit. An alarm that
-    /// ended so counts against its retry limit, as one that threw does: it is
-    /// the handler's fault, unlike an event ended from outside.
-    memory_stopped: bool,
+    /// The handler's own script was stopped for the heap or CPU limit. An alarm
+    /// that ended so counts against its retry limit, as one that threw does: it
+    /// is the handler's fault, unlike an event ended from outside.
+    limit_stopped: bool,
     request_id: Option<RequestId>,
     active_request_id: Option<RequestId>,
     reply: Option<Answer>,
@@ -4061,7 +4070,7 @@ impl InFlight {
     /// it. A write a handler made before it ran out of budget is therefore
     /// still an unproven commit with no barrier of its own.
     fn fail(&mut self, error: anyhow::Error) {
-        self.memory_stopped |= error.downcast_ref::<MemoryStop>().is_some();
+        self.limit_stopped |= error.downcast_ref::<LimitStop>().is_some();
         if let Some(report) = &mut self.tail_report {
             report.record_failure(format!("{error:#}"));
         }
@@ -4093,6 +4102,8 @@ impl InFlight {
     /// other way still owes that record, and `turn_finish_alarm` samples again
     /// after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
+        // Read before the wrapper below hides the error's own type.
+        self.limit_stopped |= error.downcast_ref::<LimitStop>().is_some();
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
@@ -5083,7 +5094,7 @@ impl Worker {
                     tail_report,
                 } = *failure;
                 let error = take_execution_termination(tc)
-                    .or_else(|| cpu_error.map(anyhow::Error::msg))
+                    .or_else(|| cpu_error.map(limit_error))
                     .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
                 if let Some((mut report, context)) = tail_report {
                     report.record_failure(format!("{error:#}"));
@@ -5292,6 +5303,12 @@ impl Worker {
 /// turn, and the spawn and its classification drain together. Such an op
 /// does not defer retirement: see `retired`.
 fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
+    // A reset isolate runs no script, so the tail of a turn that found the
+    // reset (the microtask checkpoint, the frames of a socket) does not run
+    // either, and publishes nothing.
+    if isolate_is_reset(tc) {
+        return Vec::new();
+    }
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
@@ -5538,7 +5555,7 @@ fn begin<'s>(
                 context,
                 scope: None,
                 writes_before: None,
-                memory_stopped: false,
+                limit_stopped: false,
                 request_id,
                 active_request_id,
                 reply: Some(Answer::Fetch(reply)),
@@ -5563,7 +5580,7 @@ fn begin<'s>(
             Begun::Running(Box::new(entry))
         }
         Err(error) => {
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5639,7 +5656,7 @@ fn begin_entrypoint_rpc(
                 context,
                 scope: None,
                 writes_before: None,
-                memory_stopped: false,
+                limit_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5665,7 +5682,7 @@ fn begin_entrypoint_rpc(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5712,7 +5729,7 @@ fn begin_tail(
                 context,
                 scope: None,
                 writes_before: None,
-                memory_stopped: false,
+                limit_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5738,7 +5755,7 @@ fn begin_tail(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -6128,7 +6145,7 @@ fn start_cell_event<'s>(
                 context,
                 scope: Some(scope.to_string()),
                 writes_before,
-                memory_stopped: false,
+                limit_stopped: false,
                 request_id,
                 // A cell's dispatcher registers the incoming request itself,
                 // so there is nothing for the shell to finish; `cancel`
@@ -6160,7 +6177,7 @@ fn start_cell_event<'s>(
             // A V8 termination has a concrete stored cause. The dispatcher
             // wrapper can only report that its call returned no value, so do
             // not replace process.exit or actor-abort with that generic seam.
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -6192,7 +6209,7 @@ fn start_cell_event<'s>(
                     context,
                     scope: Some(scope.to_string()),
                     writes_before,
-                    memory_stopped: false,
+                    limit_stopped: false,
                     request_id,
                     active_request_id: None,
                     reply: None,
@@ -6653,7 +6670,8 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
 
 /// End a request whose client has hung up, so its handler stops running.
 fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
-    if entry.reply.is_none() || !take_request_cancellation(entry.request_id) {
+    if isolate_is_reset(tc) || entry.reply.is_none() || !take_request_cancellation(entry.request_id)
+    {
         return;
     }
     let cause = take_shutdown_cancellation(entry.request_id).unwrap_or(CancelCause::Client);
@@ -6917,7 +6935,6 @@ impl Worker {
             stopped: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             hosted_cells: AtomicBool::new(false),
-            refuse_turns: AtomicBool::new(false),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -7478,7 +7495,7 @@ impl Worker {
                 } = *failure;
                 answer.fail(
                     take_execution_termination(tc)
-                        .or_else(|| cpu_error.map(anyhow::Error::msg))
+                        .or_else(|| cpu_error.map(limit_error))
                         .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
                 );
                 (None, Vec::new())
@@ -7590,7 +7607,7 @@ impl Worker {
             return Ok(None);
         };
         let (_locker, _cells) = inner.lock();
-        entry.settle_alarm(false, entry.memory_stopped);
+        entry.settle_alarm(false, entry.limit_stopped);
         entry.write_delta()
     }
 }
@@ -8394,7 +8411,7 @@ fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone)]
-enum LoaderState {
+pub(crate) enum LoaderState {
     Loading,
     Ready(Arc<crate::pool::Slot>),
     Failed(Arc<str>),
@@ -8428,6 +8445,60 @@ impl LoaderOwner {
 pub struct LoaderEntry {
     owner: LoaderOwner,
     state: tokio::sync::watch::Receiver<LoaderState>,
+    /// What builds the Worker again when its isolate is reset. The entry owns
+    /// it; the Worker's slot holds it weakly, so the two do not keep each other
+    /// alive.
+    #[allow(dead_code)]
+    rebuild: Arc<LoadedRebuild>,
+}
+
+/// What builds a loaded Worker again.
+///
+/// A loaded Worker whose isolate was reset for its heap is not served any
+/// more: its entry builds it afresh from the config it was loaded with, and
+/// the calls that wait on the entry find the new one. The id the script holds
+/// stays the same, so nothing in the script has to know.
+pub(crate) struct LoadedRebuild {
+    config: OnceLock<Arc<WorkerConfig>>,
+    state: tokio::sync::watch::Sender<LoaderState>,
+}
+
+impl LoadedRebuild {
+    /// An entry that has no Worker to build, for a test that only needs an id.
+    #[cfg(test)]
+    pub(super) fn without_config(state: tokio::sync::watch::Sender<LoaderState>) -> Arc<Self> {
+        Arc::new(Self {
+            config: OnceLock::new(),
+            state,
+        })
+    }
+
+    /// Replace the Worker of this entry. The calls that come while the new one
+    /// builds wait for it, and the old one, which can own a V8 isolate that no
+    /// turn may free, is dropped on a blocking thread.
+    pub(crate) fn replace(self: &Arc<Self>) {
+        let (Ok(handle), Some(config)) = (tokio::runtime::Handle::try_current(), self.config.get())
+        else {
+            return;
+        };
+        let old = self.state.send_replace(LoaderState::Loading);
+        let (me, config) = (self.clone(), config.clone());
+        handle.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            let built = tokio::task::spawn_blocking(move || Worker::load_config(config)).await;
+            let state = match built {
+                Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(
+                    worker,
+                    Arc::downgrade(&me),
+                )),
+                Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
+                Err(error) => LoaderState::Failed(Arc::from(format!(
+                    "worker loader: load task failed: {error}"
+                ))),
+            };
+            me.state.send_replace(state);
+        });
+    }
 }
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
@@ -8484,6 +8555,7 @@ const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
 fn admit_loaded_worker(
     owner: LoaderOwner,
     state: tokio::sync::watch::Receiver<LoaderState>,
+    rebuild: Arc<LoadedRebuild>,
 ) -> Result<u64, String> {
     let mut registry = loader_registry().lock().unwrap();
     let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
@@ -8504,7 +8576,14 @@ fn admit_loaded_worker(
     }
 
     let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    registry.insert(id, LoaderEntry { owner, state });
+    registry.insert(
+        id,
+        LoaderEntry {
+            owner,
+            state,
+            rebuild,
+        },
+    );
     Ok(id)
 }
 
@@ -8808,7 +8887,11 @@ fn op_loader_load(
         Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
     };
     let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
-    let id = match admit_loaded_worker(owner, state) {
+    let rebuild = Arc::new(LoadedRebuild {
+        config: OnceLock::new(),
+        state: loaded,
+    });
+    let id = match admit_loaded_worker(owner, state, rebuild.clone()) {
         Ok(id) => id,
         Err(error) => return loader_throw(scope, &error),
     };
@@ -8832,15 +8915,17 @@ fn op_loader_load(
         .with_tail_reporting(tail_reporting)
         .with_loader_env(loader_env),
     );
+    let _ = rebuild.config.set(config.clone());
+    let weak = Arc::downgrade(&rebuild);
     handle.spawn(async move {
         let state = match tokio::task::spawn_blocking(move || Worker::load_config(config)).await {
-            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker)),
+            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker, weak)),
             Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
             Err(error) => LoaderState::Failed(Arc::from(format!(
                 "worker loader: load task failed: {error}"
             ))),
         };
-        loaded.send_replace(state);
+        rebuild.state.send_replace(state);
     });
     rv.set(v8::Number::new(scope, id as f64).into());
 }
@@ -11517,6 +11602,7 @@ fn op_actor_abort(
         error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
         actor_scope: Some(cell),
         context_id: context.continuation_id(),
+        limit: None,
     });
     scope.terminate_execution();
 }
@@ -11555,6 +11641,7 @@ fn op_process_exit(
         error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
         actor_scope,
         context_id: context.continuation_id(),
+        limit: None,
     });
     scope.terminate_execution();
 }
@@ -12334,6 +12421,16 @@ pub struct IoContext {
 type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
 
 impl IoContext {
+    /// The cell this event runs in, or the facet it runs in: the scope its first
+    /// frame stores under. `None` for an event of no cell.
+    fn event_cell(&self) -> Option<String> {
+        self.egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map(|frame| frame.storage.clone())
+    }
+
     fn record_tail_log(&self, level: &str, body: &str) {
         if !self.tail_reporting {
             return;

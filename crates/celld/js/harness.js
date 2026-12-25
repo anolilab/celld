@@ -3003,6 +3003,17 @@ const __rollBackCell = (state) => {
     __cell_delegate(cell, false);
   }
 };
+// For the host, when the script of an event of `scope` was stopped for its CPU
+// limit: the stop skipped every `catch` and `finally`, so what the object had
+// open is ended here as a reset does, and its next event builds the instance
+// afresh. Answers whether there was an instance to discard.
+__celld.__discardAfterStop = (scope) => {
+  const instance = __cell.instances[scope];
+  const state = instance?.__celldState;
+  if (state === undefined) return false;
+  state._discard();
+  return true;
+};
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;

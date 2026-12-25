@@ -159,12 +159,19 @@ and its value.
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
 - A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
-  with "Worker exceeded memory limit", and the isolate is reset: it runs no
-  script again, the Durable Objects in it restart on a fresh isolate with what
-  they had committed, and the events it still held are ended with "Durable
-  Object's isolate exceeded its memory limit and was reset". An isolate that
-  has no pool to replace it (a Worker Loader's) serves again once a collection
-  frees its heap.
+  with "Worker exceeded memory limit", and its isolate is reset: it runs no
+  script again, and it is replaced (a Worker Loader's Worker is built again for
+  the next call). Every Durable Object that shared the isolate restarts on a
+  fresh one with what it had committed, not only the one that overran. What a
+  neighbour had open in a transaction rolls back whole, and the events that were
+  running in the isolate end with "Durable Object's isolate exceeded its memory
+  limit and was reset". The object that overran waits for the restart back-off
+  of five seconds if it overruns again within it; its neighbours do not wait.
+  An object is not placed apart from the ones it shares an isolate with because
+  it overran before.
+- A script that is ended for its CPU limit inside a Durable Object, or a facet,
+  has the object's open transaction rolled back and its instance discarded. The
+  isolate and the other objects in it go on.
 - The heap limit is raised by about one more limit while the script is ended. A
   single heap allocation larger than that room is not covered: V8 refuses it
   itself, and the node process stops.

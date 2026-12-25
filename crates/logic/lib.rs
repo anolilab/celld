@@ -782,6 +782,8 @@ pub struct State {
     /// Cells whose runtime reported an unusable instance and wait for the
     /// pump to nominate them, within its room and the per-cell back-off.
     recycle_pending: BTreeSet<CellId>,
+    /// The queued reports that do not take part in the back-off.
+    recycle_free: BTreeSet<CellId>,
     /// Cells whose owner-record release is in flight. This index makes both
     /// drain pacing and the 50 ms shell status poll independent of fleet size.
     releasing_cells: BTreeSet<CellId>,
@@ -1012,6 +1014,7 @@ impl State {
             drain_handoff_ceiling: 0,
             quiescing_cells: BTreeSet::new(),
             recycle_pending: BTreeSet::new(),
+            recycle_free: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
             current_generation: 0,
@@ -6021,9 +6024,17 @@ impl State {
     /// The report is queued; `pump_swap` nominates the cell for the swap's
     /// own same-epoch restart, which reopens the database and clears the
     /// latch. No restore happens and no durability proof is skipped.
-    fn runtime_broken(&mut self, id: &str) {
-        if self.cells.contains_key(id) {
-            self.recycle_pending.insert(id.to_string());
+    fn runtime_broken(&mut self, id: &str, backoff: bool) {
+        if !self.cells.contains_key(id) {
+            return;
+        }
+        // A report that counts wins over one that does not.
+        let counting = self.recycle_pending.contains(id) && !self.recycle_free.contains(id);
+        self.recycle_pending.insert(id.to_string());
+        if backoff {
+            self.recycle_free.remove(id);
+        } else if !counting {
+            self.recycle_free.insert(id.to_string());
         }
     }
 
@@ -6039,6 +6050,7 @@ impl State {
         for id in pending {
             let Some(cell) = self.cells.get_mut(&id) else {
                 self.recycle_pending.remove(&id);
+                self.recycle_free.remove(&id);
                 continue;
             };
             match cell.phase {
@@ -6054,21 +6066,27 @@ impl State {
                 Phase::Resident { .. } => {}
                 _ => {
                     self.recycle_pending.remove(&id);
+                    self.recycle_free.remove(&id);
                     continue;
                 }
             }
+            let counts = !self.recycle_free.contains(&id);
             if cell.swapping {
                 cell.recycle = true;
-                cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+                if counts {
+                    cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+                }
                 self.recycle_pending.remove(&id);
+                self.recycle_free.remove(&id);
                 continue;
             }
             if cell.quiescing || cell.releasing.is_some() {
                 continue;
             }
-            let backing_off = cell
-                .last_recycle_mono_ms
-                .is_some_and(|last| self.now_mono_ms.saturating_sub(last) < RECYCLE_BACKOFF_MS);
+            let backing_off = counts
+                && cell
+                    .last_recycle_mono_ms
+                    .is_some_and(|last| self.now_mono_ms.saturating_sub(last) < RECYCLE_BACKOFF_MS);
             if room == 0 || backing_off {
                 continue;
             }
@@ -6076,9 +6094,12 @@ impl State {
             cell.swapping = true;
             cell.quiescing = true;
             cell.recycle = true;
-            cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+            if counts {
+                cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+            }
             self.quiescing_cells.insert(id.clone());
             self.recycle_pending.remove(&id);
+            self.recycle_free.remove(&id);
         }
         room
     }
@@ -7895,7 +7916,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             eager_classes,
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
-        Event::RuntimeBroken { cell, .. } => state.runtime_broken(&cell),
+        Event::RuntimeBroken { cell, backoff, .. } => state.runtime_broken(&cell, backoff),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,

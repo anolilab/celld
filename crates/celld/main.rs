@@ -4968,8 +4968,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     {
         let tx = app.tx.clone();
         tokio::spawn(async move {
-            while let Some((cell, instance)) = broken_rx.recv().await {
-                let _ = tx.send(Message::RuntimeBroken { cell, instance });
+            while let Some((cell, instance, backoff)) = broken_rx.recv().await {
+                let _ = tx.send(Message::RuntimeBroken {
+                    cell,
+                    instance,
+                    backoff,
+                });
             }
         });
     }

@@ -30,7 +30,7 @@ fn tail(log: &str) -> String {
 }
 
 /// The status and body of a request the server may have refused.
-async fn ask(server: &Server, path: &str) -> (u16, String) {
+pub(super) async fn ask(server: &Server, path: &str) -> (u16, String) {
     let response = super::harness::client()
         .get(server.url(path))
         .send()
@@ -289,7 +289,7 @@ async fn a_loaded_worker_serves_again_after_an_overrun_that_a_collection_cured()
 }
 
 /// The body of a GET that answers 200, waited for while an object restarts.
-async fn wait_for_text(server: &Server, path: &str) -> String {
+pub(super) async fn wait_for_text(server: &Server, path: &str) -> String {
     super::harness::wait_until(path, std::time::Duration::from_secs(30), || async {
         let (status, body) = ask(server, path).await;
         (status == 200).then_some(body)
@@ -297,7 +297,7 @@ async fn wait_for_text(server: &Server, path: &str) -> String {
     .await
 }
 
-fn rows_of(body: &str) -> Vec<String> {
+pub(super) fn rows_of(body: &str) -> Vec<String> {
     serde_json::from_str(body).unwrap_or_else(|error| panic!("rows: {error}: {body}"))
 }
 
@@ -432,4 +432,51 @@ async fn a_cpu_stop_inside_a_transaction_leaves_no_open_transaction() {
     server.kill9();
     server.restart().await;
     assert!(!left_open(wait_for_text(&server, "/rows").await));
+}
+
+/// An alarm that fills the heap each time it runs counts each attempt against
+/// its retry limit, as one that throws does, so it is given up after the limit
+/// instead of being retried for ever. The backoff doubles from two seconds, so
+/// this takes about two minutes.
+#[tokio::test]
+async fn an_alarm_that_overruns_the_heap_is_given_up_after_the_retry_limit() {
+    let server = start(SMALL_HEAP).await;
+    assert_eq!(server.get_text("/do/n/overrun-alarm").await, "armed");
+    super::harness::wait_until(
+        "the alarm to be given up",
+        std::time::Duration::from_secs(240),
+        || async {
+            let (status, body) = ask(&server, "/do/n/next-alarm").await;
+            let next: Value = serde_json::from_str(&body).ok()?;
+            (status == 200 && next["at"].is_null()).then_some(())
+        },
+    )
+    .await;
+    let attempts = wait_for_text(&server, "/do/n/attempts").await;
+    let attempts: Vec<i64> = serde_json::from_str(&attempts).expect("attempts");
+    assert!(
+        (2..=8).contains(&attempts.len()),
+        "the alarm ran {} times: {attempts:?}",
+        attempts.len()
+    );
+}
+
+/// An object that is restarted because another one overran does not wait for
+/// the back-off that the one that overran keeps: overruns a moment apart do not
+/// cost the neighbour the seconds of the back-off.
+#[tokio::test]
+async fn a_neighbour_of_an_object_that_overran_twice_goes_on_without_waiting() {
+    let server = start(SMALL_HEAP).await;
+    assert_eq!(server.get_text("/do/n/put?v=kept").await, "stored");
+    for _ in 0..2 {
+        let (status, _) = ask(&server, "/do/a/grow?kind=objects").await;
+        assert!(status >= 500);
+        let stopped = std::time::Instant::now();
+        assert_eq!(wait_for_text(&server, "/do/n/get").await, "kept");
+        assert!(
+            stopped.elapsed() < std::time::Duration::from_millis(2500),
+            "the neighbour waited {:?} for its restart",
+            stopped.elapsed()
+        );
+    }
 }

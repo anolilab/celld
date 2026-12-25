@@ -40,9 +40,13 @@ export class Cell extends DurableObject {
     this.ctx.storage.sql.exec("INSERT INTO rows (v) VALUES (?)", value);
   }
 
-  async alarm() {
+  async alarm(info) {
     const count = (await this.ctx.storage.get("alarms")) ?? 0;
     await this.ctx.storage.put("alarms", count + 1);
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS attempts (n INTEGER)");
+    this.ctx.storage.sql.exec("INSERT INTO attempts VALUES (?)", info?.retryCount ?? -1);
+    await this.ctx.storage.sync();
+    if (await this.ctx.storage.get("overrun-alarm")) growth.objects();
   }
 
   async fetch(request) {
@@ -86,6 +90,17 @@ export class Cell extends DurableObject {
       await this.ctx.storage.setAlarm(Date.now() + Number(q.get("ms")));
       return new Response("armed");
     }
+    // An alarm that fills the heap each time it runs.
+    if (op === "overrun-alarm") {
+      await this.ctx.storage.put("overrun-alarm", true);
+      await this.ctx.storage.setAlarm(Date.now() + 100);
+      return new Response("armed");
+    }
+    if (op === "attempts") {
+      const rows = this.ctx.storage.sql.exec("SELECT n FROM attempts ORDER BY rowid").toArray();
+      return Response.json(rows.map((row) => row.n));
+    }
+    if (op === "next-alarm") return Response.json({ at: await this.ctx.storage.getAlarm() });
     if (op === "alarms") return new Response(String((await this.ctx.storage.get("alarms")) ?? 0));
     return new Response("unknown", { status: 404 });
   }
