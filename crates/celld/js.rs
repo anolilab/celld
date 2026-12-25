@@ -1835,6 +1835,9 @@ pub struct WorkerConfig {
     /// isolate built from it carries the value as a slot, so its host calls
     /// resolve against the deployment graph it was built with.
     pub generation: crate::generation::GenerationId,
+    /// Whose HTMLRewriter thread allowance this configuration's isolates use,
+    /// when it is not their own script's: a loaded Worker takes its parent's.
+    thread_principal: Option<html_rewriter::ThreadPrincipal>,
     /// The external (`node:*`/`cloudflare:*`) imports of `src`.
     ///
     /// The scan walks the whole bundle, which an esbuild artifact makes
@@ -1972,6 +1975,7 @@ impl WorkerConfig {
             crons: Vec::new(),
             containers: Vec::new(),
             generation: 0,
+            thread_principal: None,
             main_imports,
             module_imports,
         }
@@ -2011,6 +2015,13 @@ impl WorkerConfig {
     /// Whether cells of `class` supervise a container.
     pub fn container_class(&self, class: &str) -> bool {
         self.containers.iter().any(|spec| spec.class_name == class)
+    }
+
+    /// Count this Worker's HTMLRewriter threads against `principal`, the
+    /// allowance of the script that loaded it.
+    fn with_thread_principal(mut self, principal: html_rewriter::ThreadPrincipal) -> Self {
+        self.thread_principal = Some(principal);
+        self
     }
 
     /// Stamp this Worker with the application generation it serves.
@@ -6518,6 +6529,9 @@ impl Worker {
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
         isolate.set_slot(crate::generation::GenerationTag(config.generation));
+        isolate.set_slot(config.thread_principal.clone().unwrap_or_else(|| {
+            html_rewriter::ThreadPrincipal::new(script_name, config.generation)
+        }));
         // Retains the config so `/bundle` can project it later. Nothing is
         // walked or copied here: a worker that never reads its own bundle pays
         // only this `Arc` clone.
@@ -8288,6 +8302,10 @@ fn op_loader_load(
         .get_slot::<LoaderOwner>()
         .expect("Worker isolate has a Loader owner")
         .clone();
+    let thread_principal = scope
+        .get_slot::<html_rewriter::ThreadPrincipal>()
+        .expect("Worker isolate has a thread principal")
+        .clone();
     // Honor the WorkerCode's declared compatibility (workerd worker_compat
     // reads snake_case keys); Code Mode workers keep RPC on regardless.
     let mut compat = crate::worker_compat(&serde_json::json!({
@@ -8318,6 +8336,7 @@ fn op_loader_load(
         .into_dynamic_worker()
         .with_main_module_name(main.to_string())
         .with_generation(generation)
+        .with_thread_principal(thread_principal)
         .with_egress(egress)
         .with_resource_limits(limits)
         .with_tail_reporting(tail_reporting)

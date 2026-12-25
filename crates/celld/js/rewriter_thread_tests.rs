@@ -10,68 +10,111 @@ fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
     std::thread::spawn(test).join().expect("engine thread");
 }
 
-fn load() -> Worker {
-    let config = WorkerConfig::new(WorkerConfigOptions {
+fn load_as(script: &str, principal: Option<html_rewriter::ThreadPrincipal>) -> Worker {
+    let mut config = WorkerConfig::new(WorkerConfigOptions {
         src: "export default { fetch() { return new Response('ok'); } };".to_string(),
-        script_name: "rewriter-threads".to_string(),
+        script_name: script.to_string(),
         compat: Compat::default(),
         ..Default::default()
     });
+    if let Some(principal) = principal {
+        config = config.with_thread_principal(principal);
+    }
     Worker::load_config(Arc::new(config)).expect("load worker")
 }
 
-const OPEN_MANY: &str = r#"
+fn load(script: &str) -> Worker {
+    load_as(script, None)
+}
+
+const OPEN_THREE: &str = r#"
     const ids = [];
-    let refusal = "none";
-    for (let i = 0; i < 40; i++) {
-      try { ids.push(__celld.__hr_create('{"selectors":[]}')); }
-      catch (error) { refusal = error.name + ": " + error.message; break; }
-    }
-    const opened = ids.length;
-    for (const id of ids) __celld.__hr_free(id);
-    return opened + "\n" + refusal;
+    for (let i = 0; i < 3; i++) ids.push(__celld.__hr_create('{"selectors":[]}'));
+    return ids.join();
 "#;
 
+fn free_all(worker: &mut Worker, ids: &str) {
+    for id in ids.split(',') {
+        worker.eval_internal_for_test(&format!("__celld.__hr_free({id}); return '';"));
+    }
+}
+
+/// Waits for the parser threads to exit, which they do once freed.
+fn wait_for_threads(principal: &html_rewriter::ThreadPrincipal, expected: usize) {
+    for _ in 0..200 {
+        if html_rewriter::script_threads(principal) == expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!(
+        "{expected} parser threads expected, {} running",
+        html_rewriter::script_threads(principal)
+    );
+}
+
 #[test]
-fn an_isolate_may_hold_only_so_many_parser_threads() {
+fn the_isolates_of_one_script_count_against_one_allowance() {
     on_engine_thread(|| {
-        let out = load().eval_internal_for_test(OPEN_MANY);
-        let (opened, refusal) = out.split_once('\n').expect("two lines");
-        assert_eq!(
-            opened,
-            html_rewriter::MAX_THREADS_PER_ISOLATE.to_string(),
-            "{out}"
+        let principal = html_rewriter::ThreadPrincipal::new("rewriter-shared", 0);
+        let (mut one, mut two) = (load("rewriter-shared"), load("rewriter-shared"));
+        let first = one.eval_internal_for_test(OPEN_THREE);
+        let second = two.eval_internal_for_test(OPEN_THREE);
+        assert_eq!(html_rewriter::script_threads(&principal), 6);
+        free_all(&mut one, &first);
+        free_all(&mut two, &second);
+        wait_for_threads(&principal, 0);
+    });
+}
+
+#[test]
+fn a_script_does_not_count_against_another() {
+    on_engine_thread(|| {
+        let (a, b) = (
+            html_rewriter::ThreadPrincipal::new("rewriter-a", 0),
+            html_rewriter::ThreadPrincipal::new("rewriter-b", 0),
         );
-        assert!(
-            refusal.starts_with("RangeError: Too many HTMLRewriters"),
-            "{out}"
-        );
+        let mut worker = load("rewriter-a");
+        let ids = worker.eval_internal_for_test(OPEN_THREE);
+        assert_eq!(html_rewriter::script_threads(&a), 3);
+        assert_eq!(html_rewriter::script_threads(&b), 0);
+        free_all(&mut worker, &ids);
+        wait_for_threads(&a, 0);
+    });
+}
+
+#[test]
+fn a_loaded_worker_counts_against_the_script_that_loaded_it() {
+    on_engine_thread(|| {
+        let parent = html_rewriter::ThreadPrincipal::new("rewriter-parent", 0);
+        let own = html_rewriter::ThreadPrincipal::new("__loader:7", 0);
+        let mut child = load_as("__loader:7", Some(parent.clone()));
+        let ids = child.eval_internal_for_test(OPEN_THREE);
+        assert_eq!(html_rewriter::script_threads(&parent), 3);
+        assert_eq!(html_rewriter::script_threads(&own), 0);
+        free_all(&mut child, &ids);
+        wait_for_threads(&parent, 0);
     });
 }
 
 #[test]
 fn a_freed_rewriter_gives_its_thread_back() {
     on_engine_thread(|| {
-        let mut worker = load();
-        let first = worker.eval_internal_for_test(OPEN_MANY);
-        // The parser threads exit once their rewriters are freed; give them a
-        // moment, then the same isolate can open the same number again.
-        let mut again = String::new();
-        for _ in 0..200 {
-            again = worker.eval_internal_for_test(OPEN_MANY);
-            if again == first {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+        let principal = html_rewriter::ThreadPrincipal::new("rewriter-freed", 0);
+        let mut worker = load("rewriter-freed");
+        for _ in 0..3 {
+            let ids = worker.eval_internal_for_test(OPEN_THREE);
+            assert_eq!(html_rewriter::script_threads(&principal), 3);
+            free_all(&mut worker, &ids);
+            wait_for_threads(&principal, 0);
         }
-        panic!("the freed threads were never given back: {again}");
     });
 }
 
 #[test]
 fn retiring_an_isolate_frees_the_rewriters_it_still_holds() {
     on_engine_thread(|| {
-        let mut worker = load();
+        let mut worker = load("rewriter-retired");
         let ids = worker.eval_internal_for_test(
             r#"
             const ids = [];
