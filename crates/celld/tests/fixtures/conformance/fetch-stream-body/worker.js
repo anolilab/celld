@@ -109,6 +109,34 @@ export default {
         (await fetch(own("/sink"), { method: "POST", body })).json());
       return Response.json(result);
     }
+    // A producer that fails after it has given a chunk.
+    if (url.pathname === "/failing-after-chunk") {
+      let pulls = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) controller.enqueue(bytes("ab"));
+          else controller.error(new RangeError("boom"));
+        },
+      });
+      const result = await settle(async () =>
+        (await fetch(own("/sink"), { method: "POST", body })).json());
+      return Response.json(result);
+    }
+    // A Content-Length the Worker states does not frame the request.
+    if (url.pathname === "/stated-length") {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes("0123456789"));
+          controller.close();
+        },
+      });
+      const result = await settle(async () =>
+        (await fetch(own("/sink"), {
+          method: "POST", body, headers: { "content-length": "3" },
+        })).json());
+      return Response.json(result);
+    }
     if (url.pathname === "/passthrough") {
       const source = await fetch(own("/source"));
       const result = await settle(async () =>

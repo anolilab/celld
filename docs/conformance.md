@@ -120,7 +120,7 @@ does not fail the run. Every entry that matches a difference counts as used, so
 overlapping entries are not stale; the report shows the reason of the first. An
 entry without a reason is rejected, and an entry that matches no difference is
 reported as stale and fails the run, so the file only holds differences that
-still exist. It is empty today: the six fixtures match.
+still exist. It holds one entry today; the other fixtures match.
 
 An entry with no `request` and `field` set to `error` covers the fixture
 failing as a whole (a runtime that does not start). The fixture is then

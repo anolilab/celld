@@ -198,6 +198,11 @@ and its value.
   must provide confidentiality.
 - The fleet bucket controls the fleet. Give its credentials access to one fleet
   only. See [Security](security.md).
+- A `fetch()` whose request body is a stream sends the body as the Worker's
+  stream produces it, and the 120 s limit of `CELLD_FETCH_TIMEOUT_S` runs from
+  the start of the request, so a producer that is slow past it fails the fetch.
+  Before, the body was read to its end first and the limit ran only from the
+  send.
 
 ## Object storage credentials
 

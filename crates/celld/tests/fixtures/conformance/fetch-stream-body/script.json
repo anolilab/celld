@@ -32,6 +32,16 @@
       "path": "/string-chunks"
     },
     {
+      "name": "failing-after-chunk",
+      "method": "GET",
+      "path": "/failing-after-chunk"
+    },
+    {
+      "name": "stated-length",
+      "method": "GET",
+      "path": "/stated-length"
+    },
+    {
       "name": "failing-producer",
       "method": "GET",
       "path": "/failing-producer"
