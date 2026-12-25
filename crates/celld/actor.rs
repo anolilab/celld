@@ -329,6 +329,39 @@ async fn settle_session_after_recovery(
     }
 }
 
+/// A record that the claim path read, ready for the claim over it: a record that
+/// names this node and carries a claim whose marker is not confirmed is compared
+/// with the marker here, because the core activates such a record without a write
+/// of its own. Any other record is compared in the write that replaces it. What
+/// was read stays for that write.
+async fn read_record(
+    bucket: &BucketOwnership,
+    cell: &str,
+    record: OwnerRecord,
+    form: crate::ownership_store::OwnerForm,
+) -> Result<OwnerRecord, Failure> {
+    let mut confirmed = false;
+    if record.node.as_deref() == Some(bucket.node_name()) {
+        if let celld_logic::claim_marker::Need::Marker(nonce) =
+            celld_logic::claim_marker::need(&form.marks())
+        {
+            match bucket
+                .confirm_marker(cell, &nonce, record.epoch)
+                .await
+                .map_err(ownership_read_failed)?
+            {
+                crate::ownership_store::MarkerCheck::Proven => confirmed = true,
+                crate::ownership_store::MarkerCheck::Refused => {
+                    bucket.refuse_marker(cell);
+                    return Err(Failure::Definite);
+                }
+            }
+        }
+    }
+    bucket.note_record_read(cell, &record, &form, confirmed);
+    Ok(record)
+}
+
 impl Ownership {
     /// Read the record as it is stored. A missing record here means only that
     /// no record exists now, so this read must not decide a claim; the core
@@ -398,8 +431,10 @@ impl Ownership {
             Judged::Refuse(refusal) => return Err(refusal),
             Judged::Forward(synthetic) => return Ok(Some(synthetic)),
         }
-        if record.is_some() {
-            return Ok(record);
+        if let Some(record) = record {
+            return read_record(bucket, cell, record, form.unwrap_or_default())
+                .await
+                .map(Some);
         }
         // Asked beside the listing, so a new cell's first claim waits for
         // neither in turn. A registration is durable before its cell's first
@@ -411,47 +446,53 @@ impl Ownership {
         // has one would pay for in vain.
         let timed_list = async {
             let began = crate::asyncrt::mono_us();
-            let listed = bucket.ltx_exists(cell).await;
+            let listed = bucket.ltx_listing(cell).await;
             (listed, crate::asyncrt::mono_us().saturating_sub(began))
         };
         // The registry's lookup runs detached: a claim never waits for it, and
         // its answer is recorded when it completes.
         let shadow = bucket.start_registry_shadow(cell);
-        let (directory, (listed, list_us)) =
+        let (directory, (listing, list_us)) =
             futures_util::join!(bucket.directory_answer(cell), timed_list);
-        let listed = listed.map_err(ownership_read_failed)?;
+        let listing = listing.map_err(ownership_read_failed)?;
+        // The directory and the registry hold cells with LTX, so they are compared
+        // with LTX and never with the claim marker.
+        let ltx = listing.ltx();
         if let Some(answer) = directory {
-            bucket.record_directory_answer(answer, listed);
+            bucket.record_directory_answer(answer, ltx);
         }
-        if !listed {
+        if !listing.claimed() {
             if let Some(shadow) = shadow {
                 let _ = shadow.send(crate::ownership_store::ShadowVerdict {
-                    listed,
+                    listed: false,
                     list_us,
                     lost: false,
                 });
             }
-            return Ok(record);
+            return Ok(None);
         }
-        // A claim writes the record before any LTX, and celld never deletes
-        // the record, so LTX proves that a record existed before the listing.
-        // A first claim on another node can still write it after the first
-        // read. Only a read after the listing that finds no record proves a
-        // loss; without it, this node fails a request that it can forward and
-        // reports a record that exists.
-        let reread = self.read_owner(cell, RecordReader::ClaimReread).await?;
+        // A claim writes the record before the marker and before any LTX, and
+        // celld never deletes the record, so a trace under `ltx/` proves that a
+        // record existed before the listing. A first claim on another node can
+        // still write the record after the first read. Only a read after the
+        // listing that finds no record proves a loss; without it, this node fails
+        // a request that it can forward and reports a record that exists.
+        let reread = bucket
+            .resolve_owner_form(cell, RecordReader::ClaimReread)
+            .await
+            .map_err(ownership_read_failed)?;
         // The registry's answer is compared once the loss is proven: only a
         // `ClaimNew` here is wrong, since the cell has LTX and the record is
         // still absent. Nothing is decided from the registry in `shadow`.
         if let Some(shadow) = shadow {
             let _ = shadow.send(crate::ownership_store::ShadowVerdict {
-                listed,
+                listed: ltx,
                 list_us,
-                lost: reread.is_none(),
+                lost: ltx && reread.is_none(),
             });
         }
-        if let Some(record) = reread {
-            return Ok(Some(record));
+        if let Some((record, form)) = reread {
+            return read_record(bucket, cell, record, form).await.map(Some);
         }
         // The listing decides. A directory that calls a cell new whose record
         // is lost beside its LTX is the gap that must stay empty before the
@@ -460,7 +501,7 @@ impl Ownership {
         // record, and the re-read above settles that case. A cell that another
         // node registered inside the blind window also reads `New`, so a
         // mismatch is a gap only when the cell is older than that.
-        if let Some(answer) = directory {
+        if let Some(answer) = directory.filter(|_| ltx) {
             if celld_logic::cell_directory::contradicts_listing(answer, true) {
                 tracing::warn!(
                     event = "cell_directory_mismatch",
@@ -483,9 +524,14 @@ impl Ownership {
         // claim has already written a record at epoch one. Each later wake
         // then advances one epoch, and a wake without a takeover can reuse a
         // stale local eviction snapshot, which skips the used-epoch check.
+        let trace = if ltx {
+            "holds LTX under"
+        } else {
+            "holds a claim marker under"
+        };
         eprintln!(
             "celld ownership record lost: cells/{cell}/own.json is missing, but the bucket \
-             holds LTX under cells/{cell}/ltx/; refusing to claim {cell} as a new cell for \
+             {trace} cells/{cell}/ltx/; refusing to claim {cell} as a new cell for \
              {} s. See the ownership record repair in docs/guarantees.md.",
             crate::ownership_store::LOST_RECORD_RECHECK_MS / 1_000
         );
