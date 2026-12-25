@@ -95,6 +95,15 @@ struct OpenCell {
     published_position: Option<u64>,
 }
 
+impl Drop for OpenCell {
+    fn drop(&mut self) {
+        virtual_tables()
+            .lock()
+            .unwrap()
+            .remove(&connection_key(&self.connection));
+    }
+}
+
 enum StorageBacking {
     File {
         path: String,
@@ -867,6 +876,207 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
     }
 }
 
+/// The vec0 tables of each cell connection, by the connection's handle.
+///
+/// The authorizer cannot ask SQLite what a table is, and one rule needs to
+/// know: `ALTER TABLE ... RENAME` of a vec0 table succeeds without renaming its
+/// shadow tables, so the renamed table is bound to whatever tables of the new
+/// name's shadow names a Worker made, and defensive mode protects only tables
+/// that are shadow tables when they are written. FTS5 renames its own shadow
+/// tables, so the usual rebuild of an FTS5 table (create the new one, copy,
+/// drop the old one, rename) stays open. The set is rebuilt from the schema
+/// when a connection opens, so an entry left by a closed connection whose
+/// handle is reused is replaced before any SQL runs.
+fn virtual_tables() -> &'static std::sync::Mutex<HashMap<usize, HashSet<String>>> {
+    static TABLES: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, HashSet<String>>>> =
+        std::sync::OnceLock::new();
+    TABLES.get_or_init(Default::default)
+}
+
+/// A connection's handle address, as the key of its entry in [`virtual_tables`].
+fn connection_key(connection: &Connection) -> usize {
+    // SAFETY: the handle is only turned into an address, never dereferenced.
+    unsafe { connection.handle() as usize }
+}
+
+/// Whether a stored `CREATE VIRTUAL TABLE` statement names a module that
+/// renames its own shadow tables: FTS5 or fts5vocab. The statement is read
+/// the way SQLite reads it, token by token, so a comment or a quoted name can
+/// not stand in for the module. A statement that does not read as one is not
+/// trusted: its table stays unrenamable.
+fn renames_its_shadow_tables(sql: &str) -> bool {
+    let mut rest = sql;
+    for keyword in ["CREATE", "VIRTUAL", "TABLE"] {
+        match sql_word(&mut rest) {
+            Some(word) if word.eq_ignore_ascii_case(keyword) => {}
+            _ => return false,
+        }
+    }
+    // The table's name, `schema.name` included.
+    if sql_name(&mut rest).is_none() {
+        return false;
+    }
+    if strip_sql_dot(&mut rest) && sql_name(&mut rest).is_none() {
+        return false;
+    }
+    if !sql_word(&mut rest).is_some_and(|word| word.eq_ignore_ascii_case("USING")) {
+        return false;
+    }
+    let Some(module) = sql_name(&mut rest) else {
+        return false;
+    };
+    (module.eq_ignore_ascii_case("fts5") || module.eq_ignore_ascii_case("fts5vocab")) && {
+        skip_sql_trivia(&mut rest);
+        rest.starts_with('(')
+    }
+}
+
+/// Skip whitespace and comments. A block comment that never ends runs to the
+/// end of the statement.
+fn skip_sql_trivia(rest: &mut &str) {
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(line) = trimmed.strip_prefix("--") {
+            *rest = line.find('\n').map_or("", |end| &line[end..]);
+        } else if let Some(block) = trimmed.strip_prefix("/*") {
+            *rest = block.find("*/").map_or("", |end| &block[end + 2..]);
+        } else {
+            *rest = trimmed;
+            return;
+        }
+    }
+}
+
+/// The next bare word (identifier characters only), after trivia.
+fn sql_word<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    skip_sql_trivia(rest);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let (word, after) = rest.split_at(end);
+    *rest = after;
+    Some(word)
+}
+
+/// The next name, bare or quoted, with its quotes taken off, after trivia.
+fn sql_name(rest: &mut &str) -> Option<String> {
+    skip_sql_trivia(rest);
+    let close = match rest.chars().next()? {
+        '"' => '"',
+        '`' => '`',
+        '\'' => '\'',
+        '[' => ']',
+        _ => return sql_word(rest).map(str::to_string),
+    };
+    let mut name = String::new();
+    let mut chars = rest[1..].char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c != close {
+            name.push(c);
+        } else if close != ']' && rest[1 + at + 1..].starts_with(close) {
+            // A doubled quote is one quote of the name.
+            name.push(c);
+            chars.next();
+        } else {
+            *rest = &rest[1 + at + 1..];
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Take a `.` after trivia, if the next token is one.
+fn strip_sql_dot(rest: &mut &str) -> bool {
+    let mut look = *rest;
+    skip_sql_trivia(&mut look);
+    let Some(after) = look.strip_prefix('.') else {
+        return false;
+    };
+    *rest = after;
+    true
+}
+
+fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
+    let names = connection
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")?
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .filter_map(|row| match row {
+            Ok((_, sql)) if renames_its_shadow_tables(&sql) => None,
+            Ok((name, _)) => Some(Ok(name.to_ascii_lowercase())),
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<HashSet<_>, _>>()?;
+    virtual_tables()
+        .lock()
+        .unwrap()
+        .insert(connection_key(connection), names);
+    Ok(())
+}
+
+/// The most vec0 tables the authorizer tracks for one connection. SQLite
+/// authorizes a statement when it is prepared, so a name is recorded for a
+/// statement that is only explained or never commits, and a script could
+/// otherwise grow the set without bound. A connection that tracks this many
+/// refuses another `CREATE VIRTUAL TABLE` of vec0.
+const MAX_TRACKED_VIRTUAL_TABLES: usize = 1024;
+
+/// The longest name of a vec0 table that is tracked, in bytes. A longer one
+/// is refused, so the set stays small whatever the statements are.
+const MAX_VIRTUAL_TABLE_NAME_BYTES: usize = 256;
+
+/// Install the authorizer on a cell connection: [`authorize_sql`], with a table
+/// altered only if it is not a vec0 table.
+///
+/// A name leaves the set only when the connection reopens and reads the schema
+/// again. A drop is authorized when the statement is prepared, which a script
+/// can do with `EXPLAIN` and without dropping anything, so a name taken out then
+/// would let the table be renamed while it still exists. A vec0 table dropped
+/// and made again as an ordinary one stays refused until its cell reopens.
+fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let handle = connection_key(connection);
+    connection.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+        let created = match context.action {
+            AuthAction::AlterTable { table_name, .. } => {
+                let virtual_table = virtual_tables()
+                    .lock()
+                    .unwrap()
+                    .get(&handle)
+                    .is_some_and(|tables| tables.contains(&table_name.to_ascii_lowercase()));
+                if virtual_table {
+                    return Authorization::Deny;
+                }
+                None
+            }
+            AuthAction::CreateVtable {
+                table_name,
+                module_name,
+            } => module_name
+                .eq_ignore_ascii_case("vec0")
+                .then(|| table_name.to_ascii_lowercase()),
+            _ => None,
+        };
+        let verdict = authorize_sql_installed(context);
+        let (Some(name), Authorization::Allow) = (created, &verdict) else {
+            return verdict;
+        };
+        if name.len() > MAX_VIRTUAL_TABLE_NAME_BYTES {
+            return Authorization::Deny;
+        }
+        let mut tables = virtual_tables().lock().unwrap();
+        let tracked = tables.entry(handle).or_default();
+        if tracked.len() >= MAX_TRACKED_VIRTUAL_TABLES && !tracked.contains(&name) {
+            return Authorization::Deny;
+        }
+        tracked.insert(name);
+        verdict
+    }))
+}
+
 fn without_sql_authorizer<T>(
     connection: &mut Connection,
     callback: impl FnOnce(&mut Connection) -> T,
@@ -879,7 +1089,7 @@ fn without_sql_authorizer<T>(
     let result = callback(connection);
     // SQLite only fails this on allocation failure; continuing would run user
     // SQL without the authorizer.
-    if let Err(error) = connection.authorizer(Some(authorize_sql_installed)) {
+    if let Err(error) = install_sql_authorizer(connection) {
         eprintln!("celld: could not reinstall the SQL authorizer: {error}");
         std::process::abort();
     }
@@ -1004,6 +1214,15 @@ fn finish_open(
     if sqlite_vec {
         register_vec0_extension(&c)?;
     }
+    // The shadow tables of a virtual table (a vec0 table's `_metadatachunks`,
+    // an FTS5 table's `_data` and `_idx`) are plain tables to SQL, and a Worker
+    // that rewrites one can send the module's native code reading out of
+    // bounds. Defensive mode makes SQLite refuse those writes, and writes to
+    // the schema through `writable_schema`, on every connection that runs
+    // Worker SQL: this one serves cells, facets and D1. `TRUSTED_SCHEMA` stays
+    // on: turning it off would stop a trigger or view an application has
+    // from calling functions it calls today.
+    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     schema(&c)?;
     if replicated_wake {
         wake_record::initialize(&c, scope, epoch)?;
@@ -1036,7 +1255,8 @@ fn finish_open(
     }
     // Before the authorizer: the size cap is set with a pragma it denies.
     crate::sql_limits::install(&mut c)?;
-    c.authorizer(Some(authorize_sql_installed))?;
+    remember_virtual_tables(&c)?;
+    install_sql_authorizer(&mut c)?;
     // rusqlite's default holds 16 statements; the KV texts plus a cell's
     // few hot user statements fit in 64 without evicting each other.
     c.set_prepared_statement_cache_capacity(64);
@@ -5721,5 +5941,337 @@ mod recycle_tests {
         );
         close(&longer);
         close(root);
+    }
+}
+
+#[cfg(test)]
+mod defensive_mode_tests {
+    use super::*;
+
+    fn open_cell(name: &str, sqlite_vec: bool) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        let scope = format!("Defensive:{name}");
+        open_with_compat(&scope, &path, sqlite_vec).unwrap();
+        (dir, scope)
+    }
+
+    fn exec(scope: &str, sql: &str) -> Result<D1Response, D1Failure> {
+        d1_run(
+            scope,
+            &D1Request::Exec {
+                sql: sql.to_string(),
+                rows: false,
+            },
+        )
+    }
+
+    fn ran(result: Result<D1Response, D1Failure>) -> D1Response {
+        result.unwrap_or_else(|failure| panic!("{}", failure.message))
+    }
+
+    fn refusal(scope: &str, sql: &str) -> String {
+        match exec(scope, sql) {
+            Err(failure) => failure.message,
+            Ok(_) => panic!("{sql:?} ran"),
+        }
+    }
+
+    #[test]
+    fn a_shadow_table_of_a_vec0_table_cannot_be_written_by_worker_sql() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("vec0", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE v USING vec0(embedding float[3], label text); \
+             INSERT INTO v (rowid, embedding, label) VALUES (1, '[1.0, 2.0, 3.0]', 'a');",
+        ));
+        for sql in [
+            "UPDATE v_metadatachunks00 SET data = X'00';",
+            "DELETE FROM v_metadatachunks00;",
+        ] {
+            let message = refusal(&scope, sql);
+            assert!(message.contains("may not be modified"), "{sql}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_table_of_an_fts5_table_cannot_be_written_by_worker_sql() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("fts5", false);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE t USING fts5(body); INSERT INTO t (body) VALUES ('hello world');",
+        ));
+        let message = refusal(&scope, "UPDATE t_data SET block = X'00';");
+        assert!(message.contains("may not be modified"), "{message}");
+    }
+
+    #[test]
+    fn what_celld_and_ordinary_sql_write_keeps_working() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("ordinary", true);
+        ran(exec(
+            &scope,
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT); \
+             INSERT INTO u (v) VALUES ('a'); UPDATE u SET v = 'b' WHERE id = 1; \
+             CREATE VIRTUAL TABLE t USING fts5(body); \
+             INSERT INTO t (body) VALUES ('hello world'), ('goodbye'); \
+             UPDATE t SET body = 'hello there' WHERE rowid = 1; \
+             DELETE FROM t WHERE rowid = 2; \
+             CREATE VIRTUAL TABLE v USING vec0(embedding float[3]); \
+             INSERT INTO v (rowid, embedding) VALUES (1, '[1.0, 2.0, 3.0]'), (2, '[3.0, 2.0, 1.0]'); \
+             DELETE FROM v WHERE rowid = 2; \
+             INSERT INTO t (t) VALUES ('optimize');",
+        ));
+        let response = ran(d1_run(
+            &scope,
+            &D1Request::Prepared {
+                sql: "SELECT (SELECT count(*) FROM t WHERE t MATCH 'hello'), \
+                      (SELECT count(*) FROM v WHERE embedding MATCH '[1.0, 2.0, 3.0]' AND k = 1)"
+                    .to_string(),
+                params: Vec::new(),
+                first: false,
+            },
+        ));
+        let rows = serde_json::to_string(&response).unwrap();
+        assert!(rows.contains("[1,1]") || rows.contains("1,1"), "{rows}");
+        put_serialized(&scope, "key", b"value").unwrap();
+    }
+
+    /// vec0 answers a rename without renaming its shadow tables, so the table
+    /// would be bound to tables of the new name that a Worker planted, which
+    /// defensive mode does not protect: they are not shadow tables when they
+    /// are written. The rename is refused, for a table made in this session and
+    /// for one an earlier connection made.
+    #[test]
+    fn a_vec0_table_cannot_be_renamed_over_tables_a_worker_planted() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("rename", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE v USING vec0(embedding float[3], label text); \
+             INSERT INTO v (rowid, embedding, label) VALUES (1, '[1.0, 2.0, 3.0]', 'a'); \
+             CREATE TABLE plain (x); CREATE TABLE w_chunks (x); CREATE TABLE w_rowids (x);",
+        ));
+        let planted = |scope: &str| {
+            for rename in ["ALTER TABLE v RENAME TO w;", "ALTER TABLE V RENAME TO w;"] {
+                assert!(exec(scope, rename).is_err(), "{rename} ran");
+            }
+            ran(exec(scope, "SELECT count(*) FROM v;"));
+        };
+        planted(&scope);
+        // A connection opened later reads the virtual tables from the schema.
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        planted(&scope);
+        ran(exec(&scope, "ALTER TABLE plain RENAME TO renamed;"));
+    }
+
+    /// The usual way to change an FTS5 table is to build the new one, copy,
+    /// drop the old one and rename the new one into its place. FTS5 renames its
+    /// own shadow tables, so the rename is not a way round defensive mode.
+    #[test]
+    fn an_fts5_table_can_be_rebuilt_and_renamed_into_place() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("rebuild", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE docs USING fts5(body); \
+             INSERT INTO docs (body) VALUES ('hello world'), ('goodbye'); \
+             CREATE VIRTUAL TABLE vocab USING fts5vocab(docs, 'row');",
+        ));
+        let rebuild = "CREATE VIRTUAL TABLE docs_new USING fts5(body, title); \
+             INSERT INTO docs_new (rowid, body) SELECT rowid, body FROM docs; \
+             DROP TABLE vocab; DROP TABLE docs; \
+             ALTER TABLE docs_new RENAME TO docs;";
+        ran(exec(&scope, rebuild));
+        ran(exec(
+            &scope,
+            "SELECT count(*) FROM docs WHERE docs MATCH 'hello';",
+        ));
+        // And again on a connection that reads the table from the schema.
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        ran(exec(
+            &scope,
+            &rebuild
+                .replace("docs_new", "docs_next")
+                .replace("DROP TABLE vocab; ", ""),
+        ));
+        ran(exec(
+            &scope,
+            "SELECT count(*) FROM docs WHERE docs MATCH 'hello';",
+        ));
+        ran(exec(&scope, "ALTER TABLE docs RENAME TO renamed_docs;"));
+    }
+
+    /// The module is read from the stored statement the way SQLite reads it:
+    /// text inside a comment or a quoted name is not the module.
+    #[test]
+    fn a_stored_statement_is_read_token_by_token() {
+        for fts5 in [
+            "CREATE VIRTUAL TABLE t USING fts5(body)",
+            "CREATE VIRTUAL TABLE t USING FTS5 (body)",
+            "CREATE VIRTUAL TABLE main.t USING fts5(body)",
+            "CREATE VIRTUAL TABLE \"t\" USING \"fts5\"(body)",
+            "CREATE VIRTUAL TABLE `t` USING [fts5](body)",
+            "CREATE VIRTUAL TABLE \"a using vec0(\" USING fts5(body)",
+            "CREATE VIRTUAL TABLE \"a\"\"b\"USING fts5(body)",
+            "CREATE VIRTUAL TABLE t/* c */USING fts5(body)",
+            "CREATE VIRTUAL TABLE t -- c\n USING fts5(body)",
+            "CREATE VIRTUAL TABLE t USING /* c */ fts5vocab(t, 'row')",
+        ] {
+            assert!(renames_its_shadow_tables(fts5), "{fts5}");
+        }
+        for other in [
+            "CREATE VIRTUAL TABLE t USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t/* USING fts5( */ USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t -- USING fts5(\n USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t USING /* fts5( */ vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE \"t USING fts5(\" USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t USING vec0(a) /* USING fts5( */",
+            "CREATE VIRTUAL TABLE t USING fts5x(body)",
+            "CREATE VIRTUAL TABLE t USING fts5",
+            "CREATE VIRTUAL TABLE t USING /* unterminated fts5(",
+            "CREATE VIRTUAL TABLE USING fts5(body)",
+            "CREATE TABLE t (x)",
+            "",
+        ] {
+            assert!(!renames_its_shadow_tables(other), "{other}");
+        }
+    }
+
+    /// An FTS5 table stays renamable after a reopen, in every spelling SQLite
+    /// accepts for it.
+    #[test]
+    fn an_fts5_table_in_any_spelling_is_renamable_after_a_reopen() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("spellings", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE a USING \"fts5\"(body); \
+             CREATE VIRTUAL TABLE b /* note */ USING fts5(body); \
+             CREATE VIRTUAL TABLE \"c d\"USING fts5(body); \
+             CREATE VIRTUAL TABLE e -- note\n USING Fts5(body); \
+             CREATE VIRTUAL TABLE f USING fts5vocab(a, 'row');",
+        ));
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        for (from, to) in [
+            ("a", "a2"),
+            ("b", "b2"),
+            ("\"c d\"", "c2"),
+            ("e", "e2"),
+            ("f", "f2"),
+        ] {
+            ran(exec(&scope, &format!("ALTER TABLE {from} RENAME TO {to};")));
+        }
+    }
+
+    /// A vec0 table is unrenamable whatever its stored statement says in a
+    /// comment or a quoted name, before and after a reopen.
+    #[test]
+    fn a_vec0_table_is_unrenamable_whatever_its_statement_mentions() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("mentions", true);
+        let tables = [
+            ("a", "a/* USING fts5( */ USING vec0(embedding float[3])"),
+            ("b", "b -- USING fts5(\n USING vec0(embedding float[3])"),
+            ("c", "c USING /* fts5( */ vec0(embedding float[3])"),
+            (
+                "\"d USING fts5(\"",
+                "\"d USING fts5(\" USING vec0(embedding float[3])",
+            ),
+            ("E", "E UsInG VeC0(embedding float[3])"),
+            ("f", "f USING \"vec0\"(embedding float[3])"),
+        ];
+        for (_, statement) in &tables {
+            ran(exec(&scope, &format!("CREATE VIRTUAL TABLE {statement};")));
+        }
+        let refused = |scope: &str| {
+            for (name, _) in &tables {
+                assert!(
+                    exec(scope, &format!("ALTER TABLE {name} RENAME TO renamed;")).is_err(),
+                    "{name} was renamed"
+                );
+            }
+        };
+        refused(&scope);
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        refused(&scope);
+    }
+
+    /// SQLite authorizes a drop when it prepares the statement, which a script
+    /// can do with EXPLAIN and without dropping anything.
+    #[test]
+    fn a_drop_that_does_not_run_leaves_the_table_unrenamable() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("explain", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE t USING vec0(embedding float[3]);",
+        ));
+        ran(exec(&scope, "EXPLAIN DROP TABLE t;"));
+        assert!(exec(&scope, "ALTER TABLE t RENAME TO u;").is_err());
+        // Dropped and made again as an ordinary table, it is refused until its
+        // cell reopens and reads the schema.
+        ran(exec(&scope, "DROP TABLE t; CREATE TABLE t (x);"));
+        assert!(exec(&scope, "ALTER TABLE t RENAME TO u;").is_err());
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        ran(exec(&scope, "ALTER TABLE t RENAME TO u;"));
+    }
+
+    #[test]
+    fn the_tracked_vec0_names_of_a_connection_are_bounded() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("bound", true);
+        for i in 0..MAX_TRACKED_VIRTUAL_TABLES {
+            ran(exec(
+                &scope,
+                &format!(
+                    "EXPLAIN CREATE VIRTUAL TABLE explained_{i} USING vec0(embedding float[3]);"
+                ),
+            ));
+        }
+        assert!(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE one_more USING vec0(embedding float[3]);"
+        )
+        .is_err());
+        // An FTS5 table is not tracked, so it is not held to the bound.
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE text_table USING fts5(body);",
+        ));
+    }
+
+    #[test]
+    fn the_name_of_a_vec0_table_is_bounded() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("long", true);
+        let long = "n".repeat(MAX_VIRTUAL_TABLE_NAME_BYTES + 1);
+        assert!(exec(
+            &scope,
+            &format!("CREATE VIRTUAL TABLE {long} USING vec0(embedding float[3]);")
+        )
+        .is_err());
+        let longest = "n".repeat(MAX_VIRTUAL_TABLE_NAME_BYTES);
+        ran(exec(
+            &scope,
+            &format!("CREATE VIRTUAL TABLE {longest} USING vec0(embedding float[3]);"),
+        ));
     }
 }

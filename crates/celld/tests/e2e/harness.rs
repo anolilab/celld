@@ -1057,6 +1057,22 @@ impl CountingListener {
                     let read = stream.read(&mut buffer).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buffer[..read]).into_owned();
                     let path = head.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/big" {
+                        // A body past what a refused upgrade keeps (1 MiB).
+                        let length = 3 << 20;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let chunk = vec![b'x'; 64 * 1024];
+                        for _ in 0..length / chunk.len() {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
                     let reply = if path == "/redirect" {
                         format!(
                             "HTTP/1.1 302 Found\r\nlocation: http://localhost:{port}/hello\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"

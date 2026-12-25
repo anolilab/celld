@@ -15,6 +15,7 @@ use celld_ltx::object_store::PutPayload;
 mod close;
 mod compaction;
 mod confirm;
+mod failed_start;
 mod gate;
 mod l0_retention;
 mod lazy;

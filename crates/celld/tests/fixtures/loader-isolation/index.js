@@ -23,6 +23,15 @@ const OUTBOUND_CODE = `
           const response = await fetch(target, { headers: { Upgrade: "websocket" } });
           return Response.json({ ok: true, status: response.status });
         }
+        if (op === "upgrade-body") {
+          const response = await fetch(target, { headers: { Upgrade: "websocket" } });
+          try {
+            const text = await response.text();
+            return Response.json({ ok: true, status: response.status, length: text.length });
+          } catch (error) {
+            return Response.json({ ok: false, status: response.status, ...failure(error) });
+          }
+        }
         if (op === "websocket") {
           const socket = new WebSocket(target.replace(/^http/, "ws"));
           await new Promise((resolve, reject) => {

@@ -1518,16 +1518,7 @@ impl RuntimeManager {
         // is already in flight; `stop_root` waits for it.
         self.facets.stopping(cell, epoch);
         if let Some(engine) = crate::container::engine_if_ready() {
-            // Only an idle eviction keeps the cell on this node, so only it
-            // keeps the container: the next activation here reconnects.
-            let release = match &mode {
-                StopMode::Evict { retained, .. }
-                    if *retained != crate::ltx_repl::Retained::Nothing =>
-                {
-                    crate::container::Release::Keep
-                }
-                _ => crate::container::Release::Destroy,
-            };
+            let release = container_release(&mode);
             engine.release(cell, release).await;
         }
         let mut stopped = Vec::new();
@@ -1627,6 +1618,11 @@ impl RuntimeManager {
                         .await
                         .map(|_| ()),
                     StopMode::Rebase => replication.release(cell, epoch).await,
+                    StopMode::FailedStart { prove, .. } => {
+                        replication
+                            .stop_after_failed_start(cell, epoch, *prove)
+                            .await
+                    }
                     StopMode::CloseInPlace => replication.close_in_place(cell, epoch).await,
                     StopMode::Discard => {
                         replication.ltx().discard(cell, epoch);
@@ -1654,6 +1650,11 @@ impl RuntimeManager {
                         .await
                         .map(|_| ()),
                     StopMode::Rebase => replication.release(&facet, epoch).await,
+                    StopMode::FailedStart { prove, .. } => {
+                        replication
+                            .stop_after_failed_start(&facet, epoch, *prove)
+                            .await
+                    }
                     StopMode::CloseInPlace => replication.close_in_place(&facet, epoch).await,
                     StopMode::Discard => {
                         replication.ltx().discard(&facet, epoch);
@@ -1662,11 +1663,26 @@ impl RuntimeManager {
                 }
             }
         };
+        if matches!(mode, StopMode::FailedStart { .. }) {
+            // The root and its facets, before the first proof: a facet is
+            // proven after its root, and nothing may capture it from a damaged
+            // log in between.
+            replication.ltx().capture_continuing_only(cell, epoch);
+            for facet in self.facets.resident(cell, epoch) {
+                replication.ltx().capture_continuing_only(&facet, epoch);
+            }
+        }
         self.facets
             .stop_root(
                 cell,
                 epoch,
                 replication.ltx().is_resident(cell, epoch),
+                match &mode {
+                    StopMode::FailedStart {
+                        deadline_mono_ms, ..
+                    } => *deadline_mono_ms,
+                    _ => None,
+                },
                 stop_root,
                 stop_facet,
             )
@@ -3629,7 +3645,7 @@ pub(crate) async fn run_timer_wake(
             _ => return,
         }
     }
-    let _activity = routed.map(|(app, request)| app.activity(request, cell.clone()));
+    let activity = routed.map(|(app, request)| app.activity(request, cell.clone()));
     let Some(slot) = slot.upgrade() else {
         return;
     };
@@ -3649,7 +3665,10 @@ pub(crate) async fn run_timer_wake(
     } else {
         TIMER_WAKE_ALARM_REPORTER.get().cloned()
     };
-    drive_cell(
+    // The event runs on a task of its own, as a socket's does: what it writes
+    // before it answers opens the barrier then, and what a callback that goes on
+    // after that writes is gated as the barrier of a later request is.
+    let drive = tokio::spawn(drive_cell(
         affiliation,
         CellJob::TimerWake {
             scope: cell.clone(),
@@ -3657,11 +3676,12 @@ pub(crate) async fn run_timer_wake(
         },
         report,
         None,
-    )
-    .await;
+    ));
     if let (Some((app, request)), Ok(answer)) = (routed, receive.await) {
         app.gate_lifecycle_write(request, &cell, &answer).await;
     }
+    drop(activity);
+    let _ = drive.await;
 }
 
 /// Drive one cell event to completion, one turn at a time.
@@ -4110,8 +4130,46 @@ fn install_container_specs(generation: &Generation) {
     }
 }
 
+/// How a stop treats the cell's container.
+///
+/// Only an idle eviction keeps the cell on this node, so only it keeps the
+/// container: the next activation here reconnects. A failed start keeps it too:
+/// `start_cell` leaves the container to the idle sweep when a start fails, so
+/// the stop that follows must not destroy it.
+fn container_release(mode: &StopMode) -> crate::container::Release {
+    match mode {
+        StopMode::Evict { retained, .. } if *retained != crate::ltx_repl::Retained::Nothing => {
+            crate::container::Release::Keep
+        }
+        StopMode::FailedStart { .. } => crate::container::Release::Keep,
+        _ => crate::container::Release::Destroy,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::container::Release;
+
+    #[test]
+    fn a_failed_start_keeps_the_container_that_the_idle_sweep_owns() {
+        assert_eq!(
+            container_release(&StopMode::FailedStart {
+                prove: false,
+                deadline_mono_ms: None
+            }),
+            Release::Keep
+        );
+        assert_eq!(
+            container_release(&StopMode::FailedStart {
+                prove: true,
+                deadline_mono_ms: Some(1)
+            }),
+            Release::Keep
+        );
+        assert_eq!(container_release(&StopMode::Rebase), Release::Destroy);
+        assert_eq!(container_release(&StopMode::Discard), Release::Destroy);
+    }
+
     #[test]
     fn drain_wait_doubles_to_its_cap() {
         assert_eq!(next_drain_wait(DRAIN_POLL), Duration::from_millis(500));

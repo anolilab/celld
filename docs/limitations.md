@@ -42,11 +42,14 @@ APIs, and Wrangler configuration.
   their event: the object keeps them, and their callbacks never run before
   their deadline. A live event of the object that has work in hand takes the
   timers due within the next second, and arms them again for the time they have
-  left, unless it holds the object's input gate (a callback would join its
-  transaction and be rolled back with it). Any other timer runs at its
+  left, unless it holds the object's input gate or waits in its line for it (a
+  callback would join its transaction or block). Any other timer runs at its
   deadline in an event of the object's own, which waits for the gate as every
-  event does, and whose writes open the durability barrier a WebSocket
-  lifecycle handler's do. A callback runs in the async context it was made in,
+  event does, and what it writes before it answers opens the durability barrier
+  a WebSocket lifecycle handler's write does; what a callback writes after an
+  `await` is gated as a later request's is. A live event that has taken a timer
+  and then opens a transaction can have the callback's write rolled back with
+  it, as on a platform where the callback runs in that event. A callback runs in the async context it was made in,
   with the budgets of the event that runs it, and its timer does not keep that
   event open or extend the time its `waitUntil` work may take. Timers due
   together run in the order they were made. A timer holds no isolate,
@@ -58,7 +61,12 @@ APIs, and Wrangler configuration.
   the object leaves the node (idle eviction is off unless `CELLD_IDLE_EVICT_S`
   is set). The same holds when `ctx.abort()`, a failed `blockConcurrencyWhile`
   or a constructor that throws drops the instance: the timers it made never run
-  for the next one. An `AbortSignal.timeout` is such a timer, and it holds
+  for the next one. Only the timers whose event has ended go then; a call that
+  is still running on a timer of its own goes on, and its timer is dropped when
+  that call ends. An interval armed after a `blockConcurrencyWhile` failure the
+  code caught belongs to the instance that caught it, and a callback of it that
+  runs after the reset writes into the next one's storage, as on a platform
+  where a timer outlives the reset. An `AbortSignal.timeout` is such a timer, and it holds
   nothing at all: it lets an answered event end, and any call, listener or
   `fetch` that later uses the signal still sees it abort. A timer that a
   continuation of an ended event starts never fires. A stateless Worker keeps no
@@ -66,9 +74,11 @@ APIs, and Wrangler configuration.
   promise built on one stays pending for whoever awaits it. An object keeps at
   most 1024 timers whose events ended, and an isolate 16384; past that the
   oldest are dropped, the timeout signals' first, and the node logs
-  `orphaned_timers_dropped`. At most 8 async callbacks of an object's timers
-  run at once: a due timer waits for the next wake, and an interval round that
-  finds the limit is skipped, with a warning. A timer can run a little after its
+  `orphaned_timers_dropped`. The object keeps what events that end in their
+  first turn leave counted as they leave it, so the cap holds while they do. At
+  most 8 rounds of one interval run at once: the object skips a round of its own
+  that finds the limit, with a warning, and an interval whose callback never
+  settles stops itself and nothing else. A timer can run a little after its
   deadline when the isolate is busy. A timeout signal passed to an entrypoint
   call of the same Worker (`ctx.exports`) is not mistaken for one that can never
   settle. An operation that cannot keep an event alive, such as a retained

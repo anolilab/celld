@@ -49,6 +49,12 @@ pub enum Error {
     #[error("transaction not available")]
     TxNotAvailable,
 
+    /// A capture that may only extend the position already captured found that
+    /// the WAL no longer continues it (`Db::sync_continuing`). Nothing was
+    /// written, and retrying cannot change the answer.
+    #[error("the capture cannot continue the position already captured: {0}")]
+    ContinuityBreak(String),
+
     /// Structured LTX error with operation context and recovery hints.
     ///
     /// Corresponds to `LTXError` in litestream.go:40-93.

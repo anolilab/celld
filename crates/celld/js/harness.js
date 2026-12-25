@@ -3,6 +3,72 @@
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
 // JavaScript program and belongs in a .js file, like the rest of src/js/.
+// The tables below, which hold routes, stubs, gates and host ids, are read and
+// written only through these captured primitives. Application code runs in
+// this realm and can replace the methods of the collection prototypes; a call
+// through a prototype would pass the table itself to that code. The host
+// checks each route it receives as well (see `scoping.rs`).
+const __primReflectApply = Reflect.apply;
+const __primWeakMapGet = WeakMap.prototype.get;
+const __primWeakMapHas = WeakMap.prototype.has;
+const __primWeakMapSet = WeakMap.prototype.set;
+const __weakGet = (map, key) => __primReflectApply(__primWeakMapGet, map, [key]);
+const __weakHas = (map, key) => __primReflectApply(__primWeakMapHas, map, [key]);
+const __weakSet = (map, key, value) =>
+  __primReflectApply(__primWeakMapSet, map, [key, value]);
+// The same for the Map, Set and WeakSet tables that hold host ids, stubs and
+// gates. A snapshot of a table is taken through `forEach`, which hands each
+// entry to a callback without the iterator protocol, and is read by index.
+const __primMapGet = Map.prototype.get;
+const __primMapSet = Map.prototype.set;
+const __primMapHas = Map.prototype.has;
+const __primMapDelete = Map.prototype.delete;
+const __primMapForEach = Map.prototype.forEach;
+const __primMapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const __primSetAdd = Set.prototype.add;
+const __primSetHas = Set.prototype.has;
+const __primSetDelete = Set.prototype.delete;
+const __primSetForEach = Set.prototype.forEach;
+const __primSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const __primWeakSetAdd = WeakSet.prototype.add;
+const __primWeakSetHas = WeakSet.prototype.has;
+const __mapGet = (map, key) => __primReflectApply(__primMapGet, map, [key]);
+const __mapSet = (map, key, value) => {
+  __primReflectApply(__primMapSet, map, [key, value]);
+  return map;
+};
+const __mapHas = (map, key) => __primReflectApply(__primMapHas, map, [key]);
+const __mapDelete = (map, key) => __primReflectApply(__primMapDelete, map, [key]);
+const __mapSize = (map) => __primReflectApply(__primMapSize, map, []);
+const __mapEntries = (map) => {
+  const out = [];
+  __primReflectApply(__primMapForEach, map, [(value, key) => {
+    out[out.length] = [key, value];
+  }]);
+  return out;
+};
+const __mapValues = (map) => {
+  const out = [];
+  __primReflectApply(__primMapForEach, map, [(value) => { out[out.length] = value; }]);
+  return out;
+};
+const __setAdd = (set, value) => {
+  __primReflectApply(__primSetAdd, set, [value]);
+  return set;
+};
+const __setHas = (set, value) => __primReflectApply(__primSetHas, set, [value]);
+const __setDelete = (set, value) => __primReflectApply(__primSetDelete, set, [value]);
+const __setSize = (set) => __primReflectApply(__primSetSize, set, []);
+const __setValues = (set) => {
+  const out = [];
+  __primReflectApply(__primSetForEach, set, [(value) => { out[out.length] = value; }]);
+  return out;
+};
+const __wsetAdd = (set, value) => {
+  __primReflectApply(__primWeakSetAdd, set, [value]);
+  return set;
+};
+const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -796,7 +862,13 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     // The server answered without upgrading. That is an ordinary response,
     // not a connection error, and it is returned unchanged.
     __sockets.delete(id);
-    const response = new Response(new Uint8Array(raw.body), {
+    // A body the host did not keep is not an empty one: reading it fails.
+    const body = raw.bodyError
+      ? new ReadableStream({
+        start: (controller) => controller.error(new TypeError(raw.bodyError)),
+      })
+      : new Uint8Array(raw.body);
+    const response = new Response(body, {
       status: raw.status,
       headers: raw.headers,
     });
@@ -1299,6 +1371,7 @@ const __timers = new Map();
 // its deadline in an event of its own (`__timerWake`). A cell keeps at most
 // `__orphanCaps.cell` of them; past that the oldest is dropped and its callback
 // never runs. A stateless Worker keeps none: its timer ends with its request.
+// These tables are read and written through the captured primitives too.
 const __orphanCaps = { cell: 1024, total: 16384 };
 // Lowers the caps; reachable only from the host, which a test uses.
 __celld.__setOrphanCaps = (cell, total) => {
@@ -1314,72 +1387,87 @@ const __waitingAll = new Map();
 // runs them, and the first arming of every other. The host names the ops that
 // were lost with their event, and those wait again.
 const __armedAgain = new Map();
-__celld.__orphanedTimerCount = () => __waitingAll.size;
+__celld.__orphanedTimerCount = () => __mapSize(__waitingAll);
+__celld.__armedAgainCount = () => __mapSize(__armedAgain);
+__celld.__waitingAbortCount = () => {
+  let count = 0;
+  for (const timer of __mapValues(__waitingAll)) if (timer.abort) count++;
+  return count;
+};
 const __addWaiting = (timer) => {
-  let timers = __waiting.get(timer.origin);
-  if (timers === undefined) __waiting.set(timer.origin, timers = new Map());
-  timers.delete(timer.id);
-  timers.set(timer.id, timer);
-  __waitingAll.delete(timer.id);
-  __waitingAll.set(timer.id, timer);
+  let timers = __mapGet(__waiting, timer.origin);
+  if (timers === undefined) __mapSet(__waiting, timer.origin, timers = new Map());
+  __mapDelete(timers, timer.id);
+  __mapSet(timers, timer.id, timer);
+  __mapDelete(__waitingAll, timer.id);
+  __mapSet(__waitingAll, timer.id, timer);
 };
 const __removeWaiting = (timer) => {
-  const timers = __waiting.get(timer.origin);
+  const timers = __mapGet(__waiting, timer.origin);
   if (timers !== undefined) {
-    timers.delete(timer.id);
-    if (timers.size === 0) __waiting.delete(timer.origin);
+    __mapDelete(timers, timer.id);
+    if (__mapSize(timers) === 0) __mapDelete(__waiting, timer.origin);
   }
-  __waitingAll.delete(timer.id);
+  __mapDelete(__waitingAll, timer.id);
 };
 // A timer that fired, or was cleared, leaves nothing behind.
 const __forgetTimer = (id) => {
-  const waiting = __waitingAll.get(id);
+  const waiting = __mapGet(__waitingAll, id);
   if (waiting !== undefined) __removeWaiting(waiting);
-  const op = __timers.get(id);
-  if (op !== undefined) __armedAgain.delete(op);
+  const op = __mapGet(__timers, id);
+  if (op !== undefined) __mapDelete(__armedAgain, op);
 };
 let __droppedTimers = 0;
 const __dropTimer = (timer) => {
   __removeWaiting(timer);
-  __armedAgain.delete(timer.op);
+  __mapDelete(__armedAgain, timer.op);
   // A waiting timer's op died with its event, so there is nothing to cancel.
-  __timers.delete(timer.id);
+  __mapDelete(__timers, timer.id);
   __droppedTimers++;
 };
 // Past a cap the oldest waiting timer is dropped, and its callback never runs.
 // A timeout signal's timer goes before a timer the code set itself: one that
 // nothing waits on is the cheapest to lose, and a loop that makes a signal per
 // request must not push a real `setTimeout` out.
+// One that is due already is not the one that makes room: it runs at the next
+// wake, and a timer that is not due is what goes first.
 const __oldestToDrop = (timers) => {
-  for (const timer of timers.values()) if (timer.abort) return timer;
-  return timers.values().next().value;
+  const all = __mapValues(timers);
+  const now = __timer_now();
+  let oldest;
+  for (const timer of all) {
+    if (timer.deadline <= now) continue;
+    if (timer.abort) return timer;
+    oldest ??= timer;
+  }
+  if (oldest !== undefined) return oldest;
+  for (const timer of all) if (timer.abort) return timer;
+  return all[0];
 };
 const __enforceOrphanCaps = (origin) => {
-  const timers = __waiting.get(origin);
-  while (timers !== undefined && timers.size > __orphanCaps.cell) {
+  const timers = __mapGet(__waiting, origin);
+  while (timers !== undefined && __mapSize(timers) > __orphanCaps.cell) {
     __dropTimer(__oldestToDrop(timers));
   }
-  while (__waitingAll.size > __orphanCaps.total) {
+  while (__mapSize(__waitingAll) > __orphanCaps.total) {
     __dropTimer(__oldestToDrop(__waitingAll));
   }
 };
 // How long until the first waiting timer of a cell is due, or -1 for none.
 const __earliestLeft = (origin) => {
-  const timers = __waiting.get(origin);
+  const timers = __mapGet(__waiting, origin);
   if (timers === undefined) return -1;
   let earliest = Infinity;
-  for (const timer of timers.values()) {
+  for (const timer of __mapValues(timers)) {
     if (timer.deadline < earliest) earliest = timer.deadline;
   }
-  const left = Math.max(0, earliest - __timer_now());
-  // Timers that are due and cannot run yet are tried again shortly, not at once.
-  return __saturated(origin) ? Math.max(left, 100) : left;
+  return Math.max(0, earliest - __timer_now());
 };
 // One call to the host for all the timers an event orphans, not one each.
-const __orphanedOrigins = new Set();
+let __orphanedOrigins = new Map();
 let __orphanReportQueued = false;
 const __reportOrphans = (origin) => {
-  __orphanedOrigins.add(origin);
+  __mapSet(__orphanedOrigins, origin, true);
   if (__orphanReportQueued) return;
   __orphanReportQueued = true;
   Promise.resolve().then(() => {
@@ -1388,28 +1476,27 @@ const __reportOrphans = (origin) => {
     // cell with nothing left waiting needs no entry on the host.
     let dropped = __droppedTimers;
     __droppedTimers = 0;
-    for (const reported of __orphanedOrigins) {
+    const reported = __orphanedOrigins;
+    __orphanedOrigins = new Map();
+    for (const [origin] of __mapEntries(reported)) {
       __timers_orphaned(
-        reported,
+        origin,
         dropped,
-        __waiting.get(reported)?.size ?? 0,
-        __earliestLeft(reported),
+        __mapSize(__mapGet(__waiting, origin) ?? new Map()),
+        __earliestLeft(origin),
       );
       dropped = 0;
     }
-    __orphanedOrigins.clear();
   });
 };
-// How many times each cell has been released from this isolate. A timer
-// belongs to the residency it was made in, and one of an earlier residency never
-// runs in a later one, whose state it would overwrite.
-const __cellGeneration = new Map();
-// A cell's timers are all gone when its generation is raised, so an entry that
-// is forgotten costs nothing but the check it would have made; the map is kept
-// from growing with every cell the isolate has run.
-const __MAX_GENERATIONS = 4096;
-const __generationOf = (origin) => __cellGeneration.get(origin) ?? 0;
-const __stale = (timer) => timer.generation !== __generationOf(timer.origin);
+// The object a timer was made for: the instance of its cell that was running
+// then, or being built. A timer of an object that was replaced since is stale,
+// and never runs for the next one, whose state it would overwrite. Nothing
+// counts the instances, so nothing is forgotten.
+const __constructing = new Map();
+const __timerOwner = (origin) =>
+  __mapGet(__constructing, origin) ?? __cell.instances[origin]?.__celldState;
+const __stale = (timer) => timer.owner !== __timerOwner(timer.origin);
 // Runs a timer callback in the async context it was made in, with the I/O
 // context of the event that runs it: a callback armed again by the host is
 // called from that event, and its `AsyncLocalStorage` stores are its own.
@@ -1428,61 +1515,75 @@ const __runInTimerFrame = (captured, fn) => {
   }
 };
 const __orphanTimer = (timer) => {
+  __mapDelete(__armedAgain, timer.op);
   // A stateless Worker's timer ends with its request, and so does a timer of
-  // an earlier residency of the cell.
+  // an object that was replaced.
   if (timer.origin === "" || __stale(timer)) {
-    __armedAgain.delete(timer.op);
-    __timers.delete(timer.id);
+    __mapDelete(__timers, timer.id);
     return;
   }
-  __armedAgain.delete(timer.op);
   __addWaiting(timer);
   __enforceOrphanCaps(timer.origin);
   __reportOrphans(timer.origin);
 };
-// The timers of an object that is gone, or reset, never run for the next one.
-// `released` says that the cell itself has left the isolate.
-const __dropCellTimers = (scope, released) => {
-  if (__cellGeneration.size >= __MAX_GENERATIONS) __cellGeneration.clear();
-  __cellGeneration.set(scope, __generationOf(scope) + 1);
-  for (const timer of [...(__waiting.get(scope)?.values() ?? [])]) {
-    __removeWaiting(timer);
-    __timers.delete(timer.id);
-  }
-  for (const [op, timer] of [...__armedAgain]) {
-    if (timer.origin !== scope) continue;
-    __armedAgain.delete(op);
-    __timers.delete(timer.id);
-    __timer_cancel(op);
-  }
-  __timers_forget(scope, released);
-};
-const __clearTimer = (id) => {
-  __forgetTimer(id);
-  const armed = __timers.get(id);
-  if (armed === undefined) return;
-  __timers.delete(id);
-  __timer_cancel(armed);
-};
 // The ops the host says were lost with their event wait again.
 const __absorbLostTimers = (lostOps) => {
   for (const op of lostOps) {
-    const timer = __armedAgain.get(op);
-    if (timer === undefined || __timers.get(timer.id) !== op) continue;
-    __armedAgain.delete(op);
+    const timer = __mapGet(__armedAgain, op);
+    if (timer === undefined || __mapGet(__timers, timer.id) !== op) continue;
+    __mapDelete(__armedAgain, op);
     if (__stale(timer)) {
-      __timers.delete(timer.id);
+      __mapDelete(__timers, timer.id);
       continue;
     }
     __addWaiting(timer);
   }
 };
+// Takes the ops the host has seen lost, so that what an event that ends in its
+// first turn leaves is counted and capped as it is left, and not at the next
+// wake.
+const __SWEEP_EVERY = 256;
+let __armSequence = 0;
+const __sweepLost = (origin) => {
+  __absorbLostTimers(__timers_lost(origin));
+  __enforceOrphanCaps(origin);
+  if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
+    __reportOrphans(origin);
+};
+// The timers of an object that is gone, or reset. Those whose event has ended
+// go: they wait for the object, which would run them for the next instance. A
+// timer that a live event still holds goes on, as on a cell that was not reset,
+// and is dropped when that event ends, since it is stale then. `released` says
+// that the cell itself has left the isolate, and then nothing of it goes on.
+const __dropCellTimers = (scope, released) => {
+  __absorbLostTimers(__timers_lost(scope));
+  for (const timer of __mapValues(__mapGet(__waiting, scope) ?? new Map())) {
+    __removeWaiting(timer);
+    __mapDelete(__timers, timer.id);
+  }
+  if (released) {
+    for (const [op, timer] of __mapEntries(__armedAgain)) {
+      if (timer.origin !== scope) continue;
+      __mapDelete(__armedAgain, op);
+      __mapDelete(__timers, timer.id);
+      __timer_cancel(op);
+    }
+  }
+  __timers_forget(scope, released);
+};
+const __clearTimer = (id) => {
+  __forgetTimer(id);
+  const armed = __mapGet(__timers, id);
+  if (armed === undefined) return;
+  __mapDelete(__timers, id);
+  __timer_cancel(armed);
+};
 // The timers of a cell that wait, those due by `by` first, in the order they
 // are due, and in the order they were made when due together.
 const __dueTimers = (origin, by) => {
   const due = [];
-  for (const timer of __waiting.get(origin)?.values() ?? []) {
-    if (timer.deadline <= by) due.push(timer);
+  for (const timer of __mapValues(__mapGet(__waiting, origin) ?? new Map())) {
+    if (timer.deadline <= by) due[due.length] = timer;
   }
   return due.sort((a, b) => a.deadline - b.deadline || a.id - b.id);
 };
@@ -1504,9 +1605,9 @@ const __holdsOrWaitsForGate = (scope) => {
 };
 __celld.__rehomeTimers = (origin, lostOps) => {
   __absorbLostTimers(lostOps);
-  __enforceOrphanCaps(origin);
   // Such an event leaves the timers to the cell's own wake, which takes its
-  // place in the line like any other event.
+  // place in the line like any other event. The due ones go first: the caps
+  // are enforced after, so a timer that is due is not what makes room.
   const taken = __holdsOrWaitsForGate(origin)
     ? []
     : __dueTimers(origin, __timer_now() + __REARM_WINDOW);
@@ -1514,7 +1615,9 @@ __celld.__rehomeTimers = (origin, lostOps) => {
     __removeWaiting(timer);
     timer.rearm(origin);
   }
-  if (__waiting.has(origin) || __droppedTimers > 0) __reportOrphans(origin);
+  __enforceOrphanCaps(origin);
+  if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
+    __reportOrphans(origin);
   return taken.length > 0;
 };
 // Makes a cell resident for the host's test of `__timerWake`, which no
@@ -1529,14 +1632,12 @@ __celld.__timerWake = (origin, lostOps) => {
   // The cell may have left this isolate while the host slept.
   if (__cell.instances[origin] === undefined) return;
   __absorbLostTimers(lostOps);
-  __enforceOrphanCaps(origin);
   for (const timer of __dueTimers(origin, __timer_now())) {
     // A callback that ran just now may have cleared this one.
-    if (__waitingAll.get(timer.id) !== timer) continue;
-    if (__saturated(origin)) break;
+    if (__mapGet(__waitingAll, timer.id) !== timer) continue;
     __removeWaiting(timer);
     if (__stale(timer)) {
-      __timers.delete(timer.id);
+      __mapDelete(__timers, timer.id);
       continue;
     }
     try {
@@ -1545,15 +1646,17 @@ __celld.__timerWake = (origin, lostOps) => {
       __reportHandlerError("timer callback", error);
     }
   }
-  if (__waiting.has(origin) || __droppedTimers > 0) __reportOrphans(origin);
+  __enforceOrphanCaps(origin);
+  if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
+    __reportOrphans(origin);
 };
+// The signals `AbortSignal.timeout` made, here and over RPC. A call that waits
+// for one is not hung: it fires without anyone's action.
+const __timeoutSignals = new WeakSet();
 // A timer that cannot keep its event alive, for `AbortSignal.timeout`. A
 // Durable Object keeps it past its event: the object runs it at its deadline,
 // and a call it makes later can wait on its signal. A stateless Worker's ends
 // with its request, which no other request can wait on.
-// The signals `AbortSignal.timeout` made, here and over RPC. A call that waits
-// for one is not hung: it fires without anyone's action.
-const __timeoutSignals = new WeakSet();
 const __abortAfter = (controller, ms) => {
   const abort = () => {
     try {
@@ -1571,38 +1674,19 @@ const __abortAfter = (controller, ms) => {
   }
   __startTimeout(abort, ms, [], true);
 };
-// How many async callbacks of a cell's timers may run at once before the object
-// stops starting more. An interval whose callbacks outlast its period would
-// otherwise run one more on every round for as long as the object lives. A
-// round that finds the object at its limit does not run, and says so; a due
-// timer that finds it waits for the next wake.
-const __MAX_RUNNING_CALLBACKS = 8;
-const __runningCallbacks = new Map();
-const __saturated = (origin) =>
-  (__runningCallbacks.get(origin) ?? 0) >= __MAX_RUNNING_CALLBACKS;
-const __trackCallback = (origin, result) => {
-  if (typeof result?.then !== "function") return;
-  __runningCallbacks.set(origin, (__runningCallbacks.get(origin) ?? 0) + 1);
-  const done = () => {
-    const left = __runningCallbacks.get(origin) - 1;
-    if (left > 0) __runningCallbacks.set(origin, left);
-    else __runningCallbacks.delete(origin);
-  };
-  result.then(done, done);
-};
 // The ops of timers armed again for an event end in no order of their own, so
 // the first to end runs every timer of the cell that is due with it, in the
 // order they are due. The others' ops end later, and find nothing left to run.
 const __fireDueRearmed = (first) => {
   const now = __timer_now();
   const due = [first];
-  for (const timer of __armedAgain.values()) {
+  for (const timer of __mapValues(__armedAgain)) {
     if (timer !== first && timer.origin === first.origin && timer.rearmed &&
-        timer.deadline <= now) due.push(timer);
+        timer.deadline <= now) due[due.length] = timer;
   }
   due.sort((a, b) => a.deadline - b.deadline || a.id - b.id);
   for (const timer of due) {
-    if (__timers.get(timer.id) !== timer.op) continue;
+    if (__mapGet(__timers, timer.id) !== timer.op) continue;
     try {
       timer.fire();
     } catch (error) {
@@ -1619,7 +1703,7 @@ const __startTimeout = (cb, ms, a, unrefed) => {
   const timer = {
     id,
     origin,
-    generation: __generationOf(origin),
+    owner: __timerOwner(origin),
     op: id,
     deadline: __timer_now() + delay,
     // A timeout signal's timer, which nothing waits on.
@@ -1628,33 +1712,40 @@ const __startTimeout = (cb, ms, a, unrefed) => {
     // The callback, once the sleep ended or the object ran the timer itself.
     fire: () => {
       __forgetTimer(id);
-      __timers.delete(id);
-      __trackCallback(origin, __runInTimerFrame(frame, () => cb(...a)));
+      __mapDelete(__timers, id);
+      __runInTimerFrame(frame, () => cb(...a));
     },
   };
   // `at` is set when the timer runs unreferenced, so that it cannot keep its
   // event open, and is undefined for a referenced timer.
   const arm = (op, left, at, rearmed) => {
     timer.op = op;
-    __timers.set(id, op);
+    __mapSet(__timers, id, op);
     // The host says which ops of a cell it dropped before their deadline,
     // whether or not their event told this side.
-    if (origin !== "") __armedAgain.set(op, timer);
+    if (origin !== "") __mapSet(__armedAgain, op, timer);
     timer.rearmed = rearmed === true;
     __op_timer(op, left, at !== undefined, origin, rearmed === true).then(() => {
-      if (__timers.get(id) !== op) return;
+      if (__mapGet(__timers, id) !== op) return;
       if (timer.rearmed) __fireDueRearmed(timer);
       else timer.fire();
     }, () => {
       // The op died with its event, not at its deadline.
-      if (__timers.get(id) !== op) return;
+      if (__mapGet(__timers, id) !== op) return;
       __orphanTimer(timer);
     });
   };
   arm(id, delay, unrefed ? origin : undefined);
+  if (origin !== "" && ++__armSequence % __SWEEP_EVERY === 0) __sweepLost(origin);
   return id;
 };
 globalThis.setTimeout = (cb, ms, ...a) => __startTimeout(cb, ms, a, false);
+// How many rounds of one interval may be running at once. A callback that
+// outlasts its period would otherwise start one more on every round for as
+// long as the object lives. The object skips a round of its own that finds the
+// limit, and says so. A callback that never settles stops its own interval, and
+// nothing else.
+const __MAX_RUNNING_ROUNDS = 8;
 globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
   const origin = __timer_origin();
@@ -1663,11 +1754,13 @@ globalThis.setInterval = (cb, ms, ...a) => {
   const timer = {
     id,
     origin,
-    generation: __generationOf(origin),
+    owner: __timerOwner(origin),
     op: id,
     deadline: __timer_now() + delay,
     // Whether the rounds are armed again for a live event, and for which cell.
     at: undefined,
+    // How many rounds are still running.
+    running: 0,
     rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at, true),
     // One round the object runs itself, as no live event took the timer: the
     // next round waits as this one did.
@@ -1677,29 +1770,34 @@ globalThis.setInterval = (cb, ms, ...a) => {
       round(true);
     },
   };
-  // One run of the callback. A round the object runs while its callbacks are
-  // at its limit is skipped.
+  // One run of the callback. A round the object runs while the rounds before it
+  // are at the limit is skipped.
   const round = (byObject) => {
-    if (byObject && __saturated(origin)) {
+    if (byObject && timer.running >= __MAX_RUNNING_ROUNDS) {
       __log("warn",
-        "an interval round was skipped: " + __MAX_RUNNING_CALLBACKS +
-        " callbacks of this object's timers are still running");
+        "an interval round was skipped: " + __MAX_RUNNING_ROUNDS +
+        " rounds of this interval are still running");
       return;
     }
-    __trackCallback(origin, __runInTimerFrame(frame, () => cb(...a)));
+    const result = __runInTimerFrame(frame, () => cb(...a));
+    if (typeof result?.then === "function") {
+      timer.running++;
+      const done = () => { timer.running--; };
+      result.then(done, done);
+    }
   };
   const arm = (armed, left, at, rearmed) => {
-    __armedAgain.delete(timer.op);
+    __mapDelete(__armedAgain, timer.op);
     timer.op = armed;
     timer.at = at;
-    __timers.set(id, armed);
-    if (origin !== "") __armedAgain.set(armed, timer);
+    __mapSet(__timers, id, armed);
+    if (origin !== "") __mapSet(__armedAgain, armed, timer);
     __op_timer(armed, left, at !== undefined, origin, rearmed === true).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
       // is on identity and not on the op alone.
-      if (__timers.get(id) !== armed) return;
+      if (__mapGet(__timers, id) !== armed) return;
       // Arm the next round before the callback runs. A `clearInterval`
       // inside the callback must end the interval, and arming after the
       // callback would undo it. A round armed again for a live event keeps
@@ -1711,11 +1809,12 @@ globalThis.setInterval = (cb, ms, ...a) => {
     }, () => {
       // The op died with its event: a live one arms the round again for the
       // time it has left.
-      if (__timers.get(id) !== armed) return;
+      if (__mapGet(__timers, id) !== armed) return;
       __orphanTimer(timer);
     });
   };
   arm(id, delay);
+  if (origin !== "" && ++__armSequence % __SWEEP_EVERY === 0) __sweepLost(origin);
   return id;
 };
 // One id space and one cancel, because a caller can cross the two.
@@ -2517,6 +2616,9 @@ const __durableObjectRoutingError = (error) => {
 // `IoContext::makeReentryCallback`, and without it a callback the
 // block itself sent out could never come back.
 const __cellBlocks = new Map();
+// The record of the event that holds a block, if there is one.
+const __holderRecord = (block) =>
+  block === undefined ? undefined : __mapGet(block.events, block.holder);
 // The calls of a cell that wait for their place in its line and have taken no
 // gate yet, so no block record names them: scope -> their waits. The
 // retirement of an event ends the waits of its calls.
@@ -2541,23 +2643,23 @@ const __blockEnter = (scope, event, owner) => {
     settleReady,
     rejectReady,
   };
-  const block = __cellBlocks.get(scope);
+  const block = __mapGet(__cellBlocks, scope);
   if (block !== undefined) {
-    block.events.set(event, record);
+    __mapSet(block.events, event, record);
     return { block, record };
   }
   const fresh = {
     holder: null,
     events: new Map([[event, record]]),
   };
-  __cellBlocks.set(scope, fresh);
+  __mapSet(__cellBlocks, scope, fresh);
   return { block: fresh, record };
 };
 const __blockLeave = (scope, block, event) => {
-  if (!block.events.delete(event)) return;
+  if (!__mapDelete(block.events, event)) return;
   if (block.holder === event) block.holder = null;
-  if (block.events.size === 0 && __cellBlocks.get(scope) === block)
-    __cellBlocks.delete(scope);
+  if (__mapSize(block.events) === 0 && __mapGet(__cellBlocks, scope) === block)
+    __mapDelete(__cellBlocks, scope);
 };
 const __durableClassMeta = new WeakMap();
 let __nextFacetOwner = 1;
@@ -2567,7 +2669,7 @@ let __nextFacetOwner = 1;
 // and encodes its value before it creates the class.
 const __makeDurableObjectClass = (loadPromise, name, propsSc) => {
   const value = {};
-  __durableClassMeta.set(value, {
+  __weakSet(__durableClassMeta, value, {
     loadPromise,
     name: name === null || name === undefined ? "default" : String(name),
     propsSc,
@@ -2591,7 +2693,7 @@ const __makeLoopbackDurableObjectClass = (name) => {
     return __makeDurableObjectClass(
       loadPromise, name, __rpcOut(props === undefined ? {} : props, false));
   };
-  __durableClassMeta.set(specialize, {
+  __weakSet(__durableClassMeta, specialize, {
     loadPromise, name, propsSc: __rpcOut({}, false),
   });
   return specialize;
@@ -2633,7 +2735,7 @@ class DurableObjectFacets {
     const start = () => record.started ??= Promise.resolve(barrier)
       .then(getStartupOptions)
       .then(async (options) => {
-        const meta = __durableClassMeta.get(options?.class);
+        const meta = __weakGet(__durableClassMeta, options?.class);
         if (meta === undefined)
           throw new TypeError(
             "FacetStartupOptions.class must be a DurableObjectClass.");
@@ -3339,8 +3441,8 @@ class DurableObjectState {
   // cannot be read has ended, which the nested path refuses.
   _nests() {
     if (this._blockDepth === 0) return false;
-    const block = __cellBlocks.get(this._scope);
-    return block?.events.get(block.holder) === undefined ||
+    const block = __mapGet(__cellBlocks, this._scope);
+    return __holderRecord(block) === undefined ||
       String(__io_context_id()) === "" || __belongsToBlock(this._scope);
   }
   // A block nests under an open one only when its caller is the event that holds
@@ -3398,13 +3500,13 @@ class DurableObjectState {
       end: undefined,
       record: undefined,
     };
-    const waits = __cellWaits.get(this._scope) ?? new Set();
-    waits.add(wait);
-    __cellWaits.set(this._scope, waits);
+    const waits = __mapGet(__cellWaits, this._scope) ?? new Set();
+    __setAdd(waits, wait);
+    __mapSet(__cellWaits, this._scope, waits);
     const leave = () => {
-      waits.delete(wait);
-      if (waits.size === 0 && __cellWaits.get(this._scope) === waits)
-        __cellWaits.delete(this._scope);
+      __setDelete(waits, wait);
+      if (__setSize(waits) === 0 && __mapGet(__cellWaits, this._scope) === waits)
+        __mapDelete(__cellWaits, this._scope);
     };
     const queued = this._waitForPlace(place.previous, wait).then(
       () => {
@@ -3687,7 +3789,11 @@ class DurableObjectState {
     });
   }
   _rejectResetWaiters() {
-    for (const wait of __cellWaits.get(this._scope) ?? []) wait.cancelAlive?.();
+    const waits = __mapGet(__cellWaits, this._scope);
+    if (waits !== undefined) {
+      const held = __setValues(waits);
+      for (let i = 0; i < held.length; i++) held[i].cancelAlive?.();
+    }
     const waiters = this._resetWaiters;
     if (waiters === undefined) return;
     this._resetWaiters = undefined;
@@ -3844,6 +3950,7 @@ function _instance(scope) {
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
     state._constructing = true;
+    __mapSet(__constructing, scope, state);
     try {
       inst = new cls(state, __cell.env);
     } catch (error) {
@@ -3852,6 +3959,7 @@ function _instance(scope) {
       throw error;
     } finally {
       state._constructing = false;
+      __mapDelete(__constructing, scope);
     }
     Object.defineProperty(inst, "__celldState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
@@ -3903,7 +4011,7 @@ const __abortSignal = (signal, reason) => {
   signal.dispatchEvent(new Event("abort"));
 };
 const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
-  const signal = __incomingRequestSignals.get(String(requestId));
+  const signal = __mapGet(__incomingRequestSignals, String(requestId));
   if (signal && !signal.aborted) {
     __abortSignal(signal, new Error("The client has disconnected"));
     return true;
@@ -3911,25 +4019,29 @@ const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
   return false;
 };
 __celld.__registerIncomingRequest = (requestId, request) => {
-  __incomingRequestSignals.set(String(requestId), request.signal);
+  __mapSet(__incomingRequestSignals, String(requestId), request.signal);
 };
 __celld.__finishIncomingRequest = (requestId) => {
-  __incomingRequestSignals.delete(String(requestId));
+  __mapDelete(__incomingRequestSignals, String(requestId));
 };
 // Ends the calls of an event that wait for their place and have not started: a
 // client that has been told the event failed may retry it. The calls the event
 // made are its own; those it only drives for another event end with it only
 // when it is retired, which no driver survives.
 __celld.__endPlaceWaits = (context, byDriver) => {
-  for (const waits of [...__cellWaits.values()]) {
-    for (const wait of [...waits]) {
+  const all = __mapValues(__cellWaits);
+  for (let at = 0; at < all.length; at++) {
+    const waits = all[at];
+    const held = __setValues(waits);
+    for (let i = 0; i < held.length; i++) {
+      const wait = held[i];
       if (wait.reaction !== context && !(byDriver && wait.owner === context))
         continue;
       // A client that goes does not end what initialises the object: it would
       // leave the object half built, to be built again over the data the block
       // that is running is changing. Only the retirement of the event does.
       if (wait.initial && !byDriver) continue;
-      waits.delete(wait);
+      __setDelete(waits, wait);
       wait.end?.(new Error(
         "the event ended while its call waited for its place",
       ));
@@ -3938,16 +4050,31 @@ __celld.__endPlaceWaits = (context, byDriver) => {
 };
 __celld.__retireInputGateContext = (context) => {
   __celld.__endPlaceWaits(context, true);
-  for (const [scope, block] of __cellBlocks) {
-    const retired = [...block.events].filter(([, record]) =>
-      record.owner === context || record.reaction === context
-    );
+  const blocks = __mapEntries(__cellBlocks);
+  for (let at = 0; at < blocks.length; at++) {
+    const scope = blocks[at][0];
+    const block = blocks[at][1];
+    const records = __mapEntries(block.events);
+    const retired = [];
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i][1];
+      if (record.owner === context || record.reaction === context)
+        retired[retired.length] = records[i];
+    }
     if (retired.length === 0) continue;
-    const holder = retired.find(([event]) => block.holder === event);
+    let holder;
+    for (let i = 0; i < retired.length; i++) {
+      if (block.holder === retired[i][0]) {
+        holder = retired[i];
+        break;
+      }
+    }
     if (holder === undefined) {
       // A queued callback has not changed the actor. Remove only that
       // callback, and let an unrelated holder continue with the same state.
-      for (const [event, record] of retired) {
+      for (let i = 0; i < retired.length; i++) {
+        const event = retired[i][0];
+        const record = retired[i][1];
         record.retired = true;
         if (record.place?.initial) {
           // The block that initialises the object did not run: the next event
@@ -3960,18 +4087,19 @@ __celld.__retireInputGateContext = (context) => {
         // Its own `finally` waits for the gate to settle the acquisition,
         // which an event ended without a turn does not do.
         record.place?.release();
-        block.events.delete(event);
+        __mapDelete(block.events, event);
         if (record.actorEvent !== undefined)
           __endActorEvent(record.actorEvent);
       }
-      if (block.events.size === 0 && __cellBlocks.get(scope) === block)
-        __cellBlocks.delete(scope);
+      if (__mapSize(block.events) === 0 && __mapGet(__cellBlocks, scope) === block)
+        __mapDelete(__cellBlocks, scope);
       continue;
     }
     // A running callback changed this actor and cannot reach its own
     // `finally`. Reset the actor, and release the host gate when the context
     // that started the callback differs from the turn that owns its work.
-    const [holderEvent, holderRecord] = holder;
+    const holderEvent = holder[0];
+    const holderRecord = holder[1];
     __gate_release(
       scope,
       holderEvent,
@@ -3987,18 +4115,19 @@ __celld.__retireInputGateContext = (context) => {
     __dropCellTimers(scope, false);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
-    for (const record of block.events.values()) {
-      record.retired = true;
-      record.settleReady();
+    const all = __mapValues(block.events);
+    for (let i = 0; i < all.length; i++) {
+      all[i].retired = true;
+      all[i].settleReady();
       // The holder cannot reach its own `finally`, so the places behind it
       // would wait for ever on the object that is reset here.
-      record.place?.release();
-      if (record.actorEvent !== undefined)
-        __endActorEvent(record.actorEvent);
+      all[i].place?.release();
+      if (all[i].actorEvent !== undefined)
+        __endActorEvent(all[i].actorEvent);
     }
     // The old actor cannot run any block `finally`. A later event creates an
     // instance whose ready promise contains none of this actor's work.
-    if (__cellBlocks.get(scope) === block) __cellBlocks.delete(scope);
+    if (__mapGet(__cellBlocks, scope) === block) __mapDelete(__cellBlocks, scope);
   }
   __endActorEventsForContext(context);
 };
@@ -4388,7 +4517,7 @@ __celld.__makeLoader = () => {
           (typeof v !== "object" && typeof v !== "function")) return v;
       const cached = seen.get(v);
       if (cached !== undefined) return cached;
-      const route = __outboundMeta.get(v);
+      const route = __weakGet(__outboundMeta, v);
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
         seen.set(v, marker);
@@ -4406,7 +4535,7 @@ __celld.__makeLoader = () => {
           `${JSON.stringify(__loaderServiceMarker)}.`,
           "DataCloneError");
       if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-          __stubMeta.has(v) || __doStubMeta.has(v))
+          __weakHas(__stubMeta, v) || __weakHas(__doStubMeta, v))
         throw new DOMException(
           "Worker Loader env supports only Service Binding capabilities.",
           "DataCloneError");
@@ -4476,7 +4605,7 @@ __celld.__makeLoader = () => {
       } else if (c.globalOutbound === null) {
         outbound = null;
       } else {
-        const meta = __outboundMeta.get(c.globalOutbound);
+        const meta = __weakGet(__outboundMeta, c.globalOutbound);
         if (meta === undefined)
           throw new TypeError("globalOutbound must be a Fetcher or null.");
         // JSON carries only the host-minted route. Props use V8 structured
@@ -4497,7 +4626,7 @@ __celld.__makeLoader = () => {
       if (!Array.isArray(c.tails))
         throw new TypeError("tails must be an array of Fetchers.");
       tails = c.tails.map((tail) => {
-        if (!__outboundMeta.has(tail))
+        if (!__weakHas(__outboundMeta, tail))
           throw new TypeError("tails must be an array of Fetchers.");
         return tail;
       });
@@ -4706,7 +4835,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __outboundMeta.set(binding, { script, entrypoint, propsSc });
+  __weakSet(__outboundMeta, binding, { script, entrypoint, propsSc });
   return binding;
 };
 
@@ -4787,7 +4916,7 @@ const __rpcProject = (value) => {
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-        __stubMeta.has(v) || __svcMeta.has(v) || __doStubMeta.has(v) ||
+        __weakHas(__stubMeta, v) || __weakHas(__svcMeta, v) || __weakHas(__doStubMeta, v) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
         v instanceof Response || v instanceof ReadableStream ||
         v instanceof WritableStream || v instanceof AbortSignal ||
@@ -4869,11 +4998,18 @@ const __ctxRun = (id, fn) => {
 // and what it starts nests under that section, whichever event runs it. The
 // frame keeps the token across the awaits of the call.
 const __sectionKey = Symbol("celld.section");
-const __sectionNow = () => __als_get()?.get(__sectionKey);
+const __sectionNow = () => {
+  const frame = __als_get();
+  return frame == null ? undefined : __mapGet(frame, __sectionKey);
+};
 const __withSection = (section, fn) => {
   const prior = __als_get();
-  const frame = new Map(prior);
-  frame.set(__sectionKey, section);
+  const frame = new Map();
+  if (prior != null) {
+    const held = __mapEntries(prior);
+    for (let i = 0; i < held.length; i++) __mapSet(frame, held[i][0], held[i][1]);
+  }
+  __mapSet(frame, __sectionKey, section);
   __als_set(frame);
   try {
     return fn();
@@ -4885,13 +5021,13 @@ const __withSection = (section, fn) => {
 // `scope`? It does when it runs for the event whose caller opened the block, or
 // under the token of a stub the block minted.
 const __carriesSection = (scope) => {
-  const block = __cellBlocks.get(scope);
+  const block = __mapGet(__cellBlocks, scope);
   return block !== undefined && block.holder !== null &&
     __sectionNow() === block.holder;
 };
 const __belongsToBlock = (scope) => {
-  const block = __cellBlocks.get(scope);
-  const holder = block?.events.get(block.holder);
+  const block = __mapGet(__cellBlocks, scope);
+  const holder = __holderRecord(block);
   return holder !== undefined &&
     (holder.reaction === String(__io_context_id()) || __carriesSection(scope));
 };
@@ -4908,7 +5044,7 @@ const __ctxError = (kind) => new Error(
 // the context holds are disposed (their disposal callbacks fire).
 // State is allocated only when a context first holds a stub handle
 // or aborts, so plain-data dispatch pays nothing; call paths gate
-// every abort lookup on `__abortedCtxs.size` (one field read).
+// every abort lookup on `__mapSize(__abortedCtxs)` (one field read).
 // Aborted ids stay recorded: a stub rooted in a dead context must
 // keep rejecting with the reason.
 const __abortedCtxs = new Map();
@@ -4927,47 +5063,49 @@ const __ctxStubs = new Map();
 // must reject its pending callers directly.
 const __ctxPendingOps = new Map();
 const __opTrack = (ctx, reject) => {
-  let set = __ctxPendingOps.get(ctx);
-  if (set === undefined) __ctxPendingOps.set(ctx, set = new Set());
-  set.add(reject);
+  let set = __mapGet(__ctxPendingOps, ctx);
+  if (set === undefined) __mapSet(__ctxPendingOps, ctx, set = new Set());
+  __setAdd(set, reject);
   return () => {
-    set.delete(reject);
-    if (set.size === 0) __ctxPendingOps.delete(ctx);
+    __setDelete(set, reject);
+    if (__setSize(set) === 0) __mapDelete(__ctxPendingOps, ctx);
   };
 };
 const __ctxRegister = (meta) => {
   if (meta.ctx === undefined) return;
-  let set = __ctxStubs.get(meta.ctx);
-  if (set === undefined) __ctxStubs.set(meta.ctx, set = new Set());
-  set.add(meta);
+  let set = __mapGet(__ctxStubs, meta.ctx);
+  if (set === undefined) __mapSet(__ctxStubs, meta.ctx, set = new Set());
+  __setAdd(set, meta);
 };
 const __ctxUnregister = (meta) => {
-  const set = __ctxStubs.get(meta.ctx);
+  const set = __mapGet(__ctxStubs, meta.ctx);
   if (set === undefined) return;
-  set.delete(meta);
-  if (set.size === 0) __ctxStubs.delete(meta.ctx);
+  __setDelete(set, meta);
+  if (__setSize(set) === 0) __mapDelete(__ctxStubs, meta.ctx);
 };
 // Tear down a context: dispose every handle it still holds, so a
 // dup() leaked into it reaches the sender's disposal callback.
 const __ctxEnd = (id) => {
-  const set = __ctxStubs.get(id);
+  const set = __mapGet(__ctxStubs, id);
   if (set === undefined) return;
-  __ctxStubs.delete(id);
-  for (const meta of set) __disposeStub(meta);
+  __mapDelete(__ctxStubs, id);
+  const metas = __setValues(set);
+  for (let i = 0; i < metas.length; i++) __disposeStub(metas[i]);
 };
 const __ctxAbort = (id, reason) => {
-  if (id === undefined || __abortedCtxs.has(id)) return;
+  if (id === undefined || __mapHas(__abortedCtxs, id)) return;
   const stored = reason === undefined
     ? new Error("The execution context has been aborted.")
     : reason;
-  __abortedCtxs.set(id, stored);
+  __mapSet(__abortedCtxs, id, stored);
   __ctxEnd(id);
-  const pending = __ctxPendingOps.get(id);
+  const pending = __mapGet(__ctxPendingOps, id);
   if (pending === undefined) return;
-  __ctxPendingOps.delete(id);
+  __mapDelete(__ctxPendingOps, id);
   const live =
     stored instanceof __ActorAbort ? stored.reason : stored;
-  for (const reject of pending) reject(live);
+  const rejects = __setValues(pending);
+  for (let i = 0; i < rejects.length; i++) rejects[i](live);
 };
 // The entrypoint ctx.abort. Instances are cached across calls, so
 // the construction-time ctx cannot pin a request id (Workerd
@@ -4988,7 +5126,7 @@ const __ctxAbortCurrent =
 const __stubEntries = new Map();
 // How many stubs and disposers the isolate holds. Only a node started with
 // `CELLD_TEST_PROBES` in its environment, which a Worker cannot set, shows it.
-if (__test_probes()) globalThis.__celld_stub_entries = () => __stubEntries.size;
+if (__test_probes()) globalThis.__celld_stub_entries = () => __mapSize(__stubEntries);
 const __stubMeta = new WeakMap();
 // Keep the Durable Object brand outside the user-visible object. Reading a
 // string property here would invoke an inherited getter before validation can
@@ -5006,9 +5144,9 @@ const __newEntry = (target) => {
   const scope = __currentActorScope() || undefined;
   const entry = {
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
-    section: __belongsToBlock(scope) ? __cellBlocks.get(scope).holder : null,
+    section: __belongsToBlock(scope) ? __mapGet(__cellBlocks, scope).holder : null,
   };
-  __stubEntries.set(entry.id, entry);
+  __mapSet(__stubEntries, entry.id, entry);
   return entry;
 };
 // Actors broken in JS: scope -> reason. Workerd's DO ctx.abort
@@ -5022,11 +5160,12 @@ const __newEntry = (target) => {
 // keep the uncatchable terminate_execution path.
 const __brokenActors = new Map();
 const __actorBreak = (scope, reason) => {
-  if (__brokenActors.has(scope)) return;
-  __brokenActors.set(scope, reason);
-  for (const entry of __stubEntries.values())
-    if (entry.scope === scope)
-      __ctxAbort(entry.ctx, new __ActorAbort(reason));
+  if (__mapHas(__brokenActors, scope)) return;
+  __mapSet(__brokenActors, scope, reason);
+  const entries = __mapValues(__stubEntries);
+  for (let i = 0; i < entries.length; i++)
+    if (entries[i].scope === scope)
+      __ctxAbort(entries[i].ctx, new __ActorAbort(reason));
 };
 // Everything this isolate holds for one cell scope that belongs to the
 // cell's residency rather than to the isolate, so a fresh instance
@@ -5048,24 +5187,26 @@ const __cellRelease = (scope) => {
   // What an event still running queued for this residency must not reach the
   // next one, which uses the same scope.
   __storage_cancel_pending_puts(scope);
-  __cellWaits.delete(scope);
+  __mapDelete(__cellWaits, scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
-  __brokenActors.delete(scope);
+  __mapDelete(__brokenActors, scope);
   // An abandoned block can never run `__blockLeave`. A normal eviction
   // cannot abandon a block because its event keeps the cell in flight. A
   // stop that waits for nobody can, so the release drops every block record
   // together with the other state for this residency.
-  __cellBlocks.delete(scope);
+  __mapDelete(__cellBlocks, scope);
   // An entry holds `target`, which can be an object the released
   // instance owns. Dropping it ends that reachability; `released` is
   // what an already-revived handle reads, since it holds its entry
   // directly and never looks in this map again.
-  for (const entry of __stubEntries.values()) {
+  const entries = __mapValues(__stubEntries);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (entry.scope !== scope) continue;
     entry.released = true;
-    __stubEntries.delete(entry.id);
+    __mapDelete(__stubEntries, entry.id);
     // Break in-flight ops as an abort would, but not through
     // `__actorBreak`: that records the scope broken for the life of the
     // isolate, which is the state this function drops.
@@ -5081,7 +5222,7 @@ const __disposeStub = (meta) => {
   __ctxUnregister(meta);
   const entry = meta.entry;
   if (--entry.refs > 0) return;
-  __stubEntries.delete(entry.id);
+  __mapDelete(__stubEntries, entry.id);
   const disposer = entry.target?.[Symbol.dispose];
   if (typeof disposer === "function")
     Promise.resolve().then(() => disposer.call(entry.target));
@@ -5113,7 +5254,7 @@ const __stubResolve = (target, prop) => {
   const value = target[prop];
   // Keep celld's own stubs and pipeline nodes unwrapped because the wrapper
   // would lose their metadata.
-  return typeof value === "function" && !__stubMeta.has(value) &&
+  return typeof value === "function" && !__weakHas(__stubMeta, value) &&
       !(value instanceof __cf.RpcPromise) &&
       !(value instanceof __cf.RpcProperty)
     ? __rpcBindMethod(value, target) : value;
@@ -5184,7 +5325,7 @@ const __writableBridge = (writer) => {
 const __liftStream = (v) => {
   const readable = v instanceof ReadableStream;
   const key = readable ? "__celld$rs" : "__celld$ws";
-  const meta = __rpcStreamMeta.get(v);
+  const meta = __weakGet(__rpcStreamMeta, v);
   if (meta !== undefined && !meta.disposed && !v.locked) {
     // Re-serializing a received, untouched stream forwards the
     // original handle: the reference moves (like a stub) and
@@ -5246,11 +5387,11 @@ const __rpcSignalSubscribe = (receiver) => {
   return true;
 };
 const __liftSignal = (signal) => {
-  let meta = __rpcSignalMeta.get(signal);
+  let meta = __weakGet(__rpcSignalMeta, signal);
   if (meta === undefined) {
     const id = __rpc_signal_new();
     meta = { id };
-    __rpcSignalMeta.set(signal, meta);
+    __weakSet(__rpcSignalMeta, signal, meta);
     __rpcSignalSourceFinalizer.register(signal, id);
     if (signal.aborted) {
       __rpc_signal_abort(id, __rpcSignalReasonOut(signal.reason));
@@ -5262,26 +5403,30 @@ const __liftSignal = (signal) => {
     }
   }
   const marker = { "__celld$sig": meta.id, a: signal.aborted };
-  if (__timeoutSignals.has(signal)) marker.t = true;
+  if (__wsetHas(__timeoutSignals, signal)) marker.t = true;
   if (signal.aborted) marker.r = __rpcSignalReasonOut(signal.reason);
   return marker;
 };
 const __rpcSignalRefresh = () => {
-  for (const [id, receivers] of __rpcSignalReceivers) {
+  const tracked = __mapEntries(__rpcSignalReceivers);
+  for (let at = 0; at < tracked.length; at++) {
+    const id = tracked[at][0];
+    const receivers = __setValues(tracked[at][1]);
     const state = __rpc_signal_poll(id);
     const live = new Set();
-    for (const receiver of receivers) {
+    for (let i = 0; i < receivers.length; i++) {
+      const receiver = receivers[i];
       const signal = receiver.signal.deref();
       if (signal === undefined) continue;
       if (state instanceof Uint8Array)
         __abortSignal(signal, __rpcSignalReasonIn(state));
       else if (state !== null && __rpcSignalSubscribe(receiver))
-        live.add(receiver);
+        __setAdd(live, receiver);
     }
-    if (live.size === 0 || state === null || state instanceof Uint8Array)
-      __rpcSignalReceivers.delete(id);
+    if (__setSize(live) === 0 || state === null || state instanceof Uint8Array)
+      __mapDelete(__rpcSignalReceivers, id);
     else
-      __rpcSignalReceivers.set(id, live);
+      __mapSet(__rpcSignalReceivers, id, live);
   }
 };
 // Replace stub-able values with wire markers. Runs only after a
@@ -5309,7 +5454,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
-    const meta = __stubMeta.get(v);
+    const meta = __weakGet(__stubMeta, v);
     if (meta) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -5325,7 +5470,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       seen.set(v, marker);
       return marker;
     }
-    const svc = __svcMeta.get(v);
+    const svc = __weakGet(__svcMeta, v);
     if (svc !== undefined) {
       if (!allowCapabilities) return v;
       // A loopback service stub (ctx.exports): name + props cross
@@ -5356,7 +5501,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       seen.set(v, marker);
       return marker;
     }
-    const doId = __doStubMeta.get(v);
+    const doId = __weakGet(__doStubMeta, v);
     if (doId !== undefined) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -5494,7 +5639,7 @@ const __foreignStreamOp = () => Promise.reject(new Error(
   "RPC streams cannot cross isolate boundaries yet."));
 const __reviveStream = (marker, id, readable) => {
   const entry = marker.t === __stubIsolate
-    ? __stubEntries.get(id) : undefined;
+    ? __mapGet(__stubEntries, id) : undefined;
   if (entry === undefined)
     return readable
       ? new ReadableStream({ pull: __foreignStreamOp })
@@ -5530,23 +5675,23 @@ const __reviveStream = (marker, id, readable) => {
         abort: () =>
           __stubOp(meta, ["abort"], []).catch(() => {}).finally(release),
       });
-  __rpcStreamMeta.set(stream, meta);
+  __weakSet(__rpcStreamMeta, stream, meta);
   __rpcStreamFinalizer.register(stream, meta);
   return stream;
 };
 const __reviveSignal = (marker, id) => {
   const controller = new AbortController();
   const signal = controller.signal;
-  __rpcSignalMeta.set(signal, { id });
-  if (marker.t) __timeoutSignals.add(signal);
+  __weakSet(__rpcSignalMeta, signal, { id });
+  if (marker.t) __wsetAdd(__timeoutSignals, signal);
   if (marker.a) {
     controller.abort(__rpcSignalReasonIn(marker.r));
     return controller.signal;
   }
-  let receivers = __rpcSignalReceivers.get(id);
+  let receivers = __mapGet(__rpcSignalReceivers, id);
   if (receivers === undefined) {
     receivers = new Set();
-    __rpcSignalReceivers.set(id, receivers);
+    __mapSet(__rpcSignalReceivers, id, receivers);
   }
   const receiver = {
     id,
@@ -5555,7 +5700,7 @@ const __reviveSignal = (marker, id) => {
     // Whether the source is a timeout, which aborts it by itself.
     timeout: marker.t === true,
   };
-  receivers.add(receiver);
+  __setAdd(receivers, receiver);
   __rpcSignalSubscribe(receiver);
   return signal;
 };
@@ -5571,11 +5716,11 @@ const __stubRevive = (value) => {
     const stubId = v["__celld$stub"];
     if (stubId !== undefined) {
       const entry = v.t === __stubIsolate
-        ? __stubEntries.get(stubId) : undefined;
+        ? __mapGet(__stubEntries, stubId) : undefined;
       const stub = entry === undefined
         ? __foreignStub()
         : __makeStub(entry, v.c);
-      const meta = __stubMeta.get(stub);
+      const meta = __weakGet(__stubMeta, stub);
       if (meta) handles.push(meta);
       return stub;
     }
@@ -5617,7 +5762,7 @@ const __stubRevive = (value) => {
     if (proto !== Object.prototype && proto !== null) return v;
     for (const key of Object.keys(v)) {
       if (key === "__celld$disp") {
-        const entry = __stubEntries.get(v[key]);
+        const entry = __mapGet(__stubEntries, v[key]);
         if (entry) disposers.push(entry);
         delete v[key];
         continue;
@@ -5654,7 +5799,7 @@ const __entrypointResolve = (inst, prop) => {
       prop in Object.prototype)
     throw __rpcNoSuchMethod(prop);
   const value = inst[prop];
-  return typeof value === "function" && !__stubMeta.has(value) &&
+  return typeof value === "function" && !__weakHas(__stubMeta, value) &&
       !(value instanceof __cf.RpcPromise) &&
       !(value instanceof __cf.RpcProperty)
     ? __rpcBindMethod(value, inst) : value;
@@ -5676,7 +5821,7 @@ const __walkable = (v) =>
 const __rpcWalk = async (root, path, args, entrypointRoot) => {
   let value = root;
   for (let i = 0; i < path.length; i++) {
-    const meta = __stubMeta.get(value);
+    const meta = __weakGet(__stubMeta, value);
     if (meta) {
       if (meta.disposed) throw __stubDisposedError();
       const rest = path.slice(i);
@@ -5725,8 +5870,8 @@ const __stubOp = (meta, path, args) => {
   // A stub rooted in an aborted context is broken: reject with the
   // abort reason, before and after the dispatch (the target may
   // abort its own context mid-call). Gated on one field read.
-  if (__abortedCtxs.size !== 0) {
-    const aborted = __abortedCtxs.get(entry.ctx);
+  if (__mapSize(__abortedCtxs) !== 0) {
+    const aborted = __mapGet(__abortedCtxs, entry.ctx);
     if (aborted !== undefined)
       return Promise.reject(__postAbortError(aborted));
   }
@@ -5747,7 +5892,7 @@ const __stubOp = (meta, path, args) => {
     const cell = entry.scope;
     let section = null;
     if (cell !== undefined) {
-      const block = __cellBlocks.get(cell);
+      const block = __mapGet(__cellBlocks, cell);
       if (block !== undefined && (entry.section === null ||
           entry.section !== block.holder))
         await __gate_wait(cell);
@@ -5777,8 +5922,8 @@ const __stubOp = (meta, path, args) => {
     } finally {
       if (delegated !== undefined) __cell_delegate(delegated, false);
     }
-    if (__abortedCtxs.size !== 0) {
-      const aborted = __abortedCtxs.get(entry.ctx);
+    if (__mapSize(__abortedCtxs) !== 0) {
+      const aborted = __mapGet(__abortedCtxs, entry.ctx);
       if (aborted !== undefined)
         throw aborted instanceof __ActorAbort
           ? aborted.reason : aborted;
@@ -5802,7 +5947,7 @@ const __stubOp = (meta, path, args) => {
 // Durable Object stubs and Proxies participate.
 const __walkLocal = (parent, path, args) => {
   for (let i = 0; i < path.length; i++) {
-    const meta = __stubMeta.get(parent);
+    const meta = __weakGet(__stubMeta, parent);
     if (meta) return __stubOp(meta, path.slice(i), args);
     const prop = path[i];
     const member = parent == null ? undefined : parent[prop];
@@ -5820,7 +5965,7 @@ const __walkLocal = (parent, path, args) => {
     return Reflect.apply(member, parent, args);
   }
   if (args === null) return parent;
-  const meta = __stubMeta.get(parent);
+  const meta = __weakGet(__stubMeta, parent);
   if (meta) return __stubOp(meta, [], args);
   if (typeof parent !== "function")
     throw new TypeError("The RPC value is not callable.");
@@ -5923,7 +6068,7 @@ const __makeStub = (entry, callable) => {
     apply: (_b, _this, args) => __makeNode(
       __valueSession(__stubOp(meta, [], args)), [], __ctxNow()),
   });
-  __stubMeta.set(stub, meta);
+  __weakSet(__stubMeta, stub, meta);
   return stub;
 };
 // A loopback service stub for one of this worker's own
@@ -5966,8 +6111,8 @@ const __entrypointStub = (name, props) => {
     apply: (_b, _this, args) =>
       __entrypointStub(name, args[0]?.props),
   });
-  __svcMeta.set(stub, { name, props });
-  __outboundMeta.set(stub, {
+  __weakSet(__svcMeta, stub, { name, props });
+  __weakSet(__outboundMeta, stub, {
     script: __cell.script,
     entrypoint: name,
     props,
@@ -6000,14 +6145,14 @@ const __storedLift = (value) => {
     // side tables and brands before touching any property -- a
     // stub or pipeline proxy answers every property read with a
     // fresh RpcProperty node.
-    if (__stubMeta.has(v) || v instanceof __cf.RpcTarget)
+    if (__weakHas(__stubMeta, v) || v instanceof __cf.RpcTarget)
       throw new DOMException(
         "Durable Object storage can only store stubs with " +
         "durable identity: service stubs from ctx.exports and " +
         "Durable Object stubs. This value is a transient RPC " +
         "handle that would not survive a restart.",
         "DataCloneError");
-    const svc = __svcMeta.get(v);
+    const svc = __weakGet(__svcMeta, v);
     if (svc !== undefined) {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
@@ -6023,7 +6168,7 @@ const __storedLift = (value) => {
         '". This type does not support serialization.',
         "DataCloneError");
     if (typeof v === "function") return v; // leave to the clone
-    const doId = __doStubMeta.get(v);
+    const doId = __weakGet(__doStubMeta, v);
     if (doId !== undefined) {
       lifted = true;
       const marker = { "__celld$do": doId._className,
@@ -6107,7 +6252,7 @@ const __ctxExports = () => __ctxExportsCache ??= (() => {
   // Loader 0 is the script's own isolate: a facet of such a class runs
   // beside the object that holds it.
   for (const name of Object.keys(__cell.doExports)) {
-    if (__runtimeClasses.has(name)) continue;
+    if (__setHas(__runtimeClasses, name)) continue;
     out[name] = Object.hasOwn(__cell.namespaceKeys, name)
       ? __cell.makeNamespace(name)
       : __makeLoopbackDurableObjectClass(name);
@@ -6174,7 +6319,7 @@ const __rpcDesArgs = (bytes) => {
 const __noDispose = () => {};
 const __noDisposeProperty = { configurable: true, value: __noDispose };
 const __markPlainDisposable = (value) => {
-  if (value !== null && typeof value === "object" && !__stubMeta.has(value)) {
+  if (value !== null && typeof value === "object" && !__weakHas(__stubMeta, value)) {
     const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === Array.prototype ||
         proto === null) {
@@ -6191,13 +6336,13 @@ const __rpcDes = (bytes) => {
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
-        !__stubMeta.has(value)) {
+        !__weakHas(__stubMeta, value)) {
       Object.defineProperty(value, Symbol.dispose, {
         configurable: true,
         value: () => {
           for (const handle of handles) __disposeStub(handle);
           for (const entry of disposers) {
-            __stubEntries.delete(entry.id);
+            __mapDelete(__stubEntries, entry.id);
             Promise.resolve().then(() => entry.target());
           }
         },
@@ -6415,7 +6560,7 @@ class DurableObjectNamespace {
         )),
       );
     }});
-    __doStubMeta.set(stub, id);
+    __weakSet(__doStubMeta, stub, id);
     return stub;
   }
 }
@@ -6494,7 +6639,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
   // cancellation after the handler has returned.
   const requestController = new AbortController();
   if (requestId !== null)
-    __incomingRequestSignals.set(
+    __mapSet(__incomingRequestSignals, 
       String(requestId), requestController.signal);
   const actorEvent = __beginActorEvent(scope);
   try {
@@ -6509,7 +6654,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
           requestController.signal,
           true,
         );
-        if (operatorIngress === true) __operatorRequests.add(incoming);
+        if (operatorIngress === true) __wsetAdd(__operatorRequests, incoming);
         return inst.fetch(incoming);
       });
     })();
@@ -6546,13 +6691,13 @@ const __dispatchTo = __celld.__dispatchTo = async (
     return response;
   } finally {
     if (requestId !== null)
-      __incomingRequestSignals.delete(String(requestId));
+      __mapDelete(__incomingRequestSignals, String(requestId));
     __endActorEvent(actorEvent);
   }
 };
 const __rpcTargetMethod = async (scope, method) => {
-  const allowed = __runtimeRpcMethods.get(scope.split(":")[0]);
-  if (allowed !== undefined && !allowed.has(method))
+  const allowed = __mapGet(__runtimeRpcMethods, scope.split(":")[0]);
+  if (allowed !== undefined && !__setHas(allowed, method))
     throw new TypeError(method + " is not a function");
   const inst = await _readyInstance(scope);
   if (!inst.__celldState._rpcOk)
@@ -6588,8 +6733,8 @@ __celld.__dispatchRpc = async (scope, method, args) => {
         return await __rpcRun(async () => {
           // A broken actor (JS-flavored ctx.abort) rejects every
           // later call with the reason. One gated field read.
-          if (__brokenActors.size !== 0) {
-            const broken = __brokenActors.get(scope);
+          if (__mapSize(__brokenActors) !== 0) {
+            const broken = __mapGet(__brokenActors, scope);
             if (broken !== undefined) throw broken;
           }
           const [inst, fn] = await __rpcTargetMethod(scope, method);
@@ -6908,7 +7053,7 @@ const __pendingEventError = () => new Error(
 // resume JavaScript. Reject the entrypoint call itself, so its caller can
 // catch the cancellation and continue the enclosing event.
 __celld.__cancelPendingEvents = (ids) => {
-  for (const id of ids) __pendingEvents.get(id)?.(__pendingEventError());
+  for (const id of ids) __mapGet(__pendingEvents, id)?.(__pendingEventError());
 };
 // One entrypoint op (a call, or a property GET when argsSc is
 // null), inside a fresh request context -- the callee owns stubs
@@ -6922,7 +7067,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   const pendingId = __nextPendingEventId++;
   let cancel;
   const cancellation = new Promise((_, reject) => { cancel = reject; });
-  __pendingEvents.set(pendingId, cancel);
+  __mapSet(__pendingEvents, pendingId, cancel);
   __pending_event_begin(pendingId);
   const running = (async () => {
   const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
@@ -6969,8 +7114,8 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
     if (reply[0] !== 1 && drain !== null) await drain;
     // ctx.abort() during the call supersedes its result; the raw
     // reason rejects the caller (same isolate -- identity holds).
-    if (__abortedCtxs.size !== 0) {
-      const reason = __abortedCtxs.get(id);
+    if (__mapSize(__abortedCtxs) !== 0) {
+      const reason = __mapGet(__abortedCtxs, id);
       if (reason !== undefined) throw reason;
     }
     // A reply that exports no stubs (tag 0xff plain, tag 0 error)
@@ -6986,7 +7131,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   }
   })();
   return Promise.race([running, cancellation]).finally(() => {
-    __pendingEvents.delete(pendingId);
+    __mapDelete(__pendingEvents, pendingId);
     __pending_event_end(pendingId);
   });
   });
@@ -7335,8 +7480,8 @@ class __RuntimeCellBase {
 const __runtimeClass = (name, cls, rpcMethods) => {
   __cell.classes[name] = cls;
   __cell.doExports[name] = true;
-  __runtimeClasses.add(name);
-  if (rpcMethods !== undefined) __runtimeRpcMethods.set(name, new Set(rpcMethods));
+  __setAdd(__runtimeClasses, name);
+  if (rpcMethods !== undefined) __mapSet(__runtimeRpcMethods, name, new Set(rpcMethods));
 };
 // ---- KV ------------------------------------------------------------------
 // The namespace cell and the binding's client are `services/kv.js`, which the
@@ -7350,7 +7495,7 @@ const {
   DurableObject: __RuntimeCellBase,
   limits: () => __cell.kvLimits,
   // Set by the host for the signed operator route alone; see `__operatorRequests`.
-  operator: (request) => __operatorRequests.has(request),
+  operator: (request) => __wsetHas(__operatorRequests, request),
   // One op for the whole large-value path, following `__d1_run`.
   blob: async (_cell, request, value) => {
     const reply = await __kv_blob(JSON.stringify(request), value);
@@ -8814,7 +8959,7 @@ class __QueueCell {
     // The operator's route and the host's own settlement. A Worker holding a
     // stub reaches `fetch` too, and these branches purge, pause, redrive and
     // settle the queue.
-    if (!__operatorRequests.has(request)) {
+    if (!__wsetHas(__operatorRequests, request)) {
       return new Response("this request is for the operator, through `celld queue`", {
         status: 403,
       });
@@ -9024,7 +9169,7 @@ class __D1DatabaseCell {
     // Set by the host for the signed operator route alone. The branches that
     // change the schema history or read every row of the database are the
     // operator's, and a Worker holding a stub reaches this method too.
-    const operator = __operatorRequests.has(request);
+    const operator = __wsetHas(__operatorRequests, request);
     let body;
     try {
       body = await request.json();
@@ -11095,7 +11240,7 @@ const __cf = __celld.__cf = {
 // reads keep identity (`mod.foo === mod.foo`).
 const __stubCache = new Map();
 const __nodeStubFor = __celld.__nodeStubFor = (path) => {
-  let stub = __stubCache.get(path);
+  let stub = __mapGet(__stubCache, path);
   if (stub) return stub;
   stub = new Proxy(function () {}, {
     get: (_t, p) => {
@@ -11113,7 +11258,7 @@ const __nodeStubFor = __celld.__nodeStubFor = (path) => {
     apply() { throw new Error(path + " is not implemented in celld"); },
     construct() { throw new Error(path + " is not implemented in celld"); },
   });
-  __stubCache.set(path, stub);
+  __mapSet(__stubCache, path, stub);
   return stub;
 };
 __celld.__nodeStub = __nodeStubFor("node builtin");
@@ -11432,7 +11577,7 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
-      __timeoutSignals.add(c.signal);
+      __wsetAdd(__timeoutSignals, c.signal);
       __abortAfter(c, ms);
       return c.signal;
     }

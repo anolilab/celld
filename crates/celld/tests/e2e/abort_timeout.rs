@@ -235,3 +235,117 @@ async fn an_abort_inside_a_transaction_takes_the_pending_timers_with_it() {
     let log = server.log_text();
     assert!(!log.contains("storage is closed"), "{log}");
 }
+
+/// A call that waits on a timer or a signal while the object is aborted, or reset
+/// by a failed critical section, goes on: its timer is its own, and the object
+/// that was dropped does not take it.
+async fn a_live_call_survives(ender: &str, request: &str, expected: &str) {
+    let server = Server::start("abort-timeout", &[("CELLD_HANDLER_BUDGET_S", "20")]).await;
+    let began = std::time::Instant::now();
+    let url = server.url(request);
+    let live = tokio::spawn(async move {
+        reqwest::get(url)
+            .await
+            .expect("request")
+            .text()
+            .await
+            .expect("body")
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = reqwest::get(server.url(ender)).await;
+    assert_eq!(live.await.expect("task"), expected);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "the call waited out its budget: {:?}",
+        began.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_sleeping_call_survives_an_abort_of_the_object() {
+    a_live_call_survives("/abort-now/a", "/sleep-2s/a", "slept").await;
+}
+
+#[tokio::test]
+async fn a_call_with_a_timeout_signal_survives_an_abort_of_the_object() {
+    a_live_call_survives("/abort-now/a", "/fetch-signal/a", "TimeoutError").await;
+}
+
+#[tokio::test]
+async fn a_sleeping_call_survives_a_failed_critical_section() {
+    a_live_call_survives("/fail-block/a", "/sleep-2s/a", "slept").await;
+}
+
+#[tokio::test]
+async fn a_call_with_a_timeout_signal_survives_a_failed_critical_section() {
+    a_live_call_survives("/fail-block/a", "/fetch-signal/a", "TimeoutError").await;
+}
+
+/// Callbacks that never settle stop nothing but themselves: the object's other
+/// timers run, and callbacks that wait on signals of their own finish.
+#[tokio::test]
+async fn callbacks_that_never_settle_do_not_stop_the_objects_timers() {
+    let server = server().await;
+    for _ in 0..8 {
+        assert_eq!(server.get_text("/stuck-callback/a").await, "ok");
+    }
+    assert_eq!(server.get_text("/listener-arm/a?ms=1000").await, "armed");
+    wait_until("the listener to run", Duration::from_secs(15), || async {
+        (server.get_text("/listener-hit/a").await == "true").then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn callbacks_that_wait_on_their_own_signals_all_finish() {
+    let server = server().await;
+    for _ in 0..8 {
+        assert_eq!(server.get_text("/self-wait/a").await, "ok");
+    }
+    wait_until(
+        "the callbacks to finish",
+        Duration::from_secs(15),
+        || async { (server.get_text("/waited/a").await == "8").then_some(()) },
+    )
+    .await;
+}
+
+/// What an object keeps for the timers of a cell is not forgotten when
+/// thousands of other objects are reset: a listener that is not due yet still
+/// runs.
+#[tokio::test]
+async fn a_listener_survives_thousands_of_other_objects_being_reset() {
+    let server = Server::start(
+        "abort-timeout",
+        &[
+            ("CELLD_HANDLER_BUDGET_S", "30"),
+            ("CELLD_MAX_CELLS_PER_ISOLATE", "20000"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        server.get_text("/listener-arm/keeper?ms=60000").await,
+        "armed"
+    );
+    let client = reqwest::Client::new();
+    let mut resets = tokio::task::JoinSet::new();
+    let mut next = 0u32;
+    while next < 4300 {
+        while resets.len() < 64 && next < 4300 {
+            let url = server.url(&format!("/abort-now/other-{next}"));
+            let client = client.clone();
+            resets.spawn(async move {
+                let _ = client.get(url).send().await;
+            });
+            next += 1;
+        }
+        let _ = resets.join_next().await;
+    }
+    while resets.join_next().await.is_some() {}
+    // The listener is still waiting for its deadline, a minute after it was set.
+    assert_eq!(server.get_text("/listener-hit/keeper").await, "false");
+    wait_until("the listener to run", Duration::from_secs(90), || async {
+        (server.get_text("/listener-hit/keeper").await == "true").then_some(())
+    })
+    .await;
+}

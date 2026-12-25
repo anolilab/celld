@@ -343,6 +343,20 @@ export default {
         globalThis.ticks = (globalThis.ticks ?? 0) + 1;
       }
     }
+    // Three timers and five timeout signals, all due in an hour.
+    if (path === "/mix-far") {
+      for (let n = 0; n < 3; n++) setTimeout(() => {}, 3600000);
+      for (let n = 0; n < 5; n++) AbortSignal.timeout(3600000);
+      await new Promise(() => {});
+    }
+    // One timeout signal that is due soon, then five that are due in an hour.
+    if (path === "/due-then-many") {
+      AbortSignal.timeout(100).addEventListener("abort", () => {
+        globalThis.aborted = (globalThis.aborted ?? 0) + 1;
+      });
+      for (let n = 0; n < 5; n++) AbortSignal.timeout(3600000);
+      await new Promise(() => {});
+    }
     // Three timers and five timeout signals, all due at once, never answered.
     if (path === "/mix") {
       for (let n = 0; n < 3; n++) setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 100);
@@ -946,16 +960,52 @@ fn the_cap_drops_timeout_signals_before_timers_the_code_set() {
     on_engine_thread(|| {
         let mut worker = load(MANY_TIMERS, "cap-order");
         worker.call_internal_for_test("__setOrphanCaps", &[4.0, 1_000_000.0]);
-        let (mut a, _reply, _) = begin(&mut worker, "http://test/mix", 7601);
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/mix-far", 7601);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        HELD_OPS.with_borrow_mut(Vec::clear);
+        // The signals' timers join the waiting ones when the object takes back
+        // the ops it lost, and the cap holds then.
+        worker.timer_wake_for_test(CELL);
+        assert_eq!(waiting_timers(&mut worker), 4);
+        assert_eq!(
+            worker.call_internal_for_test("__waitingAbortCount", &[]) as usize,
+            1,
+            "a timer the code set was dropped before a signal's"
+        );
+    });
+}
+
+/// A timer that is due runs before the cap makes room, whatever it is: the
+/// timers that follow it do not push it out.
+#[test]
+fn a_due_timer_is_not_the_one_the_cap_drops() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "cap-due");
+        worker.call_internal_for_test("__setOrphanCaps", &[1.0, 1_000_000.0]);
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/due-then-many", 7701);
         hang_up(&mut worker, &mut a);
         drop(a);
         HELD_OPS.with_borrow_mut(Vec::clear);
         std::thread::sleep(std::time::Duration::from_millis(150));
-        // The signals' timers join the waiting ones when the object takes back
-        // the ops it lost, and the cap holds then.
         worker.timer_wake_for_test(CELL);
-        let state = fetch(&mut worker, "/fired");
-        assert_eq!(state["fired"], 3, "{state}");
-        assert_eq!(state["aborted"], 1, "{state}");
+        assert_eq!(fetch(&mut worker, "/fired")["aborted"], 1);
+    });
+}
+
+/// What events that end in their first turn leave is counted and capped as it
+/// is left: after thousands of them, the object has kept no more than its cap,
+/// and not a record for each.
+#[test]
+fn timers_left_by_events_that_end_at_once_are_capped_as_they_are_left() {
+    on_engine_thread(|| {
+        let mut worker = load(OBJECT_TIMERS, "left-at-once");
+        for _ in 0..2_500 {
+            drop(fetch(&mut worker, "/hour"));
+            // The driver drops the ops of the event that ended.
+            HELD_OPS.with_borrow_mut(Vec::clear);
+        }
+        let kept = worker.call_internal_for_test("__armedAgainCount", &[]) as usize;
+        assert!(kept <= 1_024 + 256, "{kept} timers are kept for the object");
     });
 }

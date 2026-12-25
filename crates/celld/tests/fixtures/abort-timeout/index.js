@@ -171,6 +171,56 @@ export class Holder extends DurableObject {
         return new Response(
           `${(await this.ctx.storage.get("in-tx")) ?? "none"},${(await this.ctx.storage.get("after-abort")) ?? "none"}`,
         );
+      // Calls that are still running when the object is aborted, or reset by
+      // a failed critical section: they wait on a timer, or on a signal that
+      // a `fetch` takes.
+      case "/sleep-2s":
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        return new Response("slept");
+      case "/fetch-signal":
+        try {
+          await fetch(url.searchParams.get("target"), {
+            signal: AbortSignal.timeout(2000),
+          });
+          return new Response("answered");
+        } catch (error) {
+          return new Response(error.name);
+        }
+      case "/abort-now":
+        this.ctx.abort();
+        return new Response("not reached");
+      case "/fail-block":
+        try {
+          await this.ctx.blockConcurrencyWhile(async () => {
+            throw new Error("boom");
+          });
+        } catch {}
+        return new Response("reset");
+      // A callback that never settles, and one that waits on its own signal.
+      case "/stuck-callback":
+        setTimeout(async () => {
+          await new Promise(() => {});
+        }, 10);
+        return new Response("ok");
+      case "/self-wait":
+        setTimeout(async () => {
+          await aborted(AbortSignal.timeout(1000));
+          this.waited = (this.waited ?? 0) + 1;
+        }, 10);
+        return new Response("ok");
+      case "/waited":
+        return new Response(String(this.waited ?? 0));
+      // A listener that records that it ran, due after `?ms=`.
+      case "/listener-arm":
+        AbortSignal.timeout(Number(url.searchParams.get("ms") ?? 1000)).addEventListener(
+          "abort",
+          () => {
+            this.hit = true;
+          },
+        );
+        return new Response("armed");
+      case "/listener-hit":
+        return new Response(String(this.hit === true));
       // A listener left behind that sets an alarm when it runs.
       case "/leave-alarm":
         AbortSignal.timeout(SHORT).addEventListener("abort", () => {
@@ -239,12 +289,16 @@ export default {
           ]),
         );
       }
+      case "fetch-signal":
+        return holder(env, name).fetch(
+          new Request(`http://do/fetch-signal?target=${encodeURIComponent(`${url.origin}/slow/x`)}`),
+        );
       case "fetch-stored":
         return holder(env, name).fetch(
           new Request(`http://do/fetch-stored?target=${encodeURIComponent(`${url.origin}/slow/x`)}`),
         );
       default:
-        return holder(env, name).fetch(new Request(`http://do/${route}`));
+        return holder(env, name).fetch(new Request(`http://do/${route}${url.search}`));
     }
   },
 };
