@@ -194,39 +194,10 @@ async fn handshake(
 ) {
     let address = server.url("/").replace("http://", "").replace('/', "");
     let stream = TcpStream::connect(&address).await.expect("connect");
-    handshake_on(&address, stream, path, protocol).await
-}
-
-/// [`client`] over a connection whose receive buffer is `bytes`, so that the
-/// kernel absorbs little of what the server writes before the client reads.
-pub(super) async fn client_with_receive_buffer(
-    server: &Server,
-    path: &str,
-    bytes: u32,
-) -> WebSocket<TokioIo<Upgraded>> {
-    let address = server.url("/").replace("http://", "").replace('/', "");
-    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
-    socket.set_recv_buffer_size(bytes).expect("receive buffer");
-    let stream = socket
-        .connect(address.parse().expect("address"))
-        .await
-        .expect("connect");
-    handshake_on(&address, stream, path, None).await.0
-}
-
-async fn handshake_on(
-    address: &str,
-    stream: TcpStream,
-    path: &str,
-    protocol: Option<&str>,
-) -> (
-    WebSocket<TokioIo<Upgraded>>,
-    hyper::Response<hyper::body::Incoming>,
-) {
     let mut request = hyper::Request::builder()
         .method("GET")
         .uri(format!("http://{address}{path}"))
-        .header("Host", address)
+        .header("Host", &address)
         .header("Upgrade", "websocket")
         .header("Connection", "Upgrade")
         .header(

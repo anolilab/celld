@@ -210,9 +210,15 @@ async fn slow_reader_table() {
     };
     for row in rows {
         let (kib, read) = row.await.unwrap();
-        println!("{kib:>5} KiB/s  {read:?}");
+        celld::note!(
+            "{kib:>5} KiB/s  read {} of {} bytes in {:?}, clean end: {}",
+            read.received,
+            read.expected,
+            read.took,
+            read.clean_end
+        );
     }
-    println!("reads nothing: socket released {released:?} after its close");
+    celld::note!("reads nothing: socket released {released:?} after its close");
 }
 
 #[tokio::test]
