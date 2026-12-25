@@ -353,12 +353,27 @@ pub struct FetchRequest<'a> {
     pub request_id: Option<RequestId>,
 }
 
-static DO_CALL_CANCELS: OnceLock<
-    std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>>,
-> = OnceLock::new();
-fn do_call_cancels(
-) -> &'static std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>> {
+/// The calls that an `AbortSignal` can cancel, by the id the harness holds for
+/// each, with the isolate that made the call. An id names a call to the isolate
+/// that made it and to no other: the process-wide prefix of the ids says
+/// nothing about who may cancel.
+type DoCallCancels = std::sync::Mutex<HashMap<RequestId, (u64, tokio::sync::oneshot::Sender<()>)>>;
+static DO_CALL_CANCELS: OnceLock<DoCallCancels> = OnceLock::new();
+fn do_call_cancels() -> &'static DoCallCancels {
     DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Make `request_id` cancellable by the calling isolate.
+fn register_do_call_cancel(
+    scope: &mut v8::PinScope,
+    request_id: RequestId,
+    cancel: tokio::sync::oneshot::Sender<()>,
+) {
+    let owner = isolate_owner(scope);
+    do_call_cancels()
+        .lock()
+        .unwrap()
+        .insert(request_id, (owner, cancel));
 }
 
 enum RpcSignalState {
@@ -430,17 +445,24 @@ impl Drop for DoCallCancelGuard {
         let Some(request) = self.0.take() else {
             return;
         };
-        if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&request) {
+        if let Some((_, cancel)) = do_call_cancels().lock().unwrap().remove(&request) {
             let _ = cancel.send(());
         }
     }
 }
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
-static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
-fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
+/// The armed timers by id, with the isolate that armed each: an id is a number
+/// the caller writes, and cancels the timer of the isolate that made it only.
+type TimerCancels = std::sync::Mutex<HashMap<u64, (u64, tokio::sync::oneshot::Sender<()>)>>;
+static TIMER_CANCELS: OnceLock<TimerCancels> = OnceLock::new();
+fn timer_cancels() -> &'static TimerCancels {
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The calling isolate, as the owner of what it registers under an id.
+fn isolate_owner(scope: &mut v8::PinScope) -> u64 {
+    scope.get_slot::<LoaderOwner>().map_or(0, |owner| owner.id)
 }
 
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
@@ -7865,10 +7887,7 @@ fn op_svc_call_impl(
     let (request_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
+        register_do_call_cancel(scope, request_id, cancel_sender);
         (
             Some(request_id),
             Some(cancel_receiver),
@@ -8483,10 +8502,7 @@ fn op_loader_fetch(
     let (cancel_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
+        register_do_call_cancel(scope, request_id, cancel_sender);
         (
             Some(request_id),
             Some(cancel_receiver),
@@ -8780,17 +8796,14 @@ enum FacetHost {
 
 impl FacetHost {
     /// Resolved in the op, while the root's turn names its slot.
-    fn of(loader: u64) -> Result<Self, String> {
+    fn of(scope: &mut v8::PinScope, loader: u64) -> Result<Self, String> {
         if loader == OWN_SCRIPT_LOADER {
             return crate::pool::current_slot()
                 .map(Self::Own)
                 .ok_or_else(|| "facet: no isolate runs this turn".to_string());
         }
-        loader_registry()
-            .lock()
-            .unwrap()
-            .get(&loader)
-            .map(|entry| Self::Loaded(entry.state.clone()))
+        own_loaded_worker(scope, loader)
+            .map(Self::Loaded)
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
@@ -9102,11 +9115,14 @@ fn op_facet_rpc(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = match FacetHost::of(scope, loader) {
+        Ok(host) => host,
+        Err(error) => return loader_throw(scope, &error),
+    };
     let trace = current_trace_context(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
-            host?,
+            host,
             FacetStart {
                 class_name,
                 parent_scope,
@@ -9205,13 +9221,16 @@ fn op_facet_fetch(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = match FacetHost::of(scope, loader) {
+        Ok(host) => host,
+        Err(error) => return loader_throw(scope, &error),
+    };
     let trace = current_trace_context(scope);
     let ws_owner = websocket::ws_caller(scope).owner;
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
-            host?,
+            host,
             FacetStart {
                 class_name,
                 parent_scope,
@@ -9277,7 +9296,10 @@ fn op_facet_abort(
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
-    let host = FacetHost::of(loader);
+    let host = match FacetHost::of(scope, loader) {
+        Ok(host) => host,
+        Err(error) => return loader_throw(scope, &error),
+    };
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
     // parent without storage has no record to drop and no facet below.
@@ -9290,7 +9312,6 @@ fn op_facet_abort(
             (parent.root_scope, parent.epoch, path)
         });
     let async_id = asyncrt::enqueue(async move {
-        let host = host?;
         let recorded = host.is_loaded_worker();
         let slot = host.slot().await?;
         const ABORTED: &str = "the Durable Object facet was aborted";
@@ -9609,10 +9630,7 @@ fn op_do_call_impl(
     // can still disappear and drop this op before routing completes.
     let request_id = next_do_request_id();
     let (cancel_sender, cancel) = tokio::sync::oneshot::channel();
-    do_call_cancels()
-        .lock()
-        .unwrap()
-        .insert(request_id, cancel_sender);
+    register_do_call_cancel(scope, request_id, cancel_sender);
     let mut cancel_guard = DoCallCancelGuard::new(request_id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);
     let request = DoCallReq {
@@ -9659,8 +9677,15 @@ fn op_do_call_cancel(
     let Some(request_id) = parse_request_id(&request_id) else {
         return;
     };
-    if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&request_id) {
-        let _ = cancel.send(());
+    let owner = isolate_owner(scope);
+    let mut cancels = do_call_cancels().lock().unwrap();
+    if cancels
+        .get(&request_id)
+        .is_some_and(|(made_by, _)| *made_by == owner)
+    {
+        if let Some((_, cancel)) = cancels.remove(&request_id) {
+            let _ = cancel.send(());
+        }
     }
 }
 
@@ -9947,10 +9972,7 @@ fn op_fetch(
         let (request_id, cancel, cancel_guard) = if cancellable {
             let request_id = next_do_request_id();
             let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-            do_call_cancels()
-                .lock()
-                .unwrap()
-                .insert(request_id, cancel_sender);
+            register_do_call_cancel(scope, request_id, cancel_sender);
             (
                 Some(request_id),
                 Some(cancel_receiver),
@@ -10051,10 +10073,7 @@ fn op_fetch(
     let (request_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
+        register_do_call_cancel(scope, request_id, cancel_sender);
         (
             Some(request_id),
             Some(cancel_receiver),
@@ -10450,7 +10469,18 @@ fn op_timer(
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    let owner = isolate_owner(scope);
+    {
+        let mut timers = timer_cancels().lock().unwrap();
+        if timers
+            .get(&timer_id)
+            .is_some_and(|(armed_by, _)| *armed_by != owner)
+        {
+            drop(timers);
+            return loader_throw(scope, "timer id is in use");
+        }
+        timers.insert(timer_id, (owner, cancel_tx));
+    }
     let id = asyncrt::enqueue(async move {
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
@@ -10736,8 +10766,15 @@ fn op_timer_cancel(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer_id) {
-        let _ = cancel.send(());
+    let owner = isolate_owner(scope);
+    let mut timers = timer_cancels().lock().unwrap();
+    if timers
+        .get(&timer_id)
+        .is_some_and(|(armed_by, _)| *armed_by == owner)
+    {
+        if let Some((_, cancel)) = timers.remove(&timer_id) {
+            let _ = cancel.send(());
+        }
     }
 }
 

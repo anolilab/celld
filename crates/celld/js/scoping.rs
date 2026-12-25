@@ -855,6 +855,91 @@ mod tests {
             });
         }
 
+        /// A facet runs in a loaded Worker named by id, and only one this
+        /// isolate loaded.
+        #[test]
+        fn a_facet_runs_only_in_a_worker_the_isolate_loaded() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let (_, state) = tokio::sync::watch::channel(crate::js::LoaderState::Loading);
+                let id = crate::js::admit_loaded_worker(
+                    crate::js::LoaderOwner::fresh("another-script", 0),
+                    state,
+                )
+                .expect("room for one more loaded worker");
+                let out = worker.eval_internal_for_test(&format!(
+                    r#"{ATTEMPT}
+                    __celld.__cell_delegate("Cls:x", true);
+                    attempt("abort", () => __celld.__facet_abort(
+                      {id}, "Facet", "Cls:x", "Cls:x", "name"));
+                    return out.join("\n");"#
+                ));
+                crate::js::loader_registry().lock().unwrap().remove(&id);
+                assert!(
+                    out.contains("abort: worker loader: unknown worker"),
+                    "{out}"
+                );
+            });
+        }
+
+        /// A call id names the call to the isolate that made it: another
+        /// isolate's cancel leaves the call running.
+        #[test]
+        fn a_call_is_cancelled_only_by_the_isolate_that_made_it() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let request_id = crate::js::next_do_request_id();
+                let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+                crate::js::do_call_cancels()
+                    .lock()
+                    .unwrap()
+                    .insert(request_id, (u64::MAX, cancel));
+                worker.eval_internal_for_test(&format!(
+                    r#"__celld.__do_call_cancel("{}"); return "";"#,
+                    crate::js::request_id_string(request_id)
+                ));
+                let kept = crate::js::do_call_cancels()
+                    .lock()
+                    .unwrap()
+                    .remove(&request_id)
+                    .is_some();
+                assert!(kept, "another isolate cancelled the call");
+                assert!(cancelled.try_recv().is_err(), "the call was told to stop");
+            });
+        }
+
+        /// A timer id is a number the caller writes: it neither cancels nor
+        /// takes over the timer another isolate armed.
+        #[test]
+        fn a_timer_belongs_to_the_isolate_that_armed_it() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let timer_id = 987_654_321_u64;
+                let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+                crate::js::timer_cancels()
+                    .lock()
+                    .unwrap()
+                    .insert(timer_id, (u64::MAX, cancel));
+                let out = worker.eval_internal_for_test(&format!(
+                    r#"{ATTEMPT}
+                    attempt("cancel", () => __celld.__timer_cancel({timer_id}));
+                    attempt("arm", () => __celld.__op_timer({timer_id}, 10));
+                    return out.join("\n");"#
+                ));
+                let kept = crate::js::timer_cancels()
+                    .lock()
+                    .unwrap()
+                    .remove(&timer_id)
+                    .is_some();
+                assert!(
+                    kept,
+                    "another isolate's cancel or arm replaced the timer: {out}"
+                );
+                assert!(cancelled.try_recv().is_err(), "the timer was cancelled");
+                assert!(out.contains("arm: timer id is in use"), "{out}");
+            });
+        }
+
         #[test]
         fn a_script_cannot_reach_the_route_tables_through_the_prototype() {
             on_engine_thread(|| {
