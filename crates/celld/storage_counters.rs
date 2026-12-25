@@ -12,6 +12,7 @@ static IDS_MINTED: AtomicU64 = AtomicU64::new(0);
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
 static FIRST_CLAIMS: AtomicU64 = AtomicU64::new(0);
 static EVICTIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CAPTURES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// How an eviction that passed its durability barrier left the cell's restore
 /// artifact.
@@ -67,12 +68,18 @@ pub(crate) fn evicted(outcome: EvictionOutcome) {
     EVICTIONS[outcome.slot()].fetch_add(1, Ordering::Relaxed);
 }
 
+/// A capture refused because the log no longer continues the captured position.
+pub(crate) fn capture_refused() {
+    CAPTURES_REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn to_json() -> serde_json::Value {
     let count = |slot: usize| EVICTIONS[slot].load(Ordering::Relaxed);
     let mut counters = serde_json::json!({
         "ids_minted": IDS_MINTED.load(Ordering::Relaxed),
         "claims": CLAIMS.load(Ordering::Relaxed),
         "first_claims": FIRST_CLAIMS.load(Ordering::Relaxed),
+        "captures_refused": CAPTURES_REFUSED.load(Ordering::Relaxed),
         "evictions": {
             "snapshot": count(EvictionOutcome::Snapshot.slot()),
             "paged": count(EvictionOutcome::Paged.slot()),
@@ -97,6 +104,7 @@ pub(crate) struct Counts {
     pub ids_minted: u64,
     pub claims: u64,
     pub first_claims: u64,
+    pub captures_refused: u64,
     /// In `EvictionOutcome::slot` order.
     pub evictions: [u64; 6],
     pub provenance: claim_provenance::Counts,
@@ -107,6 +115,7 @@ pub(crate) fn counts() -> Counts {
         ids_minted: IDS_MINTED.load(Ordering::Relaxed),
         claims: CLAIMS.load(Ordering::Relaxed),
         first_claims: FIRST_CLAIMS.load(Ordering::Relaxed),
+        captures_refused: CAPTURES_REFUSED.load(Ordering::Relaxed),
         evictions: std::array::from_fn(|slot| EVICTIONS[slot].load(Ordering::Relaxed)),
         provenance: claim_provenance::counts(),
     }

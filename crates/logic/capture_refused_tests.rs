@@ -1,0 +1,178 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+
+//! A capture of a cell was refused because its log no longer continues the
+//! captured position. Whatever the cell holds beyond the bucket is in doubt, so
+//! it stops as it does when a proof fails, and restores from the bucket.
+
+use crate::scripted::Shell;
+use crate::*;
+
+fn resident(shell: &mut Shell) -> Epoch {
+    let request = shell.request("a");
+    shell.finish(request);
+    match shell.state.phase("a") {
+        Some(Phase::Resident { epoch }) => *epoch,
+        other => panic!("not resident: {other:?}"),
+    }
+}
+
+fn reset_stop(shell: &mut Shell) -> Option<OpId> {
+    shell.take(|effect| match effect {
+        Effect::StopRuntime {
+            op,
+            cell,
+            cause: StopCause::Reset,
+            ..
+        } if cell == "a" => Some(*op),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_resident_cell_stops_without_keeping_its_database() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let epoch = resident(&mut shell);
+
+    shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch,
+    });
+
+    let stop = reset_stop(&mut shell)
+        .unwrap_or_else(|| panic!("the cell was not reset: {:?}", shell.inbox));
+    shell.send(Event::RuntimeStopped { op: stop });
+    // The next request re-reads the record and restores from the bucket.
+    assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
+    shell.request("a");
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Resident { .. })
+    ));
+}
+
+#[test]
+fn a_write_waiting_for_its_proof_is_not_acknowledged() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let request = shell.request("a");
+    let epoch = match shell.state.phase("a") {
+        Some(Phase::Resident { epoch }) => *epoch,
+        other => panic!("not resident: {other:?}"),
+    };
+    shell.send(Event::Output {
+        request,
+        channel: Channel::Response,
+        position: Some(2),
+        observed: None,
+        epoch: None,
+    });
+
+    let effects = shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch,
+    });
+
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Release {
+                request: held,
+                result: Err(RequestError::DurabilityUnproven),
+                ..
+            } if *held == request
+        )),
+        "the held write was not failed: {effects:?}"
+    );
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Release { result: Ok(_), .. })));
+}
+
+/// An eviction that is proving the cell when the refusal arrives is told when
+/// the proof fails, and the cell is reset then instead of returning to service.
+#[test]
+fn a_refusal_during_an_eviction_proof_resets_the_cell_when_the_proof_fails() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let epoch = resident(&mut shell);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("the eviction's proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+
+    shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch,
+    });
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::EnsuringDurability { .. })
+    ));
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Err(Failure::Ambiguous),
+    });
+
+    assert!(reset_stop(&mut shell).is_some(), "{:?}", shell.inbox);
+}
+
+#[test]
+fn a_refusal_that_the_eviction_proof_outlived_does_not_reset_the_cell_later() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let epoch = resident(&mut shell);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("the eviction's proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Ok(()),
+    });
+    let stop = shell.expect("the eviction's stop", |effect| match effect {
+        Effect::StopRuntime { op, cause, .. } => Some((*op, *cause)),
+        _ => None,
+    });
+    assert!(matches!(stop.1, StopCause::Evict { .. }));
+    shell.send(Event::RuntimeStopped { op: stop.0 });
+    shell.settle();
+
+    // The next activation starts clean: the flag did not outlive the phase.
+    let request = shell.request("a");
+    shell.finish(request);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("the second eviction's proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Err(Failure::Ambiguous),
+    });
+    assert!(reset_stop(&mut shell).is_none(), "{:?}", shell.inbox);
+}
+
+#[test]
+fn a_refusal_for_another_epoch_or_cell_is_ignored() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let epoch = resident(&mut shell);
+
+    shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch: epoch + 1,
+    });
+    shell.send(Event::CaptureRefused {
+        cell: "b".into(),
+        epoch,
+    });
+
+    assert!(reset_stop(&mut shell).is_none());
+    assert!(matches!(
+        shell.state.phase("a"),
+        Some(Phase::Resident { .. })
+    ));
+}

@@ -93,6 +93,20 @@ pub(crate) fn report_runtime_broken(cell: String, instance: u64) {
     }
 }
 
+/// Cells whose capture was refused, for the actor to stop and restore.
+static CAPTURE_REFUSED_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, u64)>> =
+    OnceLock::new();
+pub fn set_capture_refused_tx(tx: tokio::sync::mpsc::UnboundedSender<(String, u64)>) {
+    let _ = CAPTURE_REFUSED_TX.set(tx);
+}
+/// Tell the actor that a capture of `cell` at `epoch` was refused. A process
+/// with no actor (a tool or a test) has nobody to tell.
+pub(crate) fn report_capture_refused(cell: String, epoch: u64) {
+    if let Some(tx) = CAPTURE_REFUSED_TX.get() {
+        let _ = tx.send((cell, epoch));
+    }
+}
+
 /// A service-binding call: `env.NAME.fetch()`. Unlike a Durable Object call
 /// there is no identity to resolve — any isolate running `script` will do — so
 /// the runtime hands this straight to that script's stateless isolate pool.

@@ -181,6 +181,10 @@ pub(crate) enum ShellMutant {
     FailedStartUploads,
     /// The stop of a failed start leaves its database open.
     FailedStartLeavesOpen,
+    /// A refused capture does not fail the proofs of the cell: it goes on
+    /// proving, and uploads, from a log that no longer continues what was
+    /// captured.
+    ProveAfterRefusal,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +204,10 @@ pub(crate) struct ModelConfig {
     /// not open. A failed start stops the runtime and removes the file without
     /// a capture.
     pub start_failures: u8,
+    /// How many times a capture of the resident cell is refused because its
+    /// log no longer continues the captured position. The shell then fails
+    /// every later proof of that runtime, and the core stops the cell.
+    pub refusals: u8,
     /// Nodes may renew their leases, and a renewal that finds its lease
     /// fenced ends the process.
     pub renew: bool,
@@ -228,6 +236,7 @@ impl ModelConfig {
             preserved: 0,
             flushes: 0,
             start_failures: 0,
+            refusals: 0,
             renew: false,
             token: TokenKind::PerWrite,
             durability: Durability::Mixed,
@@ -422,6 +431,10 @@ struct Local {
     /// The runtime failed to start on this file, which is how a damaged file
     /// shows itself: nothing may certify it, so an upload of it is a defect.
     unopened: bool,
+    /// A capture of this runtime was refused: its log does not continue the
+    /// captured position, so no proof of it may succeed and nothing may be
+    /// uploaded from it.
+    refused: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -482,6 +495,7 @@ struct Budget {
     preserved: u8,
     flushes: u8,
     start_failures: u8,
+    refusals: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -536,6 +550,8 @@ pub(crate) enum Action {
     Write(Node, RequestId),
     Finish(Node, RequestId),
     Evict(Node),
+    /// A capture of the resident cell is refused for its log.
+    Refuse(Node),
     Drain(Node),
     /// A planned replacement of the process that keeps its cells.
     PreservedRestart(Node),
@@ -1180,6 +1196,12 @@ impl Ownership {
         }
         let rows: Vec<_> = local.rows.iter().copied().collect();
         local.unproven.clear();
+        if local.refused {
+            world.ghost.violations.push(Violation::new(
+                "uploaded_after_refusal",
+                format!("node {node} uploaded epoch {epoch} after its capture was refused"),
+            ));
+        }
         if local.unopened {
             world.ghost.violations.push(Violation::new(
                 "uploaded_unopened_database",
@@ -1360,6 +1382,7 @@ impl Ownership {
                         unproven: BTreeSet::new(),
                         open: true,
                         unopened: false,
+                        refused: false,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1406,6 +1429,7 @@ impl Ownership {
                         unproven: BTreeSet::new(),
                         open: true,
                         unopened: false,
+                        refused: false,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1479,8 +1503,14 @@ impl Ownership {
             return Vec::new();
         };
         let generation = proc.generation;
+        let refused = proc.local.as_ref().is_some_and(|local| local.refused)
+            && self.cfg.mutant != ShellMutant::ProveAfterRefusal;
         let mut labels = Vec::new();
         let result = match source {
+            _ if refused => {
+                labels.push("proof_refused");
+                Err(Failure::Definite)
+            }
             None => {
                 labels.push("proof_failed");
                 Err(Failure::Definite)
@@ -1937,6 +1967,7 @@ impl Model for Ownership {
                 preserved: self.cfg.preserved,
                 flushes: self.cfg.flushes,
                 start_failures: self.cfg.start_failures,
+                refusals: self.cfg.refusals,
             },
             ghost: Ghost::default(),
         };
@@ -1987,6 +2018,9 @@ impl Model for Ownership {
                 }
                 if world.budget.evicts > 0 {
                     actions.push(Action::Evict(node));
+                }
+                if world.budget.refusals > 0 && proc.local.as_ref().is_some_and(|l| !l.refused) {
+                    actions.push(Action::Refuse(node));
                 }
             }
             for (request, req) in &proc.reqs {
@@ -2124,6 +2158,23 @@ impl Model for Ownership {
                     &mut world,
                     *node,
                     Event::ActivityFinished { request: *request },
+                ));
+            }
+            Action::Refuse(node) => {
+                world.budget.refusals -= 1;
+                labels.push("capture_refused");
+                let proc = world.procs[*node].as_mut().expect("proc");
+                let epoch = Self::resident_epoch(proc).expect("resident");
+                if let Some(local) = proc.local.as_mut() {
+                    local.refused = true;
+                }
+                labels.extend(self.send(
+                    &mut world,
+                    *node,
+                    Event::CaptureRefused {
+                        cell: CELL.into(),
+                        epoch,
+                    },
                 ));
             }
             Action::Evict(node) => {

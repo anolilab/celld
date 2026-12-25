@@ -144,6 +144,17 @@ fn pass_configs() -> Vec<(&'static str, ModelConfig)> {
             },
         ),
         (
+            "a capture is refused, bucket proofs",
+            ModelConfig {
+                refusals: 1,
+                durability: Durability::Bucket,
+                crashes: 0,
+                ambiguous: 0,
+                evicts: 1,
+                ..config(2, 2)
+            },
+        ),
+        (
             "a runtime start fails, a lost record, bucket proofs",
             ModelConfig {
                 start_failures: 1,
@@ -177,6 +188,8 @@ const REQUIRED_LABELS: &[&str] = &[
     "released",
     "restart",
     "resumed",
+    "capture_refused",
+    "proof_refused",
     "start_failed",
     "takeover_applied",
     "verify_refused",
@@ -406,6 +419,11 @@ fn mutant_config(mutant: ShellMutant) -> ModelConfig {
             start_failures: 1,
             ..base
         },
+        ShellMutant::ProveAfterRefusal => ModelConfig {
+            refusals: 1,
+            durability: Durability::Bucket,
+            ..base
+        },
         _ => base,
     }
 }
@@ -429,6 +447,7 @@ fn each_shell_mutant_breaks_an_invariant_its_control_keeps() {
         (ShellMutant::MarkerNotCompared, STALLED_CREATE),
         (ShellMutant::SkipBackfill, "record_without_trace"),
         (ShellMutant::LegacyIgnoresMarker, STALLED_CREATE),
+        (ShellMutant::ProveAfterRefusal, "uploaded_after_refusal"),
         (
             ShellMutant::FailedStartUploads,
             "uploaded_unopened_database",

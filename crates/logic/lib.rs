@@ -564,6 +564,9 @@ struct Cell {
     /// so the instance that latched the error may still be the one serving.
     /// A queued recycle report stays until the cell is resident again.
     stop_failed: bool,
+    /// A capture of this cell was refused while its eviction was proving it:
+    /// when the proof fails the cell is reset instead of returning to service.
+    capture_refused: bool,
     /// When this cell was last nominated for a recycle.
     last_recycle_mono_ms: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -723,6 +726,7 @@ impl Default for Cell {
             swap_cancelled: false,
             recycle: false,
             stop_failed: false,
+            capture_refused: false,
             last_recycle_mono_ms: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -6011,6 +6015,26 @@ impl State {
         self.swap_eager_classes = eager_classes.iter().cloned().collect();
     }
 
+    /// A capture of the cell was refused: its log does not continue the
+    /// captured position. A resident cell stops as it does when a proof fails,
+    /// so nothing it holds is acknowledged and the next activation restores
+    /// from the bucket. A cell whose eviction is proving it is reset when the
+    /// proof fails. Any other phase has no runtime to discard.
+    fn capture_refused(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        match cell.phase {
+            Phase::Resident { epoch: current } if current == epoch => {
+                self.reset_cell(id, epoch, effects);
+            }
+            Phase::EnsuringDurability { epoch: current, .. } if current == epoch => {
+                cell.capture_refused = true;
+            }
+            _ => {}
+        }
+    }
+
     /// A cell's runtime reports that SQL latched a critical error: a full
     /// disk, an I/O or memory failure, or an interrupt discarded a
     /// transaction, and every later call on this instance fails. The
@@ -6319,8 +6343,12 @@ impl State {
             Err(reason) => {
                 set_phase(&mut self.occupied, cell, Phase::Resident { epoch });
                 cell.eviction_refused_mono_ms = Some(now);
+                let refused = std::mem::take(&mut cell.capture_refused);
                 self.eviction_permits.remove(&id);
                 self.finish_eviction(op, Err(EvictError::Failed(reason)), effects);
+                if refused {
+                    self.reset_cell(&id, epoch, effects);
+                }
             }
         }
     }
@@ -7896,6 +7924,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
         Event::RuntimeBroken { cell, .. } => state.runtime_broken(&cell),
+        Event::CaptureRefused { cell, epoch } => state.capture_refused(&cell, epoch, &mut effects),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
@@ -8019,6 +8048,13 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if !keeps_resume(&phase) {
         cell.resumable = false;
     }
+    // A refused capture is only waited on while the cell is proving itself.
+    if !matches!(
+        &phase,
+        Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+    ) {
+        cell.capture_refused = false;
+    }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,
     // or a released record ends it.
@@ -8135,6 +8171,8 @@ mod absent_log_tests;
 mod alarm_coverage_model;
 #[cfg(test)]
 mod alarm_tests;
+#[cfg(test)]
+mod capture_refused_tests;
 #[cfg(test)]
 mod dead_owner_tests;
 #[cfg(test)]

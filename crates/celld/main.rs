@@ -4962,6 +4962,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
         });
     }
+    let (refused_tx, mut refused_rx) = mpsc::unbounded_channel();
+    celld::js::set_capture_refused_tx(refused_tx);
+    {
+        let tx = app.tx.clone();
+        tokio::spawn(async move {
+            while let Some((cell, epoch)) = refused_rx.recv().await {
+                let _ = tx.send(Message::CaptureRefused { cell, epoch });
+            }
+        });
+    }
     let (facet_tx, mut facet_rx) = mpsc::unbounded_channel();
     celld::js::set_facet_tx(facet_tx);
     {
