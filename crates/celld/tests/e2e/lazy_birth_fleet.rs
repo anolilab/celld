@@ -22,7 +22,10 @@ use celld::bucket::Bucket;
 use futures_util::FutureExt as _;
 use serde_json::Value;
 
-use super::harness::{client, fixture_dir, run_id, signal_group, wait_until};
+use super::harness::{
+    client, fixture_dir, fleet_permit, free_port, print_fleet_logs, run_id, signal_group,
+    wait_fleet_node_ready, wait_until, FleetPermit,
+};
 
 // The counting proxy of the request bench: the nodes of a counted fleet talk to
 // the bucket through it, and its tally is the requests that each key got.
@@ -102,12 +105,27 @@ impl Node {
     /// A preserved restart: ask the node to stop and keep its cells for the
     /// next process of this directory, then wait for it to exit.
     pub async fn preserve(&mut self, client: &reqwest::Client) {
-        let response = client
+        let asked = client
             .post(format!("{}/shutdown?handoff=preserve", self.internal))
             .bearer_auth(TOKEN)
             .send()
-            .await
-            .expect("ask for a preserved stop");
+            .await;
+        let response = match asked {
+            Ok(response) => response,
+            Err(error) => {
+                // A node that does not listen has most likely exited on its own:
+                // say whether it did, and what it wrote last.
+                let exit = self.child.as_mut().and_then(|child| child.try_wait().ok());
+                print_fleet_logs(&self.home);
+                panic!(
+                    "ask for a preserved stop: {error:?}; the node process {}",
+                    match exit {
+                        Some(Some(status)) => format!("had exited with {status}"),
+                        _ => "was still running".to_string(),
+                    }
+                );
+            }
+        };
         assert!(response.status().is_success(), "{}", response.status());
         let mut child = self.child.take().expect("a running node");
         wait_until("the node to exit", Duration::from_secs(90), || {
@@ -173,20 +191,7 @@ impl Node {
     }
 
     pub async fn wait_ready(&self, client: &reqwest::Client) {
-        wait_until(
-            &format!("the node at {} to be ready", self.public),
-            Duration::from_secs(120),
-            || async {
-                for path in ["/.well-known/celld/health", "/__ready"] {
-                    let response = client.get(format!("{}{path}", self.public)).send().await;
-                    if !response.is_ok_and(|response| response.status().is_success()) {
-                        return None;
-                    }
-                }
-                Some(())
-            },
-        )
-        .await;
+        wait_fleet_node_ready(client, &self.public, &self.home, Duration::from_secs(120)).await;
     }
 }
 
@@ -208,14 +213,6 @@ impl Drop for Node {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("read the local address")
-        .port()
-}
-
 /// A fleet of three nodes on a bucket of its own, with the fixture deployed.
 pub struct Fleet {
     pub spec: String,
@@ -226,6 +223,8 @@ pub struct Fleet {
     pub bucket: Bucket,
     /// The proxy that counts the requests of the nodes, for a counted fleet.
     pub proxy: Option<support::Proxy>,
+    /// The right to run a fleet, released after the nodes have stopped.
+    _permit: FleetPermit,
 }
 
 impl Fleet {
@@ -265,6 +264,7 @@ impl Fleet {
             return None;
         };
         let store = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
+        let permit = fleet_permit().await;
         let run = run_id("lazy");
         let spec = format!("{}/{run}", bucket.trim_end_matches('/'));
         let proxy = if counted {
@@ -324,6 +324,7 @@ impl Fleet {
             client,
             bucket,
             proxy,
+            _permit: permit,
         })
     }
 
@@ -352,16 +353,23 @@ impl Fleet {
     }
 
     pub async fn get_json(&self, node: usize, path: &str) -> Option<Value> {
+        self.try_get_json(node, path).await.ok()
+    }
+
+    /// [`Self::get_json`] with the reason of a failure.
+    async fn try_get_json(&self, node: usize, path: &str) -> Result<Value, String> {
         let response = self
             .client
             .get(format!("{}{path}", self.nodes[node].public))
             .send()
             .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
+            .map_err(|error| format!("{error:?}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("{status}: {body}"));
         }
-        response.json().await.ok()
+        response.json().await.map_err(|error| format!("{error:?}"))
     }
 
     pub async fn object(&self, key: &str) -> Option<Value> {
@@ -1122,10 +1130,16 @@ async fn spawn_agents(fleet: &Fleet, count: usize) -> Vec<String> {
     let mut ids = Vec::new();
     while ids.len() < count {
         let batch = (count - ids.len()).min(20);
-        let spawned = fleet
-            .get_json(0, &format!("/spawn?n={batch}"))
-            .await
-            .expect("spawn");
+        let spawned = match fleet.try_get_json(0, &format!("/spawn?n={batch}")).await {
+            Ok(spawned) => spawned,
+            Err(reason) => {
+                print_fleet_logs(&fleet.home.path().join("node-0"));
+                panic!(
+                    "GET /spawn?n={batch} on node 0 failed after {} of {count} agents: {reason}",
+                    ids.len()
+                );
+            }
+        };
         ids.extend(
             spawned["ids"]
                 .as_array()
@@ -1664,6 +1678,10 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
             net_b / n as f64,
         );
         for ((kind, shape, part), count) in &load {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        eprintln!("S4 mode={mode} idle window {idle_secs:.0}s, three nodes, no agents:");
+        for ((kind, shape, part), count) in &idle {
             eprintln!("  {kind} {shape} {part:?} {count}");
         }
         *out.lock().unwrap() = (net_a / n as f64, net_b / n as f64, own_all, own_get);
@@ -2235,6 +2253,9 @@ async fn first_request_times(nodes: usize, mode: &'static str, count: usize) -> 
         for _ in 0..count {
             let began = Instant::now();
             let out = fleet.get_json(0, "/spawn?n=1").await;
+            if out.is_none() {
+                print_fleet_logs(&fleet.home.path().join("node-0"));
+            }
             assert!(out.is_some(), "an agent was created");
             times.push(began.elapsed().as_secs_f64() * 1_000.0);
         }
