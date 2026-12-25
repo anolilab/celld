@@ -86,6 +86,25 @@ struct TurnScheduler {
 
 struct TurnPermit<'a>(&'a TurnScheduler);
 
+/// A place in line. Dropped before it was granted, it leaves a closed sender
+/// that `release` skips. Dropped after the grant and before it was polled
+/// again, it owns the active token and has to pass it on.
+struct TurnWaiter<'a> {
+    scheduler: &'a TurnScheduler,
+    receive: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Drop for TurnWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some(mut receive) = self.receive.take() {
+            receive.close();
+            if receive.try_recv().is_ok() {
+                self.scheduler.release();
+            }
+        }
+    }
+}
+
 impl TurnScheduler {
     async fn acquire(&self, lane: TurnLane) -> TurnPermit<'_> {
         let receive = {
@@ -104,9 +123,14 @@ impl TurnScheduler {
             }
         };
         if let Some(receive) = receive {
-            // Cancellation leaves a closed sender in this lane. `release`
-            // skips it, so a dropped waiter cannot strand the active token.
-            let _ = receive.await;
+            let mut waiter = TurnWaiter {
+                scheduler: self,
+                receive: Some(receive),
+            };
+            if let Some(receive) = &mut waiter.receive {
+                let _ = receive.await;
+            }
+            waiter.receive = None;
         }
         TurnPermit(self)
     }
@@ -966,6 +990,26 @@ const _: fn() = || {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A waiter can be dropped after its turn was granted and before it is
+    /// polled again: the turn passes to the next one in line.
+    #[tokio::test]
+    async fn a_waiter_dropped_after_its_grant_passes_the_turn_on() {
+        let scheduler = TurnScheduler::default();
+        let first = scheduler.acquire(TurnLane::Stateless).await;
+        use std::future::Future as _;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut second = Box::pin(scheduler.acquire(TurnLane::Stateless));
+        let mut third = Box::pin(scheduler.acquire(TurnLane::Stateless));
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        assert!(third.as_mut().poll(&mut context).is_pending());
+        drop(first);
+        drop(second);
+        assert!(
+            third.as_mut().poll(&mut context).is_ready(),
+            "the turn was lost"
+        );
+    }
 
     pub(crate) fn pool() -> Pool {
         pool_running("export default { fetch() { return new Response('ok'); } };")
