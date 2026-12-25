@@ -61,19 +61,19 @@ APIs, and Wrangler configuration.
   the object leaves the node (idle eviction is off unless `CELLD_IDLE_EVICT_S`
   is set). The same holds when `ctx.abort()`, a failed `blockConcurrencyWhile`
   or a constructor that throws drops the instance: the timers it made never run
-  for the next one. Only the timers whose event has ended go then; a call that
-  is still running on a timer of its own goes on, and its timer is dropped when
-  that call ends. An interval armed after a `blockConcurrencyWhile` failure the
-  code caught belongs to the instance that caught it, and a callback of it that
-  runs after the reset writes into the next one's storage, as on a platform
-  where a timer outlives the reset. An `AbortSignal.timeout` is such a timer, and it holds
+  for the next one. Only the timers whose event has ended go then. A call that
+  is still running on a timer of its own goes on, as on an object that was not
+  reset, and what it arms from then on is the old instance's: it stops with the
+  call (an interval holds an answered call open until its budget, as it does
+  anywhere), and does not run for the next instance. An `AbortSignal.timeout` is such a timer, and it holds
   nothing at all: it lets an answered event end, and any call, listener or
   `fetch` that later uses the signal still sees it abort. A timer that a
   continuation of an ended event starts never fires. A stateless Worker keeps no
   timer past its request: its callbacks do not run for another request, and a
   promise built on one stays pending for whoever awaits it. An object keeps at
-  most 1024 timers whose events ended, and an isolate 16384; past that the
-  oldest are dropped, the timeout signals' first, and the node logs
+  most 1024 timers whose events ended, and an isolate 16384 (a quarter more
+  between two counts); past that the timers that are not due go, the timeout
+  signals' first and the oldest first, and a timer that is due goes last, and the node logs
   `orphaned_timers_dropped`. The object keeps what events that end in their
   first turn leave counted as they leave it, so the cap holds while they do. At
   most 8 rounds of one interval run at once: the object skips a round of its own

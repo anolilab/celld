@@ -196,6 +196,28 @@ export class Holder extends DurableObject {
           });
         } catch {}
         return new Response("reset");
+      // A call that arms an interval after the object was aborted and rebuilt,
+      // in its handler and in `waitUntil` work, and counts its rounds.
+      case "/late-interval":
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        setInterval(() => {
+          globalThis.lateRounds = (globalThis.lateRounds ?? 0) + 1;
+        }, 100);
+        await new Promise(() => {});
+        break;
+      case "/late-wait-until":
+        this.ctx.waitUntil(
+          (async () => {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            setInterval(() => {
+              globalThis.lateRounds = (globalThis.lateRounds ?? 0) + 1;
+            }, 100);
+            await new Promise(() => {});
+          })(),
+        );
+        return new Response("waiting");
+      case "/late-rounds":
+        return new Response(String(globalThis.lateRounds ?? 0));
       // A callback that never settles, and one that waits on its own signal.
       case "/stuck-callback":
         setTimeout(async () => {

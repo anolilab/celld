@@ -178,6 +178,9 @@ async fn the_timers_a_constructor_armed_before_it_threw_do_not_run_late() {
 /// `end` says, lets the continuation run, and counts how often it turned.
 async fn ticks_of_a_loop_after(server: &Server, end: impl AsyncFnOnce(&Server)) -> u32 {
     end(server).await;
+    // The event has ended when it is released: one released while it still ends
+    // runs the one wait it is owed, and counts twice.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(server.get_text("/loop-release").await, "released");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     server.get_text("/ticks").await.parse().expect("ticks")

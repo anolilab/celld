@@ -310,42 +310,41 @@ async fn callbacks_that_wait_on_their_own_signals_all_finish() {
     .await;
 }
 
-/// What an object keeps for the timers of a cell is not forgotten when
-/// thousands of other objects are reset: a listener that is not due yet still
-/// runs.
-#[tokio::test]
-async fn a_listener_survives_thousands_of_other_objects_being_reset() {
-    let server = Server::start(
-        "abort-timeout",
-        &[
-            ("CELLD_HANDLER_BUDGET_S", "30"),
-            ("CELLD_MAX_CELLS_PER_ISOLATE", "20000"),
-        ],
-    )
-    .await;
+/// An event that was given an instance arms timers for it, though the object is
+/// aborted and rebuilt before it does: they stop with the event, and do not run
+/// for the next instance for as long as it lives.
+async fn an_old_event_arms_for_the_old_instance(start: &str, env: &[(&str, &str)]) {
+    let server = Server::start("abort-timeout", env).await;
+    let url = server.url(start);
+    let call = tokio::spawn(async move { reqwest::get(url).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = reqwest::get(server.url("/abort-now/a")).await;
+    // The next instance is built before the old event arms its interval.
+    assert_eq!(server.get_text("/touch/a").await, "touched");
+    let _ = call.await;
+    // The event has ended by its budget; what it armed is over with it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = server.get_text("/late-rounds/a").await;
+    assert_ne!(before, "0", "the interval never ran, so nothing was tested");
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
-        server.get_text("/listener-arm/keeper?ms=90000").await,
-        "armed"
+        server.get_text("/late-rounds/a").await,
+        before,
+        "the old event's interval runs for the next instance"
     );
-    let client = reqwest::Client::new();
-    let mut resets = tokio::task::JoinSet::new();
-    let mut next = 0u32;
-    while next < 4300 {
-        while resets.len() < 64 && next < 4300 {
-            let url = server.url(&format!("/abort-now/other-{next}"));
-            let client = client.clone();
-            resets.spawn(async move {
-                let _ = client.get(url).send().await;
-            });
-            next += 1;
-        }
-        let _ = resets.join_next().await;
-    }
-    while resets.join_next().await.is_some() {}
-    // The listener is still waiting for its deadline, over a minute after it was set.
-    assert_eq!(server.get_text("/listener-hit/keeper").await, "false");
-    wait_until("the listener to run", Duration::from_secs(120), || async {
-        (server.get_text("/listener-hit/keeper").await == "true").then_some(())
-    })
+}
+
+#[tokio::test]
+async fn a_call_that_arms_an_interval_after_an_abort_arms_it_for_its_own_instance() {
+    an_old_event_arms_for_the_old_instance("/late-interval/a", &[("CELLD_HANDLER_BUDGET_S", "4")])
+        .await;
+}
+
+#[tokio::test]
+async fn wait_until_work_that_arms_an_interval_after_an_abort_arms_it_for_its_own_instance() {
+    an_old_event_arms_for_the_old_instance(
+        "/late-wait-until/a",
+        &[("CELLD_HANDLER_BUDGET_S", "4")],
+    )
     .await;
 }

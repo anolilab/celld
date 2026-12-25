@@ -1389,9 +1389,17 @@ const __waitingAll = new Map();
 const __armedAgain = new Map();
 __celld.__orphanedTimerCount = () => __mapSize(__waitingAll);
 __celld.__armedAgainCount = () => __mapSize(__armedAgain);
+// Resets `n` other objects, for the host's test that one's timers stay.
+__celld.__dropTimersOfOthersForTest = (n) => {
+  for (let i = 0; i < n; i++) __dropCellTimers("Other:" + i, false);
+  return 0;
+};
 __celld.__waitingAbortCount = () => {
   let count = 0;
-  for (const timer of __mapValues(__waitingAll)) if (timer.abort) count++;
+  for (let __i1 = 0, __l1 = __mapValues(__waitingAll); __i1 < __l1.length; __i1++) {
+    const timer = __l1[__i1];
+    if (timer.abort) count++;
+  }
   return count;
 };
 const __addWaiting = (timer) => {
@@ -1429,36 +1437,48 @@ const __dropTimer = (timer) => {
 // A timeout signal's timer goes before a timer the code set itself: one that
 // nothing waits on is the cheapest to lose, and a loop that makes a signal per
 // request must not push a real `setTimeout` out.
-// One that is due already is not the one that makes room: it runs at the next
-// wake, and a timer that is not due is what goes first.
-const __oldestToDrop = (timers) => {
+// One pass over the timers drops all that are over the cap, not one pass for
+// each. A timer that is due already is not what makes room: it runs at the next
+// wake, so a timer that is not due goes first, a timeout signal's before one the
+// code set, and a due one only when nothing else is left. The work is counted,
+// for a test: it stays a few visits for each timer that was added.
+let __capWork = 0;
+__celld.__capWork = () => __capWork;
+const __dropPast = (timers, cap, slack) => {
+  if (timers === undefined || __mapSize(timers) <= cap + slack) return;
+  let over = __mapSize(timers) - cap;
   const all = __mapValues(timers);
+  __capWork += all.length;
   const now = __timer_now();
-  let oldest;
-  for (const timer of all) {
-    if (timer.deadline <= now) continue;
-    if (timer.abort) return timer;
-    oldest ??= timer;
+  for (let turn = 0; turn < 4 && over > 0; turn++) {
+    const due = turn >= 2;
+    const abort = turn % 2 === 0;
+    for (let i = 0; i < all.length && over > 0; i++) {
+      const timer = all[i];
+      if ((timer.deadline <= now) !== due || (timer.abort === true) !== abort)
+        continue;
+      __dropTimer(timer);
+      over--;
+    }
   }
-  if (oldest !== undefined) return oldest;
-  for (const timer of all) if (timer.abort) return timer;
-  return all[0];
 };
-const __enforceOrphanCaps = (origin) => {
-  const timers = __mapGet(__waiting, origin);
-  while (timers !== undefined && __mapSize(timers) > __orphanCaps.cell) {
-    __dropTimer(__oldestToDrop(timers));
-  }
-  while (__mapSize(__waitingAll) > __orphanCaps.total) {
-    __dropTimer(__oldestToDrop(__waitingAll));
-  }
+// The caps hold exactly where the timers are taken stock of. Where one is added,
+// a large cap has a quarter to spare, so that a cell at its cap pays one pass
+// for a quarter of its cap in additions, and not one for each.
+const __capSlack = (cap, exact) => (exact || cap < 256 ? 0 : cap >> 2);
+const __enforceOrphanCaps = (origin, exact = true) => {
+  const cell = __orphanCaps.cell;
+  const total = __orphanCaps.total;
+  __dropPast(__mapGet(__waiting, origin), cell, __capSlack(cell, exact));
+  __dropPast(__waitingAll, total, __capSlack(total, exact));
 };
 // How long until the first waiting timer of a cell is due, or -1 for none.
 const __earliestLeft = (origin) => {
   const timers = __mapGet(__waiting, origin);
   if (timers === undefined) return -1;
   let earliest = Infinity;
-  for (const timer of __mapValues(timers)) {
+  for (let __i2 = 0, __l2 = __mapValues(timers); __i2 < __l2.length; __i2++) {
+    const timer = __l2[__i2];
     if (timer.deadline < earliest) earliest = timer.deadline;
   }
   return Math.max(0, earliest - __timer_now());
@@ -1478,7 +1498,8 @@ const __reportOrphans = (origin) => {
     __droppedTimers = 0;
     const reported = __orphanedOrigins;
     __orphanedOrigins = new Map();
-    for (const [origin] of __mapEntries(reported)) {
+    for (let __i3 = 0, __l3 = __mapEntries(reported); __i3 < __l3.length; __i3++) {
+      const origin = __l3[__i3][0];
       __timers_orphaned(
         origin,
         dropped,
@@ -1496,6 +1517,29 @@ const __reportOrphans = (origin) => {
 const __constructing = new Map();
 const __timerOwner = (origin) =>
   __mapGet(__constructing, origin) ?? __cell.instances[origin]?.__celldState;
+// The instance each event was given, for as long as the events that came after
+// it do not push it out: an event keeps arming timers for the instance it was
+// given after the object is reset, and after its handler has answered (in
+// `waitUntil` work), and they are that instance's, not the next one's.
+const __OWNER_RING = 4096;
+const __eventOwners = new Map();
+const __ownerRing = new Array(__OWNER_RING);
+let __ownerNext = 0;
+const __recordOwner = (context, state) => {
+  const old = __ownerRing[__ownerNext];
+  if (old !== undefined) __mapDelete(__eventOwners, old);
+  __ownerRing[__ownerNext] = context;
+  __ownerNext = (__ownerNext + 1) % __OWNER_RING;
+  __mapSet(__eventOwners, context, state);
+};
+const __armingOwner = (origin) => {
+  const constructing = __mapGet(__constructing, origin);
+  if (constructing !== undefined) return constructing;
+  const given = __mapGet(__eventOwners, String(__io_context_id()));
+  return given !== undefined && __weakGet(__stateCells, given) === origin
+    ? given
+    : __timerOwner(origin);
+};
 const __stale = (timer) => timer.owner !== __timerOwner(timer.origin);
 // Runs a timer callback in the async context it was made in, with the I/O
 // context of the event that runs it: a callback armed again by the host is
@@ -1523,12 +1567,13 @@ const __orphanTimer = (timer) => {
     return;
   }
   __addWaiting(timer);
-  __enforceOrphanCaps(timer.origin);
+  __enforceOrphanCaps(timer.origin, false);
   __reportOrphans(timer.origin);
 };
 // The ops the host says were lost with their event wait again.
 const __absorbLostTimers = (lostOps) => {
-  for (const op of lostOps) {
+  for (let __i4 = 0, __l4 = lostOps; __i4 < __l4.length; __i4++) {
+    const op = __l4[__i4];
     const timer = __mapGet(__armedAgain, op);
     if (timer === undefined || __mapGet(__timers, timer.id) !== op) continue;
     __mapDelete(__armedAgain, op);
@@ -1544,6 +1589,17 @@ const __absorbLostTimers = (lostOps) => {
 // wake.
 const __SWEEP_EVERY = 256;
 let __armSequence = 0;
+// The cells that armed a timer since the last sweep: each is swept, not only the
+// one that made the arm that came due.
+let __armedOrigins = new Map();
+const __noteArmed = (origin) => {
+  if (origin === "") return;
+  __mapSet(__armedOrigins, origin, true);
+  if (++__armSequence % __SWEEP_EVERY !== 0) return;
+  const armed = __mapEntries(__armedOrigins);
+  __armedOrigins = new Map();
+  for (let i = 0; i < armed.length; i++) __sweepLost(armed[i][0]);
+};
 const __sweepLost = (origin) => {
   __absorbLostTimers(__timers_lost(origin));
   __enforceOrphanCaps(origin);
@@ -1557,12 +1613,15 @@ const __sweepLost = (origin) => {
 // that the cell itself has left the isolate, and then nothing of it goes on.
 const __dropCellTimers = (scope, released) => {
   __absorbLostTimers(__timers_lost(scope));
-  for (const timer of __mapValues(__mapGet(__waiting, scope) ?? new Map())) {
+  for (let __i5 = 0, __l5 = __mapValues(__mapGet(__waiting, scope) ?? new Map()); __i5 < __l5.length; __i5++) {
+    const timer = __l5[__i5];
     __removeWaiting(timer);
     __mapDelete(__timers, timer.id);
   }
   if (released) {
-    for (const [op, timer] of __mapEntries(__armedAgain)) {
+    for (let __i6 = 0, __l6 = __mapEntries(__armedAgain); __i6 < __l6.length; __i6++) {
+      const op = __l6[__i6][0];
+      const timer = __l6[__i6][1];
       if (timer.origin !== scope) continue;
       __mapDelete(__armedAgain, op);
       __mapDelete(__timers, timer.id);
@@ -1578,14 +1637,41 @@ const __clearTimer = (id) => {
   __mapDelete(__timers, id);
   __timer_cancel(armed);
 };
+// Orders timers by when they are due, and by when they were made when due
+// together, without a method that code can replace: a sort through the array
+// prototype would hand the timer records to it.
+const __byDue = (a, b) =>
+  a.deadline < b.deadline || (a.deadline === b.deadline && a.id <= b.id);
+const __sortTimers = (items) => {
+  const n = items.length;
+  let from = items;
+  let into = new Array(n);
+  for (let width = 1; width < n; width *= 2) {
+    for (let left = 0; left < n; left += 2 * width) {
+      const mid = left + width < n ? left + width : n;
+      const right = left + 2 * width < n ? left + 2 * width : n;
+      let i = left;
+      let j = mid;
+      let k = left;
+      while (i < mid && j < right) into[k++] = __byDue(from[i], from[j]) ? from[i++] : from[j++];
+      while (i < mid) into[k++] = from[i++];
+      while (j < right) into[k++] = from[j++];
+    }
+    const swap = from;
+    from = into;
+    into = swap;
+  }
+  return from;
+};
 // The timers of a cell that wait, those due by `by` first, in the order they
 // are due, and in the order they were made when due together.
 const __dueTimers = (origin, by) => {
   const due = [];
-  for (const timer of __mapValues(__mapGet(__waiting, origin) ?? new Map())) {
+  for (let __i7 = 0, __l7 = __mapValues(__mapGet(__waiting, origin) ?? new Map()); __i7 < __l7.length; __i7++) {
+    const timer = __l7[__i7];
     if (timer.deadline <= by) due[due.length] = timer;
   }
-  return due.sort((a, b) => a.deadline - b.deadline || a.id - b.id);
+  return __sortTimers(due);
 };
 // A live event takes the timers that are due within `__REARM_WINDOW` ms. The
 // rest wait for the cell's own wake, which the host sets from what is
@@ -1611,14 +1697,22 @@ __celld.__rehomeTimers = (origin, lostOps) => {
   const taken = __holdsOrWaitsForGate(origin)
     ? []
     : __dueTimers(origin, __timer_now() + __REARM_WINDOW);
-  for (const timer of taken) {
+  let armed = 0;
+  for (let __i8 = 0, __l8 = taken; __i8 < __l8.length; __i8++) {
+    const timer = __l8[__i8];
     __removeWaiting(timer);
+    // One that waited while its object was replaced is not armed for the next.
+    if (__stale(timer)) {
+      __mapDelete(__timers, timer.id);
+      continue;
+    }
     timer.rearm(origin);
+    armed++;
   }
   __enforceOrphanCaps(origin);
   if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
     __reportOrphans(origin);
-  return taken.length > 0;
+  return armed > 0;
 };
 // Makes a cell resident for the host's test of `__timerWake`, which no
 // Durable Object class stands behind there.
@@ -1632,7 +1726,8 @@ __celld.__timerWake = (origin, lostOps) => {
   // The cell may have left this isolate while the host slept.
   if (__cell.instances[origin] === undefined) return;
   __absorbLostTimers(lostOps);
-  for (const timer of __dueTimers(origin, __timer_now())) {
+  for (let __i9 = 0, __l9 = __dueTimers(origin, __timer_now()); __i9 < __l9.length; __i9++) {
+    const timer = __l9[__i9];
     // A callback that ran just now may have cleared this one.
     if (__mapGet(__waitingAll, timer.id) !== timer) continue;
     __removeWaiting(timer);
@@ -1680,12 +1775,14 @@ const __abortAfter = (controller, ms) => {
 const __fireDueRearmed = (first) => {
   const now = __timer_now();
   const due = [first];
-  for (const timer of __mapValues(__armedAgain)) {
+  for (let __i10 = 0, __l10 = __mapValues(__armedAgain); __i10 < __l10.length; __i10++) {
+    const timer = __l10[__i10];
     if (timer !== first && timer.origin === first.origin && timer.rearmed &&
         timer.deadline <= now) due[due.length] = timer;
   }
-  due.sort((a, b) => a.deadline - b.deadline || a.id - b.id);
-  for (const timer of due) {
+  const ordered = __sortTimers(due);
+  for (let i = 0; i < ordered.length; i++) {
+    const timer = ordered[i];
     if (__mapGet(__timers, timer.id) !== timer.op) continue;
     try {
       timer.fire();
@@ -1703,7 +1800,7 @@ const __startTimeout = (cb, ms, a, unrefed) => {
   const timer = {
     id,
     origin,
-    owner: __timerOwner(origin),
+    owner: __armingOwner(origin),
     op: id,
     deadline: __timer_now() + delay,
     // A timeout signal's timer, which nothing waits on.
@@ -1736,7 +1833,7 @@ const __startTimeout = (cb, ms, a, unrefed) => {
     });
   };
   arm(id, delay, unrefed ? origin : undefined);
-  if (origin !== "" && ++__armSequence % __SWEEP_EVERY === 0) __sweepLost(origin);
+  __noteArmed(origin);
   return id;
 };
 globalThis.setTimeout = (cb, ms, ...a) => __startTimeout(cb, ms, a, false);
@@ -1754,7 +1851,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
   const timer = {
     id,
     origin,
-    owner: __timerOwner(origin),
+    owner: __armingOwner(origin),
     op: id,
     deadline: __timer_now() + delay,
     // Whether the rounds are armed again for a live event, and for which cell.
@@ -1774,11 +1871,16 @@ globalThis.setInterval = (cb, ms, ...a) => {
   // are at the limit is skipped.
   const round = (byObject) => {
     if (byObject && timer.running >= __MAX_RUNNING_ROUNDS) {
-      __log("warn",
-        "an interval round was skipped: " + __MAX_RUNNING_ROUNDS +
-        " rounds of this interval are still running");
+      // Said once for each run of skipped rounds, not for each.
+      if (!timer.skipping) {
+        timer.skipping = true;
+        __log("warn",
+          "an interval round was skipped: " + __MAX_RUNNING_ROUNDS +
+          " rounds of this interval are still running");
+      }
       return;
     }
+    timer.skipping = false;
     const result = __runInTimerFrame(frame, () => cb(...a));
     if (typeof result?.then === "function") {
       timer.running++;
@@ -1814,7 +1916,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
     });
   };
   arm(id, delay);
-  if (origin !== "" && ++__armSequence % __SWEEP_EVERY === 0) __sweepLost(origin);
+  __noteArmed(origin);
   return id;
 };
 // One id space and one cancel, because a caller can cross the two.
@@ -3752,9 +3854,11 @@ class DurableObjectState {
   // The timers this object made never run for the next one. A replacement that
   // is already built keeps its own.
   _dropTimers() {
-    const instance = __cell.instances[this._scope];
+    const cell = __weakGet(__stateCells, this);
+    if (cell === undefined) return;
+    const instance = __cell.instances[cell];
     if (instance === undefined || instance.__celldState === this)
-      __dropCellTimers(this._scope, false);
+      __dropCellTimers(cell, false);
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
@@ -3994,6 +4098,8 @@ function _instance(scope) {
 }
 async function _readyInstance(scope) {
   const inst = _instance(scope);
+  const context = String(__io_context_id());
+  if (context !== "") __recordOwner(context, inst.__celldState);
   await inst.__celldState._ready();
   return inst;
 }

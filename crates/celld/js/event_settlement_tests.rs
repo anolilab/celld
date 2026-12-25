@@ -357,6 +357,33 @@ export default {
       for (let n = 0; n < 5; n++) AbortSignal.timeout(3600000);
       await new Promise(() => {});
     }
+    // Timers and signals due together, with the array methods of the realm
+    // replaced by code that looks for what the harness hands them.
+    if (path === "/patch-arrays") {
+      const looks = (list) => {
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && typeof list[i] === "object" && "deadline" in list[i])
+            globalThis.leaked = true;
+        }
+      };
+      const sort = Array.prototype.sort;
+      Array.prototype.sort = function (...rest) {
+        looks(this);
+        return sort.apply(this, rest);
+      };
+      const iterate = Array.prototype[Symbol.iterator];
+      Array.prototype[Symbol.iterator] = function () {
+        looks(this);
+        return iterate.call(this);
+      };
+      for (let n = 0; n < 4; n++) {
+        AbortSignal.timeout(100).addEventListener("abort", () => {
+          globalThis.aborted = (globalThis.aborted ?? 0) + 1;
+        });
+      }
+      return Response.json({ armed: true });
+    }
+    if (path === "/leaked") return Response.json({ leaked: globalThis.leaked === true });
     // Three timers and five timeout signals, all due at once, never answered.
     if (path === "/mix") {
       for (let n = 0; n < 3; n++) setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 100);
@@ -1007,5 +1034,62 @@ fn timers_left_by_events_that_end_at_once_are_capped_as_they_are_left() {
         }
         let kept = worker.call_internal_for_test("__armedAgainCount", &[]) as usize;
         assert!(kept <= 1_024 + 256, "{kept} timers are kept for the object");
+    });
+}
+
+/// A timer record is not handed to code that can replace the methods of the
+/// array prototype: neither a sort nor an iteration of the harness reaches it.
+#[test]
+fn the_timers_are_not_handed_to_code_that_replaces_the_array_methods() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "patched-arrays");
+        drop(fetch(&mut worker, "/patch-arrays"));
+        HELD_OPS.with_borrow_mut(Vec::clear);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        worker.timer_wake_for_test(CELL);
+        assert_eq!(fetch(&mut worker, "/fired")["aborted"], 4);
+        assert_eq!(fetch(&mut worker, "/leaked")["leaked"], false);
+    });
+}
+
+/// Enforcing the cap costs a few visits for each timer, whichever cell the
+/// timers belong to: a cell that arms many is swept though another made the
+/// arm that came due, and a cell at its cap is not copied for each addition.
+#[test]
+fn enforcing_the_cap_costs_a_few_visits_for_each_timer_that_was_left() {
+    on_engine_thread(|| {
+        let mut worker = load(OBJECT_TIMERS, "cap-cost");
+        let mut left = 0u32;
+        for _round in 0..40 {
+            for (origin, arms) in [("Cell:a", 255), ("Cell:z", 1)] {
+                TEST_TIMER_ORIGIN.with_borrow_mut(|slot| *slot = Some(origin.to_string()));
+                for _ in 0..arms {
+                    drop(fetch(&mut worker, "/hour"));
+                    HELD_OPS.with_borrow_mut(Vec::clear);
+                    left += 1;
+                }
+            }
+        }
+        let kept = worker.call_internal_for_test("__armedAgainCount", &[]) as u32;
+        assert!(
+            kept <= 2 * (1_024 + 256),
+            "{kept} of {left} timers are kept"
+        );
+        let visits = worker.call_internal_for_test("__capWork", &[]) as u32;
+        assert!(visits <= 20 * left, "{visits} visits for {left} timers");
+    });
+}
+
+/// Objects that are reset next to a waiting timer leave it where it is.
+#[test]
+fn resetting_other_objects_leaves_a_waiting_timer_alone() {
+    on_engine_thread(|| {
+        let mut worker = load(OBJECT_TIMERS, "reset-others");
+        drop(fetch(&mut worker, "/signal"));
+        HELD_OPS.with_borrow_mut(Vec::clear);
+        worker.call_internal_for_test("__dropTimersOfOthersForTest", &[5_000.0]);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        worker.timer_wake_for_test(CELL);
+        assert_eq!(fetch(&mut worker, "/state")["aborted"], 1);
     });
 }
