@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! ES module resolution and compilation.
 //!
@@ -340,19 +341,20 @@ fn skip_trivia(mut text: &str) -> &str {
     }
 }
 
-/// An identifier at the start of `text`, and what follows it. Unicode
-/// identifiers are names too: `import { 変数 } from ...`.
+/// An identifier at the start of `text`, and what follows it. A character
+/// outside ASCII counts when it is not whitespace: ID_Continue also admits
+/// combining marks and joiners, so a stricter test would drop real bindings
+/// (`import { नमस्ते } from ...`). The stub quotes the name, so the scanner need
+/// not be strict.
 fn identifier(text: &str) -> Option<(&str, &str)> {
-    let mut chars = text.char_indices();
-    let (_, first) = chars.next()?;
-    if !(first == '$' || first == '_' || first.is_alphabetic()) {
+    let name_char = |c: char| {
+        c == '$' || c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace())
+    };
+    let first = text.chars().next()?;
+    if !name_char(first) || first.is_ascii_digit() {
         return None;
     }
-    let end = chars
-        .find(|&(_, c)| {
-            !(c == '$' || c == '_' || c == '\u{200c}' || c == '\u{200d}' || c.is_alphanumeric())
-        })
-        .map_or(text.len(), |(i, _)| i);
+    let end = text.find(|c: char| !name_char(c)).unwrap_or(text.len());
     Some(text.split_at(end))
 }
 
@@ -1436,6 +1438,21 @@ mod import_scan_tests {
         assert!(!scanned(src, "node:buffer")
             .iter()
             .any(|n| n == "1b" || n == "c-d"));
+    }
+
+    #[test]
+    fn identifiers_with_combining_marks_and_joiners_are_scanned() {
+        let src = "import { DurableObject as नमस्ते, e\u{301}, a\u{200d}b, RpcTarget } from \"cloudflare:workers\";";
+        assert_eq!(
+            scanned(src, "cloudflare:workers"),
+            names(&["DurableObject", "e\u{301}", "a\u{200d}b", "RpcTarget"])
+        );
+    }
+
+    #[test]
+    fn a_renamed_local_with_combining_marks_does_not_hide_later_names() {
+        let src = "import { A as नमस्ते, B } from \"node:buffer\";";
+        assert_eq!(scanned(src, "node:buffer"), names(&["A", "B"]));
     }
 
     #[test]
