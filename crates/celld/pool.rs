@@ -941,12 +941,23 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn pool() -> Pool {
+        pool_running("export default { fetch() { return new Response('ok'); } };")
+    }
+
+    pub(crate) fn pool_running(src: &str) -> Pool {
+        pool_with_tails(src, false)
+    }
+
+    pub(crate) fn pool_with_tails(src: &str, tail_reporting: bool) -> Pool {
         crate::runtime::init_v8();
-        let config = Arc::new(js::WorkerConfig::new(js::WorkerConfigOptions {
-            src: "export default { fetch() { return new Response('ok'); } };".to_string(),
-            script_name: "retire-test".to_string(),
-            ..Default::default()
-        }));
+        let config = Arc::new(
+            js::WorkerConfig::new(js::WorkerConfigOptions {
+                src: src.to_string(),
+                script_name: "retire-test".to_string(),
+                ..Default::default()
+            })
+            .with_tail_reporting(tail_reporting),
+        );
         Pool::new(
             crate::runtime::pool_limits(),
             std::time::Duration::from_secs(1),
