@@ -1659,9 +1659,8 @@ globalThis.setInterval = (cb, ms, ...a) => {
       round(true);
     },
   };
-  // One run of the callback. An interval whose callbacks pile up at the
-  // object's limit skips the round: the callback has not finished the last
-  // ones, so it is no later for it.
+  // One run of the callback. A round the object runs while its callbacks are
+  // at its limit is skipped.
   const round = (byObject) => {
     if (byObject && __saturated(origin)) {
       __log("warn",
