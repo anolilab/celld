@@ -37,6 +37,19 @@ async fn counter(fleet: &Fleet, node: usize, name: &str) -> Option<u64> {
     state["registry"]["counters"][name].as_u64()
 }
 
+/// New cells with names. A minted id skips the registry and the listing whenever
+/// every live lease writes the claim marker (a shadow node does), so the claims
+/// whose answer depends on the registry's gate are the ones of named cells.
+async fn named(fleet: &Fleet, node: usize, count: usize) {
+    for _ in 0..count {
+        let name = format!("named-{}", rand_name());
+        fleet
+            .get_json(node, &format!("/inside?name={name}"))
+            .await
+            .expect("a new named cell");
+    }
+}
+
 async fn spawn(fleet: &Fleet, node: usize, count: usize) -> Vec<String> {
     let spawned = fleet
         .get_json(node, &format!("/spawn?n={count}"))
@@ -76,7 +89,7 @@ async fn a_shadow_node_in_the_fleet_keeps_on_nodes_on_the_listing() {
         // The fleet view that decides is sampled every few seconds.
         tokio::time::sleep(Duration::from_secs(12)).await;
         let decided = counter(&fleet, 0, "guard_decided").await.expect("counter");
-        spawn(&fleet, 0, 40).await;
+        named(&fleet, 0, 40).await;
         assert_eq!(
             counter(&fleet, 0, "guard_decided").await,
             Some(decided),
@@ -97,7 +110,7 @@ async fn a_shadow_node_in_the_fleet_keeps_on_nodes_on_the_listing() {
             "the registry to decide claims again",
             Duration::from_secs(180),
             || async {
-                spawn(&fleet, 0, 5).await;
+                named(&fleet, 0, 5).await;
                 (counter(&fleet, 0, "guard_decided").await? > decided).then_some(())
             },
         )
