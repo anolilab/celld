@@ -1350,6 +1350,12 @@ pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
 /// only place a position in the root cell's space can be read; an embedded
 /// scope passes on the sample it was given, because its isolate cannot take
 /// one.
+/// Whether the storage of the cell `scope` is open in the isolate that is
+/// running: a cell the isolate hosts, a facet included.
+pub(crate) fn is_open(scope: &str) -> bool {
+    dbs(|databases| databases.borrow().contains_key(scope))
+}
+
 pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIdentity>> {
     let sample = write_position(scope)?;
     let observed = observed_position(scope, sample);

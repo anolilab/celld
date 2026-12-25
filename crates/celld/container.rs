@@ -2874,7 +2874,26 @@ pub fn process(id: u64) -> Option<Arc<ExecProcess>> {
     processes().lock().unwrap().get(&id).cloned()
 }
 
+/// The isolate each running process belongs to. The id of a process is a number
+/// the caller writes, so a process answers only the isolate that started it. An
+/// entry goes with its process, whoever ends it.
+fn process_owners() -> &'static Mutex<HashMap<u64, u64>> {
+    static OWNERS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+    OWNERS.get_or_init(Default::default)
+}
+
+/// Give the process `id` to the isolate `owner`.
+pub fn bind_process(id: u64, owner: u64) {
+    process_owners().lock().unwrap().insert(id, owner);
+}
+
+/// Whether the process `id` belongs to the isolate `owner`.
+pub fn process_owned_by(id: u64, owner: u64) -> bool {
+    process_owners().lock().unwrap().get(&id) == Some(&owner)
+}
+
 pub fn drop_process(id: u64) {
+    process_owners().lock().unwrap().remove(&id);
     processes().lock().unwrap().remove(&id);
 }
 

@@ -143,16 +143,6 @@ impl Declared {
         self.r2_buckets.contains(bucket)
     }
 
-    /// Whether `cell` is a cell of this script: its class is one the script
-    /// declared, or the class of its workflows. A stub that a cell of the script
-    /// minted lets a call act as that cell, and no cell of another script.
-    pub(super) fn hosts(&self, cell: &str) -> bool {
-        let Some((class, _)) = cell.split_once(':') else {
-            return false;
-        };
-        self.classes.contains(class) || class == crate::deploy::workflow_class(&self.script)
-    }
-
     /// Whether the script may route to `target`: a cell of a class it
     /// declared whose id the class's own namespace derived, or one of the
     /// exact cells its bindings name.
@@ -323,9 +313,10 @@ pub(super) fn op_cell_delegate(
     let cell = args.get(0).to_rust_string_lossy(scope);
     let on = args.get(1).boolean_value(scope);
     let context = event_context(scope);
-    // A call may act as a cell of this script, or of the runtime for the
-    // runtime's own events: the scope the harness names is checked here too.
-    if on && !runtime_event(&context) && !actor_runtime_state(scope).declared.hosts(&cell) {
+    // A call may act as a cell this isolate hosts, a facet included, or as one
+    // of the runtime for the runtime's own events: the scope the harness names
+    // is checked here too.
+    if on && !runtime_event(&context) && !crate::storage::is_open(&cell) {
         return loader_throw(
             scope,
             "this operation names a cell this script does not host",
@@ -874,18 +865,16 @@ mod tests {
             });
         }
 
-        /// The cell a call acts as is checked by the host: a cell of this
-        /// script, and no other.
+        /// The cell a call is told to act as is checked by the host: a cell whose
+        /// storage this isolate has open (a facet's too), and no other.
         #[test]
-        fn a_call_acts_only_as_a_cell_of_the_script_that_makes_it() {
+        fn a_call_acts_only_as_a_cell_this_isolate_hosts() {
             on_engine_thread(|| {
                 let mut worker = load();
-                let own = format!("{}:x", crate::deploy::workflow_class("caller"));
                 let out = worker.eval_internal_for_test(&format!(
                     r#"{ATTEMPT}
                     attempt("other", () => __celld.__cell_delegate("Another:x", true));
                     attempt("none", () => __celld.__cell_delegate("nocolon", true));
-                    attempt("own", () => __celld.__cell_delegate("{own}", true));
                     attempt("release", () => __celld.__cell_delegate("Another:x", false));
                     return out.join("\n");"#
                 ));
@@ -897,7 +886,6 @@ mod tests {
                     out.contains("none: this operation names a cell this script does not host"),
                     "{out}"
                 );
-                assert!(out.contains("own: reached"), "{out}");
                 assert!(out.contains("release: reached"), "{out}");
             });
         }
@@ -914,18 +902,11 @@ mod tests {
                     state,
                 )
                 .expect("room for one more loaded worker");
-                let own = format!("{}:x", crate::deploy::workflow_class("caller"));
-                let out = worker.eval_internal_for_test(&format!(
-                    r#"{ATTEMPT}
-                    __celld.__cell_delegate("{own}", true);
-                    attempt("abort", () => __celld.__facet_abort(
-                      {id}, "Facet", "{own}", "{own}", "name"));
-                    return out.join("\n");"#
-                ));
+                let host = worker.with_scope_for_test(|scope| crate::js::FacetHost::of(scope, id));
                 crate::js::loader_registry().lock().unwrap().remove(&id);
                 assert!(
-                    out.contains("abort: worker loader: unknown worker"),
-                    "{out}"
+                    matches!(host, Err(error) if error.contains("unknown worker")),
+                    "another isolate's Worker hosted a facet"
                 );
             });
         }

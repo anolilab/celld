@@ -58,3 +58,91 @@ async fn a_request_cannot_answer_with_the_body_of_another() {
     // The holder still reads its own body whole.
     assert_eq!(holder.await.unwrap(), format!("held {}", 2 * PIECE));
 }
+
+async fn get(server: &Server, path: &str) -> String {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client")
+        .get(server.url(path))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("GET {path}: {error}"))
+        .text()
+        .await
+        .expect("read body")
+}
+
+/// A request that waits for another and then reads its own body resumes in the
+/// other's turn: it is still the request that came with the body.
+#[tokio::test]
+async fn a_request_resumed_by_another_still_reads_its_own_body() {
+    let server = std::sync::Arc::new(
+        Server::start("stream-ownership", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await,
+    );
+    let waiting = {
+        let server = server.clone();
+        tokio::spawn(
+            async move { post(&server, "/gate-wait", b'w', Duration::from_millis(100)).await },
+        )
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(get(&server, "/gate-open").await, "opened");
+    assert_eq!(waiting.await.unwrap(), format!("gated {}", 2 * PIECE));
+}
+
+/// An object that reads the bodies of the events waiting for it in one batch.
+#[tokio::test]
+async fn an_object_reads_the_bodies_of_its_queued_events_in_one_batch() {
+    let server = std::sync::Arc::new(Server::start("stream-ownership", &[]).await);
+    let joiners: Vec<_> = (0..2)
+        .map(|_| {
+            let server = server.clone();
+            tokio::spawn(
+                async move { post(&server, "/do/join", b'j', Duration::from_millis(50)).await },
+            )
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        get(&server, "/do/run").await,
+        format!("[{0},{0}]", 2 * PIECE)
+    );
+    for joiner in joiners {
+        assert_eq!(joiner.await.unwrap(), format!("joined {}", 2 * PIECE));
+    }
+}
+
+/// A client that goes while the answer streams ends the stream the Worker
+/// produces: every one of them cancels the source, and none of them is logged
+/// as a failure.
+#[tokio::test]
+async fn every_client_that_leaves_cancels_the_stream_it_was_sent() {
+    use std::io::{Read, Write};
+    let server = Server::start("stream-ownership", &[]).await;
+    let port = server
+        .url("/")
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .trim_end_matches('/')
+        .parse::<u16>()
+        .unwrap();
+    const CLIENTS: usize = 10;
+    for _ in 0..CLIENTS {
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        socket
+            .write_all(b"GET /slow-out HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let mut buffer = [0_u8; 65536];
+        let _ = socket.read(&mut buffer);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(get(&server, "/cancelled").await, CLIENTS.to_string());
+    let log = server.log_text();
+    assert!(
+        !log.contains("waitUntil rejected"),
+        "a client that left was logged as a failure"
+    );
+}

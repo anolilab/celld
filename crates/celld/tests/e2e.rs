@@ -30,6 +30,7 @@ mod e2e {
     pub mod do_storage;
     pub mod dormant_resume;
     pub mod egress;
+    pub mod facet_stubs;
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;

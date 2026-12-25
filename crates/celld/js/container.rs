@@ -268,7 +268,7 @@ pub(super) fn op_container_exec(
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        exec_owners().lock().unwrap().insert(process.id, owner);
+        container::bind_process(process.id, owner);
         Ok::<String, String>(
             serde_json::json!({ "id": process.id, "pid": process.pid }).to_string(),
         )
@@ -276,17 +276,8 @@ pub(super) fn op_container_exec(
     rv.set(promise_for(scope, async_id));
 }
 
-/// The isolate each running process belongs to. The id of a process is a number
-/// the caller writes, so a process answers only the isolate that started it.
-fn exec_owners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
-    static OWNERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
-        std::sync::OnceLock::new();
-    OWNERS.get_or_init(Default::default)
-}
-
 fn owns_exec(scope: &mut v8::PinScope, id: u64) -> bool {
-    let owner = isolate_owner(scope);
-    exec_owners().lock().unwrap().get(&id) == Some(&owner)
+    container::process_owned_by(id, isolate_owner(scope))
 }
 
 // The process ops below are unrefed like `monitor()`: a handler awaits
@@ -391,7 +382,6 @@ pub(super) fn op_container_exec_drop(
 ) {
     let id = number_arg(scope, &args, 0);
     if owns_exec(scope, id) {
-        exec_owners().lock().unwrap().remove(&id);
         container::drop_process(id);
     }
 }

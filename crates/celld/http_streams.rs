@@ -1091,8 +1091,29 @@ impl HttpStreamService {
         }
     }
 
+    /// How many handles on the writer of a response stream are alive.
+    #[cfg(test)]
+    pub(crate) fn writer_handles(&self, stream_id: u64) -> Option<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .response_writers
+            .get(&stream_id)
+            .map(|writer| writer.writer.strong_count())
+    }
+
+    /// The request that claimed `stream_id`, if one did.
+    pub(crate) fn request_of(&self, stream_id: u64) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .owners
+            .get(&stream_id)
+            .and_then(|held| held.request)
+    }
+
     /// Whether `stream_id` is a stream the isolate `owner` may use, from the
-    /// request `request`. Another isolate's stream, another request's body, one
+    /// request `request` (`None` when the running request is not known). Another isolate's stream, another request's body, one
     /// nobody owns yet and one that does not exist all answer the same, and
     /// none is disturbed by the question.
     pub(crate) fn owned_by(&self, stream_id: u64, owner: u64, request: Option<u64>) -> bool {
@@ -1102,7 +1123,9 @@ impl HttpStreamService {
             .owners
             .get(&stream_id)
             .is_some_and(|held| {
-                held.isolate == owner && held.request.is_none_or(|claimed| Some(claimed) == request)
+                held.isolate == owner
+                    && request
+                        .is_none_or(|request| held.request.is_none_or(|claimed| claimed == request))
             })
     }
 

@@ -393,6 +393,32 @@ fn rpc_signal_owners() -> &'static std::sync::Mutex<HashMap<RequestId, u64>> {
     RPC_SIGNAL_OWNERS.get_or_init(Default::default)
 }
 
+/// Let go of every signal an isolate made, as it would have itself: the
+/// receivers are told the source is gone, and neither the signal nor its owner
+/// stays behind.
+fn release_signals_of(owner: u64) {
+    let made: Vec<RequestId> = {
+        let mut owners = rpc_signal_owners().lock().unwrap();
+        let made: Vec<RequestId> = owners
+            .iter()
+            .filter(|(_, maker)| **maker == owner)
+            .map(|(signal, _)| *signal)
+            .collect();
+        for signal in &made {
+            owners.remove(signal);
+        }
+        made
+    };
+    for signal in made {
+        let state = rpc_signals().lock().unwrap().remove(&signal);
+        if let Some(RpcSignalState::Live(subscribers)) = state {
+            for subscriber in subscribers.into_values() {
+                let _ = subscriber.send(None);
+            }
+        }
+    }
+}
+
 /// A signal id: 128 random bits. It travels in the marker that sends the
 /// signal, and is the only way to name the signal, so one that was not sent to
 /// a caller cannot be written by it.
@@ -520,9 +546,14 @@ fn reject_unknown_stream(
 }
 
 /// Whether the calling isolate, in the request that is running, may use
-/// `stream_id`.
+/// `stream_id`. The request counts only when the running code carries a token
+/// that says which request it is: code without one can be a request resumed by
+/// another request's turn, and is held to its isolate alone.
 fn owns_stream(scope: &mut v8::PinScope, stream_id: u64) -> bool {
-    let request = body_owner_context(scope).map(|context| context.owner_id());
+    let known = tmp_token_id(scope).is_some() || reaction_continuation_id(scope).is_some();
+    let request = known
+        .then(|| body_owner_context(scope).map(|context| context.owner_id()))
+        .flatten();
     http_stream_service().owned_by(stream_id, isolate_owner(scope), request)
 }
 
@@ -3054,6 +3085,7 @@ impl Drop for WorkerIsolate {
         // In-flight child calls hold their own receiver clones and finish
         // normally; this removes only the registry's ownership reference.
         let loaded_children = take_loader_owner(&self.loader_owner);
+        release_signals_of(self.loader_owner.id);
         let limit = self.original_heap_limit;
         {
             let (mut locker, _cells) = self.lock();
@@ -5230,8 +5262,11 @@ fn begin<'s>(
     );
     if let Some(stream_id) = body.stream_id() {
         // The body reaches this isolate here: it is the isolate's from now on.
-        http_stream_service().bind_owner(stream_id, isolate_owner(tc));
+        let service = http_stream_service();
+        service.bind_owner(stream_id, isolate_owner(tc));
         context.own_body_stream(stream_id);
+        // A request's body is the request's: the claim names it.
+        service.bind_request(stream_id, context.owner_id());
     }
     let guard = CurrentGuard::enter(context.clone());
     install_io_context(tc, &context);
@@ -7048,6 +7083,21 @@ impl Worker {
     /// Collect objects left by cell adoption after an isolate becomes full.
     /// The pool calls this when completed adoptions reach the resident limit,
     /// because collecting after every adoption slows activation.
+    /// Run `body` in this isolate's context with a scope, for a test that calls a
+    /// host function that takes one.
+    #[cfg(test)]
+    pub(crate) fn with_scope_for_test<R>(
+        &mut self,
+        body: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+    ) -> R {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        body(cs)
+    }
+
     pub(crate) fn settle_heap(&mut self) {
         let (mut locker, _cells) = self.lock();
         settle_isolate_heap(&mut locker);
@@ -10457,6 +10507,7 @@ fn op_http_stream_tee(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let service = http_stream_service();
+    let claimed_by = service.request_of(stream_id);
     let source = owns_stream(scope, stream_id)
         .then(|| service.checkout_transfer(stream_id, None).ok())
         .flatten();
@@ -10480,13 +10531,23 @@ fn op_http_stream_tee(
     let owner = isolate_owner(scope);
     service.bind_owner(ids.0, owner);
     service.bind_owner(ids.1, owner);
+    // Copies of a request's body are that request's, as the source was.
+    if let Some(request) = claimed_by {
+        service.bind_request(ids.0, request);
+        service.bind_request(ids.1, request);
+    }
     // Copies of a request-owned source are the request's, as the source was.
     // Copies of an unowned source (a fetch response) stay unowned and readable,
     // but the request that teed them is remembered: when it ends they become
     // orphans, which another tee may fail to get room. No request, or a
-    // retired one, makes them orphans at once.
-    if !current_context().replace_body_stream(stream_id, &service, ids) {
-        match body_owner_context(scope) {
+    // retired one, makes them orphans at once. One context decides both: the
+    // one the ownership check above looked at.
+    let context = body_owner_context(scope);
+    let replaced = context
+        .as_ref()
+        .is_some_and(|context| context.replace_body_stream(stream_id, &service, ids));
+    if !replaced {
+        match context {
             Some(context) => context.note_unowned_tee(budget, ids),
             None => budget.orphan(ids),
         }
@@ -10555,9 +10616,13 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
-    if !owns_stream(scope, stream_id) {
-        return reject_unknown_stream(scope, &mut rv, stream_id);
-    }
+    // A stream this isolate does not own answers as one that is gone, which a
+    // write has always answered with its consumer's cancellation.
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
@@ -10604,9 +10669,13 @@ fn op_response_stream_close(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let error = args.get(1).to_rust_string_lossy(scope);
-    if !owns_stream(scope, stream_id) {
-        return reject_unknown_stream(scope, &mut rv, stream_id);
-    }
+    // As a write: a stream this isolate does not own is one that is gone, and
+    // closing one that is gone succeeds.
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
     let close = response_stream_close(http_stream_service(), stream_id, error);
     let id = asyncrt::enqueue(async move {
         close.await?;
@@ -12597,7 +12666,6 @@ impl IoContext {
         let Some(claim) = claim_http_stream(stream_id) else {
             return;
         };
-        http_stream_service().bind_request(stream_id, self.owner_id());
         let replaced = self.body_streams.lock().unwrap().insert(stream_id, claim);
         // Releasing a claim can drop an arbitrary source. Keep that work out
         // of the request-ownership lock.
@@ -12636,10 +12704,7 @@ impl IoContext {
             let mut owned = self.body_streams.lock().unwrap();
             branch_claims
                 .into_iter()
-                .filter_map(|(branch, claim)| {
-                    service.bind_request(branch, self.owner_id());
-                    owned.insert(branch, claim)
-                })
+                .filter_map(|(branch, claim)| owned.insert(branch, claim))
                 .collect::<Vec<_>>()
         };
         // The original entry was consumed by tee, so releasing this claim is

@@ -10,6 +10,16 @@ fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
     std::thread::spawn(test).join().expect("engine thread");
 }
 
+/// Run the operations the last snippet started, which the host would run.
+fn settle() {
+    let rt = crate::asyncrt::install_test_host_runtime();
+    for (_, future, ..) in crate::asyncrt::drain_spawns() {
+        let _ = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(500), future).await
+        });
+    }
+}
+
 fn load(script: &str) -> Worker {
     let config = WorkerConfig::new(WorkerConfigOptions {
         src: "export default { fetch() { return new Response('ok'); } };".to_string(),
@@ -92,25 +102,28 @@ fn a_body_claimed_by_a_request_is_not_another_requests() {
     on_engine_thread(|| {
         let mut worker = load("streams-requests");
         let id = make_stream(&mut worker);
-        let (first, second) = (IoContext::new(), IoContext::new());
-        http_stream_service().bind_request(id, first.owner_id());
-        let probe = format!(
-            r#"{TRY}
-            attempt("tee", () => __celld.__http_stream_tee({id}));
-            return out.join("\n");"#
-        );
-        let out = {
-            let _request = CurrentGuard::enter(second);
-            worker.eval_internal_for_test(&probe)
-        };
+        let owner = worker.with_scope_for_test(isolate_owner);
+        let (first, second) = (IoContext::new().owner_id(), IoContext::new().owner_id());
+        let service = http_stream_service();
         assert!(
-            out.contains("tee: response stream is no longer available"),
-            "{out}"
+            service.owned_by(id, owner, Some(second)),
+            "unclaimed: any request"
         );
-        assert!(registered(id));
-        let _request = CurrentGuard::enter(first);
-        let out = worker.eval_internal_for_test(&probe);
-        assert!(!out.contains("no longer available"), "{out}");
+        service.bind_request(id, first);
+        assert!(service.owned_by(id, owner, Some(first)));
+        assert!(
+            !service.owned_by(id, owner, Some(second)),
+            "another request's body"
+        );
+        assert!(
+            service.owned_by(id, owner, None),
+            "code that does not know its request is held to its isolate"
+        );
+        assert!(
+            !service.owned_by(id, owner + 1, Some(first)),
+            "another isolate's body"
+        );
+        assert_eq!(service.request_of(id), Some(first));
     });
 }
 
@@ -215,5 +228,198 @@ fn two_signals_do_not_name_each_other() {
         assert!(ids
             .windows(2)
             .all(|pair| pair[1] != pair[0].wrapping_add(1)));
+    });
+}
+
+/// What an isolate got from `op` on the stream `id`, once the promise settled.
+fn outcome_of(worker: &mut Worker, op: &str, id: u64) -> String {
+    worker.eval_internal_for_test(&format!(
+        r#"globalThis.__outcome = "pending";
+        try {{
+          __celld.{op}({id}, new Uint8Array([1])).then(
+            () => {{ globalThis.__outcome = "answered"; }},
+            (error) => {{ globalThis.__outcome = "refused: " + error.message; }});
+        }} catch (error) {{ globalThis.__outcome = "threw: " + error.message; }}
+        return "";"#
+    ));
+    worker.eval_internal_for_test("return globalThis.__outcome;")
+}
+
+#[test]
+fn a_read_of_another_isolates_stream_is_refused_at_once() {
+    on_engine_thread(|| {
+        let (mut mine, mut other) = (load("reads-mine"), load("reads-other"));
+        let id = make_stream(&mut mine);
+        let out = outcome_of(&mut other, "__http_stream_read", id);
+        assert!(out.starts_with("refused: HTTP stream"), "{out}");
+        assert_eq!(outcome_of(&mut mine, "__http_stream_read", id), "pending");
+        mine.eval_internal_for_test(&format!("__celld.__http_stream_cancel({id}); return '';"));
+    });
+}
+
+#[test]
+fn a_write_to_another_isolates_stream_delivers_nothing() {
+    on_engine_thread(|| {
+        let rt = crate::asyncrt::install_test_host_runtime();
+        let (mut mine, mut other) = (load("writes-mine"), load("writes-other"));
+        let read = |id: u64, wait_ms: u64| {
+            rt.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(wait_ms),
+                    http_stream_read(http_stream_service(), id),
+                )
+                .await
+            })
+        };
+        let write = "__celld.__response_stream_write(ID, new Uint8Array([7, 7])).catch(() => {}); return '';";
+        let foreign = make_stream(&mut mine);
+        other.eval_internal_for_test(&write.replace("ID", &foreign.to_string()));
+        settle();
+        assert!(
+            read(foreign, 500).is_err(),
+            "another isolate's write reached the stream"
+        );
+        // The owner's write does, which is what makes the check above mean something.
+        let own = make_stream(&mut mine);
+        mine.eval_internal_for_test(&write.replace("ID", &own.to_string()));
+        settle();
+        let delivered = read(own, 3000)
+            .expect("the owner's write arrives")
+            .expect("read");
+        assert_eq!(delivered, Some(vec![7, 7]));
+    });
+}
+
+#[test]
+fn another_isolate_cannot_close_or_watch_a_response_stream() {
+    on_engine_thread(|| {
+        let (mut mine, mut other) = (load("closes-mine"), load("closes-other"));
+        let id = make_stream(&mut mine);
+        assert_eq!(http_stream_service().writer_handles(id), Some(1));
+        other.eval_internal_for_test(&format!(
+            "__celld.__response_stream_closed({id}).catch(() => {{}}); \
+             __celld.__response_stream_close({id}, '').catch(() => {{}}); return '';"
+        ));
+        // Watching the stream takes a handle on its writer until the answer
+        // comes, so another isolate's watch would show here before it is run.
+        assert_eq!(
+            http_stream_service().writer_handles(id),
+            Some(1),
+            "another isolate is watching the stream"
+        );
+        settle();
+        assert!(registered(id), "another isolate closed the stream");
+        // The owner can watch it.
+        mine.eval_internal_for_test(&format!(
+            "__celld.__response_stream_closed({id}).catch(() => {{}}); return '';"
+        ));
+        assert_eq!(http_stream_service().writer_handles(id), Some(2));
+        mine.eval_internal_for_test(&format!("__celld.__http_stream_cancel({id}); return '';"));
+    });
+}
+
+/// What the host takes as the body of an answer: only a stream of the isolate
+/// that answers.
+fn hand_back(worker: &mut Worker, id: u64) -> Result<bool, String> {
+    worker.with_scope_for_test(|scope| {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        let value = run_internal_snippet(
+            tc,
+            &format!(
+                r#"const request = __celld.__makeIncomingRequest(
+                  "http://x/", "POST", undefined, "[]", {id});
+                return new Response(request.body);"#
+            ),
+        )
+        .expect("a response");
+        read_response(tc, value)
+            .map(|response| response.stream.is_some())
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[test]
+fn an_answer_takes_only_a_stream_of_the_isolate_that_gives_it() {
+    on_engine_thread(|| {
+        let (mut mine, mut other) = (load("answers-mine"), load("answers-other"));
+        let id = make_stream(&mut mine);
+        let refused = hand_back(&mut other, id).expect_err("another isolate's stream");
+        assert!(refused.contains("no longer available"), "{refused}");
+        assert!(registered(id), "the stream was taken");
+        assert_eq!(hand_back(&mut mine, id), Ok(true));
+    });
+}
+
+#[test]
+fn a_process_answers_only_the_isolate_that_started_it() {
+    on_engine_thread(|| {
+        let mut worker = load("process-owner");
+        let id = 999_000_111_u64;
+        crate::container::bind_process(id, u64::MAX);
+        worker.eval_internal_for_test(&format!("__celld.__container_exec_drop({id}); return '';"));
+        assert!(
+            crate::container::process_owned_by(id, u64::MAX),
+            "another isolate dropped the process"
+        );
+        crate::container::drop_process(id);
+        assert!(
+            !crate::container::process_owned_by(id, u64::MAX),
+            "the owner of a process that ended stays behind"
+        );
+    });
+}
+
+#[test]
+fn an_isolate_that_goes_takes_its_signals_with_it() {
+    on_engine_thread(|| {
+        let mut worker = load("signals-gone");
+        let id = worker.eval_internal_for_test("return __celld.__rpc_signal_new();");
+        let signal = parse_request_id(&id).expect("a signal id");
+        assert!(rpc_signal_owners().lock().unwrap().contains_key(&signal));
+        drop(worker);
+        assert!(!rpc_signal_owners().lock().unwrap().contains_key(&signal));
+        assert!(rpc_signals().lock().unwrap().get(&signal).is_none());
+    });
+}
+
+/// A request that starts with a streamed body: the body is the isolate's, and
+/// the request's.
+#[test]
+fn a_body_that_comes_with_a_request_is_bound_to_its_isolate_and_its_request() {
+    on_engine_thread(|| {
+        let mut worker = load("body-binding");
+        let id = register_body_stream(Box::pin(futures_util::stream::pending()))
+            .expect("a registered body");
+        let owner = worker.with_scope_for_test(isolate_owner);
+        assert!(
+            !http_stream_service().owned_by(id, owner, None),
+            "owned before it arrived"
+        );
+        let (reply, _receive) = tokio::sync::oneshot::channel();
+        let job = crate::WorkerJob::Fetch {
+            queued_at: std::time::Instant::now(),
+            entrypoint: None,
+            invocation_limits: None,
+            url: "http://test/".to_string(),
+            method: "POST".to_string(),
+            body: RequestBody::Stream(id),
+            headers: Vec::new(),
+            request_id: None,
+            tail_report: None,
+            reply,
+        };
+        let (entry, started) = worker.turn_begin(job, None);
+        drop(started);
+        assert!(
+            http_stream_service().owned_by(id, owner, None),
+            "not the isolate's"
+        );
+        assert!(
+            http_stream_service().request_of(id).is_some(),
+            "not the request's"
+        );
+        assert!(!http_stream_service().owned_by(id, owner + 1, None));
+        drop(entry);
     });
 }
