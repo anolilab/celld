@@ -48,8 +48,16 @@ APIs, and Wrangler configuration.
   Worker and a Worker entrypoint RPC call get `CELLD_BACKGROUND_BUDGET_S`
   (default 30, the Workers limit). A Durable Object may run far longer, so a
   Durable Object fetch or RPC call, a queue batch, an inbound email, a
-  WebSocket message and an alarm get `CELLD_HANDLER_BUDGET_S`; a tail delivery
-  ends after 30 s from its start, or at that budget if it is shorter. An answer that carries a streamed body, a
+  WebSocket message and an alarm get `CELLD_HANDLER_BUDGET_S`. A tail delivery
+  to a Worker named in `tail_consumers` ends after 30 s from its start, or at
+  that budget if it is shorter; a `tail()` that a Dynamic Worker names in
+  `WorkerCode.tails` is an ordinary call, bounded by the handler budget and not
+  by 30 s. An event that loads a Dynamic Worker with `tails` must outlive the
+  child, whose report exists only after the child's own `waitUntil` work has
+  ended, so all of its `waitUntil` work, not only the delivery, gets the longer
+  of `CELLD_HANDLER_BUDGET_S` and `CELLD_BACKGROUND_BUDGET_S` plus 5 s, counted
+  from its answer, whatever kind of event it is. At the defaults that is the
+  handler budget, as for any other event. An answer that carries a streamed body, a
   WebSocket the request asked for, or a Durable Object RPC reply with a stream
   or stub has no limit but the work itself, and that exemption is not withdrawn
   when the stream ends, the client leaves or the host refuses the upgrade. A
