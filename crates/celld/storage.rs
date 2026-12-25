@@ -1352,6 +1352,12 @@ pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))
 }
 
+/// Whether the storage of the cell `scope` is open in the isolate that is
+/// running: a cell the isolate hosts, a facet included.
+pub(crate) fn is_open(scope: &str) -> bool {
+    dbs(|databases| databases.borrow().contains_key(scope))
+}
+
 /// The identity a facet of `scope` inherits, including the root cell's gate
 /// sample. A file-backed cell samples its own connection here, which is the
 /// only place a position in the root cell's space can be read; an embedded

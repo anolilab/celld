@@ -1,0 +1,16 @@
+{
+  "name": "timer-lifecycle",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "LC", "class_name": "Lifecycle" },
+      { "name": "FLAKY", "class_name": "Flaky" },
+      { "name": "BLOCKY", "class_name": "Blocky" },
+      { "name": "LATE", "class_name": "Late" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle", "Flaky", "Blocky", "Late"] }]
+}

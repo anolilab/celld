@@ -453,6 +453,107 @@ async fn a_streamed_response_fed_by_wait_until_work_is_not_ended_by_the_budget()
     );
 }
 
+/// `AbortSignal.timeout` is not work an answered event waits for. An object
+/// that answers and leaves one armed for an hour must not pin a superseded
+/// generation until the retire deadline ends it.
+#[tokio::test]
+async fn an_answered_durable_object_event_with_a_leftover_abort_timeout_does_not_pin_a_superseded_generation(
+) {
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            // Far past the time the generation is given to free, so only the
+            // event retiring can free it.
+            ("CELLD_RETIRE_DEADLINE_S", "300"),
+            ("CELLD_DEPLOY_MAX_AGE_S", MAX_AGE_S),
+            ("CELLD_HANDLER_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/do-abort-timeout").await, "armed");
+
+    redeploy(&server).await;
+
+    wait_until(
+        "the generation held by the object's abort timeout to be freed",
+        Duration::from_secs(30),
+        || async {
+            let state = state(&server).await;
+            state["deployment"]["draining"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !server.log_text().contains("retire_deadline_forced"),
+        "the deadline, not the event leaving, freed the generation"
+    );
+}
+
+/// `AbortSignal.timeout` converts its delay as `setTimeout` does, so one that
+/// does not fit a signed 32-bit integer fires at once and not in weeks.
+#[tokio::test]
+async fn an_abort_timeout_whose_delay_overflows_fires_at_once() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(20),
+        get_within_budget(
+            &reqwest::Client::new(),
+            &server.url("/do-abort-timeout-big"),
+        ),
+    )
+    .await
+    .expect("the timeouts did not fire");
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body, "aborted,aborted");
+}
+
+/// The timeout still fires for a handler that waits on it alone.
+#[tokio::test]
+async fn an_abort_timeout_a_handler_waits_on_alone_still_fires() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    assert_eq!(server.get_text("/do-abort-timeout-fires").await, "aborted");
+}
+
+/// A listener of an `AbortSignal.timeout` that throws does not stop the signal
+/// from aborting, and its error is reported.
+#[tokio::test]
+async fn an_abort_timeout_listener_that_throws_is_reported_and_the_signal_still_aborts() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    assert_eq!(server.get_text("/do-abort-timeout-throws").await, "true");
+    wait_until(
+        "the listener's error to be reported",
+        Duration::from_secs(10),
+        || async {
+            server
+                .log_text()
+                .contains("abort listener failed")
+                .then_some(())
+        },
+    )
+    .await;
+}
+
+/// A Worker that calls an entrypoint of its own isolate which waits only for an
+/// `AbortSignal.timeout` is not hung: the signal fires, and the call returns.
+#[tokio::test]
+async fn an_entrypoint_call_waiting_for_an_abort_timeout_is_not_cancelled_as_hung() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    for path in ["/entry-abort-timeout", "/entry-abort-timeout-wait-until"] {
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(20),
+            get_within_budget(&reqwest::Client::new(), &server.url(path)),
+        )
+        .await
+        .expect("the call did not return");
+        assert!(status.is_success(), "{path}: {status} {body}");
+        assert_eq!(body, "aborted", "{path}");
+    }
+}
+
 /// A request running when its object is moved to the new deployment by force
 /// is ended, though its client is still connected: the node answers 503 with
 /// `Retry-After` and says why, and asking again is served.
@@ -666,6 +767,48 @@ async fn a_promise_for_work_of_an_ended_event_rejects_instead_of_staying_pending
         get_within_budget(&reqwest::Client::new(), &server.url("/await-stash")).await;
     assert!(status.is_success(), "{status} {body}");
     assert_eq!(body, "rejected: The client has disconnected");
+}
+
+/// An object starts a readiness timer in its first request and every request
+/// waits on it. When that request's client hangs up, the event ends and its
+/// timer is rejected. The timer still fires at its deadline, not before and
+/// not never, so the next request neither answers early nor waits for its
+/// whole budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lazily_started_timer_settles_when_the_request_that_started_it_is_ended() {
+    let mut vars = vec![
+        ("CELLD_OPERATOR_TOKEN", TOKEN),
+        ("CELLD_HANDLER_BUDGET_S", "3"),
+    ];
+    vars.extend_from_slice(ONE_ISOLATE);
+    let server = Server::start("retire", &vars).await;
+    let started = std::time::Instant::now();
+    let waiting = start_waiting(&server, "/do-lazy-init");
+    wait_for_text(
+        &server,
+        "the first request to start the timer",
+        "/do-lazy-state",
+        "waiting",
+    )
+    .await;
+    hang_up(waiting).await;
+    wait_for_text(
+        &server,
+        "the hang-up to end the first request",
+        "/do-lazy-state",
+        "aborted",
+    )
+    .await;
+
+    let (status, body) =
+        get_within_budget(&reqwest::Client::new(), &server.url("/do-lazy-init")).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(body, "ready");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1400),
+        "the readiness timer fired early, after {:?}",
+        started.elapsed()
+    );
 }
 
 /// The handlers a rejected wait runs, when the client hangs up, run inside

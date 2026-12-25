@@ -191,8 +191,9 @@ stopped.
   the operations of its event, nested transactions, and the calls of a stub that
   it created. A transaction that awaits something only a waiting event can give
   ends at the 30-second limit. The error then says how many operations the
-  transaction held back, the node logs `transaction_limit`, and the waiting
-  events fail, because the object was reset.
+  transaction held back, and the node logs `transaction_limit`. The object is
+  reset, so an event that waited gets that error as the result of its operation,
+  or, after a timer, an error from its next storage call.
 - A call that waits for its turn is refused when its event is aborted or
   retired, or when its client has gone before the event answered, so a client
   that retries does not run it twice. The exception for `waitUntil` is per event,

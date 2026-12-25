@@ -4529,7 +4529,7 @@ stamp(globalThis.ReadableStream, {
     ["state", (v) =>
       v._errored ? "errored" : v._closed ? "closed" : "readable"],
     ["supportsBYOB", (v) =>
-      v.__celldBodyBytes !== undefined || v.__celldStreamId !== undefined],
+      v.__celldBodyBytes !== undefined || __celld.__hostStreamId(v) !== undefined],
     ["length", (v) =>
       v._expectedLength === undefined
         ? undefined

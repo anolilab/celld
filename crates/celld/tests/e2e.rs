@@ -1,6 +1,7 @@
 //! End-to-end tests: fixture Workers served by the real `celld dev` binary.
 
 mod e2e {
+    pub mod abort_timeout;
     pub mod ai;
     pub mod alarms;
     pub mod assets_binding;
@@ -31,6 +32,8 @@ mod e2e {
     pub mod do_storage;
     pub mod dormant_resume;
     pub mod egress;
+    pub mod facet_stubs;
+    pub mod facet_timers;
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;
@@ -62,8 +65,10 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod stream_ownership;
     pub mod stub_tables;
     pub mod telemetry_http;
+    pub mod timer_lifecycle;
     pub mod transaction_overlap;
     pub mod transaction_resume;
     pub mod transform_backpressure;

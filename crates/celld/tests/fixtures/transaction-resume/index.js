@@ -125,6 +125,23 @@ export class Cell extends DurableObject {
         else if (via !== "stub") this.insert(label);
         return Response.json({ inside, waited: Date.now() - started >= 1000 });
       }
+      // Leaves a timer behind: the event waits for nothing, until it is ended.
+      case "/timer":
+        setTimeout(() => {
+          this.log.push(this.open ? "timer inside" : "timer outside");
+          this.insert("timer");
+        }, ms);
+        this.parked++;
+        await new Promise(() => {});
+        return new Response("not reached");
+      // Runs for a moment first, so it takes over the timers that are due soon.
+      case "/hold-later":
+        await pause(100);
+        return new Response(await this.hold(wait(1500), false));
+      // Holds a transaction open after its answer.
+      case "/hold-on":
+        this.ctx.waitUntil(this.hold(wait(1500), false));
+        return new Response("holds");
       case "/hold":
         return new Response(await this.hold(wait(1500), param("end") === "commit"));
       // A block that goes on after its transaction has ended.
@@ -139,10 +156,18 @@ export class Cell extends DurableObject {
       case "/own": {
         const before = pause(100);
         const steps = [];
+        const callback = new Promise((resolve) => {
+          setTimeout(() => {
+            this.insert("timer");
+            resolve();
+          }, 150);
+        });
         await storage.transaction(async (t) => {
           await pause(20);
           await before;
           steps.push("operation");
+          await callback;
+          steps.push("timer");
           await t.transaction(async () => {
             await pause(20);
             this.insert("nested");

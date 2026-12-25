@@ -174,6 +174,101 @@ async fn a_client_that_leaves_ends_a_waiting_event_at_once() {
     assert_eq!(server.get_json::<Value>("/rows").await, json!(["stays"]));
 }
 
+/// The callback of the timer that an ended event left ran once, after the
+/// transaction, and what it wrote is there.
+async fn the_timer_ran_outside(server: &Server) {
+    wait_until("the timer", Duration::from_secs(15), || async {
+        let log: Value = server.get_json("/log").await;
+        (log != json!([])).then_some(())
+    })
+    .await;
+    assert_eq!(
+        server.get_json::<Value>("/log").await,
+        json!(["timer outside"])
+    );
+    assert_eq!(server.get_json::<Value>("/rows").await, json!(["timer"]));
+}
+
+/// An event that leaves a timer for the time `at`, and whose client has gone.
+async fn leave_a_timer(server: &Server, at: u128) {
+    let gone = send(server, &format!("/timer?at={at}"));
+    parked(server, 1).await;
+    gone.abort();
+    // The event is ended within a tick of the driver.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+}
+
+/// The object runs a timer that no live event took in an event of its own.
+#[tokio::test]
+async fn a_timer_the_object_runs_itself_waits() {
+    let server = start().await;
+    let from = clock() + 3500;
+    leave_a_timer(&server, from).await;
+    // It begins more than a second before the timer is due, and leaves it.
+    assert_eq!(
+        server.get_text(&format!("/hold?at={}", from + 1500)).await,
+        "rolled back"
+    );
+    the_timer_ran_outside(&server).await;
+}
+
+/// A live event takes over a timer that is due soon, and then opens a
+/// transaction. The callback belongs to the object, not to that transaction.
+#[tokio::test]
+async fn a_timer_the_host_armed_for_the_event_of_a_transaction_waits() {
+    let server = start().await;
+    let from = clock() + 3500;
+    leave_a_timer(&server, from).await;
+    tokio::time::sleep(Duration::from_millis(
+        (from - 700).saturating_sub(clock()) as u64
+    ))
+    .await;
+    assert_eq!(
+        server
+            .get_text(&format!("/hold-later?at={}", from + 1500))
+            .await,
+        "rolled back"
+    );
+    the_timer_ran_outside(&server).await;
+}
+
+/// The timer of an event is due while the event waits, and the event is ended
+/// before the transaction is, by its client or by its budget. The object still
+/// runs the callback.
+#[tokio::test]
+async fn a_timer_that_waited_outlives_its_event() {
+    let server = start().await;
+    let from = clock() + 2500;
+    let gone = send(&server, &format!("/timer?at={from}"));
+    parked(&server, 1).await;
+    let holder = send(&server, &format!("/hold?at={}", from + 2500));
+    tokio::time::sleep(Duration::from_millis(
+        (from + 800).saturating_sub(clock()) as u64
+    ))
+    .await;
+    gone.abort();
+    assert_eq!(answer("the holder", holder).await.1, "rolled back");
+    the_timer_ran_outside(&server).await;
+
+    let server = Server::start("transaction-resume", &[("CELLD_HANDLER_BUDGET_S", "4")]).await;
+    let from = clock();
+    let ended = send(&server, &format!("/timer?at={}", from + 2500));
+    parked(&server, 1).await;
+    tokio::time::sleep(Duration::from_millis(
+        (from + 1500).saturating_sub(clock()) as u64
+    ))
+    .await;
+    assert_eq!(
+        server
+            .get_text(&format!("/hold-on?at={}", from + 5000))
+            .await,
+        "holds"
+    );
+    let (_, text) = answer("the event past its budget", ended).await;
+    assert!(text.contains("budget"), "{text}");
+    the_timer_ran_outside(&server).await;
+}
+
 /// Its operations, those it started before, nested transactions, a stub another
 /// object calls back, `waitUntil` work and a facet: a transaction waits for all
 /// of them, so none may wait for it.
@@ -184,12 +279,20 @@ async fn what_belongs_to_a_transaction_does_not_wait_for_it() {
         answer("the transaction", send(&server, "/own")).await,
         (
             200,
-            json!(["operation", "nested", "callback", "waitUntil", "facet"]).to_string()
+            json!([
+                "operation",
+                "timer",
+                "nested",
+                "callback",
+                "waitUntil",
+                "facet"
+            ])
+            .to_string()
         )
     );
     assert_eq!(
         server.get_json::<Value>("/rows").await,
-        json!(["nested", "reentrant", "callback", "waitUntil"])
+        json!(["timer", "nested", "reentrant", "callback", "waitUntil"])
     );
 }
 
@@ -262,7 +365,10 @@ async fn a_transaction_that_waits_for_a_waiting_event_ends_at_its_limit() {
         text.contains("waited for too long") && text.contains("held back 1 finished operation"),
         "{text}"
     );
-    let _ = answer("the provider", provider).await;
+    assert_eq!(
+        answer("the provider", provider).await,
+        (200, "provided".into())
+    );
     let log = server.log_text();
     assert!(
         log.lines()
