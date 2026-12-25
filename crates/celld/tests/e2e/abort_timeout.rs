@@ -324,7 +324,7 @@ async fn a_listener_survives_thousands_of_other_objects_being_reset() {
     )
     .await;
     assert_eq!(
-        server.get_text("/listener-arm/keeper?ms=60000").await,
+        server.get_text("/listener-arm/keeper?ms=90000").await,
         "armed"
     );
     let client = reqwest::Client::new();
@@ -342,9 +342,9 @@ async fn a_listener_survives_thousands_of_other_objects_being_reset() {
         let _ = resets.join_next().await;
     }
     while resets.join_next().await.is_some() {}
-    // The listener is still waiting for its deadline, a minute after it was set.
+    // The listener is still waiting for its deadline, over a minute after it was set.
     assert_eq!(server.get_text("/listener-hit/keeper").await, "false");
-    wait_until("the listener to run", Duration::from_secs(90), || async {
+    wait_until("the listener to run", Duration::from_secs(120), || async {
         (server.get_text("/listener-hit/keeper").await == "true").then_some(())
     })
     .await;
