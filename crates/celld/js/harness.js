@@ -3054,7 +3054,7 @@ class DurableObjectState {
     alive.catch(() => {});
     const turn = this._untilSlotOrReset(previous);
     turn.catch(() => {});
-    const ended = new Promise((resolve, reject) => {
+    const ended = new Promise((_, reject) => {
       wait.end = (error) => {
         wait.ended = true;
         reject(error);
