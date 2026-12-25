@@ -1192,8 +1192,10 @@ struct SocketWriter<S> {
     half: tokio::sync::Mutex<fastwebsockets::WebSocketWrite<Counting<tokio::io::WriteHalf<S>>>>,
     progress: std::sync::Arc<Progress>,
     state: std::sync::atomic::AtomicU8,
-    /// When the close of the socket began: the start of the one overall cap.
+    /// When the close of the socket began.
     closing: std::sync::OnceLock<tokio::time::Instant>,
+    /// When the backlog of the socket filled, if it did.
+    overflowed: std::sync::OnceLock<tokio::time::Instant>,
 }
 
 type SocketReader<S> = fastwebsockets::WebSocketRead<tokio::io::ReadHalf<S>>;
@@ -1221,6 +1223,7 @@ where
                 progress,
                 state: std::sync::atomic::AtomicU8::new(WRITER_IDLE),
                 closing: std::sync::OnceLock::new(),
+                overflowed: std::sync::OnceLock::new(),
             },
         )
     }
@@ -1241,9 +1244,18 @@ where
         self.state.load(std::sync::atomic::Ordering::SeqCst) == WRITER_CUT
     }
 
-    /// When the close began. The first caller fixes it.
+    /// The start of the one overall cap of a socket: the earlier of the close and
+    /// the overflow of its backlog, so that an overflow followed by a close does
+    /// not get a second cap. The first caller fixes the close.
     fn closing_at(&self) -> tokio::time::Instant {
-        *self.closing.get_or_init(tokio::time::Instant::now)
+        let closing = *self.closing.get_or_init(tokio::time::Instant::now);
+        self.overflowed
+            .get()
+            .map_or(closing, |overflowed| closing.min(*overflowed))
+    }
+
+    fn note_overflow(&self, at: tokio::time::Instant) {
+        let _ = self.overflowed.set(at);
     }
 
     /// Write one frame. `Failed` when the writer is dead or the socket refused
@@ -1273,7 +1285,11 @@ where
     }
 
     /// [`SocketWriter::write`], dropped when `give_up` resolves first. A frame
-    /// the socket takes at once is written whatever the clock says.
+    /// the socket takes at once is written whatever the clock says, and tokio's
+    /// cooperative budget does not count as the socket refusing it: a write that
+    /// the budget made yield would otherwise lose to a clock that ran out long
+    /// ago, and a tail that waited out a slow close handler would lose its
+    /// frames after the first few dozen.
     async fn write_until(
         &self,
         frame: fastwebsockets::Frame<'static>,
@@ -1281,7 +1297,7 @@ where
     ) -> Written {
         celld::asyncrt::select_biased! {
             "a frame the socket takes at once is written, whatever the clock says";
-            written = self.write(frame) => written,
+            written = tokio::task::unconstrained(self.write(frame)) => written,
             _ = give_up => Written::Failed,
         }
     }
@@ -1499,6 +1515,11 @@ trait Outputs {
         STALL_LIMITS
     }
 
+    /// When the backlog of the socket filled, if it did.
+    fn overflowed_at(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+
     /// How long the pump goes on reading the peer after it wrote the close the
     /// application sent. Closing a TCP socket that still has unread receive
     /// data makes the kernel send a reset, and the reset discards celld's own
@@ -1556,6 +1577,10 @@ impl Outputs for Backlogged {
     fn limits(&self) -> StallLimits {
         self.limits
     }
+
+    fn overflowed_at(&self) -> Option<tokio::time::Instant> {
+        self.backlog.overflowed_at()
+    }
 }
 
 /// Resolves once the backlog filled and the peer took no byte for `limits.idle`,
@@ -1607,6 +1632,10 @@ impl Outputs for Accounted {
 
     async fn stalled(&self, progress: &Progress) {
         stalled_after_overflow(&self.backlog, progress, STALL_LIMITS).await;
+    }
+
+    fn overflowed_at(&self) -> Option<tokio::time::Instant> {
+        self.backlog.overflowed_at()
     }
 }
 
@@ -1862,6 +1891,9 @@ where
                 // is over and the socket is never read again.
             }
         }
+    }
+    if let Some(overflowed) = outputs.overflowed_at() {
+        writer.note_overflow(overflowed);
     }
     close.writer_dead = writer.is_dead();
     (close, writer)
@@ -3257,6 +3289,117 @@ mod pipe_tests {
         celld::js::ws_unregister(id);
     }
 
+    /// A close handler that outlives the cap leaves a healthy client with the
+    /// frames the socket takes at once: tokio's cooperative budget makes one
+    /// write wait after a few dozen, which must not read as the socket refusing
+    /// it when the clock ran out long ago.
+    #[tokio::test]
+    async fn a_tail_after_the_cap_ran_out_still_writes_what_the_socket_takes() {
+        use tokio::io::AsyncReadExt;
+        let id = 9_310_017;
+        let (near, mut far) = tokio::io::duplex(1024 * 1024);
+        let (writer, reader) = tail_writer(near);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        for _ in 0..300 {
+            tx.send(celld::js::WsOut::Text("x".into())).unwrap();
+        }
+        let limits = quiet(Duration::from_millis(100));
+        writer.closing_at();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let finished = write_close_tail(&writer, &mut outputs, &peer_close(), limits).await;
+        assert!(
+            finished,
+            "the tail was cut though the socket took every frame"
+        );
+        drop((writer, reader));
+        let mut written = Vec::new();
+        far.read_to_end(&mut written).await.unwrap();
+        // 300 frames of 3 bytes and the echo of 4.
+        assert_eq!(written.len(), 300 * 3 + 4);
+        celld::js::ws_unregister(id);
+    }
+
+    /// The close starts the cap at the overflow of the backlog when that came
+    /// first, so an overflow followed by a close does not get a second cap.
+    #[tokio::test]
+    async fn the_cap_of_a_close_starts_at_the_overflow_of_the_backlog() {
+        let id = 9_310_018;
+        let (near, _far) = tokio::io::duplex(1024);
+        let socket = fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Client);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.limits = quiet(Duration::from_millis(300));
+        celld::js::ws_register(id, tx);
+        celld::js::ws_emit_batch(vec![(id, celld::js::WsOut::Binary(vec![0; 256 * 1024]))]);
+        let filler = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for _ in 0..18 {
+                celld::js::ws_emit_batch(vec![(
+                    id,
+                    celld::js::WsOut::Binary(vec![0; 1024 * 1024]),
+                )]);
+            }
+        });
+        let (_close, writer) = tokio::time::timeout(
+            Duration::from_secs(10),
+            pump_cell_socket(socket, &mut outputs, true, |_| async { Ok(()) }),
+        )
+        .await
+        .expect("the pump held a write the peer never took");
+        filler.await.unwrap();
+        let overflowed = outputs.backlog.overflowed_at().expect("the backlog filled");
+        assert!(
+            writer.closing_at() <= overflowed,
+            "the cap of the close started {:?} after the overflow",
+            writer.closing_at().saturating_duration_since(overflowed)
+        );
+        celld::js::ws_unregister(id);
+    }
+
+    /// The wait for the frame in flight and the tail behind it spend one cap, from
+    /// the close: a tail that finds the socket stuck after a slow frame has what
+    /// is left of it, not a cap of its own.
+    #[tokio::test]
+    async fn the_wait_for_a_frame_and_the_tail_share_one_cap() {
+        let limits = StallLimits {
+            idle: Duration::from_secs(10),
+            cap: Duration::from_millis(1500),
+        };
+        let mut rig = choked_rig_with(Queue::Cell, 9_310_019, 0, limits, false);
+        rig.frames
+            .send(celld::js::WsOut::Binary(vec![4_u8; 12 * 1024]))
+            .await;
+        let valve = rig.valve.clone();
+        let drip = tokio::spawn(async move {
+            // The frame takes 1.3 s, and then the peer takes nothing more.
+            for _ in 0..13 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                valve.allow(1024);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let closed_at = tokio::time::Instant::now();
+        rig.send(0x8, &[0x03, 0xe8]).await;
+        let ((close, writer), _valve) = rig.end(Duration::from_secs(5)).await;
+        drip.await.unwrap();
+        assert!(
+            !close.writer_dead,
+            "the frame was not given the time it needed"
+        );
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(9_310_020, frames);
+        tx.send(celld::js::WsOut::Binary(vec![0; 4096])).unwrap();
+        let finished = write_close_tail(&writer, &mut outputs, &close, limits).await;
+        let took = closed_at.elapsed();
+        assert!(!finished, "the tail was not stuck");
+        assert!(
+            took < Duration::from_millis(1900),
+            "the close took {took:?} from the close frame, past its one cap of 1.5 s"
+        );
+        celld::js::ws_unregister(9_310_020);
+    }
+
     /// The stall time counts from the moment the backlog filled, not from each
     /// write: a write that starts later, because the peer took the one before it,
     /// does not get a full stall time of its own.
@@ -3633,6 +3776,10 @@ mod pipe_tests {
         fn limits(&self) -> StallLimits {
             self.1
         }
+
+        fn overflowed_at(&self) -> Option<tokio::time::Instant> {
+            self.0.overflowed_at()
+        }
     }
 
     /// A pump whose peer takes only what the valve allows, and sends frames on
@@ -3662,6 +3809,20 @@ mod pipe_tests {
     }
 
     fn choked_rig(queue: Queue, id: u64, budget: usize, idle: Duration, auto_close: bool) -> Rig {
+        let limits = StallLimits {
+            idle,
+            cap: Duration::from_secs(30),
+        };
+        choked_rig_with(queue, id, budget, limits, auto_close)
+    }
+
+    fn choked_rig_with(
+        queue: Queue,
+        id: u64,
+        budget: usize,
+        limits: StallLimits,
+        auto_close: bool,
+    ) -> Rig {
         let valve = Valve::default();
         valve.allow(budget);
         let (far, near) = tokio::io::duplex(64 * 1024);
@@ -3672,10 +3833,6 @@ mod pipe_tests {
             fastwebsockets::Role::Server,
         );
         socket.set_auto_close(auto_close);
-        let limits = StallLimits {
-            idle,
-            cap: Duration::from_secs(30),
-        };
         let (inbound_tx, inbound) = mpsc::unbounded_channel();
         let (frames, pump) = match queue {
             Queue::Cell => {

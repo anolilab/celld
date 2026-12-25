@@ -91,19 +91,33 @@ async fn a_client_that_closes_while_a_frame_is_stuck_does_not_keep_the_socket() 
     );
 }
 
-/// A client that closes during the object's 32 MiB frame but goes on reading it,
-/// slowly, is not cut off: celld ends the connection only when the socket takes
-/// no byte for its idle time, and a reader that drains the kernel's buffers at
-/// 150 KiB/s keeps taking bytes for far longer than that.
-#[tokio::test]
-async fn a_client_that_closes_but_keeps_reading_slowly_is_not_cut_off() {
+/// What a client that closed during the object's frame and then read at a fixed
+/// rate got.
+#[derive(Debug)]
+struct SlowRead {
+    /// Bytes read before the connection ended or the whole answer arrived.
+    received: usize,
+    /// The bytes of the frame, its header and the close echo.
+    expected: usize,
+    /// Whether the connection ended cleanly after the echo.
+    clean_end: bool,
+    took: Duration,
+}
+
+/// Sends "go:<frame>", closes one second later, reads `rate` bytes per second
+/// from the raw stream for `slow_for`, and then as fast as the stream gives.
+async fn read_slowly(
+    mut socket: fastwebsockets::WebSocket<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>,
+    frame: usize,
+    rate: usize,
+    slow_for: Duration,
+) -> SlowRead {
     use tokio::io::AsyncReadExt;
 
-    let server = Server::start("ws-backlog", &[]).await;
-    let mut socket = client(&server, "/object/stuck").await;
     socket.set_auto_close(false);
+    let message = format!("go:{frame}");
     socket
-        .write_frame(Frame::text(Payload::Borrowed(b"go")))
+        .write_frame(Frame::text(Payload::Borrowed(message.as_bytes())))
         .await
         .expect("send");
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -112,19 +126,93 @@ async fn a_client_that_closes_but_keeps_reading_slowly_is_not_cut_off() {
         .await
         .expect("close");
     let mut stream = socket.into_inner();
+    // A 64-bit length header, the payload, and the echo of the close: 1000.
+    let expected = 10 + frame + 4;
     let began = std::time::Instant::now();
-    let mut buffer = vec![0_u8; 15 * 1024];
     let mut received = 0;
-    while began.elapsed() < Duration::from_secs(14) {
-        let read = stream.read(&mut buffer).await.expect("read");
-        assert!(
-            read > 0,
-            "cut off after {:?} with {received} bytes read",
-            began.elapsed()
-        );
-        received += read;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    while received < expected {
+        let slow = began.elapsed() < slow_for;
+        let wanted = if slow { rate / 10 } else { buffer.len() };
+        match stream.read(&mut buffer[..wanted]).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => received += read,
+        }
+        if slow {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
+    let mut rest = Vec::new();
+    let clean_end = received == expected
+        && tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+            .await
+            .is_ok_and(|ended| ended.is_ok() && rest.is_empty());
+    SlowRead {
+        received,
+        expected,
+        clean_end,
+        took: began.elapsed(),
+    }
+}
+
+/// A client that closes during a large frame but goes on reading it at 100
+/// KiB/s for 7 s, which is longer than the 5 s that the connection may go without
+/// accepting a byte, and then reads on at full speed, gets the whole frame and
+/// the close echo. The frame is more than the kernel's buffers hold. Tokio is
+/// woken for a write that found the send buffer full only once much of the
+/// buffer is free, which at this rate takes longer than those 5 s, unless the
+/// server limits the bytes that wait unsent.
+#[tokio::test]
+async fn a_client_that_closes_but_keeps_reading_slowly_gets_the_whole_frame() {
+    let server = Server::start("ws-backlog", &[]).await;
+    let socket = client(&server, "/object/stuck").await;
+    let read = read_slowly(socket, 12 * MIB, 100 * 1024, Duration::from_secs(7)).await;
+    assert_eq!(read.received, read.expected, "cut off: {read:?}");
+    assert!(read.clean_end, "no clean end: {read:?}");
+}
+
+/// Measures what clients that read at 50, 150, 250 and 1024 KiB/s get from a
+/// frame that a client at that rate takes about 50 s to read, and how long a
+/// client that reads nothing keeps its socket after it closed. Run with
+/// `cargo test -p celld --test e2e slow_reader_table -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, about a minute"]
+async fn slow_reader_table() {
+    let server = Server::start("ws-backlog", &[]).await;
+    let mut rows = Vec::new();
+    for (kib, frame_kib) in [(50, 2500), (150, 7500), (250, 12500), (1024, 32768)] {
+        let socket = client(&server, "/object/stuck").await;
+        rows.push(tokio::spawn(async move {
+            let read = read_slowly(socket, frame_kib * 1024, kib * 1024, Duration::MAX).await;
+            (kib, read)
+        }));
+    }
+    let quiet = Server::start("ws-backlog", &[]).await;
+    let mut socket = client(&quiet, "/object/stuck").await;
+    socket.set_auto_close(false);
+    socket
+        .write_frame(Frame::text(Payload::Borrowed(b"go:33554432")))
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    socket
+        .write_frame(Frame::close(1000, b""))
+        .await
+        .expect("close");
+    let closed_at = std::time::Instant::now();
+    let released = loop {
+        let state = quiet.get_text("/object/stuck/state").await;
+        if state.contains("\"sockets\":0") {
+            break closed_at.elapsed();
+        }
+        assert!(closed_at.elapsed() < Duration::from_secs(90), "{state}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    for row in rows {
+        let (kib, read) = row.await.unwrap();
+        println!("{kib:>5} KiB/s  {read:?}");
+    }
+    println!("reads nothing: socket released {released:?} after its close");
 }
 
 #[tokio::test]

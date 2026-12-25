@@ -164,20 +164,35 @@ and its value.
   - The client closes. Then the frame celld is writing, the frames queued
     behind it and the close echo have to go out.
 
-  In both cases celld ends the connection when its socket accepts no byte for
-  5 s, or when 60 s have passed since the queue passed 16 MiB or since the
-  close, whichever comes first. What counts is a byte that the connection's
-  send buffer accepts, so it follows how the client's reading frees that
-  buffer: a client that reads steadily keeps it moving, and in a local test a
-  client that read 10 KiB/s of a 32 MiB frame after it had closed was not cut
-  off for 14 s. A client that reads in bursts more than 5 s apart can be given
-  up on while it is still reading, and one that reads below the rate that
-  finishes inside the cap is given up on at the cap. A client that reads at a
-  steady rate that finishes inside the cap, such as 1 MiB/s while it closes
-  during an 8 MiB frame, therefore receives the whole frame and a clean close.
+  In both cases celld ends the connection when the connection accepts no byte
+  for 5 s, or when 60 s have passed since the queue passed 16 MiB or since the
+  close, whichever comes first. If both happened, the earlier one starts the 60
+  s. The wait for the frame in flight and the frames and echo behind it share
+  those 60 s, and so does the time the cell's close handler takes. A frame that
+  the connection takes at once is still written when the 60 s are over.
   When a limit runs out, celld drops the connection without finishing the frame
   or the close, and the client sees 1006. The cell's close handler runs either
-  way, and the time it takes counts against the 60 s of a close.
+  way.
+- What counts as a byte that the connection accepts depends on the host. On
+  Linux the kernel reports a socket writable only after a large part of its send
+  buffer, which grows to megabytes, is free, so a client that reads at 150 KiB/s
+  would show no accepted byte for tens of seconds. celld therefore limits the
+  unsent bytes of the connection of a WebSocket, of an outbound WebSocket (also
+  under TLS) and of a peer tunnel to 128 KiB (`TCP_NOTSENT_LOWAT`), whatever the
+  host's `net.ipv4.tcp_notsent_lowat` is, so each byte that the client's window
+  lets through lets the next write through. In a local test on Linux, clients
+  that read at 50, 150, 250 KiB/s and 1 MiB/s received frames that they take
+  about 50 s or less to read, whole and with a clean close, and a client that
+  read nothing after it had closed was given up on 5.2 s later. A client that
+  reads in bursts more than 5 s apart can still be given up on, and one that
+  reads too slowly to finish inside the 60 s is given up on at the end of them.
+  On other systems celld sets no such limit and counts the writes that the
+  kernel accepts. This was not measured there.
+- A WebSocket that lives on another node is served through the peer tunnel. The
+  node that owns the cell applies the limits above to the tunnel. The node that
+  the client connected to copies bytes between the client and the tunnel and has
+  no limit of its own, so a client that stops reading holds that copy until the
+  owner ends the socket.
 - A ping from the client is answered between frames, never in the middle of
   one, and celld keeps only the newest unanswered ping, as RFC 6455 section
   5.5.3 allows. A frame the client is slow to take therefore never delays

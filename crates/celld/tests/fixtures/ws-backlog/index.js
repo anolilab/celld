@@ -46,8 +46,10 @@ export class Stuck extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  webSocketMessage(socket) {
-    socket.send(new Uint8Array(32 << 20));
+  // "go" sends 32 MiB; "go:<bytes>" sends that many.
+  webSocketMessage(socket, message) {
+    const size = Number.parseInt(String(message).split(":")[1] ?? "", 10);
+    socket.send(new Uint8Array(size || 32 << 20));
   }
 
   webSocketClose(socket, code) {
