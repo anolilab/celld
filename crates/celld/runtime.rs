@@ -1233,6 +1233,13 @@ impl RuntimeManager {
             keep.len() == cells.len(),
             "clean reload resident inventory contains duplicates"
         );
+        // A restore the preserve retired can still be running. Close the
+        // activation gate before the closes: it waits for every activation in
+        // flight to write its last page and refuses any later one, so none
+        // starts while the resident set is stopped, and the prune below lists
+        // every database an activation opened instead of leaving it live
+        // behind the marker.
+        replication.close_activations_for_reload().await;
         let mut closes = futures_util::stream::iter(cells.iter().cloned())
             .map(|cell| {
                 let runtime = self.clone();
@@ -1259,7 +1266,7 @@ impl RuntimeManager {
         while let Some(result) = closes.next().await {
             result?;
         }
-        let pruned = replication.prune_stale_live(&keep)?;
+        let pruned = replication.prune_for_reload(&keep).await?;
         Ok(pruned)
     }
 

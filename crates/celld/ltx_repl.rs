@@ -1492,6 +1492,12 @@ pub struct LtxRepl {
     dirty_tails: Mutex<BTreeMap<String, BTreeMap<u64, RetainedTail>>>,
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
+    /// Taken for write once a clean reload prepares
+    /// (`close_activations_for_reload`). Every activation holds the read side
+    /// for its whole run, so the write waits out the ones in flight and later
+    /// ones are refused. The process exits after preparing, so it never
+    /// reopens.
+    reload_gate: tokio::sync::RwLock<bool>,
     task_owner: Mutex<Option<LtxTaskOwner>>,
     /// Background epoch trims in flight (evict hands off deletes and
     /// returns). The pair lets tests await a trim deterministically;
@@ -1858,6 +1864,7 @@ impl LtxRepl {
             dirty_tails: Mutex::new(BTreeMap::new()),
             registration,
             stop: stop.clone(),
+            reload_gate: tokio::sync::RwLock::new(false),
             task_owner: Mutex::new(Some(LtxTaskOwner {
                 tasks,
                 replica_close_tasks,
@@ -2651,6 +2658,15 @@ impl LtxRepl {
         anyhow::ensure!(
             !self.stop.is_stopped(),
             "LTX replication stopped before activation started"
+        );
+        // Held for the whole run: a clean reload's prune takes the write side
+        // and must not list the live databases until this activation has
+        // written its last page, or the file it opens lands after the prune
+        // and outlives the clean-reload marker.
+        let reload_gate = self.reload_gate.read().await;
+        anyhow::ensure!(
+            !*reload_gate,
+            "a clean reload is preparing; no activation starts"
         );
         let ActivationOptions {
             cell,
@@ -5262,8 +5278,34 @@ impl LtxRepl {
         });
     }
 
+    /// Shut the activation gate, as a clean reload prepares before it closes
+    /// the resident set. Taking the write side waits for every activation in
+    /// flight to write its last page first, and a later activation is refused.
+    /// The core retires a restore when its preserve begins, but the restore
+    /// still runs here, and one that wrote its database after the prune listed
+    /// the cell directories left it live behind the marker, where the
+    /// replacement reused it as its exact base (a sparse one, if the restore
+    /// was paged). The process exits after preparing, so the gate never
+    /// reopens.
+    pub async fn close_activations_for_reload(&self) {
+        *self.reload_gate.write().await = true;
+    }
+
+    /// Prune as a clean reload prepares: the gate is closed first, so no
+    /// activation starts during the closes or the prune next to it.
+    pub async fn prune_for_reload(
+        &self,
+        keep: &std::collections::BTreeSet<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        self.close_activations_for_reload().await;
+        self.prune_stale_live(keep)
+    }
+
     /// Delete stale live-named epochs after the runtime has identified and
     /// closed its exact resident set. Remote replicas remain authoritative.
+    ///
+    /// A clean reload goes through `prune_for_reload`, which closes the
+    /// activation gate first.
     pub fn prune_stale_live(
         &self,
         keep: &std::collections::BTreeSet<(String, u64)>,

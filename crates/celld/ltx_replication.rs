@@ -115,8 +115,12 @@ impl Replication {
         self.ltx.spawn_boot_epoch_sweep();
     }
 
-    pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
-        self.ltx.prune_stale_live(keep)
+    pub async fn close_activations_for_reload(&self) {
+        self.ltx.close_activations_for_reload().await
+    }
+
+    pub async fn prune_for_reload(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
+        self.ltx.prune_for_reload(keep).await
     }
 
     /// Copy the exact published epoch into a private read-only snapshot.
