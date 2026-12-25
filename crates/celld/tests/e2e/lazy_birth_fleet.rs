@@ -1730,15 +1730,18 @@ async fn requests_per_minted_agent(mode: &'static str) -> MintedCost {
 /// S4: requests per minted agent, `read` against the same run with the flag off
 /// (random ids). `read` skips the read and the listing of the cell: at most 2.05
 /// class A per agent and fewer than off, and no class B request on the keys of an
-/// agent, where the flag off makes one per agent (the GET of `own.json`), at most
-/// 1.05.
+/// agent. The flag off makes none either, once the fleet sample shows the claim
+/// marker on every lease: it skips the read of an id it drew moments ago.
 ///
 /// The class B total is reported and not asserted. `read` also reads the nodes'
-/// leases in the background (the members' capability, twice a second, whether or
-/// not an agent is minted, and the grant gate, a few times a second while grants
-/// are asked), which cost per second. Per agent they come to about as much as the
-/// GET that `read` saves when agents are minted slowly, as on a loaded runner, so
-/// the total per agent of the two modes cannot be ordered.
+/// leases in the background while grants are asked (the members' capability, twice
+/// a second, and the grant gate, a few times a second), which cost per second. Per
+/// agent they come to about as much as the GET that `read` saves when agents are
+/// minted slowly, as on a loaded runner, so the total per agent of the two modes
+/// cannot be ordered. A node that mints nothing reads none of them; see
+/// `idle_nodes_in_read_do_not_read_each_others_leases`. The figure per agent is
+/// the window minus an idle window, so it counts those reads during minting and
+/// not the ones an idle node no longer makes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
     let off = requests_per_minted_agent("off").await;
@@ -1775,11 +1778,130 @@ async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
         "read makes no class B request on the keys of an agent: {:.3} per agent",
         read.agent_b
     );
-    assert!(
-        (0.95..=1.05).contains(&off.agent_b),
-        "the flag off makes one class B request per agent on its keys: {:.3}",
+    // The flag off claims a minted id with the record and the marker and no read, once
+    // the fleet sample shows the marker on every lease: two writes, no GET.
+    assert_eq!(
+        off.agent_b, 0.0,
+        "the flag off makes no class B request on the keys of an agent: {:.3}",
         off.agent_b
     );
+}
+
+/// Nodes that mint nothing read almost nothing: in `read`, idle nodes read each
+/// other's leases a few times a minute, not twice a second, and the first agent
+/// after an idle spell is not made to wait for a read of them. The reads of the
+/// flag off in the same window are about 30 for three nodes in 40 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_nodes_in_read_do_not_read_each_others_leases() {
+    let Some(fleet) = Fleet::start_counted("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        // Let the reads that follow a grant end first.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let from = proxy.take();
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let idle = support::diff(&proxy.take(), &from).expect("diff");
+        let secs = started.elapsed().as_secs_f64();
+        let (_, b) = class_totals(&idle);
+        let leases = requests_on(&idle, "GET", "nodes/");
+        eprintln!(
+            "IDLE {secs:.0}s, three nodes: class B {b} ({:.1} per node per minute), GET nodes/ {leases}",
+            b as f64 * 60.0 / secs / 3.0
+        );
+        for ((kind, shape, part), count) in &idle {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        assert!(leases <= 120, "idle nodes read {leases} leases in {secs:.0}s");
+        // The first agent after each idle spell: its grant reads the members' leases
+        // itself, and that read is the only one it waits for.
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let began = Instant::now();
+            assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+            times.push(began.elapsed().as_secs_f64() * 1_000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "FIRST after idle, ms: {:?} (median {:.1}, max {:.1})",
+            times.iter().map(|t| t.round()).collect::<Vec<_>>(),
+            median(times.clone()),
+            times.last().unwrap()
+        );
+        fleet
+    })
+    .await;
+}
+
+/// A minted id, in a fleet where every live lease writes the claim marker, costs two
+/// writes at the bucket and no read: the record and the marker, and neither a read
+/// of the record nor a listing of its prefix. The ids are random (no tag), as in
+/// production.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_minted_id_costs_two_writes_and_no_read_once_the_fleet_sample_shows_the_marker() {
+    let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", "off")];
+    let Some(fleet) = Fleet::start_counted("do-ids", 2, env).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        // The shared sample is taken every few seconds; until it shows the marker on
+        // every live lease, a claim reads and lists. Agents are made until one skips.
+        wait_until(
+            "the fleet sample to show the marker on every lease",
+            Duration::from_secs(120),
+            || async {
+                spawn_agents(&fleet, 1).await;
+                let mut skipped = 0;
+                for node in &fleet.nodes {
+                    let state = node.state(&fleet.client).await;
+                    skipped += state["storage_counters"]["claim_marker"]["skipped_reads"]
+                        .as_u64()
+                        .unwrap_or(0);
+                }
+                (skipped > 0).then_some(())
+            },
+        )
+        .await;
+        // Before the ensemble opens, the ownership read that follows a bucket proof
+        // is a read of `own.json` too; the count below is of the claim path.
+        wait_until("an ensemble", Duration::from_secs(90), || async {
+            let lease = fleet.object("nodes/lazy-0.json").await?;
+            (lease["log"]["state"] == "open" && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        let n = 20;
+        let before = proxy.take();
+        assert_eq!(spawn_agents(&fleet, n).await.len(), n);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let load = support::diff(&proxy.take(), &before).expect("diff");
+        for ((kind, shape, part), count) in &load {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        let records = requests_on(&load, "PUT", "/own.json") as usize;
+        let markers = requests_on(&load, "PUT", "/claim.json") as usize;
+        assert_eq!(
+            requests_on(&load, "GET", "/own.json"),
+            0,
+            "no read of a record"
+        );
+        assert_eq!(
+            requests_on(&load, "LIST", "cells/"),
+            0,
+            "no listing of a prefix"
+        );
+        assert!(records >= n, "a record for each agent: {records}");
+        assert_eq!(markers, records, "a marker for each record");
+        fleet
+    })
+    .await;
 }
 
 const READ: &[(&str, &str)] = &[

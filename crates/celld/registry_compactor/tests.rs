@@ -713,7 +713,7 @@ fn a_range_fits_the_request_timeout_when_every_slot_shares_the_job_rate() {
 mod store {
     use async_trait::async_trait;
     use bytes::Bytes;
-    use futures_util::stream::BoxStream;
+    use futures_util::stream::{BoxStream, StreamExt as _};
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
@@ -880,7 +880,8 @@ mod store {
             }
         }
 
-        /// Hold every read or write of a key that contains `pattern` until `release`.
+        /// Hold every read or write of a key that contains `pattern`, and every
+        /// listing of a prefix that does, until `release`.
         pub(super) fn hold(&self, pattern: &str) {
             self.held
                 .lock()
@@ -1107,8 +1108,24 @@ mod store {
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             let listed = prefix.map(ToString::to_string).unwrap_or_default();
             self.ops.lock().unwrap().push(format!("list {listed}"));
-            self.lists.lock().unwrap().push(listed);
-            self.inner.list(prefix)
+            self.lists.lock().unwrap().push(listed.clone());
+            let gate = self
+                .held
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(pattern, _)| listed.contains(pattern.as_str()))
+                .map(|(_, gate)| gate.clone());
+            let listing = self.inner.list(prefix);
+            let Some(gate) = gate else {
+                return listing;
+            };
+            futures_util::stream::once(async move {
+                gate.acquire().await.expect("the gate stays open").forget();
+                listing
+            })
+            .flatten()
+            .boxed()
         }
 
         async fn list_with_delimiter(
@@ -4101,6 +4118,12 @@ async fn a_seed_is_not_a_job_so_spills_go_on_while_it_lists() {
     })
     .await
     .expect("the seed started listing");
+    // A listing that finished would leave a seed, and none would be listed again.
+    crate::asyncrt::sleep(Duration::from_millis(100)).await;
+    assert!(
+        holding.seeding.load(Ordering::SeqCst),
+        "the listing is held"
+    );
     assert_eq!(
         holding.running.load(Ordering::SeqCst),
         0,
