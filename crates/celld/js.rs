@@ -7493,9 +7493,7 @@ fn op_svc_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match body_owner_context(scope)
-            .and_then(|context| context.transfer_body_stream(stream_id))
-        {
+        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "service binding: the body stream is not owned"),
         },
@@ -8110,9 +8108,7 @@ fn op_loader_fetch(
         (None, None)
     };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match body_owner_context(scope)
-            .and_then(|context| context.transfer_body_stream(stream_id))
-        {
+        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "worker loader: the body stream is not owned"),
         },
@@ -8805,9 +8801,7 @@ fn op_facet_fetch(
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
     let mut body_guard = match body.stream_id() {
-        Some(stream_id) => match body_owner_context(scope)
-            .and_then(|context| context.transfer_body_stream(stream_id))
-        {
+        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "facet: the body stream is not owned"),
         },
@@ -9199,9 +9193,7 @@ fn op_do_call_impl(
             }
         };
     let body_guard = match body.stream_id() {
-        Some(stream_id) => match body_owner_context(scope)
-            .and_then(|context| context.transfer_body_stream(stream_id))
-        {
+        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "durable object: the body stream is not owned"),
         },
@@ -9524,9 +9516,7 @@ fn op_fetch(
     // `encodeResponseBody: "manual"`: the Worker gets the encoded bytes.
     let manual_encoding = args.get(7).boolean_value(scope);
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match body_owner_context(scope)
-            .and_then(|context| context.transfer_body_stream(stream_id))
-        {
+        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
             None => return loader_throw(scope, "fetch: the body stream is not owned"),
         },
@@ -9901,7 +9891,7 @@ fn op_http_stream_tee(
         return;
     };
     let budget = tee_budget(scope);
-    let ids = match tee_http_stream(&service, budget, source) {
+    let ids = match tee_http_stream(&service, budget.clone(), source) {
         Ok(ids) => ids,
         Err(error) => {
             let message = v8::String::new(scope, error).unwrap();
@@ -9910,12 +9900,16 @@ fn op_http_stream_tee(
             return;
         }
     };
-    // The copies belong to the request whose code is running, which in a
-    // reaction is not the request driving this microtask checkpoint. A request
-    // that has retired owns nothing: its copies stay unowned, as a fetch
-    // response is, and the registry's idle expiry reclaims them.
-    if let Some(context) = body_owner_context(scope) {
-        context.replace_body_stream(stream_id, &service, ids);
+    // Copies of a request-owned source are the request's, as the source was.
+    // Copies of an unowned source (a fetch response) stay unowned and readable,
+    // but the request that teed them is remembered: when it ends they become
+    // orphans, which another tee may fail to get room. No request, or a
+    // retired one, makes them orphans at once.
+    if !current_context().replace_body_stream(stream_id, &service, ids) {
+        match body_owner_context(scope) {
+            Some(context) => context.note_unowned_tee(budget, ids),
+            None => budget.orphan(ids),
+        }
     }
     let json = serde_json::to_string(&ids).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
@@ -11276,6 +11270,9 @@ pub struct IoContext {
     /// an id out before its target takes ownership, so only one request can
     /// reclaim an unread tail.
     body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
+    /// Tees of unowned sources this request made; their copies become orphans
+    /// when it ends.
+    unowned_tees: Mutex<Vec<(Arc<TeeSkewBudget>, (u64, u64))>>,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -11548,6 +11545,7 @@ impl IoContext {
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            unowned_tees: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -11588,6 +11586,7 @@ impl IoContext {
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            unowned_tees: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -11890,24 +11889,21 @@ impl IoContext {
         Some(RequestBodyGuard::transferred(claim))
     }
 
-    /// Replace the source a native tee consumed with the two sources it
-    /// created, and make this request own both. A source the request already
-    /// owned (a request body) is replaced; one it did not (a fetch response)
-    /// was unowned, but its copies are not: a copy the Worker abandons stays
-    /// charged to the isolate's tee budget, so it must end with the request
-    /// instead of waiting out the registry's idle timeout. Ownership is what
-    /// lets a branch still be handed on (as the Response, to another request or
-    /// to `waitUntil`): taking it moves the claim to its new holder.
+    /// Replace one request-owned source with the two sources created by a
+    /// native tee, and say whether the source was owned. Response streams are
+    /// not request-owned, so their copies keep the registry's ordinary unowned
+    /// lifecycle (see `note_unowned_tee`).
     fn replace_body_stream(
         &self,
         stream_id: u64,
         service: &Arc<HttpStreamService>,
         branches: (u64, u64),
-    ) {
+    ) -> bool {
         let original = self.body_streams.lock().unwrap().remove(&stream_id);
-        debug_assert!(original
-            .as_ref()
-            .is_none_or(|original| Arc::ptr_eq(&original.service, service)));
+        let Some(original) = original else {
+            return false;
+        };
+        debug_assert!(Arc::ptr_eq(&original.service, service));
         let mut branch_claims = Vec::new();
         for branch in [branches.0, branches.1] {
             if let Some(claim) = service.claim(branch) {
@@ -11925,6 +11921,13 @@ impl IoContext {
         // a no-op. Replaced claims still release through their bound service.
         drop(original);
         drop(replaced);
+        true
+    }
+
+    /// Remember a tee of an unowned source, only to mark its copies orphans
+    /// when this request ends.
+    fn note_unowned_tee(&self, budget: Arc<TeeSkewBudget>, ids: (u64, u64)) {
+        self.unowned_tees.lock().unwrap().push((budget, ids));
     }
 }
 
@@ -11947,6 +11950,9 @@ impl Drop for IoContext {
         // keeps reading after the request has answered.
         let handed_off = std::mem::take(self.handed_off_sockets.get_mut().unwrap());
         ws_retire_handoff_readers(handed_off);
+        for (budget, ids) in self.unowned_tees.get_mut().unwrap().drain(..) {
+            budget.orphan(ids);
+        }
         let mut claims = self
             .body_streams
             .get_mut()
@@ -12092,18 +12098,19 @@ fn reaction_or_current_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext
     reaction_context_or(scope, || Some(current_context()))
 }
 
-/// The request that owns the body streams of the code running now: the one
-/// whose reaction this is, even inside another request's microtask checkpoint
-/// (a stateless request is named by its `/tmp` token, a cell event by its
-/// continuation). `None` when that request has retired; it must not fall back to
-/// the request driving the turn. Code that carries no token at all (a stateless
-/// request before `node:fs` loaded) cannot be told apart and takes the current
-/// request.
+/// The request whose code is running now, even inside another request's
+/// microtask checkpoint (a stateless request is named by its `/tmp` token, a
+/// cell event by its continuation). `None` when that request has retired, or
+/// when no request is running at all (not the thread's default context, which
+/// is never dropped). Code that carries no token (a stateless request before
+/// `node:fs` loaded) cannot be told apart and takes the current request; the
+/// worst that costs is an orphan mark that comes early, and orphans stay
+/// readable until room is needed.
 fn body_owner_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     if let Some(id) = tmp_token_id(scope) {
         return actor_runtime_state(scope).tmp_context(id);
     }
-    reaction_or_current_context(scope)
+    reaction_context_or(scope, || CURRENT.with(|current| current.borrow().clone()))
 }
 
 fn op_pending_event_begin(

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::harness::{Server, ONE_ISOLATE};
+use super::harness::Server;
 
 const MESSAGE: &str =
     "tee branch failed: its copy went unread for the stall window while tee buffers were over budget (32 MiB per tee, 64 MiB per isolate); read both branches concurrently";
@@ -93,14 +93,14 @@ async fn a_body_tee_read_in_lockstep_passes_a_body_far_past_the_budget() {
 }
 
 /// Requests in one isolate share the isolate's 64 MiB budget: two requests that
-/// read one branch first each hold 30 MiB unread, 60 of the isolate's 64 MiB
-/// with what is in flight, so the pumps run against the shared total and both
-/// bodies still arrive whole. (Any more and every pump would wait for a reader
-/// that waits for a pump, which only the stall window ends.)
+/// read one branch first each hold 32 MiB unread, the isolate's whole 64 MiB, so
+/// the pumps run against the shared total. The starved reader's piece is let in
+/// when the lagging copy has filled the tee's cap, so both bodies arrive whole
+/// without waiting for the stall window.
 #[tokio::test]
 async fn two_requests_in_one_isolate_share_the_budget_and_both_finish() {
     let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
-    let size = 30 << 20;
+    let size = 32 << 20;
     let (first, second) = tokio::join!(
         post(&server, "/sequential", size),
         post(&server, "/sequential", size)
@@ -139,23 +139,17 @@ async fn abandoned_clones_of_fetch_responses_do_not_fill_the_isolate() {
     );
 }
 
-/// Owning the copies of a fetch response must not stop them being handed on: one
-/// as the answer with the other drained in `waitUntil`, one to another request.
+/// A copy is handed back as the answer while the other is drained in `waitUntil`.
 #[tokio::test]
-async fn copies_of_a_fetch_response_can_still_be_handed_on() {
+async fn copies_of_a_fetch_response_can_be_handed_back_and_drained() {
     let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
-    let size = 8 << 20;
     let body = reqwest::get(server.url("/handback"))
         .await
         .expect("GET /handback")
         .bytes()
         .await
         .expect("read body");
-    assert_eq!(body.len(), size);
-    assert_eq!(
-        server.get_json::<Value>("/relay").await,
-        json!({ "a": size, "b": size })
-    );
+    assert_eq!(body.len(), 8 << 20);
 }
 
 /// The branch nobody read fails with the budget message once it is 32 MiB
@@ -257,67 +251,50 @@ async fn a_body_that_came_back_from_a_durable_object_can_be_teed() {
     );
 }
 
-/// Request A parks on a gate that request B opens, so A's code (here: the tee of
-/// its fetch response) runs inside B's microtask checkpoint, then B goes on.
-/// Returns A's answer and B's.
-// Drives a server from the outside, like the harness; the boundary policy on
-// `tokio::spawn` is for code inside celld.
-#[allow(clippy::disallowed_methods)]
-async fn interleave(mode: &str, after: &str) -> (Value, Value) {
-    let server = std::sync::Arc::new(Server::start("host-tee", ONE_ISOLATE).await);
-    let parking = tokio::spawn({
-        let server = server.clone();
-        let path = format!("/x/park?name=n&mode={mode}");
-        async move { server.get_json::<Value>(&path).await }
-    });
-    super::harness::wait_until("request a parks", Duration::from_secs(10), || async {
-        (server.get_text("/x/parked?name=n").await == "true").then_some(())
-    })
-    .await;
-    let released = server
-        .get_json::<Value>(&format!("/x/release?name=n&after={after}"))
-        .await;
-    if mode == "read" {
-        // B has ended; A still has a copy to read.
-        server.get_json::<Value>("/x/second?name=n").await;
-    }
-    let parked = tokio::time::timeout(Duration::from_secs(20), parking)
-        .await
-        .expect("the parked request never answered")
-        .expect("the request task panicked");
-    if mode == "retire" {
-        let late = server.get_json::<Value>("/x/stash?name=n").await;
-        return (parked, late);
-    }
-    (parked, released)
-}
+/// Copies of a fetch response are not tied to the request that made them: each
+/// of these works as it does without a tee, in one isolate.
+const ONE_ISOLATE: &[(&str, &str)] = &[("CELLD_MAX_STATELESS_ISOLATES", "1")];
 
-/// A tees a fetch response inside B's turn. The copies are A's: B ending must
-/// not cut A's reads of them.
+/// A copy kept in a global is read by a later event.
 #[tokio::test]
-async fn a_tee_made_in_another_requests_turn_belongs_to_its_own_request() {
-    let (a, _) = interleave("read", "none").await;
+async fn a_kept_copy_of_a_fetch_response_is_read_by_a_later_event() {
+    let server = Server::start("host-tee", ONE_ISOLATE).await;
     let size: u64 = 8 << 20;
-    assert_eq!(a, json!({ "a": size, "b": size }));
-}
-
-/// The mirror: A ends (answering at once) while B still runs; A's unread copy
-/// is released with A, not kept alive by B.
-#[tokio::test]
-async fn a_copy_teed_in_another_requests_turn_is_released_when_its_own_request_ends() {
-    let (_, b) = interleave("stash", "stash").await;
-    assert!(
-        b["read"].is_string(),
-        "the copy of an ended request was still readable from another request: {b}"
+    assert_eq!(
+        server.get_json::<Value>("/keep").await,
+        json!({ "a": size })
+    );
+    assert_eq!(
+        server.get_json::<Value>("/kept").await,
+        json!({ "a": size })
     );
 }
 
-/// A reaction of a request that has already ended tees: nobody owns the copies
-/// (as on a fetch response in general), so the request that runs the checkpoint
-/// ending does not release them, and a later request reads both whole.
+/// Two events share one in-flight fetch and each reads a clone of it.
 #[tokio::test]
-async fn a_tee_made_by_a_retired_request_is_left_unowned() {
-    let (_, late) = interleave("retire", "none").await;
+async fn events_sharing_one_fetch_each_read_a_clone() {
+    let server = Server::start("host-tee", ONE_ISOLATE).await;
     let size: u64 = 8 << 20;
-    assert_eq!(late, json!({ "a": size, "b": size }));
+    assert_eq!(
+        server.get_json::<Value>("/shared").await,
+        json!({ "a": size })
+    );
+    assert_eq!(
+        server.get_json::<Value>("/shared").await,
+        json!({ "a": size })
+    );
+}
+
+/// A reaction of a request that already ended tees: the copies belong to nobody
+/// and a later request reads both whole.
+#[tokio::test]
+async fn a_tee_made_after_its_request_ended_is_read_by_a_later_one() {
+    let server = Server::start("host-tee", ONE_ISOLATE).await;
+    let size: u64 = 8 << 20;
+    server.get_json::<Value>("/late-arm").await;
+    server.get_json::<Value>("/late-fire").await;
+    assert_eq!(
+        server.get_json::<Value>("/late-read").await,
+        json!({ "a": size, "b": size })
+    );
 }

@@ -1,8 +1,4 @@
 import { DurableObject } from "cloudflare:workers";
-// Loading node:fs gives every request a token that names it inside another
-// request's microtask checkpoint (see /x/*).
-import fs from "node:fs";
-void fs;
 
 // A Durable Object that answers with the body it was sent.
 export class Echo extends DurableObject {
@@ -32,17 +28,10 @@ async function message(promise) {
   }
 }
 
-// Two requests in one isolate: A parks on a gate that B opens, so A's code
-// runs inside B's microtask checkpoint.
-const cross = { gates: {}, parked: {}, stash: {} };
-function gateFor(name) {
-  if (!cross.gates[name]) {
-    let open;
-    const promise = new Promise((resolve) => (open = resolve));
-    cross.gates[name] = { promise, open };
-  }
-  return cross.gates[name];
-}
+// Copies and shared fetches that outlive the request that made them.
+const kept = {};
+let inflight;
+let gate;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default {
@@ -117,62 +106,83 @@ export default {
       const c = await message(count(third));
       return Response.json({ a, b, c });
     }
-    if (pathname === "/x/park") {
-      const name = new URL(request.url).searchParams.get("name");
-      const mode = new URL(request.url).searchParams.get("mode");
-      const gate = gateFor(name);
+    if (pathname === "/keep") {
+      // A copy kept in a global and read by a later event.
       const res = await fetch(new URL("/big", request.url));
-      if (mode === "retire") {
-        // The reaction outlives this request: it tees after the request ended.
-        gate.promise.then(() => {
-          cross.stash[name] = res.body.tee();
-        });
-        cross.parked[name] = true;
-        return Response.json({ armed: true });
-      }
-      cross.parked[name] = true;
-      await gate.promise;
-      const [x, y] = res.body.tee();
-      if (mode === "stash") {
-        cross.stash[name] = [x];
-        return Response.json({ ended: true });
-      }
-      // Read one copy, then wait for a later request (after the one that ran
-      // this checkpoint has ended) before reading the other.
-      const a = await count(x);
-      await gateFor(name + "-second").promise;
-      const b = await message(count(y));
-      return Response.json({ a, b });
+      kept.copy = res.clone();
+      return Response.json({ a: await count(res.body) });
     }
-    if (pathname === "/x/parked") {
-      const name = new URL(request.url).searchParams.get("name");
-      return new Response(String(cross.parked[name] === true));
+    if (pathname === "/kept") return Response.json({ a: await count(kept.copy.body) });
+    if (pathname === "/shared") {
+      // Two events sharing one in-flight fetch, each reading a clone.
+      inflight ??= fetch(new URL("/big", request.url));
+      const copy = (await inflight).clone();
+      return Response.json({ a: await count(copy.body) });
     }
-    if (pathname === "/x/release") {
-      const name = new URL(request.url).searchParams.get("name");
-      const after = new URL(request.url).searchParams.get("after");
-      gateFor(name).open();
-      // B ends soon after the release unless it still has something to read.
-      await sleep(after === "stash" ? 400 : 50);
-      if (after === "stash") {
-        return Response.json({ read: await message(count(cross.stash[name][0])) });
-      }
-      return Response.json({ released: true });
+    if (pathname === "/late-arm") {
+      // A reaction that tees after the request that armed it has ended.
+      const res = await fetch(new URL("/big", request.url));
+      new Promise((resolve) => (gate = resolve)).then(() => {
+        kept.late = res.body.tee();
+      });
+      return Response.json({ armed: true });
     }
-    if (pathname === "/x/second") {
-      const name = new URL(request.url).searchParams.get("name");
-      gateFor(name + "-second").open();
-      // Parked requests resumed here are driven by this turn: stay up for them.
-      await sleep(1500);
-      return Response.json({ opened: true });
+    if (pathname === "/late-fire") {
+      gate();
+      await sleep(100);
+      return Response.json({ fired: true });
     }
-    if (pathname === "/x/stash") {
-      const name = new URL(request.url).searchParams.get("name");
-      const [x, y] = cross.stash[name];
+    if (pathname === "/late-read") {
+      const [x, y] = kept.late;
       return Response.json({ a: await message(count(x)), b: await message(count(y)) });
     }
     if (pathname === "/big") return new Response(new Uint8Array(8 << 20));
-    if (pathname === "/echo") return new Response(request.body);
+    if (pathname === "/abandon") {
+      // A fetch response is cloned and only the original is read: the copy
+      // is dropped unread, and must not outlive the request.
+      const res = await fetch(new URL("/big", request.url));
+      const copy = res.clone();
+      void copy;
+      return Response.json({ a: await count(res.body) });
+    }
+    if (pathname === "/handback") {
+      // One copy is the answer, the other is drained after it.
+      const res = await fetch(new URL("/big", request.url));
+      const copy = res.clone();
+      ctx.waitUntil(count(copy.body).catch(() => {}));
+      return new Response(res.body);
+    }
+    if (pathname === "/keep") {
+      // A copy kept in a global and read by a later event.
+      const res = await fetch(new URL("/big", request.url));
+      kept.copy = res.clone();
+      return Response.json({ a: await count(res.body) });
+    }
+    if (pathname === "/kept") return Response.json({ a: await count(kept.copy.body) });
+    if (pathname === "/shared") {
+      // Two events sharing one in-flight fetch, each reading a clone.
+      inflight ??= fetch(new URL("/big", request.url));
+      const copy = (await inflight).clone();
+      return Response.json({ a: await count(copy.body) });
+    }
+    if (pathname === "/late-arm") {
+      // A reaction that tees after the request that armed it has ended.
+      const res = await fetch(new URL("/big", request.url));
+      new Promise((resolve) => (gate = resolve)).then(() => {
+        kept.late = res.body.tee();
+      });
+      return Response.json({ armed: true });
+    }
+    if (pathname === "/late-fire") {
+      gate();
+      await sleep(100);
+      return Response.json({ fired: true });
+    }
+    if (pathname === "/late-read") {
+      const [x, y] = kept.late;
+      return Response.json({ a: await message(count(x)), b: await message(count(y)) });
+    }
+    if (pathname === "/big") return new Response(new Uint8Array(8 << 20));
     if (pathname === "/abandon") {
       // A fetch response is cloned and only the original is read: the copy
       // is dropped unread, and must not outlive the request.
