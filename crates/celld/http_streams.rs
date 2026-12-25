@@ -4236,7 +4236,7 @@ mod tee_budget_tests {
     fn cut_body(size: usize) -> Vec<usize> {
         let frame = 16 << 10;
         let mut chunks = vec![14, frame - 14];
-        chunks.extend(std::iter::repeat(frame).take(size / frame - 1));
+        chunks.extend(std::iter::repeat_n(frame, size / frame - 1));
         assert_eq!(chunks.iter().sum::<usize>(), size);
         chunks
     }
@@ -4308,7 +4308,10 @@ mod tee_budget_tests {
         assert_eq!(sent, Some((true, true)));
         assert_eq!(got, size);
         assert!(!lagging_counters.revoked.load(Ordering::Acquire));
-        assert_eq!(lagging_counters.buffered.load(Ordering::Acquire), size as u64);
+        assert_eq!(
+            lagging_counters.buffered.load(Ordering::Acquire),
+            size as u64
+        );
     }
 
     /// The same for two tees of one isolate that fill its 64 MiB to the byte.
