@@ -129,7 +129,12 @@ async fn bulk_import() {
         failed.extend(f);
     }
     let refused = refusals(&server);
-    eprintln!("ok {ok} failed {} refused {}", failed.len(), refused.len());
+    eprintln!(
+        "ok {ok} failed {} refused {} checkpoints {}",
+        failed.len(),
+        refused.len(),
+        checkpoints(server.project())
+    );
     failed.iter().take(3).for_each(|f| eprintln!("  {f:.300}"));
     refused.iter().take(3).for_each(|f| eprintln!("  {f}"));
     if let Ok(path) = std::env::var("KEEP_LOG") {
@@ -142,14 +147,16 @@ async fn bulk_import() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn random_workload() {
-    let mut server = Server::start(
-        "capture-workload",
-        &[
-            ("CELLD_IDLE_EVICT_S", "1"),
-            ("CELLD_RESUME_DORMANT_LOCAL", "1"),
-        ],
-    )
-    .await;
+    // A small truncate threshold makes the replicator checkpoint far more often.
+    let truncate = std::env::var("TRUNCATE_PAGES").ok();
+    let mut vars = vec![
+        ("CELLD_IDLE_EVICT_S", "1"),
+        ("CELLD_RESUME_DORMANT_LOCAL", "1"),
+    ];
+    if let Some(pages) = &truncate {
+        vars.push(("CELLD_LTX_TRUNCATE_PAGES", pages.as_str()));
+    }
+    let mut server = Server::start("capture-workload", &vars).await;
     let (objects, rounds, secs, stall) = (
         env("OBJECTS", 16),
         env("ROUNDS", 4),
@@ -281,17 +288,18 @@ async fn random_workload() {
 
 /// Each object writes 600 KB (past the 512 KB truncate threshold) and, while
 /// that write is captured, opens an asynchronous transaction that lasts 1.2 s.
+/// The rows each write acknowledged are read back from the bucket at the end.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_write_and_then_a_transaction_that_awaits() {
-    let server = Server::start("capture-workload", &[]).await;
+    let mut server = Server::start("capture-workload", &[]).await;
     let until = Instant::now() + Duration::from_secs(env("SECS", 120));
     let mut tasks = Vec::new();
     for object in 0..env("OBJECTS", 24) {
         let base = server.url("/");
         tasks.push(tokio::spawn(async move {
             let client = reqwest::Client::new();
-            let (mut id, mut ok, mut failed) = (0u64, 0u64, Vec::new());
+            let (mut id, mut ok, mut failed, mut held) = (0u64, 0u64, Vec::new(), Vec::new());
             while Instant::now() < until {
                 id += 2;
                 let write = {
@@ -305,30 +313,55 @@ async fn a_write_and_then_a_transaction_that_awaits() {
                     .await;
                 let transaction =
                     ask(&client, format!("{base}transaction?o={object}&id={id}")).await;
-                for result in [write.await.unwrap(), transaction] {
-                    match result {
-                        Ok(_) => ok += 1,
-                        Err(e) => failed.push(e),
+                match write.await.unwrap() {
+                    Ok(_) => {
+                        ok += 1;
+                        held.push(id + 1);
                     }
+                    Err(e) => failed.push(e),
+                }
+                match transaction {
+                    Ok(_) => ok += 1,
+                    Err(e) => failed.push(e),
                 }
             }
-            (ok, failed)
+            (ok, failed, held)
         }));
     }
-    let (mut ok, mut failed) = (0, Vec::new());
+    let (mut ok, mut failed, mut acked) = (0, Vec::new(), Vec::new());
     for task in tasks {
-        let (o, f) = task.await.unwrap();
+        let (o, f, held) = task.await.unwrap();
         ok += o;
         failed.extend(f);
+        acked.push(held);
     }
     let refused = refusals(&server);
-    eprintln!("ok {ok} failed {} refused {}", failed.len(), refused.len());
+    eprintln!(
+        "ok {ok} failed {} refused {} checkpoints {}",
+        failed.len(),
+        refused.len(),
+        checkpoints(server.project())
+    );
     failed.iter().take(3).for_each(|f| eprintln!("  {f:.300}"));
     refused.iter().take(3).for_each(|f| eprintln!("  {f}"));
     if let Ok(path) = std::env::var("KEEP_LOG") {
         std::fs::write(path, server.log_text()).unwrap();
     }
     assert!(refused.is_empty());
+    server.restart_after(forget_local_state).await;
+    let client = reqwest::Client::new();
+    for (object, held) in acked.iter().enumerate() {
+        let rows = ask(&client, server.url(&format!("/list?o={object}")))
+            .await
+            .unwrap();
+        let rows: BTreeSet<u64> = rows.split(',').filter_map(|r| r.parse().ok()).collect();
+        let lost: Vec<_> = held
+            .iter()
+            .filter(|id| !rows.contains(id))
+            .take(5)
+            .collect();
+        assert!(lost.is_empty(), "object {object} lost {lost:?}");
+    }
 }
 
 /// A checkpoint leaves one captured frame in the log; that frame is zeroed
