@@ -3005,11 +3005,29 @@ pub(crate) enum BackgroundLimit {
     /// cell event, an alarm. A tail
     /// delivery is bounded to the handler budget from its start instead
     /// (`lingering_left`).
+    ///
+    /// An event of either kind that carries a Dynamic Worker's tail delivery
+    /// takes `tail_carrying_limit`, which is never shorter than the background
+    /// budget plus a margin.
     Handler,
     /// Nothing but the work itself: the answer carries a streamed body or a
     /// WebSocket the request asked for, which `waitUntil` work can be feeding
     /// for as long as the client reads.
     Unbounded,
+}
+
+/// What a prompt tail delivery needs beyond the child's own limit: the report
+/// reaching the parent and one `tail()` call. A slow `tail()` is cut at the
+/// parent's limit, and the report with it.
+pub(crate) const TAIL_DELIVERY_MARGIN: Duration = Duration::from_secs(5);
+
+/// The limit of an event that carries a Dynamic Worker's tail delivery, which
+/// is `waitUntil` work of its own that must outlive the child: the child's work
+/// runs to the background budget, and only then does its report exist. The
+/// handler budget, when that is longer, is the limit, as it is for any event
+/// of its kind; a shorter one would cut the event's own work and the report.
+pub(crate) fn tail_carrying_limit(background: Duration, handler: Duration) -> Duration {
+    handler.max(background.saturating_add(TAIL_DELIVERY_MARGIN))
 }
 
 /// Whether a Durable Object RPC reply carries live capabilities (tag 1: a
@@ -4010,16 +4028,21 @@ impl InFlight {
     /// the event it is bounded for. `None` for an event bounded elsewhere or
     /// not at all.
     pub fn background_limit(&self, background: Duration, handler: Duration) -> Option<Duration> {
+        let carries_tail_delivery = self.context.carries_tail_delivery.load(Ordering::Relaxed);
         match self.background_limit {
-            BackgroundLimit::Fetch
-                if self.context.carries_tail_delivery.load(Ordering::Relaxed) =>
-            {
-                (!self.ends_at_budget).then_some(handler)
+            BackgroundLimit::Fetch if carries_tail_delivery => {
+                (!self.ends_at_budget).then(|| tail_carrying_limit(background, handler))
             }
             BackgroundLimit::Fetch => Some(background),
             // A tail delivery is ended by the handler budget counted from its
             // start, which `lingering_left` reads.
-            BackgroundLimit::Handler => (!self.ends_at_budget).then_some(handler),
+            BackgroundLimit::Handler => (!self.ends_at_budget).then(|| {
+                if carries_tail_delivery {
+                    tail_carrying_limit(background, handler)
+                } else {
+                    handler
+                }
+            }),
             BackgroundLimit::Unbounded => None,
         }
     }
@@ -12259,6 +12282,11 @@ impl IoContext {
         late
     }
 
+    /// Record that this event carries a Dynamic Worker's tail delivery.
+    pub(crate) fn note_tail_delivery(&self) {
+        self.carries_tail_delivery.store(true, Ordering::Relaxed);
+    }
+
     fn seal_wait_until(&self) {
         let mut events = self.events.lock().unwrap();
         events.wait_until_active = false;
@@ -12668,14 +12696,16 @@ fn op_wait_until<'s>(
 /// Mark the current event as carrying a Dynamic Worker's tail delivery, which
 /// the event must outlive: the report exists only once the child ends, and
 /// the child's own limit is the same as this event's. The event then takes
-/// the handler budget, and a cut it does make is for work the user wrote.
+/// the longer of the handler budget and the background budget plus a margin
+/// (see `tail_carrying_limit`), and a cut it does make is for work the user
+/// wrote.
 fn op_wait_until_tail_delivery(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     if let Some(context) = reaction_or_current_context(scope) {
-        context.carries_tail_delivery.store(true, Ordering::Relaxed);
+        context.note_tail_delivery();
     }
 }
 

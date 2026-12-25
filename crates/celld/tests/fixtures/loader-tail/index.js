@@ -1,6 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 
 let reports = 0;
+let own = 0;
 
 // A Tail Worker whose `tail()` takes a little while, as a real one does.
 export class Tailer extends WorkerEntrypoint {
@@ -26,6 +27,16 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     if (url.pathname === "/reports") return new Response(String(reports));
+    if (url.pathname === "/own") return new Response(String(own));
+    if (url.pathname === "/run-own") {
+      // `waitUntil` work of this Worker's own that runs past a short handler
+      // budget but not past the child's limit.
+      ctx.waitUntil(
+        new Promise((resolve) => setTimeout(resolve, 4500)).then(() => {
+          own += 1;
+        }),
+      );
+    }
     const worker = env.LOADER.get("child", () => ({
       compatibilityDate: "2025-01-01",
       mainModule: "main.js",
