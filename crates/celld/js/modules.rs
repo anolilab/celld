@@ -382,8 +382,11 @@ fn local_identifier(text: &str) -> Option<Identifier<'_>> {
 }
 
 /// Whether `c` is an ID_Start character, which the identifier grammar admits
-/// at the start of a name. `unicode_ident` offers only the XID properties,
-/// which leave out a few characters the grammar accepts (U+037A, U+309B, ...).
+/// at the start of a name. The XID properties leave out a few characters the
+/// grammar accepts (U+037A, U+309B, ...), so the `regex` crate's ID_Start is
+/// used. Its tables are Unicode 16 and V8's are Unicode 17: a character added
+/// in the newer version is unknown here. That matters only for an escaped name
+/// of a built-in export, which no such character names today.
 fn is_id_start(c: char) -> bool {
     static ID_START: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{ID_Start}$").unwrap());
