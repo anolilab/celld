@@ -3443,6 +3443,9 @@ __celld.__retireInputGateContext = (context) => {
       for (const [event, record] of retired) {
         record.retired = true;
         record.settleReady();
+        // Its own `finally` waits for the gate to settle the acquisition,
+        // which an event ended without a turn does not do.
+        record.place?.release();
         block.events.delete(event);
         if (record.actorEvent !== undefined)
           __endActorEvent(record.actorEvent);

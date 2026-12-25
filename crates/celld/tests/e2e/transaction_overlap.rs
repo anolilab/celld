@@ -254,14 +254,14 @@ async fn a_transaction_called_after_a_block_runs_after_it() {
 }
 
 /// A server whose one isolate runs every request, with a handler budget short
-/// enough for a test to wait out. The `Line` object keeps its log in a module
+/// enough for a test to wait out and long enough to leave room either side of it. The `Line` object keeps its log in a module
 /// global, and a Durable Object event's `waitUntil` limit is the handler budget.
 async fn start_line() -> Server {
     Server::start(
         "transaction-overlap",
         &[
             ("CELLD_MAX_STATELESS_ISOLATES", "1"),
-            ("CELLD_HANDLER_BUDGET_S", "2"),
+            ("CELLD_HANDLER_BUDGET_S", "4"),
         ],
     )
     .await
@@ -308,22 +308,31 @@ async fn wait_for_parked(server: &Server, count: u64) {
     .await;
 }
 
-/// Three events queue behind a block that holds the gate for 3 s: `b`, then `a`
+/// Three events queue behind a block that holds the gate for 6 s: `b`, then `a`
 /// which answers at once and has no `waitUntil` clock but the queued call it
-/// holds (or `waitUntil` work), then `c`. The budget is 2 s from `a`'s answer,
-/// so `a` ends while it is queued. Its call is refused then, and its place is
+/// holds (or `waitUntil` work), then `c`. The budget is 4 s from `a`'s answer,
+/// so `a` ends while it is queued. `b` and `c` wait for their answers past the
+/// budget and are refused their client's answer at 4 s, and a second budget
+/// from then lets them wait for the block's end at 6 s. Its call is refused then, and its place is
 /// given up: `b` and `c` still run in order once the block ends, and `a`'s
 /// callback never runs.
-async fn assert_a_queued_event_ends_at_its_budget(mode: &str) {
+async fn assert_a_queued_event_ends_at_its_budget(mode: &str, resumed_by_holder: bool) {
     let server = start_line().await;
     let parked = [
         send(&server, "/line/park?name=b&mode=await"),
-        send(&server, &format!("/line/park?name=a&after=200&mode={mode}")),
+        send(
+            &server,
+            &if resumed_by_holder {
+                format!("/line/park?name=a&resume=1&mode={mode}")
+            } else {
+                format!("/line/park?name=a&after=200&mode={mode}")
+            },
+        ),
         send(&server, "/line/park?name=c&after=400&mode=await"),
     ];
     wait_for_parked(&server, 3).await;
-    assert_eq!(server.get_text("/line/hold?ms=3000").await, "held");
-    wait_until("c to commit", Duration::from_secs(20), || async {
+    assert_eq!(server.get_text("/line/hold?ms=6000").await, "held");
+    wait_until("c to commit", Duration::from_secs(30), || async {
         line_log_when_open(&server)
             .await
             .is_some_and(|log| log.contains(&"c ok".to_owned()))
@@ -359,12 +368,19 @@ async fn assert_a_queued_event_ends_at_its_budget(mode: &str) {
 
 #[tokio::test]
 async fn an_answered_event_queued_for_its_place_ends_at_its_budget() {
-    assert_a_queued_event_ends_at_its_budget("").await;
+    assert_a_queued_event_ends_at_its_budget("", false).await;
+}
+
+/// The event is resumed in the holder's own turn, which makes its call there.
+/// It is still the event that ends at its budget, and the holder is not.
+#[tokio::test]
+async fn an_event_resumed_by_the_holder_and_queued_for_its_place_ends_at_its_budget() {
+    assert_a_queued_event_ends_at_its_budget("", true).await;
 }
 
 #[tokio::test]
 async fn a_wait_until_event_queued_for_its_place_ends_at_its_budget() {
-    assert_a_queued_event_ends_at_its_budget("wait-until").await;
+    assert_a_queued_event_ends_at_its_budget("wait-until", false).await;
 }
 
 /// The event that holds the gate by a block ends at its budget while `c` is

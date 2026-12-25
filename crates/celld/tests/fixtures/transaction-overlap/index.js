@@ -343,7 +343,12 @@ export class Line extends DurableObject {
       case "/line/park": {
         // Inside the object until the holder lets go, then takes a place.
         this.parked = (this.parked ?? 0) + 1;
-        while (!this.go) await sleep(10);
+        if (url.searchParams.get("resume") === "1") {
+          // Resumed in the holder's own turn, so its call is made there.
+          await new Promise((resolve) => (this.resumers ??= []).push(resolve));
+        } else {
+          while (!this.go) await sleep(10);
+        }
         await sleep(Number(url.searchParams.get("after") ?? 0));
         const mode = url.searchParams.get("mode");
         if (mode === "await") {
@@ -364,6 +369,7 @@ export class Line extends DurableObject {
           await sleep(ms);
           lineLog.push("hold end");
         });
+        for (const resume of this.resumers ?? []) resume();
         // The holder is the event a budget retires while it holds the gate.
         if (url.searchParams.get("mode") === "wait-until") this.ctx.waitUntil(block);
         return new Response("held");

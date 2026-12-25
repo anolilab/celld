@@ -3986,7 +3986,9 @@ impl InFlight {
     /// Nothing but that call holds the event once it has answered, and the
     /// budget of its `waitUntil` work bounds it too.
     pub(crate) fn has_keep_alive(&self) -> bool {
-        self.context.keep_alive.load(Ordering::Acquire) > 0
+        // An event whose operations were rejected has ended its waiting calls
+        // with them; the operation itself is dropped a turn later.
+        self.context.keep_alive.load(Ordering::Acquire) > 0 && self.context.ended().is_none()
     }
 
     /// The most `waitUntil` work may run after the reply is released, for
@@ -10336,7 +10338,9 @@ fn op_timer(
     rv.set(p);
 }
 
-/// One call of an event waiting for its place, counted on the event.
+/// One call waiting for its place, counted on the event whose code made it.
+/// That event is the one its budget bounds, whichever event's driver polls the
+/// operation.
 struct KeepAlive {
     timer_id: u64,
     context: Arc<IoContext>,
@@ -10393,7 +10397,7 @@ fn op_keep_alive(
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
     // Counted for as long as the future lives, however it ends: an event cut
     // at its budget drops the future without ever polling it to the end.
-    let counted = KeepAlive::new(timer_id, &owner_context);
+    let counted = KeepAlive::new(timer_id, &context);
     let id = asyncrt::enqueue_io_context(async move {
         let _queued = queued;
         let _origin = origin;
