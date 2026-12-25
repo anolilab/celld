@@ -4042,6 +4042,7 @@ mod tests {
         assert_eq!(container_release(&StopMode::Rebase), Release::Destroy);
         assert_eq!(container_release(&StopMode::Discard), Release::Destroy);
     }
+
     #[test]
     fn drain_wait_doubles_to_its_cap() {
         assert_eq!(next_drain_wait(DRAIN_POLL), Duration::from_millis(500));

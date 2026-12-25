@@ -5618,7 +5618,9 @@ impl State {
                 cell.stop_failed = false;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
-            Err(_) => self.begin_cleanup(&id, &mut cell, epoch, effects),
+            // Prove the database durable and close it before the cell parks
+            // dormant (`runtime_stopped`).
+            Err(_) => self.begin_stop(&id, &mut cell, epoch, StopCause::Cleanup, effects),
         }
         self.cells.insert(id.clone(), cell);
         if completing_resume {
@@ -5760,19 +5762,6 @@ impl State {
             }
         }
         self.cells.insert(id, cell);
-    }
-
-    /// Stop a cell whose runtime failed to publish with a cleanup stop, which
-    /// proves its database durable and closes it before the cell parks
-    /// dormant (`runtime_stopped`).
-    fn begin_cleanup(
-        &mut self,
-        id: &str,
-        cell: &mut Cell,
-        epoch: Epoch,
-        effects: &mut Vec<Effect>,
-    ) {
-        self.begin_stop(id, cell, epoch, StopCause::Cleanup, effects);
     }
 
     /// Stop a cell whose runtime failed to start, so the database its restore

@@ -1387,7 +1387,7 @@ pub struct LocalCell {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopCause {
-    /// A runtime that published nothing after it ran: prove its database
+    /// A runtime whose publish failed after it ran: prove its database
     /// durable and close it.
     Cleanup,
     /// A runtime start failed, so the application never ran at this epoch.
