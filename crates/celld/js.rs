@@ -2819,7 +2819,17 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    let Ok(function) = internal_function(scope, "__retireInputGateContext") else {
+    call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
+}
+
+/// Refuse the calls of an event that wait for their place and have not
+/// started. The event goes on, and so does anything it holds.
+fn end_place_waits_js_context(scope: &mut v8::PinScope, context_id: u64) {
+    call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
+}
+
+fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) {
+    let Ok(function) = internal_function(scope, name) else {
         return;
     };
     let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
@@ -4005,6 +4015,15 @@ impl InFlight {
         self.background.is_some()
     }
 
+    /// Is a call of this event still waiting for its place in a cell's line?
+    /// Nothing but that call holds the event once it has answered, and the
+    /// budget of its `waitUntil` work bounds it too.
+    pub(crate) fn has_keep_alive(&self) -> bool {
+        // An event whose operations were rejected has ended its waiting calls
+        // with them; the operation itself is dropped a turn later.
+        self.context.keep_alive.load(Ordering::Acquire) > 0 && self.context.ended().is_none()
+    }
+
     /// The most `waitUntil` work may run after the reply is released, for
     /// the event it is bounded for. `None` for an event bounded elsewhere or
     /// not at all.
@@ -4034,7 +4053,7 @@ impl InFlight {
     /// yet answered, or one the output gate still holds. A slow gate is not
     /// the work's time.
     pub fn background_left(&mut self, background: Duration, handler: Duration) -> Option<Duration> {
-        if !self.answered() || self.background.is_none() {
+        if !self.answered() || (self.background.is_none() && !self.has_keep_alive()) {
             return None;
         }
         let limit = self.background_limit(background, handler)?;
@@ -6302,6 +6321,12 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     entry.ring_when_background_settles(tc);
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
+    } else if entry.background.is_none() && entry.has_keep_alive() {
+        // The client is gone, and a call of the event that has not started must
+        // not run later, for a client that retries would write twice. A call
+        // given to `waitUntil` is work the event was asked to finish, and a gate
+        // the event holds is its own to finish.
+        end_place_waits_js_context(tc, entry.context.continuation_id().unwrap_or_default());
     }
     drop(guard);
     // The reason is set here, inside the turn: the write delta it carries
@@ -7520,6 +7545,7 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__op_keep_alive" => op_keep_alive,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -10379,6 +10405,76 @@ fn op_timer(
     rv.set(p);
 }
 
+/// One call waiting for its place, counted on the event whose code made it.
+/// That event is the one its budget bounds, whichever event's driver polls the
+/// operation.
+struct KeepAlive {
+    timer_id: u64,
+    context: Arc<IoContext>,
+}
+impl KeepAlive {
+    fn new(timer_id: u64, context: &Arc<IoContext>) -> Self {
+        context.keep_alive.fetch_add(1, Ordering::AcqRel);
+        Self {
+            timer_id,
+            context: context.clone(),
+        }
+    }
+}
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.context.keep_alive.fetch_sub(1, Ordering::AcqRel);
+        timer_cancels().lock().unwrap().remove(&self.timer_id);
+    }
+}
+
+/// `__op_keep_alive(id)`: an operation that keeps its event alive, even after
+/// its handler answered, until `__timer_cancel(id)` ends it. A call that waits
+/// for its place in a queue holds its event with it, as `waitUntil` would.
+fn op_keep_alive(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    // The wait counts as a queued claim on the cell's gate, which is what keeps
+    // an answered event whole while its call waits for its place.
+    let Some((context, owner_context)) = current_reaction_io_context(scope).zip(
+        operation_continuation_id(scope).and_then(|id| actor_runtime_state(scope).io_context(id)),
+    ) else {
+        let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+        rv.set(promise);
+        return;
+    };
+    // A call made in another event's turn keeps its own event whole as an
+    // origin claim does for a block, or the event retires with the call queued.
+    let origin = if Arc::ptr_eq(&context, &owner_context) {
+        None
+    } else {
+        let Some(claim) = context.claim_cross_entry_gate() else {
+            let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+            rv.set(promise);
+            return;
+        };
+        Some(claim)
+    };
+    let queued = Queued::new(cell, owner_context.continuation_id());
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    // Counted for as long as the future lives, however it ends: an event cut
+    // at its budget drops the future without ever polling it to the end.
+    let counted = KeepAlive::new(timer_id, &context);
+    let id = asyncrt::enqueue_io_context(async move {
+        let _queued = queued;
+        let _origin = origin;
+        let _counted = counted;
+        let _ = cancel_rx.await;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
 /// `__io_context_id(operationDriver = false)` — return the live context id.
 ///
 /// The default returns the resource origin. A true argument returns the
@@ -10416,6 +10512,53 @@ fn return_gate_acquisition(
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
+/// Queued until taken or refused, either way once: the guard counts the
+/// event out when the future ends, however it ends.
+pub(crate) struct Queued {
+    cell: String,
+    owner: Option<u64>,
+}
+impl Queued {
+    pub(crate) fn new(cell: String, owner: Option<u64>) -> Self {
+        if let Some(owner) = owner {
+            *cell_gates()
+                .lock()
+                .unwrap()
+                .entry(cell.clone())
+                .or_default()
+                .queued
+                .entry(owner)
+                .or_default() += 1;
+            GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { cell, owner }
+    }
+}
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner else {
+            return;
+        };
+        let mut gates = cell_gates().lock().unwrap();
+        let remove = if let Some(gate) = gates.get_mut(&self.cell) {
+            if let Some(count) = gate.queued.get_mut(&owner) {
+                *count -= 1;
+                if *count == 0 {
+                    gate.queued.remove(&owner);
+                }
+            }
+            gate.is_unused()
+        } else {
+            false
+        };
+        if remove {
+            gates.remove(&self.cell);
+        }
+        drop(gates);
+        GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `__gate_acquire(scope)` — take the cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
@@ -10447,52 +10590,6 @@ fn op_gate_acquire(
     // The harness installs the driver before acquisition. A missing driver
     // is rejected above instead of transferring a stale block to its origin.
     let owner = owner_context.continuation_id();
-    // Queued until taken or refused, either way once: the guard counts the
-    // event out when the future ends, however it ends.
-    struct Queued {
-        cell: String,
-        owner: Option<u64>,
-    }
-    impl Queued {
-        fn new(cell: String, owner: Option<u64>) -> Self {
-            if let Some(owner) = owner {
-                *cell_gates()
-                    .lock()
-                    .unwrap()
-                    .entry(cell.clone())
-                    .or_default()
-                    .queued
-                    .entry(owner)
-                    .or_default() += 1;
-                GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
-            }
-            Self { cell, owner }
-        }
-    }
-    impl Drop for Queued {
-        fn drop(&mut self) {
-            let Some(owner) = self.owner else {
-                return;
-            };
-            let mut gates = cell_gates().lock().unwrap();
-            let remove = if let Some(gate) = gates.get_mut(&self.cell) {
-                if let Some(count) = gate.queued.get_mut(&owner) {
-                    *count -= 1;
-                    if *count == 0 {
-                        gate.queued.remove(&owner);
-                    }
-                }
-                gate.is_unused()
-            } else {
-                false
-            };
-            if remove {
-                gates.remove(&self.cell);
-            }
-            drop(gates);
-            GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
     let mut origin = if Arc::ptr_eq(&context, &owner_context) {
         None
     } else {
@@ -11653,6 +11750,10 @@ pub struct IoContext {
     /// A Dynamic Worker's tail delivery is registered as this event's
     /// `waitUntil` work.
     carries_tail_delivery: AtomicBool,
+    /// Calls of this event waiting for their place in a cell's line. Each is
+    /// counted while its keep-alive operation lives, so the event is bounded
+    /// like one with `waitUntil` work once it has answered.
+    keep_alive: AtomicUsize,
     /// The id the bell is registered under in `ActorRuntimeState`, once it is.
     background_bell_id: OnceLock<u64>,
     /// Why this event ended with its operations rejected, once it has. See
@@ -11895,6 +11996,7 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
             carries_tail_delivery: AtomicBool::new(false),
+            keep_alive: AtomicUsize::new(0),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
@@ -11939,6 +12041,7 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
             carries_tail_delivery: AtomicBool::new(false),
+            keep_alive: AtomicUsize::new(0),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
