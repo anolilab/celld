@@ -2411,7 +2411,7 @@ impl Registry {
                 seen += 1;
                 let key = meta.location.to_string();
                 last = Some(key.clone());
-                if let Some(cell) = objects::cell_of_ltx_key(&self.prefix, &key) {
+                if let Some(cell) = objects::cell_of_ltx_object(&self.prefix, &key) {
                     if !cells.iter().any(|held| held == cell) {
                         cells.push(cell.to_owned());
                     }
