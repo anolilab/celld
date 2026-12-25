@@ -842,6 +842,7 @@ impl RuntimeManager {
         )?;
         let cells = Arc::new(Mutex::new(CellRegistry::default()));
         let alarm_reporter = alarm_reporter(&cells, &core);
+        let _ = TIMER_WAKE_ALARM_REPORTER.set(alarm_reporter.clone());
         let manager = Self {
             core,
             cells,
@@ -1797,6 +1798,15 @@ impl RuntimeManager {
         let _ = cell;
     }
 
+    /// Whether `cell` is resident on this node.
+    pub(crate) fn is_published(&self, cell: &str) -> bool {
+        self.cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .contains_key(cell)
+    }
+
     pub fn published_epoch(&self, cell: &str) -> Option<u64> {
         self.cells
             .lock()
@@ -1893,10 +1903,11 @@ impl RuntimeManager {
             // it does after a fetch answers. Waiting for it here held the
             // core in `AlarmState::Firing` until the leftover I/O ended or the
             // operation deadline expired the firing, so an `alarm()` that left
-            // one pending timer — what `AbortSignal.timeout` leaves behind
-            // after its fetch finished — delayed every re-arm by up to
-            // `CELLD_OPERATION_DEADLINE_MS`, and the core booked a handler
-            // that succeeded as a stuck one (denoland/celld#228).
+            // one pending `setTimeout` behind (an `AbortSignal.timeout` no
+            // longer does: it cannot keep an event alive) delayed every
+            // re-arm by up to `CELLD_OPERATION_DEADLINE_MS`, and the core
+            // booked a handler that succeeded as a stuck one
+            // (denoland/celld#228).
             Ok((alarm, wrote)) => {
                 watch_detached_alarm_drive(drive, &cell, op);
                 Ok((alarm, self.alarm_covered(&cell, alarm), wrote))
@@ -2544,6 +2555,24 @@ async fn drive_worker(
     entry.abandon();
 }
 
+/// What the driver of an event with `started` for ops wakes for first, for a
+/// test.
+#[cfg(test)]
+pub(crate) async fn first_wake_for_test(
+    started: Vec<js::Op>,
+    entry: &mut js::InFlight,
+    budget: Duration,
+) -> &'static str {
+    let mut ops = Ops::new();
+    adopt(&mut ops, started);
+    match wake(&mut ops, entry, budget, None).await {
+        Wake::Op(..) => "op",
+        Wake::Poll => "poll",
+        Wake::Expired => "expired",
+        _ => "other",
+    }
+}
+
 /// What next moves a suspended request.
 enum Wake {
     /// One of its own ops finished.
@@ -2732,10 +2761,10 @@ async fn wake(
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
         // An unreferenced signal listener cannot make progress and must not
-        // hide a hung call. This check precedes the answered branch because
-        // the enclosing handler can keep the call alive through waitUntil
-        // after its response.
-        if !entry.has_refed_ops() && entry.has_pending_events() {
+        // hide a hung call, but a pending timer will settle one. This check
+        // precedes the answered branch because the enclosing handler can keep
+        // the call alive through waitUntil after its response.
+        if !entry.has_refed_ops() && !entry.has_timer() && entry.has_pending_events() {
             return Wake::PendingEventIdle;
         }
         let Some(left) = entry.remaining(budget) else {
@@ -2954,7 +2983,11 @@ async fn wake(
         // the reason this driver stops polling the isolate. A retained signal
         // listener otherwise hides the empty-op path that lets a loopback
         // entry make progress, and both events wait on each other forever.
-        let only_unrefed = !ops.is_empty() && !entry.has_refed_ops();
+        // The timers the event armed itself are the exception: it waits for
+        // the soonest, as for a referenced one. A timer the host armed again
+        // for it is not, since the event may be waiting for what another event
+        // settles.
+        let only_unrefed = !ops.is_empty() && !entry.has_refed_ops() && !entry.only_timers();
         let capped = if entry.cancellable() || only_unrefed {
             left.min(CANCELLATION_TICK)
         } else {
@@ -3567,6 +3600,99 @@ fn report_alarm_moves(
     }
 }
 
+/// Where an alarm that a timer's callback sets is reported. The node has one
+/// runtime, which sets it when it starts.
+static TIMER_WAKE_ALARM_REPORTER: std::sync::OnceLock<AlarmReporter> = std::sync::OnceLock::new();
+
+/// The node's handle, for the route and the durability barrier of a wake. The
+/// node sets it when it starts.
+static TIMER_WAKE_APP: std::sync::OnceLock<crate::actor::AppHandle> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn set_timer_wake_app(app: crate::actor::AppHandle) {
+    let _ = TIMER_WAKE_APP.set(app);
+}
+
+/// Run the timers of a cell that came due while no event of it was live, in an
+/// event of their own. The caller holds no claim on the isolate while it waits
+/// for the deadline, so the isolate may have been freed by then, and the cell
+/// released from it: the claim is taken here, and the harness ignores a cell
+/// that is no longer resident (`__timerWake`).
+///
+/// A cell that the node owns is routed like a WebSocket event of it, and what
+/// the callbacks write opens the barrier a lifecycle handler's write does. A
+/// facet has neither, as for its other events.
+pub(crate) async fn run_timer_wake(
+    slot: std::sync::Weak<crate::pool::Slot>,
+    cell: String,
+    facet: bool,
+) {
+    let app = TIMER_WAKE_APP.get().filter(|_| !facet);
+    let mut routed = None;
+    if let Some(app) = app {
+        let Some(runtime) = app.runtime.as_ref() else {
+            return;
+        };
+        // A cell that is being evicted refuses the wake. If the eviction does not
+        // go through, the cell is still published, and its timers are still due.
+        loop {
+            if !runtime.is_published(&cell) {
+                return;
+            }
+            match app.timer_wake_request(cell.clone()).await {
+                Ok(crate::actor::Routed {
+                    request,
+                    route: celld_logic::Route::Local,
+                }) => {
+                    routed = Some((app, request));
+                    break;
+                }
+                Err(celld_logic::RequestError::NodeUnavailable) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await
+                }
+                _ => return,
+            }
+        }
+    }
+    let activity = routed.map(|(app, request)| app.activity(request, cell.clone()));
+    let Some(slot) = slot.upgrade() else {
+        return;
+    };
+    // Claim the isolate first, then look for a cell in it: the pool frees an
+    // isolate only when it has no cell and no claim, so with both seen this
+    // one is not freed under the turn. With no cell in it, the cell is gone. A
+    // loaded Worker's isolate houses no cell of the pool's, and is held by the
+    // record of the Worker.
+    let affiliation = slot.affiliate();
+    if !slot.has_cells() && !slot.is_loaded_worker() {
+        return;
+    }
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    // The reporter takes an alarm the callbacks set to the core, as a request's.
+    let report = if facet {
+        None
+    } else {
+        TIMER_WAKE_ALARM_REPORTER.get().cloned()
+    };
+    // The event runs on a task of its own, as a socket's does: what it writes
+    // before it answers opens the barrier then, and what a callback that goes on
+    // after that writes is gated as the barrier of a later request is.
+    let drive = tokio::spawn(drive_cell(
+        affiliation,
+        CellJob::TimerWake {
+            scope: cell.clone(),
+            reply,
+        },
+        report,
+        None,
+    ));
+    if let (Some((app, request)), Ok(answer)) = (routed, receive.await) {
+        app.gate_lifecycle_write(request, &cell, &answer).await;
+    }
+    drop(activity);
+    let _ = drive.await;
+}
+
 /// Drive one cell event to completion, one turn at a time.
 ///
 /// The same loop as `drive`, and deliberately so: what makes a cell event
@@ -3726,6 +3852,7 @@ async fn drive_cell_inner(
             CellJob::WsOpen { .. } => "celld.ws_open",
             CellJob::WsMessage { .. } => "celld.ws_message",
             CellJob::WsClosed { .. } => "celld.ws_close",
+            CellJob::TimerWake { .. } => "celld.timer_wake",
         };
         let method = match &job {
             CellJob::Fetch { method, .. } => Some(crate::telemetry::http_method_label(method)),

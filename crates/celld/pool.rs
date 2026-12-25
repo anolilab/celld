@@ -319,6 +319,13 @@ impl Slot {
         Affiliation(self.clone())
     }
 
+    /// Whether a cell is resident in this isolate. The pool frees an isolate
+    /// only when none is, so a holder of an affiliation that sees one can enter
+    /// the isolate; one that sees none must not, for it may be freed already.
+    pub(crate) fn has_cells(&self) -> bool {
+        self.cells.load(Ordering::Relaxed) > 0
+    }
+
     /// A slot holding a Worker Loader's Worker.
     pub(crate) fn loaded_worker(worker: js::Worker) -> Arc<Self> {
         Self::outside_pool(worker, true)

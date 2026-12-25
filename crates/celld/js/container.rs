@@ -138,7 +138,9 @@ pub(super) fn op_container_start(
 /// run ends. Unrefed: a handler can await it, but once the handler has
 /// answered it cannot keep the event, and so the cell, alive. A drain
 /// would otherwise wait on a promise that settles only when the container
-/// exits. After the event, `running` reports the host's state.
+/// exits. After the event, `running` reports the host's state. Ending the event
+/// rejects it, as for any other operation: nothing subscribes to it again, so
+/// dropping it would leave the caller waiting for ever.
 pub(super) fn op_container_monitor(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -148,7 +150,7 @@ pub(super) fn op_container_monitor(
     let run = container::engine_if_ready()
         .and_then(|engine| engine.cell(&cell))
         .map_or(0, |cell| cell.current_run());
-    let async_id = asyncrt::enqueue_unrefed(async move {
+    let async_id = asyncrt::enqueue_unrefed_settled(async move {
         let (engine, cell) = cell_for(&cell).await?;
         let code = engine.monitor(&cell, run).await?;
         Ok::<String, String>(code.to_string())
@@ -320,7 +322,7 @@ pub(super) fn op_container_exec_write(
     let Some(bytes) = view_bytes(args.get(1)) else {
         return loader_throw(scope, "stdin write needs bytes");
     };
-    let async_id = asyncrt::enqueue_unrefed(async move {
+    let async_id = asyncrt::enqueue_unrefed_settled(async move {
         process?.write(&bytes).await?;
         Ok::<String, String>(String::new())
     });
@@ -337,7 +339,7 @@ pub(super) fn op_container_exec_close(
         process?.close_stdin().await;
         Ok::<String, String>(String::new())
     });
-    let async_id = asyncrt::enqueue_unrefed(effect);
+    let async_id = asyncrt::enqueue_unrefed_settled(effect);
     rv.set(promise_for(scope, async_id));
 }
 
@@ -371,7 +373,7 @@ pub(super) fn op_container_exec_kill(
             .map_err(|error| format!("{error:#}"))?;
         Ok::<String, String>(String::new())
     });
-    let async_id = asyncrt::enqueue_unrefed(effect);
+    let async_id = asyncrt::enqueue_unrefed_settled(effect);
     rv.set(promise_for(scope, async_id));
 }
 
@@ -406,7 +408,7 @@ pub(super) fn op_container_exec_resize(
     let process = process_arg(scope, &args);
     let cols = number_arg(scope, &args, 1).min(u64::from(u16::MAX)) as u16;
     let rows = number_arg(scope, &args, 2).min(u64::from(u16::MAX)) as u16;
-    let async_id = asyncrt::enqueue_unrefed(async move {
+    let async_id = asyncrt::enqueue_unrefed_settled(async move {
         process?
             .resize(cols, rows)
             .await

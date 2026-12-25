@@ -207,7 +207,7 @@ async fn dispatch_ws_closed(
             let answer = runtime
                 .ws_closed(cell.clone(), ws_id, code, reason, was_clean)
                 .await;
-            gate_lifecycle_write(app, request, cell, &answer).await;
+            app.gate_lifecycle_write(request, cell, &answer).await;
             answer.map(|_| ())
         }
         // No lifecycle barrier, for the reason a failed facet message opens
@@ -216,39 +216,6 @@ async fn dispatch_ws_closed(
             runtime
                 .facet_ws_closed(scope.clone(), facet, ws_id, code, reason, was_clean)
                 .await
-        }
-    }
-}
-
-/// Open the barrier a lifecycle handler's write needs.
-///
-/// `webSocketOpen` and `webSocketClose` answer nothing a client sees, so a
-/// write they made opens a barrier with no frames behind it, whether the
-/// handler returned or failed after it committed. A read-only batch or
-/// response that follows then trails that barrier instead of revealing the
-/// write while a crash can still lose it (#715).
-async fn gate_lifecycle_write(
-    app: &AppHandle,
-    request: u64,
-    scope: &str,
-    answer: &anyhow::Result<Option<u64>>,
-) {
-    let position = match answer {
-        Ok(position) => *position,
-        Err(error) => celld::js::failed_write_position(error),
-    };
-    if let Some(position) = position {
-        tracing::debug!(
-            scope,
-            position,
-            failed = answer.is_err(),
-            "gate lifecycle write"
-        );
-        if let Err(stopped) = app
-            .ws_output(request, scope.to_string(), Vec::new(), Some(position), None)
-            .await
-        {
-            tracing::warn!(scope, position, %stopped, "no barrier for a lifecycle handler's write");
         }
     }
 }
@@ -396,7 +363,7 @@ impl OutboundWebSocketSink {
                 let answer = match socket {
                     SocketRoute::Cell(cell) => {
                         let answer = runtime.ws_open(cell.clone(), websocket, protocol).await;
-                        gate_lifecycle_write(app, request, cell, &answer).await;
+                        app.gate_lifecycle_write(request, cell, &answer).await;
                         answer.map(|_| ())
                     }
                     // No lifecycle barrier, for the reason a failed facet
