@@ -171,7 +171,8 @@ struct FileState {
 /// The live registrations by name. SQLite finds a VFS by name too, but hands out
 /// a bare pointer, which an unregister on another thread can free before its
 /// caller has read it. Here a reference is taken under the lock that removes the
-/// name.
+/// name. The lock covers SQLite's list as well, on the way in and on the way out,
+/// so a name without an entry here is one that SQLite cannot find either.
 static REGISTRATIONS: Mutex<BTreeMap<String, Registration>> = Mutex::new(BTreeMap::new());
 
 struct Registration(*mut ffi::sqlite3_vfs);
@@ -642,6 +643,7 @@ pub fn register_paged_vfs(
             xGetSystemCall: None,
             xNextSystemCall: None,
         }));
+        let mut registrations = REGISTRATIONS.lock().unwrap();
         let rc = ffi::sqlite3_vfs_register(vfs, 0);
         if rc != ffi::SQLITE_OK {
             release(vfs);
@@ -649,10 +651,7 @@ pub fn register_paged_vfs(
                 format!("register vfs {name}: {rc}").into(),
             ));
         }
-        REGISTRATIONS
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), Registration(vfs));
+        registrations.insert(name.to_string(), Registration(vfs));
     }
     Ok(())
 }
@@ -787,12 +786,14 @@ impl Hydrator {
 /// Unregisters a paged VFS registered by [`register_paged_vfs`]. Its memory goes
 /// with the last file or reader that still uses it.
 pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<()> {
-    let Some(Registration(vfs)) = REGISTRATIONS.lock().unwrap().remove(name) else {
+    let mut registrations = REGISTRATIONS.lock().unwrap();
+    let Some(Registration(vfs)) = registrations.remove(name) else {
         return Ok(());
     };
     // SAFETY: the name's own reference is this call's now, and given back last.
     unsafe {
         ffi::sqlite3_vfs_unregister(vfs);
+        drop(registrations);
         (*((*vfs).pAppData as *const VfsAppData))
             .retired
             .store(true, Ordering::Release);

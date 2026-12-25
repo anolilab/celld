@@ -11,7 +11,7 @@
 use celld_ltx::error::Result;
 use celld_ltx::ltx::lock_pgno;
 use celld_ltx::paged_vfs::{
-    hydration, register_paged_vfs, unregister_paged_vfs, Hydrator, PageReader,
+    hydration, open_connection, register_paged_vfs, unregister_paged_vfs, Hydrator, PageReader,
 };
 use rusqlite::ffi;
 use std::os::raw::c_int;
@@ -274,8 +274,8 @@ fn hydrator_fill_is_linear_in_the_cut() {
 }
 
 /// A cell can close at any moment of its background fill: while the hydrator
-/// opens the file, between two pages of a step, and while another thread reads
-/// the count. Each of them uses the registration that the close ends, so its
+/// opens the file, between two pages of a step, while another connection opens,
+/// and while another thread reads the count. Each of them uses the registration that the close ends, so its
 /// memory lives until the last of them is done, and is freed then.
 #[test]
 fn a_registration_can_end_while_its_hydrator_opens_and_steps() {
@@ -284,7 +284,7 @@ fn a_registration_can_end_while_its_hydrator_opens_and_steps() {
         let path = dir.path().join(format!("{round}.sqlite"));
         let name = format!("test-paged-close-{round}");
         let reader = register(&name, &path, TestReader::new(1024, 64, 1));
-        let start = std::sync::Barrier::new(3);
+        let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 start.wait();
@@ -296,6 +296,11 @@ fn a_registration_can_end_while_its_hydrator_opens_and_steps() {
             scope.spawn(|| {
                 start.wait();
                 while hydration(&name).is_some_and(|held| !held.complete()) {}
+            });
+            scope.spawn(|| {
+                start.wait();
+                let flags = rusqlite::OpenFlags::default();
+                while open_connection(&path, flags, &name).is_ok() {}
             });
             start.wait();
             for _ in 0..(round % 100) * 20 {
