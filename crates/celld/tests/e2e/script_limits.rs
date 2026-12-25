@@ -442,23 +442,27 @@ async fn a_cpu_stop_inside_a_transaction_leaves_no_open_transaction() {
 async fn an_alarm_that_overruns_the_heap_is_given_up_after_the_retry_limit() {
     let server = start(SMALL_HEAP).await;
     assert_eq!(server.get_text("/do/n/overrun-alarm").await, "armed");
+    // The alarm is unset while an attempt runs, so wait for the last attempt
+    // the limit allows (the first and six retries) and then for no alarm.
     super::harness::wait_until(
         "the alarm to be given up",
-        std::time::Duration::from_secs(240),
+        std::time::Duration::from_secs(300),
         || async {
-            let (status, body) = ask(&server, "/do/n/next-alarm").await;
-            let next: Value = serde_json::from_str(&body).ok()?;
-            (status == 200 && next["at"].is_null()).then_some(())
+            let (status, body) = ask(&server, "/do/n/attempts").await;
+            let attempts: Vec<i64> = serde_json::from_str(&body).ok()?;
+            let (_, next) = ask(&server, "/do/n/next-alarm").await;
+            let next: Value = serde_json::from_str(&next).ok()?;
+            (status == 200 && attempts.len() >= 7 && next["at"].is_null()).then_some(())
         },
     )
     .await;
+    // Given up: nothing runs it again.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let attempts = wait_for_text(&server, "/do/n/attempts").await;
     let attempts: Vec<i64> = serde_json::from_str(&attempts).expect("attempts");
-    assert!(
-        (2..=8).contains(&attempts.len()),
-        "the alarm ran {} times: {attempts:?}",
-        attempts.len()
-    );
+    assert_eq!(attempts.len(), 7, "{attempts:?}");
+    let (_, next) = ask(&server, "/do/n/next-alarm").await;
+    assert!(serde_json::from_str::<Value>(&next).expect("json")["at"].is_null());
 }
 
 /// An object that is restarted because another one overran does not wait for
