@@ -80,18 +80,21 @@ pub struct Marks {
 /// What a claim over a record must do before its compare-and-swap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// Nothing: the record says that proof exists, or it is a record of an
-    /// older binary that names neither field.
+    /// Nothing: the record says that proof exists.
     Nothing,
     /// Read the marker and compare it with this nonce.
     Marker(String),
+    /// The record names neither field: an older binary wrote it, or a claim whose
+    /// proof is in a session's chunk. Write the marker create-only, whatever is
+    /// there already, unless the chunk is the proof; the claim then says `marked`.
+    Backfill,
 }
 
 pub fn need(marks: &Marks) -> Need {
     match (&marks.claim, marks.marked) {
         (_, true) => Need::Nothing,
         (Some(nonce), false) => Need::Marker(nonce.clone()),
-        (None, false) => Need::Nothing,
+        (None, false) => Need::Backfill,
     }
 }
 
@@ -191,7 +194,7 @@ mod tests {
                 marked,
             })
         };
-        assert_eq!(nothing(None, false), Need::Nothing, "an older binary");
+        assert_eq!(nothing(None, false), Need::Backfill, "an older binary");
         assert_eq!(nothing(None, true), Need::Nothing);
         assert_eq!(nothing(Some("n"), true), Need::Nothing);
         assert_eq!(nothing(Some("n"), false), Need::Marker("n".into()));

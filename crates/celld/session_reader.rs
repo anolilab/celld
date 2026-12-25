@@ -142,7 +142,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn new_nonce() -> String {
+pub(crate) fn new_nonce() -> String {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).expect("secure random generation");
     hex(&bytes)
@@ -408,6 +408,23 @@ impl BucketOwnership {
             _ => verdict,
         };
         let judged = record.map(|(record, _)| record.etag.clone());
+        // The chunk is the trace of the claim of this record: its nonce is the taken
+        // entry, or the session granted the id that its birth-form record covers.
+        // The claim over it then needs no marker.
+        let proven = match &verdict {
+            Take::ValidTakeover { .. } => true,
+            Take::Plain { .. } => {
+                record.is_some_and(|(_, form)| form.birth)
+                    && rec
+                        .as_ref()
+                        .is_some_and(|rec| rec.by_minter && rec.epoch == 1)
+                    && cell_entries.as_ref().is_some_and(|chunk| chunk.granted)
+            }
+            _ => false,
+        };
+        if let (true, Some(etag)) = (proven, &judged) {
+            self.note_proof(cell, etag);
+        }
         // The epoch at which the rules say the cell is claimed; the claim that
         // follows is compared with it.
         if let Some(epoch) = take::claim_epoch(&verdict) {

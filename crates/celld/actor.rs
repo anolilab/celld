@@ -340,6 +340,13 @@ async fn read_record(
     record: OwnerRecord,
     form: crate::ownership_store::OwnerForm,
 ) -> Result<OwnerRecord, Failure> {
+    // A birth-form record of this process's own session: the session granted the id
+    // before it wrote the record, so its chunk is the trace of the claim.
+    if form.birth
+        && crate::session::current().is_some_and(|session| Some(session.tag()) == record.by)
+    {
+        bucket.note_proof(cell, &record.etag);
+    }
     let mut confirmed = false;
     if record.node.as_deref() == Some(bucket.node_name()) {
         if let celld_logic::claim_marker::Need::Marker(nonce) =
@@ -360,6 +367,21 @@ async fn read_record(
     }
     bucket.note_record_read(cell, &record, &form, confirmed);
     Ok(record)
+}
+
+/// A record read after the listing: judged by the reader rules, then read for the
+/// claim over it.
+async fn judged_record(
+    bucket: &BucketOwnership,
+    cell: &str,
+    record: OwnerRecord,
+    form: crate::ownership_store::OwnerForm,
+) -> Result<OwnerRecord, Failure> {
+    match judged_refusal(bucket, cell, Some(&record), Some(&form)).await? {
+        Judged::Proceed => read_record(bucket, cell, record, form).await,
+        Judged::Refuse(refusal) => Err(refusal),
+        Judged::Forward(synthetic) => Ok(synthetic),
+    }
 }
 
 impl Ownership {
@@ -491,8 +513,12 @@ impl Ownership {
                 lost: ltx && reread.is_none(),
             });
         }
+        // The record found by the second read is judged as the first one is: it can
+        // be a birth-form record that a session wrote late, over a claim that was
+        // lost. Without it, a cell whose trace is the marker alone would be claimed
+        // by whoever reads that record.
         if let Some((record, form)) = reread {
-            return read_record(bucket, cell, record, form).await.map(Some);
+            return judged_record(bucket, cell, record, form).await.map(Some);
         }
         // The listing decides. A directory that calls a cell new whose record
         // is lost beside its LTX is the gap that must stay empty before the

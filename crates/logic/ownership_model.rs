@@ -701,13 +701,13 @@ impl Ownership {
                             self.check_marker(world, node, &nonce, labels)?;
                             marker::promoted(&marks, true)
                         }
-                        Need::Nothing if marks.marked => marker::promoted(&marks, false),
+                        Need::Nothing => marker::promoted(&marks, false),
                         // A record that names neither field: this build writes
                         // the marker if it is absent, and then says so.
-                        Need::Nothing if self.cfg.mutant == ShellMutant::SkipBackfill => {
+                        Need::Backfill if self.cfg.mutant == ShellMutant::SkipBackfill => {
                             Marks::default()
                         }
-                        Need::Nothing => {
+                        Need::Backfill => {
                             if world.store.marker.is_none() {
                                 world.store.marker = Some(world.ghost.next_nonce);
                                 world.ghost.next_nonce += 1;

@@ -364,10 +364,13 @@ async fn the_listing_takes_no_more_names_than_it_needs() {
     assert_eq!(pulled(&only), 1, "the marker is all there is");
 }
 
-// ---- no request in normal operation ----
+// ---- the requests of a claim ----
 
+/// A first claim: the read of the record, the one listing, the create-only write
+/// of the record with a nonce, and the create-only write of the marker with the
+/// same one. A cell that acts after it finds both.
 #[tokio::test]
-async fn a_first_claim_sends_the_requests_it_always_did() {
+async fn a_first_claim_writes_its_record_and_then_the_marker_with_one_nonce() {
     let rig = rig();
     let node = rig.node(MINE);
     rig.reset();
@@ -377,40 +380,68 @@ async fn a_first_claim_sends_the_requests_it_always_did() {
         .await
         .unwrap();
     assert!(matches!(outcome, CasOutcome::Applied));
-    // The read of the record, the one listing, the create-only write.
-    assert_eq!(rig.keys(), [OWN, LTX, OWN]);
-    assert_eq!(rig.counting.requests.load(SeqCst), 3);
+    assert_eq!(rig.keys(), [OWN, LTX, OWN, MARKER]);
+    assert_eq!(rig.counting.requests.load(SeqCst), 4);
     assert_eq!(rig.counting.lists.load(SeqCst), 1);
-    assert_eq!(rig.counting.puts.load(SeqCst), 1);
-    assert_eq!(
-        rig.record_text().await,
-        serde_json::json!({"node": MINE, "epoch": 1}),
-        "no claim, no mark: this build writes no marker"
-    );
-    assert!(rig.marker_nonce().await.is_none());
+    assert_eq!(rig.counting.puts.load(SeqCst), 2);
+    let record = rig.record_text().await;
+    let nonce = rig.marker_nonce().await.expect("the marker is there");
+    assert_eq!(record["claim"], nonce.as_str(), "{record}");
+    assert_eq!(nonce.len(), 16);
+    assert!(record.get("marked").is_none());
 }
 
-/// A claim over a record that names neither field, or says `marked`, or a
-/// released one, reads the record and writes the next: no listing, no marker.
+/// The same node wakes the cell after an eviction that kept its record. The
+/// record still says `claim`, and this process wrote the marker, so the wake does
+/// not read it: a read and a write of the record, and `marked` after it.
 #[tokio::test]
-async fn a_claim_over_a_record_without_a_claim_sends_the_requests_it_always_did() {
-    for (body, written) in [
-        (
-            r#"{"node":"node-b","epoch":3}"#,
-            serde_json::json!({"node": MINE, "epoch": 4}),
-        ),
-        (
-            r#"{"node":"node-b","epoch":3,"marked":true}"#,
-            serde_json::json!({"node": MINE, "epoch": 4, "marked": true}),
-        ),
-        (
-            r#"{"node":"","epoch":3}"#,
-            serde_json::json!({"node": MINE, "epoch": 4}),
-        ),
-        (
-            r#"{"node":"node-a","epoch":3,"marked":true}"#,
-            serde_json::json!({"node": MINE, "epoch": 4, "marked": true}),
-        ),
+async fn a_wake_by_the_process_that_claimed_does_not_read_the_marker() {
+    let rig = rig();
+    let node = rig.node(MINE);
+    assert!(node.read_owner_for_claim(CELL).await.unwrap().is_none());
+    bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Absent, 1)
+        .await
+        .unwrap();
+    rig.reset();
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    let outcome = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 2)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Applied));
+    assert_eq!(rig.keys(), [OWN, OWN]);
+    assert_eq!(rig.record_text().await["marked"], true);
+    assert!(rig.record_text().await.get("claim").is_none());
+
+    // A process that did not write it reads the marker once, at its first claim,
+    // and not at the next.
+    let first = self::rig();
+    first
+        .record(r#"{"node":"node-a","epoch":1,"claim":"n1"}"#)
+        .await;
+    first.marker("n1").await;
+    let node = first.node(MINE);
+    first.reset();
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    assert_eq!(first.keys(), [OWN, MARKER], "one marker read, by the read");
+    bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 2)
+        .await
+        .unwrap();
+    assert_eq!(first.keys(), [OWN, MARKER, OWN], "none at the claim");
+    node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    assert_eq!(first.keys().len(), 4, "the next read is of the record only");
+}
+
+/// A claim over a record that says `marked` reads it and writes the next: no
+/// listing, no marker.
+#[tokio::test]
+async fn a_claim_over_a_marked_record_sends_the_requests_it_always_did() {
+    for body in [
+        r#"{"node":"node-b","epoch":3,"marked":true}"#,
+        r#"{"node":"node-a","epoch":3,"marked":true}"#,
+        r#"{"node":"","epoch":3,"marked":true}"#,
     ] {
         let rig = rig();
         rig.record(body).await;
@@ -423,10 +454,68 @@ async fn a_claim_over_a_record_without_a_claim_sends_the_requests_it_always_did(
             .unwrap();
         assert!(matches!(outcome, CasOutcome::Applied), "{body}");
         assert_eq!(rig.keys(), [OWN, OWN], "{body}");
-        assert_eq!(rig.counting.requests.load(SeqCst), 2, "{body}");
-        assert_eq!(rig.record_text().await, written, "{body}");
+        assert_eq!(
+            rig.record_text().await,
+            serde_json::json!({"node": MINE, "epoch": 4, "marked": true}),
+            "{body}"
+        );
         assert!(rig.marker_nonce().await.is_none(), "{body}");
     }
+}
+
+/// A record that names neither field was written by an older binary. The claim
+/// over it writes the marker, once, whatever is there, and says `marked`.
+#[tokio::test]
+async fn a_claim_over_a_record_without_the_fields_writes_the_marker_once() {
+    for body in [
+        r#"{"node":"node-b","epoch":3}"#,
+        r#"{"node":"","epoch":3}"#,
+        r#"{"node":"node-a","epoch":3}"#,
+    ] {
+        let rig = rig();
+        rig.record(body).await;
+        let node = rig.node(MINE);
+        rig.reset();
+        let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+        let outcome = bucket_of(&node)
+            .cas_owner(CELL, CasGuard::Match(record.etag), 4)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CasOutcome::Applied), "{body}");
+        assert_eq!(rig.keys(), [OWN, MARKER, OWN], "{body}");
+        assert_eq!(
+            rig.record_text().await,
+            serde_json::json!({"node": MINE, "epoch": 4, "marked": true}),
+            "{body}"
+        );
+        assert!(rig.marker_nonce().await.is_some(), "{body}");
+        // The next claim is over a record that says so.
+        let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+        rig.reset();
+        bucket_of(&node)
+            .cas_owner(CELL, CasGuard::Match(record.etag), 5)
+            .await
+            .unwrap();
+        assert_eq!(rig.keys(), [OWN], "{body}");
+    }
+}
+
+/// The marker is there already, written by someone else: it is a trace of a claim
+/// all the same, and the backfill accepts it.
+#[tokio::test]
+async fn the_backfill_accepts_a_marker_that_is_there() {
+    let rig = rig();
+    rig.record(r#"{"node":"node-b","epoch":3}"#).await;
+    rig.marker("other").await;
+    let node = rig.node(MINE);
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    let outcome = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 4)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Applied));
+    assert_eq!(rig.marker_nonce().await.as_deref(), Some("other"));
+    assert_eq!(rig.record_text().await["marked"], true);
 }
 
 // ---- a record that carries a claim ----
@@ -708,6 +797,115 @@ async fn a_failed_read_while_a_claim_is_settled_fails_the_read_without_a_hold() 
     assert_eq!(rig.marker_nonce().await.as_deref(), Some("n1"));
 }
 
+// ---- the crash points of a first claim ----
+
+/// Read the cell and claim it as a new one. Returns the outcome of the claim.
+async fn first_claim(node: &Ownership) -> anyhow::Result<CasOutcome> {
+    assert!(node.read_owner_for_claim(CELL).await.unwrap().is_none());
+    bucket_of(node).cas_owner(CELL, CasGuard::Absent, 1).await
+}
+
+/// The claimer stops after its record. Its own settling read finishes the marker;
+/// so does the claim of another node. The cell is never stuck.
+#[tokio::test]
+async fn a_claim_that_stopped_after_its_record_is_finished_by_whoever_reads_it() {
+    for by_the_claimer in [true, false] {
+        let rig = rig();
+        let node = rig.node(MINE);
+        rig.shaped
+            .fail_put
+            .lock()
+            .unwrap()
+            .push("ltx/claim.json".into());
+        assert!(first_claim(&node).await.is_err(), "the answer is an error");
+        assert!(rig.marker_nonce().await.is_none());
+        let nonce = rig.record_text().await["claim"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        if by_the_claimer {
+            // Its process forgot nothing, but the read that settles the claim
+            // is the check that finishes it.
+            let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+            assert_eq!(record.node.as_deref(), Some(MINE));
+        } else {
+            let other = rig.node(THEIRS);
+            let record = other.read_owner_for_claim(CELL).await.unwrap().unwrap();
+            let taken = bucket_of(&other)
+                .cas_owner(CELL, CasGuard::Match(record.etag), 2)
+                .await
+                .unwrap();
+            assert!(matches!(taken, CasOutcome::Applied));
+            assert_eq!(rig.record_text().await["marked"], true);
+        }
+        assert_eq!(rig.marker_nonce().await.as_deref(), Some(nonce.as_str()));
+    }
+}
+
+/// The record is lost between the two writes, and another node claims the cell as
+/// new: nothing was acknowledged, so that is right, and the first claimer's marker
+/// then loses and it does not act.
+#[tokio::test]
+async fn a_record_lost_between_the_two_writes_leaves_the_cell_to_the_next_claim() {
+    let rig = rig();
+    let first = rig.node(MINE);
+    rig.shaped
+        .fail_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    assert!(first_claim(&first).await.is_err());
+    let first_nonce = rig.record_text().await["claim"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rig.bucket.delete(OWN).await.unwrap();
+
+    let second = rig.node(THEIRS);
+    let outcome = first_claim(&second).await.unwrap();
+    assert!(
+        matches!(outcome, CasOutcome::Applied),
+        "a new cell, nothing was lost"
+    );
+    let second_nonce = rig.marker_nonce().await.unwrap();
+    assert_ne!(first_nonce, second_nonce);
+
+    // The first claimer's marker write arrives late and finds another claim's.
+    let refused = bucket_of(&first)
+        .write_claim_marker(CELL, &first_nonce, 1)
+        .await
+        .unwrap();
+    assert_eq!(refused, MarkerCheck::Refused);
+    assert_eq!(rig.marker_nonce().await, Some(second_nonce));
+}
+
+/// A marker write that landed after a takeover, from the claim that was taken
+/// over, finds the marker that the takeover wrote with its nonce.
+#[tokio::test]
+async fn a_marker_write_that_lands_after_a_takeover_finds_its_own_marker() {
+    let rig = rig();
+    let first = rig.node(MINE);
+    rig.shaped
+        .fail_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    assert!(first_claim(&first).await.is_err());
+    let nonce = rig.record_text().await["claim"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = rig.node(THEIRS);
+    let record = other.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    bucket_of(&other)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 2)
+        .await
+        .unwrap();
+    let late = bucket_of(&first).write_claim_marker(CELL, &nonce, 1).await;
+    assert_eq!(late.unwrap(), MarkerCheck::Proven);
+}
+
 // ---- the records kept for the claim that follows a read ----
 
 #[test]
@@ -717,6 +915,7 @@ fn the_records_kept_for_a_claim_are_bounded_by_age_and_by_count() {
         epoch: 1,
         marks: Marks::default(),
         confirmed: false,
+        proven: false,
         read_ms,
     };
     let kept = SeenRecords::default();
@@ -725,7 +924,7 @@ fn the_records_kept_for_a_claim_are_bounded_by_age_and_by_count() {
     }
     // A read after the keep time drops what nobody claimed.
     kept.set("fresh", seen(SEEN_RECORDS_KEEP_MS + 1));
-    assert_eq!(kept.0.lock().unwrap().len(), 1);
+    assert_eq!(kept.records.lock().unwrap().len(), 1);
     assert!(kept.take("fresh", "e").is_some());
     assert!(kept.take("fresh", "e").is_none(), "used once");
 
@@ -733,7 +932,7 @@ fn the_records_kept_for_a_claim_are_bounded_by_age_and_by_count() {
     for index in 0..=SEEN_RECORDS_CAP {
         kept.set(&format!("c{index}"), seen(1));
     }
-    assert!(kept.0.lock().unwrap().len() <= SEEN_RECORDS_CAP);
+    assert!(kept.records.lock().unwrap().len() <= SEEN_RECORDS_CAP);
     // A record of another etag is not the one that was read.
     kept.set("one", seen(2));
     assert!(kept.take("one", "other").is_none());
@@ -952,7 +1151,7 @@ mod birth_guard {
             .unwrap();
         assert_eq!(
             verdict,
-            Verdict::Refuse("a birth-form record over a cell that has a claim marker")
+            Verdict::Refuse("a birth-form record over a claimed cell")
         );
         // The listing, and the read of the record that shows it is unchanged.
         let keys = rig.keys();
@@ -981,7 +1180,7 @@ mod birth_guard {
             .unwrap();
         assert_eq!(
             verdict,
-            Verdict::Refuse("a birth-form record over a cell that has LTX"),
+            Verdict::Refuse("a birth-form record over a claimed cell"),
             "the line that docs/guarantees.md quotes"
         );
     }

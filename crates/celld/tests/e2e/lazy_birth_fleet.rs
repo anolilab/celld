@@ -2915,10 +2915,20 @@ async fn lost_claim_run(arm: &Arm) -> Option<LostClaim> {
                 .expect("Z acknowledges");
             acknowledged = out["n"].as_u64().unwrap();
         }
+        // The marker is under `ltx/` from the claim on: it is no LTX, and the claim
+        // of a node in `read` has none, because the chunk is its trace.
         let early = fleet.keys(&ltx_prefix).await;
+        let (markers, ltx): (Vec<_>, Vec<_>) = early
+            .iter()
+            .partition(|key| key.ends_with("/ltx/claim.json"));
         assert!(
-            early.is_empty(),
+            ltx.is_empty(),
             "a drain already put LTX under the cell, so the sequence did not start: {early:?}"
+        );
+        assert_eq!(
+            markers.len(),
+            usize::from(arm.z != "read"),
+            "[{label}] the claim marker: {early:?}"
         );
         if arm.plant_ltx {
             fleet
@@ -3159,11 +3169,9 @@ async fn a_claim_in_a_bundle_is_not_taken_again_over_a_late_birth_record() {
 
 /// Z has the flag off: it claims on the standard path with no mark in the chunk
 /// (a lease without the capability turns every first-form claim into a standard
-/// one). The reader is in `read`. Fails 5 of 5 runs: the reader takes the cell at
-/// epoch 2 beside Z, and both answer for the cell until a drain. Ignored so that
-/// CI stays green; run with `--ignored`.
+/// one). It writes the claim marker, so the reader, which is in `read`, refuses
+/// the cell although nothing is under `ltx/e<N>`.
 #[tokio::test]
-#[ignore = "documents an open gap: P3 needs LTX, and a bundle-only claim has none"]
 async fn a_claim_by_a_node_without_the_flag_is_not_taken_again_over_a_late_birth_record() {
     lost_claim_test(Arm {
         others: "read",
@@ -3190,11 +3198,9 @@ async fn a_claim_by_a_node_without_the_flag_is_refused_when_its_ltx_is_listed() 
 }
 
 /// The standard path in every node, ids without a tag: the record of the claim is
-/// lost and nobody writes a late one. This is today's guard (#180 in
-/// `docs/guarantees.md`). Fails 5 of 5 runs: both nodes serve epoch 1. Ignored so
-/// that CI stays green; run with `--ignored`.
+/// lost and nobody writes a late one. The marker is the trace that the second node
+/// finds, so it refuses the cell and only Z runs it (#180).
 #[tokio::test]
-#[ignore = "documents the open gap of the standard path (#180)"]
 async fn the_standard_path_over_a_lost_record_of_a_claim_in_a_bundle() {
     lost_claim_test(Arm {
         others: "off",
