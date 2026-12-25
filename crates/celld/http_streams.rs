@@ -111,6 +111,10 @@ struct TeeBranchCounters {
     /// another tee needs its room (see [`TeeSkewBudget::orphan`]). Any read of
     /// the branch clears it.
     orphaned: std::sync::atomic::AtomicBool,
+    /// Set, for good, the first time anything takes or reads the branch (a
+    /// checkout for a response body, a read). A taken copy is never an orphan,
+    /// whenever the request that teed it ends.
+    taken: std::sync::atomic::AtomicBool,
     /// Set when the branch was failed or dropped and its bytes were returned
     /// to the budget: later sends are refused and later receives return
     /// nothing, so a byte is never released twice.
@@ -284,6 +288,7 @@ fn tee_channel() -> (TeeSender, TeeReceiver, Arc<TeeBranchCounters>) {
         consumed: AtomicU64::new(0),
         waiting: std::sync::atomic::AtomicBool::new(false),
         orphaned: std::sync::atomic::AtomicBool::new(false),
+        taken: std::sync::atomic::AtomicBool::new(false),
         revoked: std::sync::atomic::AtomicBool::new(false),
     });
     (TeeSender(Arc::clone(&queue)), TeeReceiver(queue), counters)
@@ -323,7 +328,9 @@ impl TeeSkewBudget {
             let inner = self.inner.lock().unwrap();
             for id in [ids.0, ids.1] {
                 if let Some(counters) = inner.branches.get(&id) {
-                    counters.orphaned.store(true, Ordering::Release);
+                    if !counters.taken.load(Ordering::Acquire) {
+                        counters.orphaned.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -385,7 +392,7 @@ impl TeeBranchState {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<Vec<u8>, String>>> {
         // Any read, even one that finds nothing, is a reader: not an orphan.
-        self.counters.orphaned.store(false, Ordering::Release);
+        self.mark_taken();
         match self.receiver.0.poll_recv(context) {
             std::task::Poll::Ready(received) => {
                 self.counters.waiting.store(false, Ordering::Release);
@@ -414,6 +421,15 @@ impl TeeBranchState {
                 }
                 std::task::Poll::Pending
             }
+        }
+    }
+
+    /// Mark the branch taken, once, under the budget lock so that a concurrent
+    /// `orphan` either sees the flag or has its mark cleared here.
+    fn mark_taken(&self) {
+        if !self.counters.taken.swap(true, Ordering::AcqRel) {
+            let _inner = self.budget.inner.lock().unwrap();
+            self.counters.orphaned.store(false, Ordering::Release);
         }
     }
 
@@ -2219,7 +2235,7 @@ fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
         }
         HttpStreamSource::TeeBranch(state) => {
-            state.counters.orphaned.store(false, Ordering::Release);
+            state.mark_taken();
             Box::pin(TeeBranchStream { state })
         }
         HttpStreamSource::Stream(stream) => stream,
@@ -2412,7 +2428,19 @@ async fn send_http_tee_item(
             }
         };
         match outcome {
-            Outcome::Sent => return HttpTeeSendOutcome::Sent,
+            Outcome::Sent => {
+                // A piece admitted past the isolate's total (see `tee_over`)
+                // gives orphans their end: they are failed until the total is
+                // back, so abandoned small tees cannot pile up.
+                let orphans = {
+                    let inner = branch.budget.inner.lock().unwrap();
+                    pick_orphans(&inner, inner.used.saturating_sub(HTTP_TEE_ISOLATE_BYTES))
+                };
+                for orphan in orphans {
+                    fail_tee_victim(service, &branch.budget, orphan, HTTP_TEE_ORPHAN_MESSAGE);
+                }
+                return HttpTeeSendOutcome::Sent;
+            }
             Outcome::Closed => return HttpTeeSendOutcome::BranchClosed,
             Outcome::Terminated => return HttpTeeSendOutcome::SourceTerminated,
             Outcome::Over => {
@@ -2524,7 +2552,9 @@ fn pick_orphans(inner: &TeeBudgetInner, over: u64) -> Vec<u64> {
         .branches
         .iter()
         .filter(|(_, counters)| {
-            counters.orphaned.load(Ordering::Acquire) && !counters.waiting.load(Ordering::Acquire)
+            counters.orphaned.load(Ordering::Acquire)
+                && !counters.taken.load(Ordering::Acquire)
+                && !counters.waiting.load(Ordering::Acquire)
         })
         .map(|(id, counters)| (counters.buffered.load(Ordering::Acquire), *id))
         .filter(|(buffered, _)| *buffered > 0)
@@ -2645,7 +2675,11 @@ fn tee_over(
     // (at most one piece) or its reader waits on an empty queue: a slow
     // download cannot throttle other tees, and a ready reader never waits. This
     // is also what lets the starved reader's piece in when the lagging copy has
-    // just filled the tee's own cap. The overshoot is at most one piece per tee.
+    // just filled the tee's own cap. Each such tee overshoots by at most one piece
+    // per copy, but that is not bounded per isolate: any number of live tees
+    // may each hold a piece. Orphans are failed to bring the total back (see
+    // `pick_orphans`); tees of live requests are not, so a live request that
+    // makes very many tees can push the total far past the cap.
     let piece = bytes <= HTTP_TEE_PIECE_BYTES as u64;
     let reader_starved = branch.counters.waiting.load(Ordering::Acquire)
         && branch.counters.buffered.load(Ordering::Acquire) == 0;
@@ -4186,6 +4220,80 @@ mod tee_budget_tests {
         assert_eq!(
             b_state.recv().await,
             Some(Err(HTTP_TEE_SKEW_MESSAGE.to_string()))
+        );
+    }
+
+    /// A copy that was taken (checked out for a response body that is parked on
+    /// a full socket) is not an orphan, whenever its request ends: filling the
+    /// isolate from another tee does not cut it, and it still delivers every byte.
+    #[tokio::test]
+    async fn a_taken_copy_is_not_an_orphan_when_its_request_ends_later() {
+        use futures_util::StreamExt as _;
+        crate::asyncrt::install_test_host_runtime();
+        let service = http_stream_service();
+        let budget = test_budget();
+        let id = 9_999_011;
+        let (taken, state) = branch(&budget, id);
+        let (_sibling, _sibling_state) = branch(&budget, id + 1);
+        service.state.lock().unwrap().sources.insert(
+            id,
+            HttpStreamEntry::new(1, u64::MAX, HttpStreamSource::TeeBranch(state)),
+        );
+        fill(&taken, 8);
+        let mut body = service.checkout_transfer(id, None).expect("checks out");
+        // The request that teed it ends only now.
+        budget.orphan((id, id + 1));
+        let (x1, _x1_state) = branch(&budget, 1);
+        let (x2, _x2_state) = branch(&budget, 2);
+        let (y, _y_state) = branch(&budget, 3);
+        let (z, _z_state) = branch(&budget, 4);
+        fill(&x1, 32);
+        fill(&x2, 22);
+        fill(&y, 2);
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+        let waiting = send_http_tee_item_for_test(&service, &y, &z, Ok(vec![0; MIB]));
+        let pending = crate::asyncrt::timeout(WINDOW / 4, waiting).await;
+        assert!(
+            pending.is_err(),
+            "the pump went on at a taken copy's expense"
+        );
+        assert!(!taken.counters.revoked.load(Ordering::Acquire));
+        let mut got = 0;
+        while got < 8 * MIB {
+            match body.next().await {
+                Some(Ok(bytes)) => got += bytes.len(),
+                other => panic!("the taken copy was cut after {got} bytes: {other:?}"),
+            }
+        }
+    }
+
+    /// Many small tees whose requests ended: each admitted piece that takes the
+    /// isolate over its total frees orphans, so the total stays near the cap
+    /// instead of growing with the number of abandoned tees.
+    #[tokio::test]
+    async fn small_abandoned_tees_do_not_grow_the_isolate_without_bound() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let mut kept = Vec::new();
+        for tee in 0..400_u64 {
+            let (a, a_state) = branch(&budget, 100 + tee * 2);
+            let (b, b_state) = branch(&budget, 101 + tee * 2);
+            let sent = send_http_tee_item_for_test(&service, &a, &b, Ok(vec![0; MIB]))
+                .now_or_never()
+                .expect("a small piece waited");
+            assert_eq!(sent, HttpTeeSendOutcome::Sent);
+            let sent = send_http_tee_item_for_test(&service, &b, &a, Ok(vec![0; MIB]))
+                .now_or_never()
+                .expect("a small piece waited");
+            assert_eq!(sent, HttpTeeSendOutcome::Sent);
+            budget.orphan((100 + tee * 2, 101 + tee * 2));
+            kept.push((a, a_state, b, b_state));
+        }
+        assert!(
+            used(&budget) <= HTTP_TEE_ISOLATE_BYTES + 4 * MIB as u64,
+            "abandoned tees hold {} MiB",
+            used(&budget) / MIB as u64
         );
     }
 }
