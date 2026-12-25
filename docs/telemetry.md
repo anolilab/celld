@@ -118,6 +118,7 @@ OTLP yet.
 | `celld_handoffs_total` | counter | `outcome`: `ok`, `failed` |
 | `celld_rebalances_total` | counter | `outcome`: `ok`, `failed` |
 | `celld_remote_route_refreshes_total` | counter | |
+| `celld_log_rows_set_aside_total` | counter | |
 | `celld_shedding` | gauge | 1 while the node refuses new cells |
 | `celld_rss_bytes`, `celld_in_use_bytes` | gauge | |
 | `celld_cgroup_working_set_bytes`, `celld_cgroup_current_bytes` | gauge | |

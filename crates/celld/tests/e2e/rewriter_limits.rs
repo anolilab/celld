@@ -85,3 +85,36 @@ async fn loaded_workers_share_the_allowance_of_the_script_that_loaded_them() {
     // Once that request has ended its threads are free again.
     assert_all_rewritten(&concurrent_rewrites(&server, 20).await);
 }
+
+/// A request that stays open on a promise the others share, and two requests
+/// whose rewriter handlers wait on it, all on one isolate. Each rewriter must
+/// still be driven by the isolate's other requests: the body is the whole
+/// document, not the part before the handler waited.
+#[tokio::test]
+async fn a_rewriter_whose_handler_waits_on_a_shared_promise_finishes_its_body() {
+    let server = Server::start("rewriter-limits", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
+    let client = client();
+    let get = |path: &'static str| {
+        let (client, url) = (client.clone(), server.url(path));
+        tokio::spawn(async move {
+            let response = client.get(url).send().await.expect("request");
+            (
+                response.status().as_u16(),
+                response.text().await.expect("body"),
+            )
+        })
+    };
+    let opener = get("/config/open");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let rewriters = [get("/config/rewrite"), get("/config/rewrite")];
+    assert_eq!(opener.await.unwrap(), (200, "opened".to_string()));
+    for rewriter in rewriters {
+        assert_eq!(
+            rewriter.await.unwrap(),
+            (
+                200,
+                "<p config=\"1\">hi</p><p config=\"1\">there</p>".to_string()
+            )
+        );
+    }
+}
