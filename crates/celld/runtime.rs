@@ -2734,9 +2734,9 @@ async fn wake(
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
         // An unreferenced signal listener cannot make progress and must not
-        // hide a hung call, but a pending abort timer will settle one. This check precedes the answered branch because
-        // the enclosing handler can keep the call alive through waitUntil
-        // after its response.
+        // hide a hung call, but a pending timer will settle one. This check
+        // precedes the answered branch because the enclosing handler can keep
+        // the call alive through waitUntil after its response.
         if !entry.has_refed_ops() && !entry.has_timer() && entry.has_pending_events() {
             return Wake::PendingEventIdle;
         }
@@ -3573,15 +3573,15 @@ fn report_alarm_moves(
     }
 }
 
+/// Where an alarm that a timer's callback sets is reported. The node has one
+/// runtime, which sets it when it starts.
+static TIMER_WAKE_ALARM_REPORTER: std::sync::OnceLock<AlarmReporter> = std::sync::OnceLock::new();
+
 /// Run the timers of a cell that came due while no event of it was live, in an
 /// event of their own. The caller holds no claim on the isolate while it waits
 /// for the deadline, so the isolate may have been freed by then, and the cell
 /// released from it: the claim is taken here, and the harness ignores a cell
 /// that is no longer resident (`__timerWake`).
-/// Where an alarm that a timer's callback sets is reported. The node has one
-/// runtime, which sets it when it starts.
-static TIMER_WAKE_ALARM_REPORTER: std::sync::OnceLock<AlarmReporter> = std::sync::OnceLock::new();
-
 pub(crate) async fn run_timer_wake(slot: std::sync::Weak<crate::pool::Slot>, cell: String) {
     let Some(slot) = slot.upgrade() else {
         return;
