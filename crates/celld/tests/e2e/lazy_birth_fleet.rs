@@ -1813,6 +1813,15 @@ async fn a_minted_id_costs_two_writes_and_no_read_once_the_fleet_sample_shows_th
             },
         )
         .await;
+        // Before the ensemble opens, the ownership read that follows a bucket proof
+        // is a read of `own.json` too; the count below is of the claim path.
+        wait_until("an ensemble", Duration::from_secs(90), || async {
+            let lease = fleet.object("nodes/lazy-0.json").await?;
+            (lease["log"]["state"] == "open" && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let proxy = fleet.proxy.as_ref().expect("a counted fleet");
         let n = 20;
         let before = proxy.take();

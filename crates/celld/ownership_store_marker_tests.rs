@@ -1699,3 +1699,55 @@ mod birth_guard {
         );
     }
 }
+
+/// Another node claimed the id, ran it, and its record was lost, all inside the five
+/// seconds in which the id counts as fresh, so the claim here reads and lists
+/// nothing. If that node wrote the marker, the marker is what refuses the cell: the
+/// claim fails, and the cell is held. If its build writes none, the loss is not
+/// detected and the cell starts empty: the one case that the skip accepts, which the
+/// guarantees describe.
+#[tokio::test]
+async fn a_fresh_id_claimed_elsewhere_whose_record_was_lost_is_refused_by_the_marker_only() {
+    // With the marker of the other claim.
+    let rig = rig();
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    bucket.set_marker_fleet(crate::ownership_store::now_ms(), true);
+    let scope = fresh_scope(0x71);
+    rig.put(
+        &format!("cells/{scope}/ltx/e1/0000/0001-0001.ltx"),
+        "acknowledged",
+    )
+    .await;
+    rig.put(
+        &format!("cells/{scope}/ltx/claim.json"),
+        r#"{"v":1,"nonce":"theirs"}"#,
+    )
+    .await;
+    assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+    let claim = bucket.cas_owner(&scope, CasGuard::Absent, 1).await;
+    assert!(claim.is_err(), "the marker holds another claim");
+    assert_eq!(
+        node.read_owner_for_claim(&scope).await.unwrap_err(),
+        Failure::Definite,
+        "and the cell is held"
+    );
+
+    // From a build that writes none.
+    let rig = self::rig();
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    bucket.set_marker_fleet(crate::ownership_store::now_ms(), true);
+    let scope = fresh_scope(0x72);
+    rig.put(
+        &format!("cells/{scope}/ltx/e1/0000/0001-0001.ltx"),
+        "acknowledged",
+    )
+    .await;
+    assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+    let claim = bucket.cas_owner(&scope, CasGuard::Absent, 1).await.unwrap();
+    assert!(
+        matches!(claim, CasOutcome::Applied),
+        "nothing refuses it: the accepted case"
+    );
+}
