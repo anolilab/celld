@@ -879,7 +879,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_STEP0_SAMPLE` | Sample one claimed id in this many into the rings that `/state/step0` serves (default: 64; `0` turns the rings off). The counters under `storage_counters` do not depend on it. See [benchmarks](benchmarks.md#ownership-claim-provenance) |
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
-| `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the active cgroup working set (default: 80% of the available memory; 0 disables the threshold and the absolute cap) |
+| `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the allocator-adjusted RSS, bounded by the active cgroup working set when one is readable (default: 80% of the available memory; 0 disables the threshold and the absolute cap) |
 | `CELLD_DURABILITY` | `fleet` (default): the node sends each write to one or two other nodes and answers when they hold it on disk or the bucket upload finishes. A single node has no peer, so every write waits for the bucket. `bucket`: always wait for the bucket |
 | `CELLD_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |
 | `CELLD_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
