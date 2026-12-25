@@ -87,7 +87,11 @@ An operator must not delete, expire, or overwrite an object under these
 prefixes, except under `probe/` and `telemetry/`. celld reads these objects to
 fence and restore cells, and celld deletes the objects that it no longer needs.
 A bucket lifecycle rule therefore must not select an object under another
-reserved prefix. In particular, it must exclude `cells/*/own.json`. With a key
+reserved prefix. In particular, it must exclude all of `cells/`: a rule that
+expires `cells/*/own.json` and `cells/*/ltx/claim.json` together removes both
+traces of a claim. A copy of a bucket must include every object under the
+reserved prefixes, except `probe/` and `telemetry/`, and must be made while no
+node runs. With a key
 prefix, each reserved prefix follows the key prefix, for example
 `PREFIX/telemetry/`.
 
@@ -110,9 +114,18 @@ two nodes cannot acquire the same cell. Every activation, a takeover or a local
 wake, advances the epoch, so an epoch never has two writers.
 
 The record is `cells/<cell>/own.json`. celld never deletes it, and it must stay
-in the bucket for the life of the cell. A missing record next to LTX under
-`cells/<cell>/ltx/` means that the record was lost, for example to a lifecycle
-rule. celld then refuses to acquire the cell, because a new record at epoch 1
+in the bucket for the life of the cell. The first claim also leaves a second
+trace, after the record and before the cell runs: a claim marker,
+`cells/<cell>/ltx/claim.json`. celld never changes or deletes it. The record and
+the marker carry the same nonce, and a node whose marker write finds another
+nonce does not run the cell. `storage_counters.claim_marker` in `/state` counts the
+markers that the node wrote, finished for another node, backfilled, read and refused.
+Two kinds of claim have no marker, because the
+minting session's chunk under `fleet/sessions/` is their trace: an id that a
+`CELLD_LAZY_BIRTH=read` session granted, and a claim that is entered in the
+chunk's taken table. A missing record next to a marker or LTX under
+`cells/<cell>/ltx/` means that the record was lost, for example to a manual
+deletion. celld then refuses to acquire the cell, because a new record at epoch 1
 would start it with an empty database. Each request that must read the record,
 to acquire the cell or to find its owner, fails, and the node writes
 `celld ownership record lost` to stderr. The node then refuses the cell for 10
@@ -121,19 +134,31 @@ interval. A node that still serves the cell keeps serving it and keeps writing
 LTX until it stops. That node cannot acknowledge a write that a bucket proof
 covers, because the record no longer names it, so the write fails and the node
 writes `celld output gate` to stderr. With `CELLD_DURABILITY=bucket`, every
-write takes a bucket proof. celld detects the loss only from LTX under
-`cells/<cell>/ltx/`. A new cell can keep its first writes in a node bundle under
-`log/` until the tiering path drains them, so a loss before that drain starts
-the cell empty.
+write takes a bucket proof.
 
-While a cell has no LTX yet, a lost record also lets another node claim the
-cell as new at epoch 1 while the first owner still serves it, whether that
-node reads the record after the loss or read it as absent before the first
-claim and its claim lands after the loss. Both nodes then
-write epoch 1 to the same LTX keys, so a write that either node acknowledged
-after the loss can be overwritten. The protection is to never delete
-`own.json`: a lifecycle rule must exclude `cells/*/own.json`. #180 tracks the
-gap.
+celld cannot detect the loss while the cell has no trace: no marker, no entry in
+a session's chunk, and no LTX. That is so when the marker was lost with the
+record, and for a cell whose claims were all made by a build that writes no
+marker. Such a cell gets its marker at its next claim by a build that writes
+it. In that state a lost record lets another node claim the cell as new while
+the first owner still serves it: the cell can start empty, and a write that
+either node acknowledged after the loss can be overwritten. The protection is
+to never delete an object under `cells/`. While a node of a build that writes no
+marker is live, its own claims have this gap.
+
+An older build also drops what a newer one wrote. It reads a record without
+`claim` and `marked`, and the record that it writes over one has neither. If the
+marker of that cell named another claim, so that a newer node had refused the
+cell, a newer node that claims the record the older build wrote takes the marker
+that is there as the trace of the claim, writes `marked`, and the refusal is
+gone. Do not run an older build against a cell that celld refused, and finish
+the rollout before the repair below is needed.
+
+A claim that was never used can be refused too. A node writes the record and
+then the marker, and the cell runs only after both. If the node stops there and
+the record is lost, the cell has a marker and no LTX, and celld refuses it,
+although nothing was ever written to it. The repair below applies: with no
+`e<epoch>` prefix, the released record is at epoch 1048576.
 
 To restore the cell, first stop each node that served the cell with SIGTERM, not
 with `POST /shutdown?handoff=preserve`. A preserved restart resumes its cells
@@ -166,15 +191,16 @@ becomes a second writer.
 
 With `CELLD_LAZY_BIRTH=read`, a session that minted an id writes its first record
 without reading first (a birth-form record, `"birth": true`, at epoch 1). If the
-session's sealed chunk holds no grant for the id and the cell has LTX under
-`cells/<cell>/ltx/`, the record may hide a claim that another node made and that
-was then lost, so a node refuses the cell. The line is `celld ownership record
-lost: <cell>: a birth-form record over a cell that has LTX`, the hold is the same
-10 seconds, and the node counts each refusal as `p3_refusals` under
+session's sealed chunk holds no grant for the id and the cell has a claim marker
+or LTX under `cells/<cell>/ltx/`, the record may hide a claim that another node
+made and that was then lost, so a node refuses the cell. The line is `celld
+ownership record lost: <cell>: a birth-form record over a claimed cell`, the hold
+is the same 10 seconds, and the node counts each refusal as `p3_refusals` under
 `storage_counters.lazy_birth_session` in `/state`. celld does not repair it by
 itself: the repair is the one above. Stop each node that served the cell, wait
 until its node log is recovered, and write the released record described there.
-A cell with no LTX is not refused: the record is replaced at epoch 2.
+A cell with neither a marker nor LTX is not refused: the record is replaced at
+epoch 2.
 
 Once `read` has run in a fleet, an older binary (one that advertises no session
 format, or format 1) must not join it. It ignores `birth` and runs none of these
