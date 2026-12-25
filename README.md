@@ -375,11 +375,14 @@ on the internal listener of any node pauses the fleet.
 celld enables a memory-pressure threshold at 80% of the available memory by
 default. Set `CELLD_MAX_RSS_MB` to change the threshold, or set it to `0` to
 disable memory-pressure shedding. In a Linux cgroup, the threshold uses the
-greater of the allocator-adjusted RSS and the active cgroup working set. celld
+allocator-adjusted RSS, bounded by the active cgroup working set. celld
 calculates the working set as `memory.current` less `inactive_file` from
 `memory.stat`, then it removes the measured allocator slack. This calculation
 includes active kernel charges that process RSS does not report, and it excludes
-file pages and allocator pages that celld cannot return by shedding a cell.
+file pages and allocator pages that celld cannot return by shedding a cell. It
+also excludes pages that RSS counts and the kernel does not charge to the cgroup
+(`MADV_FREE` and transparent huge pages), which would otherwise keep a node
+unready under a limit it is not near.
 Before each sample, celld returns the memory that the C allocator keeps after
 a cell stops, so a hibernated cell does not hold its storage cache in RSS. The
 `/state` route reports all four input measurements.

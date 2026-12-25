@@ -260,3 +260,28 @@ async fn a_service_binding_does_not_hand_a_socket_to_a_fetch_that_did_not_upgrad
         "{out}"
     );
 }
+
+/// A Dynamic Worker whose own `waitUntil` work reaches the background limit
+/// is cut there, and its report is delivered to its tail only once it ends.
+/// The delivery runs as `waitUntil` work of the Worker that loaded it, which
+/// must outlive the child's cut, so every report arrives.
+#[tokio::test]
+async fn a_dynamic_workers_report_is_delivered_after_its_work_is_cut_at_the_limit() {
+    let server = Server::start(
+        "loader-tail",
+        &[
+            ("CELLD_MAX_STATELESS_ISOLATES", "1"),
+            ("CELLD_BACKGROUND_BUDGET_S", "2"),
+        ],
+    )
+    .await;
+    for _ in 0..3 {
+        assert_eq!(server.get_text("/run").await, "child");
+    }
+    let reports = wait_until("the reports", Duration::from_secs(20), || async {
+        let reports = server.get_text("/reports").await;
+        (reports == "3").then_some(reports)
+    })
+    .await;
+    assert_eq!(reports, "3");
+}

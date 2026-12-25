@@ -150,9 +150,12 @@ stopped process expires. In that case, wait until `nodes/<node>.json` of the
 stopped process is absent, has no `log` object, or shows `"state": "sealed"` in
 it. A stop that logs `node-log close: sealed epoch` has already sealed its log.
 
-Then write a released record, which names no node, at the newest epoch: the
-numerically highest `e<epoch>` prefix under `cells/<cell>/ltx/`. For a newest
-epoch of 7, the record is `{"node": "", "epoch": 7}`. After the refusal interval
+Then write a released record, which names no node, and replace a record that is
+there. Its epoch is the numerically highest `e<epoch>` prefix under
+`cells/<cell>/ltx/` plus 1048576, or 1048576 when there is no such prefix. For a
+newest epoch of 7, the record is `{"node": "", "epoch": 1048583}`. The distance
+matters: the lost record can have named a later epoch that wrote no LTX, and an
+epoch must never run twice. After the refusal interval
 ends, the next request acquires the cell at the next epoch and restores it from
 the bucket. A released record skips the recovery of the node log of the
 previous owner. A record that is written before these logs are recovered can
@@ -170,9 +173,8 @@ lost: <cell>: a birth-form record over a cell that has LTX`, the hold is the sam
 10 seconds, and the node counts each refusal as `p3_refusals` under
 `storage_counters.lazy_birth_session` in `/state`. celld does not repair it by
 itself: the repair is the one above. Stop each node that served the cell, wait
-until its node log is recovered, and write a released record at the newest epoch
-under `cells/<cell>/ltx/`. A cell with no LTX is not refused: the record is
-replaced at epoch 2.
+until its node log is recovered, and write the released record described there.
+A cell with no LTX is not refused: the record is replaced at epoch 2.
 
 Once `read` has run in a fleet, an older binary (one that advertises no session
 format, or format 1) must not join it. It ignores `birth` and runs none of these
