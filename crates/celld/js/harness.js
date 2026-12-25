@@ -3697,6 +3697,7 @@ __celld.__makeLoader = () => {
           // The loaded fetch answers before its report because the child can
           // still have waitUntil work. Keep this chain on the loader event so
           // its IoContext cannot retire and abort the report operation.
+          __wait_until_tail_delivery();
           __registerWaitUntil(delivery);
         }
         const r = JSON.parse(await response);
