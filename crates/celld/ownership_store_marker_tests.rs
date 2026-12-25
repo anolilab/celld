@@ -274,6 +274,12 @@ impl Rig {
         serde_json::from_str(&self.text(&format!("cells/{CELL}/own.json")).await.unwrap()).unwrap()
     }
 
+    async fn marker_nonce_of(&self, scope: &str) -> Option<String> {
+        let text = self.text(&format!("cells/{scope}/ltx/claim.json")).await?;
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        Some(json["nonce"].as_str().unwrap().to_owned())
+    }
+
     async fn marker_nonce(&self) -> Option<String> {
         let text = self.text(&format!("cells/{CELL}/ltx/claim.json")).await?;
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1013,6 +1019,162 @@ async fn a_rejection_that_leaves_no_marker_is_neither_proof_nor_loss() {
     let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
     assert_eq!(record.node.as_deref(), Some(MINE));
     assert!(rig.marker_nonce().await.is_some());
+}
+
+// ---- the session's step after the first record of a waived id ----
+
+mod session_step {
+    use super::*;
+    use crate::session_store::{self as store, Header, State};
+
+    /// The scope of the id with counter 0 of `session`, which the session decided to
+    /// waive: it takes the standard path, as an id does while no ensemble can prove
+    /// a grant.
+    fn waived_scope(session: &Session) -> String {
+        crate::session::register_class("script", "Agent");
+        let key = crate::engine_api::durable_object_id_key(&crate::engine_api::namespace_key(
+            "script", "Agent",
+        ));
+        let id = crate::engine_api::tagged_object_id(
+            &key,
+            session.tag_bytes(),
+            crate::session::encrypt_counter(session.counter_key_for_tests(), 0),
+        );
+        session.decide_birth(0, false);
+        format!("Agent:{}", crate::engine_api::durable_object_id_hex(&id))
+    }
+
+    async fn header(rig: &Rig, session: &Session, state: State) {
+        let header = Header {
+            node: MINE.into(),
+            generation: "g".into(),
+            mode: session.mode(),
+            state,
+            chunks: 1,
+            rev: 1,
+            key: crate::session::hex(session.counter_key_for_tests()),
+            lost: false,
+        };
+        store::create_header(&rig.bucket, &session.tag(), &header)
+            .await
+            .unwrap();
+    }
+
+    /// The record of the id applied, and the write of its marker fails. The session
+    /// still has to read its header, because the read that settles the claim finishes
+    /// the marker and then activates the cell, and only that evidence says that the
+    /// session was not sealed when the record applied. A sealed header leaves the id
+    /// pending, so the cell is not activated; the error is the session's.
+    #[tokio::test]
+    async fn a_marker_that_fails_does_not_skip_the_evidence_that_the_session_was_open() {
+        let rig = rig();
+        let session = Session::with_tag(Mode::On, [0xb1; 8], &[]);
+        let scope = waived_scope(&session);
+        header(&rig, &session, State::Sealed).await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        rig.shaped
+            .fail_put
+            .lock()
+            .unwrap()
+            .push("ltx/claim.json".into());
+        let error = bucket
+            .settle_applied_claim(Some(&session), &scope, 1, true, Some("n1"))
+            .await
+            .expect_err("the claim fails");
+        assert!(
+            format!("{error:#}").contains("no evidence"),
+            "the error of the session's step wins: {error:#}"
+        );
+        assert!(session.is_pending_scope(&scope), "the id is pending");
+        assert!(!session.is_claimed_scope(&scope));
+    }
+
+    /// The same with the header open: the claim fails with the marker's error, the
+    /// evidence is noted, and the read that settles the claim finishes the marker.
+    #[tokio::test]
+    async fn a_marker_that_fails_with_an_open_header_is_finished_by_the_settling_read() {
+        let rig = rig();
+        let session = Session::with_tag(Mode::On, [0xb2; 8], &[]);
+        let scope = waived_scope(&session);
+        header(&rig, &session, State::Open).await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        rig.shaped
+            .fail_put
+            .lock()
+            .unwrap()
+            .push("ltx/claim.json".into());
+        let error = bucket
+            .settle_applied_claim(Some(&session), &scope, 1, true, Some("n1"))
+            .await
+            .expect_err("the marker failed");
+        assert!(format!("{error:#}").contains("injected"), "{error:#}");
+        assert!(session.is_claimed_scope(&scope), "the evidence was noted");
+        assert!(!session.is_pending_scope(&scope));
+        assert!(rig
+            .text(&format!("cells/{scope}/ltx/claim.json"))
+            .await
+            .is_none());
+        // The read that settles the claim compares the marker with the record's
+        // nonce, and writes it when it is absent.
+        let check = bucket.confirm_marker(&scope, "n1", 1).await.unwrap();
+        assert_eq!(check, MarkerCheck::Proven);
+        assert_eq!(rig.marker_nonce_of(&scope).await.as_deref(), Some("n1"));
+    }
+
+    /// A marker that holds another claim keeps its refusal and its hold, and the
+    /// session's step runs as well.
+    #[tokio::test]
+    async fn a_refused_marker_keeps_its_hold_and_the_session_step_runs() {
+        let rig = rig();
+        let session = Session::with_tag(Mode::On, [0xb3; 8], &[]);
+        let scope = waived_scope(&session);
+        header(&rig, &session, State::Open).await;
+        rig.put(
+            &format!("cells/{scope}/ltx/claim.json"),
+            r#"{"v":1,"nonce":"another"}"#,
+        )
+        .await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        let error = bucket
+            .settle_applied_claim(Some(&session), &scope, 1, true, Some("n1"))
+            .await
+            .expect_err("refused");
+        assert!(
+            format!("{error:#}").contains("holds another claim"),
+            "{error:#}"
+        );
+        assert!(bucket.lost_record_held(&scope, crate::asyncrt::mono_ms()));
+        assert!(session.is_claimed_scope(&scope), "the step ran");
+    }
+
+    /// Without a session, or for a claim that is not a first record, nothing changes:
+    /// the marker's result is the answer.
+    #[tokio::test]
+    async fn without_a_session_step_the_marker_alone_decides() {
+        let rig = rig();
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        bucket
+            .settle_applied_claim(None, "Agent:plain", 1, true, Some("n1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.marker_nonce_of("Agent:plain").await.as_deref(),
+            Some("n1")
+        );
+        rig.shaped
+            .fail_put
+            .lock()
+            .unwrap()
+            .push("ltx/claim.json".into());
+        assert!(bucket
+            .settle_applied_claim(None, "Agent:other", 2, false, Some("n2"))
+            .await
+            .is_err());
+    }
 }
 
 // ---- an id drawn here moments ago ----

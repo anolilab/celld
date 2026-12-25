@@ -135,17 +135,19 @@ export class Supervisor extends DurableObject {
         .finally(() => { cloning = false; });
       let writes = 0;
       let failed = 0;
+      let firstError;
       while (cloning) {
         try {
           await this.facet("app").fetch(new Request("http://facet/"));
           writes++;
         } catch (error) {
           failed++;
+          firstError ??= `${Date.now() - started} ms: ${error}`;
         }
       }
       await clone;
       return new Response(JSON.stringify({
-        ms: Date.now() - started, writes, failed,
+        ms: Date.now() - started, writes, failed, firstError,
       }));
     }
     return this.facet(path.startsWith("/copy") ? "copy" : "app").fetch(request);

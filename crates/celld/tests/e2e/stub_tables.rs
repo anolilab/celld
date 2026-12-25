@@ -1,5 +1,7 @@
 //! The tables behind a stub are not reachable through the collection
-//! prototypes, whose methods application code can replace.
+//! prototypes, and what the harness appends to arrays or reads from its own
+//! records does not pass through the prototypes of arrays and objects, whose
+//! methods and properties application code can replace.
 
 use super::harness::Server;
 
@@ -11,6 +13,8 @@ struct Report {
     rpc_stub_leaked: bool,
     #[serde(rename = "entriesLeaked")]
     entries_leaked: bool,
+    #[serde(rename = "valuesLeaked")]
+    values_leaked: bool,
     hello: String,
 }
 
@@ -21,5 +25,9 @@ async fn patched_collection_prototypes_do_not_see_the_stub_tables() {
     assert!(!report.object_stub_leaked, "the object stub table leaked");
     assert!(!report.rpc_stub_leaked, "the RPC stub table leaked");
     assert!(!report.entries_leaked, "a table of stub entries leaked");
+    assert!(
+        !report.values_leaked,
+        "a stub, an entry or a record reached Worker code through a prototype"
+    );
     assert_eq!(report.hello, "hi", "stubs still work");
 }
