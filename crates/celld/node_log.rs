@@ -1872,6 +1872,19 @@ pub fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
     out.extend_from_slice(&entry.bytes);
 }
 
+/// Whether `cell` names a cell the log may carry rows for: a scope that
+/// passes [`celld_logic::cell::valid_cell_scope`], or a facet stream nested
+/// under one, `<scope>/facets/<32 hex>` per level, the form
+/// [`crate::engine_api::facet_cell`] builds. A row's cell becomes the
+/// `cells/<cell>/` path of recovery, and the tail reply that carries it is an
+/// unauthenticated body, so a name that is not a cell is refused at decode.
+fn valid_log_cell(cell: &str) -> bool {
+    let mut levels = cell.split("/facets/");
+    let root = levels.next().unwrap_or("");
+    celld_logic::cell::valid_cell_scope(root)
+        && levels.all(|level| level.len() == 32 && level.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     let magic = take(buf, 4, "entry magic")?;
     let mark = magic == MARK_MAGIC;
@@ -1887,6 +1900,12 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     anyhow::ensure!(
         mark == (txid == MARK_TXID),
         "log wire: a mark and a row differ by txid"
+    );
+    // A mark names a hold, not a path: its suffix is a leave nonce, and a name
+    // that does not parse is ignored by every reader. Only a row is a cell.
+    anyhow::ensure!(
+        mark || valid_log_cell(&cell),
+        "log wire: a row names no valid cell"
     );
     Ok(Entry {
         seq,
@@ -10697,5 +10716,125 @@ mod fragment_gc_tests {
             assert_eq!(entries(&fragment), 3, "live logless lease: kept");
             assert_eq!(sealed_to(&fragment), 0);
         });
+    }
+}
+
+#[cfg(test)]
+mod log_wire_cell_tests {
+    use super::*;
+
+    fn decode_with(cell: &str, txid: u64) -> anyhow::Result<Entry> {
+        let mut out = Vec::new();
+        encode_entry(
+            &Entry {
+                seq: 1,
+                cell: cell.to_string(),
+                cell_epoch: 1,
+                txid,
+                bytes: vec![1],
+            },
+            &mut out,
+        );
+        decode_entry(&mut &out[..])
+    }
+
+    fn decode_row(cell: &str) -> anyhow::Result<Entry> {
+        decode_with(cell, 1)
+    }
+
+    /// Every name a cell of this runtime has: the scope of an object, of the
+    /// shared reserved classes, of a workflow, a cron and a facet at any depth.
+    fn names_celld_writes() -> Vec<String> {
+        let id = "0123456789abcdef".repeat(4);
+        let scopes = vec![
+            format!("Counter:{id}"),
+            format!("{}:{id}", crate::deploy::D1_CLASS),
+            format!("{}:{id}", crate::deploy::KV_CLASS),
+            format!("{}:{id}", crate::deploy::QUEUE_CLASS),
+            format!("{}:{id}", crate::deploy::RATELIMIT_CLASS),
+            format!("{}:{id}", crate::deploy::workflow_class("my-script_1.v2")),
+            crate::engine_api::d1_cell_scope("a database id"),
+            crate::engine_api::kv_cell_scope("namespace-id", 0),
+            crate::engine_api::queue_cell_scope("jobs"),
+            crate::engine_api::ratelimit_cell_scope("limiter"),
+            "Class$:with.dots-and_more".to_string(),
+            "bare-instance".to_string(),
+            "a".repeat(celld_logic::cell::MAX_CELL_SCOPE),
+        ];
+        let mut names = scopes.clone();
+        for scope in &scopes {
+            for depth in 1..=3 {
+                let path: Vec<String> = (0..depth).map(|level| format!("facet-{level}")).collect();
+                names.push(crate::engine_api::facet_cell(scope, &path));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_name_celld_writes_decodes() {
+        for cell in names_celld_writes() {
+            assert!(
+                decode_row(&cell).is_ok(),
+                "{cell:?} is written and must decode"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_of_every_kind_decodes() {
+        use celld_logic::session_leave::{leave_mark_cell, LeaveMark};
+        for scope in names_celld_writes() {
+            for name in [
+                scope.clone(),
+                leave_mark_cell(
+                    &scope,
+                    &LeaveMark::Leaving {
+                        epoch: 3,
+                        nonce: "n-1".to_string(),
+                    },
+                ),
+                leave_mark_cell(
+                    &scope,
+                    &LeaveMark::Left {
+                        nonce: "n-1".to_string(),
+                    },
+                ),
+            ] {
+                assert!(
+                    decode_with(&name, MARK_TXID).is_ok(),
+                    "the mark {name:?} is written and must decode"
+                );
+            }
+        }
+    }
+
+    /// A row's cell becomes `cells/<cell>/` during recovery, and a peer's reply
+    /// is an unauthenticated body: a name that is not a cell is refused before
+    /// its bytes can land under another path.
+    #[test]
+    fn a_row_that_names_no_cell_is_refused() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        for cell in [
+            "".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "../evil".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "Class:\0".to_string(),
+            "Class:caf\u{e9}".to_string(),
+            "Class:instance/".to_string(),
+            format!("/facets/{hex}"),
+            "Class:instance/facets/short".to_string(),
+            format!("Class:instance/facets/{}g", &hex[..31]),
+            format!("Class:instance/facets/{hex}/evil"),
+            format!("Class:instance/facets/{hex}/facets/"),
+            "Class:instance/facets/".to_string(),
+            format!("../x/facets/{hex}"),
+            "a".repeat(celld_logic::cell::MAX_CELL_SCOPE + 1),
+        ] {
+            assert!(decode_row(&cell).is_err(), "{cell:?} names no cell");
+        }
     }
 }
