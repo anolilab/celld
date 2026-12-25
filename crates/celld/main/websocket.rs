@@ -956,7 +956,7 @@ pub(crate) async fn outbound_websocket_task(
                     .map(|(name, value)| {
                         (
                             name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
+                            celld::header_bytes::header_value_to_js(value.as_bytes()),
                         )
                     })
                     .collect(),

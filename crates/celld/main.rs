@@ -1357,11 +1357,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                     && header != "connection"
                                     && header != "sec-websocket-accept"
                             })
-                            .filter_map(|(header, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (header.to_string(), value.to_string()))
+                            .map(|(header, value)| {
+                                (
+                                    header.to_string(),
+                                    celld::header_bytes::header_value_to_js(value.as_bytes()),
+                                )
                             })
                             .collect();
                         abort.disarm();
@@ -1400,11 +1400,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     let response_headers = response
                         .headers()
                         .iter()
-                        .filter_map(|(header, value)| {
-                            value
-                                .to_str()
-                                .ok()
-                                .map(|value| (header.to_string(), value.to_string()))
+                        .map(|(header, value)| {
+                            (
+                                header.to_string(),
+                                celld::header_bytes::header_value_to_js(value.as_bytes()),
+                            )
                         })
                         .collect();
                     let stream = forwarder_response_stream(
@@ -1658,11 +1658,11 @@ async fn request_payload(
     let headers = parts
         .headers
         .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                celld::header_bytes::header_value_to_js(value.as_bytes()),
+            )
         })
         .collect();
     Ok((
@@ -1934,11 +1934,11 @@ fn ingress_payload_parts(
     let headers: Vec<(String, String)> = parts
         .headers
         .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                celld::header_bytes::header_value_to_js(value.as_bytes()),
+            )
         })
         .collect();
     let url = request_url(&parts, trust_forwarded_headers);

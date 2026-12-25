@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. All rights reserved.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The peer tunnel: an upgraded stream per peer, plain HTTP inside.
 //!
@@ -250,11 +251,11 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 .headers
                 .iter()
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.as_str().to_string(), value.to_string()))
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        celld::header_bytes::header_value_to_js(value.as_bytes()),
+                    )
                 })
                 .collect();
             // Streaming by construction: the inner body is handed to the
