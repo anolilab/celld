@@ -147,6 +147,9 @@ webpki-roots.workspace = true
 libc.workspace = true
 nix.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
+
 [dev-dependencies]
 rcgen.workspace = true
 lz4_flex.workspace = true

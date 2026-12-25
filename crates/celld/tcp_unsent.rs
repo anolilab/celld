@@ -9,65 +9,32 @@
 //! many bytes wait unsent, so every byte the peer's window lets through lets the
 //! next write through, and a connection that moves at any rate shows it.
 
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsFd;
 
 /// The most unsent bytes the kernel holds on a connection. The bytes already in
 /// flight, up to the peer's window, do not count against it.
 pub const UNSENT_LIMIT: u32 = 128 * 1024;
 
 /// Limit the unsent bytes on a TCP connection to [`UNSENT_LIMIT`], whatever the
-/// default of the host is. Best effort: a socket that refuses the option keeps
-/// the default, and the limits on a socket then rest on the kernel's own wake-ups.
-pub fn limit_unsent_bytes(socket: BorrowedFd<'_>) {
-    let value = UNSENT_LIMIT as libc::c_int;
-    // SAFETY: the descriptor is a live socket for the whole call, `BorrowedFd`
-    // guarantees that, and the option takes one `c_int` of the size passed.
-    let _ = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_NOTSENT_LOWAT,
-            (&raw const value).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
+/// default of the host is. A socket that refuses the option keeps the default,
+/// which is logged once: the limits on that socket then rest on the kernel's own
+/// wake-ups.
+pub fn limit_unsent_bytes(socket: &impl AsFd) {
+    static REFUSED: std::sync::Once = std::sync::Once::new();
+    if let Err(error) = socket2::SockRef::from(socket).set_tcp_notsent_lowat(UNSENT_LIMIT) {
+        REFUSED.call_once(|| {
+            tracing::warn!(
+                %error,
+                "could not limit the unsent bytes of a WebSocket connection; its limits \
+                 follow the kernel's wake-ups"
+            );
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsFd;
-
-    fn lowat(socket: &std::net::TcpStream) -> libc::c_int {
-        let mut value: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: the descriptor is open, and `value` has the size passed.
-        let result = unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_NOTSENT_LOWAT,
-                (&raw mut value).cast(),
-                &raw mut size,
-            )
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-        value
-    }
-
-    fn set_lowat(socket: &std::net::TcpStream, value: libc::c_int) {
-        // SAFETY: the descriptor is open, and `value` has the size passed.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_NOTSENT_LOWAT,
-                (&raw const value).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-    }
 
     /// The limit holds whatever the default of the host is: the socket starts
     /// from a value that is not the limit, as on a host whose default is none.
@@ -75,9 +42,10 @@ mod tests {
     fn the_limit_replaces_the_default_of_the_host() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        set_lowat(&socket, 1 << 20);
-        assert_eq!(lowat(&socket), 1 << 20);
-        limit_unsent_bytes(socket.as_fd());
-        assert_eq!(lowat(&socket), UNSENT_LIMIT as libc::c_int);
+        let socket_ref = socket2::SockRef::from(&socket);
+        socket_ref.set_tcp_notsent_lowat(1 << 20).unwrap();
+        assert_eq!(socket_ref.tcp_notsent_lowat().unwrap(), 1 << 20);
+        limit_unsent_bytes(&socket);
+        assert_eq!(socket_ref.tcp_notsent_lowat().unwrap(), UNSENT_LIMIT);
     }
 }

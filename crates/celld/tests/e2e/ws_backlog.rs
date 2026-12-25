@@ -162,6 +162,12 @@ async fn read_slowly(
 /// woken for a write that found the send buffer full only once much of the
 /// buffer is free, which at this rate takes longer than those 5 s, unless the
 /// server limits the bytes that wait unsent.
+///
+/// The server's sockets are celld's, so the test cannot give them the kernel's
+/// default. On a host that sets `net.ipv4.tcp_notsent_lowat` it passes without
+/// the limit as well. To see it fail without the limit, run it in a namespace
+/// that has the kernel default: `unshare -Urn sh -c 'ip link set lo up && cargo
+/// test -p celld --test e2e a_client_that_closes_but'`.
 #[tokio::test]
 async fn a_client_that_closes_but_keeps_reading_slowly_gets_the_whole_frame() {
     let server = Server::start("ws-backlog", &[]).await;

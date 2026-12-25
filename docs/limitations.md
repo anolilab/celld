@@ -186,13 +186,15 @@ and its value.
   read at 50, 150, 250 KiB/s and 1 MiB/s, frames that it takes about 50 s or
   less to read, got them whole and with a clean close, and a client that read
   nothing after it had closed was given up on 5.2 s later. Without the limit
-  the same clients at 150 KiB/s, 250 KiB/s and 1 MiB/s were cut off. Rates
-  below 50 KiB/s were not measured. The kernel sends in steps of up to 64 KiB
-  on a local connection and the client's window updates add to that, so a
-  client that reads below roughly 15 KiB/s may still show 5 s without a byte.
-  A client that reads in bursts more than 5 s apart can be given up on, and one
-  that reads too slowly to finish inside the 60 s is given up on at the end of
-  them.
+  the same clients at 150 KiB/s, 250 KiB/s and 1 MiB/s were cut off. The limit
+  has a floor, because the kernel lets a write through in steps and the client's
+  window grows in steps too: a client that reads below about 30 KiB/s over a
+  network with 100 ms of round trip, and below about 100 KiB/s for a client on
+  the same host with a receive buffer of 1 to 2 MiB, can show 5 s without a byte
+  while it is still reading, and is given up on. A reverse proxy on the same
+  machine is such a client. A client that reads in bursts more than 5 s apart
+  can be given up on as well, and one that reads too slowly to finish inside the
+  60 s is given up on at the end of them.
   On other systems celld sets no such limit and counts the writes that the
   kernel accepts. This was not measured there.
 - A WebSocket that lives on another node is served through the peer tunnel. The

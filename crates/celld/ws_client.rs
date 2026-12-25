@@ -149,7 +149,7 @@ async fn connect_filtered(
     .with_context(|| format!("connect {authority}"))?;
     // Under TLS the kernel still sees only this connection's bytes.
     #[cfg(target_os = "linux")]
-    crate::tcp_unsent::limit_unsent_bytes(std::os::fd::AsFd::as_fd(&tcp));
+    crate::tcp_unsent::limit_unsent_bytes(&tcp);
     let stream: Box<dyn Stream> = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;
