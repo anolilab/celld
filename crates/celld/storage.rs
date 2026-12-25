@@ -95,6 +95,15 @@ struct OpenCell {
     published_position: Option<u64>,
 }
 
+impl Drop for OpenCell {
+    fn drop(&mut self) {
+        virtual_tables()
+            .lock()
+            .unwrap()
+            .remove(&connection_key(&self.connection));
+    }
+}
+
 enum StorageBacking {
     File {
         path: String,
@@ -901,24 +910,27 @@ fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The most virtual tables the authorizer tracks for one connection. SQLite
+/// authorizes a statement when it is prepared, so a name is recorded for a
+/// statement that is only explained or never commits, and a script could
+/// otherwise grow the set without bound. A connection that tracks this many
+/// refuses another `CREATE VIRTUAL TABLE`.
+const MAX_TRACKED_VIRTUAL_TABLES: usize = 1024;
+
 /// Install the authorizer on a cell connection: [`authorize_sql`], with a table
 /// altered only if it is not virtual.
+///
+/// A name leaves the set only when the connection reopens and reads the schema
+/// again. A drop is authorized when the statement is prepared, which a script
+/// can do with `EXPLAIN` and without dropping anything, so a name taken out then
+/// would let the table be renamed while it still exists. A table dropped and
+/// made again as an ordinary one stays refused until its cell reopens.
 fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::hooks::{AuthAction, Authorization};
 
     let handle = connection_key(connection);
     connection.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
-        match context.action {
-            AuthAction::CreateVtable { table_name, .. } => {
-                if let Some(tables) = virtual_tables().lock().unwrap().get_mut(&handle) {
-                    tables.insert(table_name.to_ascii_lowercase());
-                }
-            }
-            AuthAction::DropVtable { table_name, .. } => {
-                if let Some(tables) = virtual_tables().lock().unwrap().get_mut(&handle) {
-                    tables.remove(&table_name.to_ascii_lowercase());
-                }
-            }
+        let created = match context.action {
             AuthAction::AlterTable { table_name, .. } => {
                 let virtual_table = virtual_tables()
                     .lock()
@@ -928,10 +940,22 @@ fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
                 if virtual_table {
                     return Authorization::Deny;
                 }
+                None
             }
-            _ => {}
+            AuthAction::CreateVtable { table_name, .. } => Some(table_name.to_ascii_lowercase()),
+            _ => None,
+        };
+        let verdict = authorize_sql_installed(context);
+        let (Some(name), Authorization::Allow) = (created, &verdict) else {
+            return verdict;
+        };
+        let mut tables = virtual_tables().lock().unwrap();
+        let tracked = tables.entry(handle).or_default();
+        if tracked.len() >= MAX_TRACKED_VIRTUAL_TABLES && !tracked.contains(&name) {
+            return Authorization::Deny;
         }
-        authorize_sql_installed(context)
+        tracked.insert(name);
+        verdict
     }))
 }
 
@@ -5933,17 +5957,36 @@ mod defensive_mode_tests {
         ran(exec(&scope, "ALTER TABLE plain RENAME TO renamed;"));
     }
 
-    /// A table that is dropped as a virtual table and made again as an ordinary
-    /// one is an ordinary one.
+    /// SQLite authorizes a drop when it prepares the statement, which a script
+    /// can do with EXPLAIN and without dropping anything.
     #[test]
-    fn a_table_that_stops_being_virtual_can_be_altered() {
+    fn a_drop_that_does_not_run_leaves_the_table_unrenamable() {
         let cells = Cells::default();
         let _installed = cells.install();
-        let (_dir, scope) = open_cell("redefine", true);
-        ran(exec(
-            &scope,
-            "CREATE VIRTUAL TABLE t USING fts5(body); DROP TABLE t; CREATE TABLE t (x);",
-        ));
+        let (dir, scope) = open_cell("explain", true);
+        ran(exec(&scope, "CREATE VIRTUAL TABLE t USING fts5(body);"));
+        ran(exec(&scope, "EXPLAIN DROP TABLE t;"));
+        assert!(exec(&scope, "ALTER TABLE t RENAME TO u;").is_err());
+        // Dropped and made again as an ordinary table, it is refused until its
+        // cell reopens and reads the schema.
+        ran(exec(&scope, "DROP TABLE t; CREATE TABLE t (x);"));
+        assert!(exec(&scope, "ALTER TABLE t RENAME TO u;").is_err());
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
         ran(exec(&scope, "ALTER TABLE t RENAME TO u;"));
+    }
+
+    #[test]
+    fn the_tracked_names_of_a_connection_are_bounded() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("bound", false);
+        for i in 0..MAX_TRACKED_VIRTUAL_TABLES {
+            ran(exec(
+                &scope,
+                &format!("EXPLAIN CREATE VIRTUAL TABLE explained_{i} USING fts5(body);"),
+            ));
+        }
+        assert!(exec(&scope, "CREATE VIRTUAL TABLE one_more USING fts5(body);").is_err());
     }
 }
