@@ -31,6 +31,11 @@ const HOLDER_CODE = `
   };
 `;
 
+// One promise that every request shares, settled by a timer that the first
+// request to ask for it starts.
+let config = null;
+const memo = () => (config ??= new Promise((resolve) => setTimeout(resolve, 1500)));
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -45,6 +50,24 @@ export default {
         })
         .transform(new Response("<p>hi</p>"));
       return new Response(await slow.text());
+    }
+    // A request that starts the shared promise and stays open past it.
+    if (url.pathname === "/config/open") {
+      await memo();
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      return new Response("opened");
+    }
+    // A rewriter whose handler waits on the same promise.
+    if (url.pathname === "/config/rewrite") {
+      const rewritten = new HTMLRewriter()
+        .on("p", {
+          async element(element) {
+            await memo();
+            element.setAttribute("config", "1");
+          },
+        })
+        .transform(new Response("<p>hi</p><p>there</p>"));
+      return new Response(await rewritten.text());
     }
     // /hold?children=N&each=M: N loaded Workers each try to hold M rewriters.
     if (url.pathname === "/hold") {

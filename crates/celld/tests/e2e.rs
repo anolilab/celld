@@ -3,6 +3,7 @@
 mod e2e {
     pub mod ai;
     pub mod alarms;
+    pub mod assets_binding;
     pub mod body_clone;
     pub mod boot_recovery_kill;
     pub mod burst_lease;
@@ -59,6 +60,7 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod stub_tables;
     pub mod telemetry_http;
     pub mod transaction_overlap;
     pub mod transform_backpressure;

@@ -133,7 +133,7 @@ pub async fn connect_for_worker(url: &str, extra: HeaderMap) -> Result<Connectio
 }
 
 /// [`connect_for_worker`] for a caller that never surfaces a declined upgrade's
-/// body: the bytes are dropped instead of buffered, so a hostile server cannot
+/// body: the bytes are dropped instead of buffered, so a server that sends a lot cannot
 /// trade them for host memory at all.
 pub async fn connect_for_worker_discarding_body(
     url: &str,

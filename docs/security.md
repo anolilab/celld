@@ -569,6 +569,85 @@ written earlier decode as before, and a stub reaches the same cell because its
 class is the receiver's own. Nothing crosses nodes, so a rolling upgrade has no
 mixed-version window for these rules.
 
+## Declared services and buckets
+
+A service binding and an R2 binding carry the target's name, and a script can
+write the same name itself. celld checks the target on the host:
+
+- A call to another script goes only to the entrypoint a `[[services]]` binding
+  names, with no props of its own, or to the exact route (script, entrypoint and
+  props) that a Worker Loader delegated to it. Only a script's own entrypoints,
+  through `ctx.exports`, take any entrypoint and props. A Worker Loader refuses
+  to hand a loaded Worker a service route, in its `env` or as `globalOutbound`,
+  that the loading Worker could not call itself.
+- An R2 operation addresses only a bucket that one of the script's `r2_buckets`
+  bindings resolves to. A streaming write or a multipart upload continues only
+  for a caller that declared the bucket it was opened on.
+- The tables the harness keeps for these routes, and for what an RPC stub or a
+  Durable Object stub stands for, are read through primitives it captured at
+  start-up, so a script that replaces `WeakMap.prototype.get`, `set` or `has`
+  does not receive them.
+- A call that names a loaded Worker by id, including the Worker that runs a
+  facet, reaches only a Worker that the calling isolate loaded; any other
+  number is an unknown Worker. The assets binding serves the script's own
+  assets, and a Queue dispatch leaves the cell of the queue it names.
+- The id of a call that an `AbortSignal` can cancel, and of a timer, belongs to
+  the isolate that made it: another isolate's cancel leaves the call running,
+  and an id another isolate has armed cannot be armed again.
+
+### Upgrading: declared services and buckets
+
+The next release (placeholder: the version that ships this note) enforces
+these rules inside each node. A script that reached a service or bucket it did
+not declare now gets an error that names it; one that uses its bindings, its
+`ctx.exports` and the routes its loader delegated works as before. Nothing
+crosses nodes, so a rolling upgrade has no mixed-version window.
+
+## HTMLRewriter ownership
+
+A rewriter answers only the isolate that created it. Its id is random, and an
+op that carries another isolate's id behaves as if the rewriter did not exist:
+it reads nothing, writes nothing and frees nothing. The requests of one isolate
+share its rewriters, because a stateless request carries no identity of its
+own: a rewriter whose handler waits on a promise another request started is
+still driven to the end of its body. Retiring a request frees the rewriters it
+created.
+
+## Reserved response headers
+
+The headers that nodes use to talk to each other are never taken from a Worker.
+The whole `x-cells-` namespace, `x-celld-overload` and `x-celld-retryable-cancel`
+are dropped from a Worker's response, including the answer to a tunnelled
+WebSocket upgrade, before celld adds its own. A Worker that set one of them
+(an application header should not use the prefix) no longer sends it. Other
+`x-celld-` names are not reserved.
+
+The headers are filtered on the node that runs the Worker, so a rolling
+upgrade has a mixed-version window: until every node is upgraded, a node that
+still runs the old release passes these headers through from a Worker's
+response, so the rule holds for a Worker's response only when the node that
+runs the Worker is upgraded, and for the fleet only once every node is.
+
+## Node log cell names
+
+A row of the node log names a cell, and recovery turns that name into the path
+`cells/<cell>/`. A row decodes only if its cell passes the scope charset
+(ASCII letters and digits, `_ - . : $`, at most 255 bytes, not `.` or `..`) or
+is a facet stream, `<scope>/facets/<32 hex digits>`, at any depth. These are all
+the forms celld writes. A mark keeps its own name format: it names a hold, not
+a path.
+
+An append that a peer sends is refused whole when one row fails this check. A
+row that was stored earlier, or that a tail reply carries back, is an
+acknowledged write, so one bad name does not hide the rows around it: the batch
+and the reply are read as they are, and recovery sets that row aside. It logs an
+error, counts the row, builds no path or key from the name, and applies every
+other row. The seal goes ahead, but it is not reported as one that left nothing
+out: a permanent record, `log/<leader>.e<epoch>.set-aside.json`, lists each row
+that was set aside and the member or bundle that returned it. Rows of a retained
+bundle are held to the same check; a bundle that carries such a row is kept, not
+collected. The count is the metric `celld_log_rows_set_aside_total`.
+
 ## Cell ownership
 
 Each cell is a SQLite database with one writer. An ownership epoch fences each
