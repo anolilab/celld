@@ -49,7 +49,7 @@ APIs, and Wrangler configuration.
   (default 30, the Workers limit). A Durable Object may run far longer, so a
   Durable Object fetch or RPC call, a queue batch, an inbound email, a
   WebSocket message and an alarm get `CELLD_HANDLER_BUDGET_S`; a tail delivery
-  ends at that budget from its start. An answer that carries a streamed body, a
+  ends after 30 s from its start, or at that budget if it is shorter. An answer that carries a streamed body, a
   WebSocket the request asked for, or a Durable Object RPC reply with a stream
   or stub has no limit but the work itself, and that exemption is not withdrawn
   when the stream ends, the client leaves or the host refuses the upgrade. A

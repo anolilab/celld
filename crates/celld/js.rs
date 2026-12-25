@@ -3987,6 +3987,11 @@ impl InFlight {
     /// not at all.
     pub fn background_limit(&self, background: Duration, handler: Duration) -> Option<Duration> {
         match self.background_limit {
+            BackgroundLimit::Fetch
+                if self.context.carries_tail_delivery.load(Ordering::Relaxed) =>
+            {
+                (!self.ends_at_budget).then_some(handler)
+            }
             BackgroundLimit::Fetch => Some(background),
             // A tail delivery is ended by the handler budget counted from its
             // start, which `lingering_left` reads.
@@ -7516,6 +7521,7 @@ ops! { OP_NAMES, install_op_functions,
         "__vfs_write" => vfs::op_vfs_write,
         "__vfs_stat" => vfs::op_vfs_stat,
         "__wait_until" => op_wait_until,
+        "__wait_until_tail_delivery" => op_wait_until_tail_delivery,
         "__wait_until_active" => op_wait_until_active,
         "__event_depth" => op_event_depth,
         "__als_get" => op_als_get,
@@ -11590,6 +11596,9 @@ pub struct IoContext {
     /// in another event's turn. The driver of an answered event with no op of
     /// its own waits on it instead of looking in on a timer.
     background_wake: Arc<tokio::sync::Notify>,
+    /// A Dynamic Worker's tail delivery is registered as this event's
+    /// `waitUntil` work.
+    carries_tail_delivery: AtomicBool,
     /// The id the bell is registered under in `ActorRuntimeState`, once it is.
     background_bell_id: OnceLock<u64>,
     /// Why this event ended with its operations rejected, once it has. See
@@ -11830,6 +11839,7 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
+            carries_tail_delivery: AtomicBool::new(false),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
@@ -11872,6 +11882,7 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
+            carries_tail_delivery: AtomicBool::new(false),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
@@ -12486,6 +12497,20 @@ fn op_wait_until<'s>(
     };
     if let Some(context) = reaction_or_current_context(scope) {
         context.register_wait_until(v8::Global::new(scope, promise));
+    }
+}
+
+/// Mark the current event as carrying a Dynamic Worker's tail delivery, which
+/// the event must outlive: the report exists only once the child ends, and
+/// the child's own limit is the same as this event's. The event then takes
+/// the handler budget, and a cut it does make is for work the user wrote.
+fn op_wait_until_tail_delivery(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(context) = reaction_or_current_context(scope) {
+        context.carries_tail_delivery.store(true, Ordering::Relaxed);
     }
 }
 

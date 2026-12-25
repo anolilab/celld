@@ -124,7 +124,7 @@ unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 
-- An RPC stub cannot cross an isolate boundary.
+- An RPC stub or stream cannot cross an isolate boundary.
 - An `AbortSignal` in a Durable Object RPC call does not cross a node boundary.
 - A remote RPC retries only when the failed peer attempt did not start the
   method. Use a stable operation ID for an application retry.
