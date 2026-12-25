@@ -2343,6 +2343,21 @@ async fn wait_housekeeping(holding: &Holding) {
     .expect("housekeeping finished");
 }
 
+/// Make the next pass write the root even if nothing changed. The clock starts
+/// with the process, so a test that runs alone waits until one beat has passed.
+async fn make_beat_due(node: &Registry, holding: &mut Holding) {
+    crate::asyncrt::sleep(Duration::from_millis(node.cfg.pass_ms * 2)).await;
+    holding.last_root_ms = 0;
+}
+
+/// One whole round of housekeeping. A pass starts a round of its own, and while
+/// that one runs a call does nothing, so it is waited for first.
+async fn housekeep(node: &Arc<Registry>, holding: &mut Holding) {
+    wait_housekeeping(holding).await;
+    node.housekeeping(holding);
+    wait_housekeeping(holding).await;
+}
+
 #[tokio::test]
 async fn a_cell_the_full_table_does_not_track_is_found_by_a_lookup_during_the_wait() {
     let store = memory();
@@ -2881,6 +2896,9 @@ async fn an_empty_partition_is_passed_over_and_the_rotation_moves_on() {
         },
     );
     let mut holding = holder_of(&node).await;
+    // The clock starts with the process: a test that runs alone waits until the
+    // interval since 0 has passed.
+    crate::asyncrt::sleep(Duration::from_millis(node.cfg.base_ms * 2)).await;
     holding.last_base_ms = 0;
     node.schedule(&mut holding);
     wait_jobs_idle(&holding).await;
@@ -3208,6 +3226,9 @@ async fn a_map_a_failed_commit_may_have_written_is_deleted_after_the_grace() {
     let mut holding = holder_of(&node).await;
     register_and_fold(&node, &mut holding, &(0..20).map(cell).collect::<Vec<_>>()).await;
     scripted.lose_next_answer("/map/");
+    // The pass starts a round of housekeeping, and the grace is over at once: hold
+    // the deletes back until the map was seen.
+    scripted.fail_deletes(true);
     let spill = spill_now(&node, &mut holding).await;
     run_job(&node, &mut holding, spill).await;
     assert_eq!(node.counters.jobs_discarded.load(Ordering::Relaxed), 1);
@@ -3222,8 +3243,8 @@ async fn a_map_a_failed_commit_may_have_written_is_deleted_after_the_grace() {
         holding.retired.iter().any(|(key, _)| key.contains("/map/")),
         "and it is kept to be deleted"
     );
-    node.housekeeping(&mut holding);
-    wait_housekeeping(&holding).await;
+    scripted.fail_deletes(false);
+    housekeep(&node, &mut holding).await;
     assert!(keys_under(&plain, &objects::maps_root(PREFIX))
         .await
         .is_empty());
@@ -3267,8 +3288,7 @@ async fn a_map_a_commit_replaced_is_deleted_after_the_grace() {
         run_job(&node, &mut holding, spill).await;
     }
     assert_eq!(node.counters.spills.load(Ordering::Relaxed), 3);
-    node.housekeeping(&mut holding);
-    wait_housekeeping(&holding).await;
+    housekeep(&node, &mut holding).await;
     assert_eq!(
         keys_under(&store, &objects::maps_root(PREFIX)).await.len(),
         1,
@@ -3310,11 +3330,10 @@ async fn a_replaced_map_is_kept_until_the_root_that_stopped_naming_it_is_written
         .await
         .contains(&replaced));
     // The root write that stops naming it starts the grace; the map stays.
-    holding.last_root_ms = 0;
+    make_beat_due(&node, &mut holding).await;
     assert!(node.pass(&mut holding).await.unwrap());
     assert!(holding.retired.iter().any(|(key, _)| *key == replaced));
-    node.housekeeping(&mut holding);
-    wait_housekeeping(&holding).await;
+    housekeep(&node, &mut holding).await;
     assert!(
         keys_under(&store, &objects::maps_root(PREFIX))
             .await
@@ -4783,7 +4802,9 @@ async fn every_rejection_of_a_seed_commit_keeps_the_outputs_it_could_not_delete(
     wait_stranded(&holding, std::slice::from_ref(&output)).await;
     holding.stranded.lock().unwrap().clear();
 
-    // 2. A lease cannot be read.
+    // 2. A lease cannot be read. The clock starts with the process, so a test that
+    // runs alone waits until the window since 0 has passed.
+    crate::asyncrt::sleep(Duration::from_millis(node.cfg.lease_ttl_ms * 3)).await;
     *holding.seed_slot.lock().unwrap() = slot(0);
     lease(&plain, "node-x", r#"{"registry":true}"#, far()).await;
     scripted.fail("/nodes/", true);

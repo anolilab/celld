@@ -62,6 +62,9 @@ impl ProductionDomain {
 // not the shared one, such as the core's, would bind every later spawn to that
 // runtime and silently put effect work back on the lease timer thread.
 fn current_domain() -> &'static ProductionDomain {
+    // A unit test can be the first one of its process, or the only one.
+    #[cfg(test)]
+    install_test_host_runtime();
     PROCESS_DOMAIN
         .get()
         .expect("asyncrt::set_host_handle must run before the first spawn or domain access")
