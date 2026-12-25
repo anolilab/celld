@@ -393,3 +393,73 @@ fn a_clean_reload_prune_tolerates_a_directory_already_gone() {
         assert_eq!(rig.ltx.prune_stale_live(&keep).expect("prune again"), 0);
     });
 }
+
+/// A preserve retires a cell's restore in the core, but the restore still runs
+/// here. A clean reload's prune listed the live databases while it ran, so the
+/// file the restore then wrote stayed live behind the clean-reload marker, and
+/// the replacement resumed that epoch as its exact base. The prune now waits
+/// for the activations in flight, and refuses new ones.
+#[test]
+fn a_clean_reload_prune_waits_out_the_restores_in_flight() {
+    run(async {
+        let rig = rig();
+        let path = first_lifetime(&rig).await;
+        synced(&rig).await;
+        write(&path, "INSERT INTO t VALUES (2);");
+        synced(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        // The restore of epoch 2 stalls on its first read, as on a slow
+        // bucket, while the reload runs its prune.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.store.get_gate.lock().unwrap() = Some(gate.clone());
+        let restoring = rig.ltx.activate(ActivationOptions {
+            took_over: true,
+            ..options(2, false, false)
+        });
+        let reloading = async {
+            while rig.store.gated_gets.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            // Epoch 1 is the cell's preserved copy, which the prune keeps.
+            let keep = std::collections::BTreeSet::from([(CELL.to_string(), 1)]);
+            let pruning = rig.ltx.prune_for_reload(&keep);
+            let release = async {
+                // Give the prune the chance to list before the restore ends.
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                gate.add_permits(1_000);
+            };
+            futures_util::future::join(pruning, release).await.0
+        };
+        let (restored, pruned) = futures_util::future::join(restoring, reloading).await;
+        restored.expect("the restore in flight completes");
+        pruned.expect("the prune");
+
+        let live: Vec<_> = rig
+            .ltx
+            .local_cells()
+            .into_iter()
+            .filter(|cell| cell.live)
+            .map(|cell| (cell.id, cell.epoch))
+            .collect();
+        assert!(
+            live.is_empty(),
+            "a live database outside the resident set outlives the prune: {live:?}"
+        );
+        // A restore that starts after the prune is refused, so no later write
+        // can recreate a file the prune already passed.
+        let late = rig
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(3, false, false)
+            })
+            .await;
+        assert!(late.is_err(), "the closed gate refuses an activation");
+    });
+}
