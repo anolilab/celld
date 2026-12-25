@@ -14,6 +14,7 @@ pub mod alarm;
 pub mod cache;
 pub mod cell;
 pub mod cell_directory;
+pub mod claim_marker;
 pub mod cron;
 pub mod dead_node_reconciliation;
 pub mod drain;

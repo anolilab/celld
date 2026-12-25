@@ -125,12 +125,16 @@ impl Replication {
         self.ltx.stop_after_failed_start(cell, epoch, prove).await
     }
 
-    pub async fn close_activations_for_reload(&self) {
-        self.ltx.close_activations_for_reload().await
-    }
-
-    pub async fn prune_for_reload(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
-        self.ltx.prune_for_reload(keep).await
+    pub async fn prepare_for_reload<F, Fut>(
+        &self,
+        keep: &BTreeSet<(String, u64)>,
+        stop: F,
+    ) -> anyhow::Result<usize>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        self.ltx.prepare_for_reload(keep, stop).await
     }
 
     /// Copy the exact published epoch into a private read-only snapshot.

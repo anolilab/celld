@@ -1493,7 +1493,7 @@ pub struct LtxRepl {
     registration: Arc<Mutex<RegistrationState>>,
     stop: StopToken,
     /// Taken for write once a clean reload prepares
-    /// (`close_activations_for_reload`). Every activation holds the read side
+    /// (`prepare_for_reload`). Every activation holds the read side
     /// for its whole run, so the write waits out the ones in flight and later
     /// ones are refused. The process exits after preparing, so it never
     /// reopens.
@@ -5305,27 +5305,48 @@ impl LtxRepl {
         });
     }
 
+    /// The activations that have not finished: each holds the read side of the
+    /// reload gate until it does.
+    fn activations_in_flight(&self) -> Vec<(String, u64)> {
+        self.activating.lock().unwrap().keys().cloned().collect()
+    }
+
     /// Shut the activation gate, as a clean reload prepares before it closes
     /// the resident set. It waits for every activation in flight to write its
     /// last page, and a later activation is refused (see `reload_gate`).
-    pub async fn close_activations_for_reload(&self) {
+    async fn close_activations_for_reload(&self) {
+        let waiting = self.activations_in_flight();
+        if !waiting.is_empty() {
+            info!(
+                event = "clean_reload_waits_for_activations",
+                activations = ?waiting,
+                "a clean reload waits for the activations in flight to finish"
+            );
+        }
         *self.reload_gate.write().await = true;
     }
 
-    /// Prune as a clean reload prepares: the gate is closed first, so no
-    /// activation starts during the closes or the prune next to it.
-    pub async fn prune_for_reload(
+    /// Prepare a clean reload: shut the activation gate first, so that no
+    /// activation is in flight or starts while `stop` closes the resident set,
+    /// then prune. The prune lists every database an activation opened.
+    pub async fn prepare_for_reload<F, Fut>(
         &self,
         keep: &std::collections::BTreeSet<(String, u64)>,
-    ) -> anyhow::Result<usize> {
+        stop: F,
+    ) -> anyhow::Result<usize>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
         self.close_activations_for_reload().await;
+        stop().await?;
         self.prune_stale_live(keep)
     }
 
     /// Delete stale live-named epochs after the runtime has identified and
     /// closed its exact resident set. Remote replicas remain authoritative.
     ///
-    /// A clean reload goes through `prune_for_reload`, which closes the
+    /// A clean reload goes through `prepare_for_reload`, which closes the
     /// activation gate first.
     pub fn prune_stale_live(
         &self,
