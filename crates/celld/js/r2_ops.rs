@@ -255,9 +255,12 @@ pub(super) fn op_r2_put_begin(
         let owner = bucket_name.clone();
         let put = open_put(bucket_name, key, &request_json)?;
         reap_puts();
-        forget_closed_owners();
         let put_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        owners().lock().unwrap().insert(put_id, owner);
+        // The owner and the entry go in under one hold of the owners lock, so
+        // a sweep of closed owners cannot run between them.
+        let mut owners = owners().lock().unwrap();
+        forget_closed_owners(&mut owners);
+        owners.insert(put_id, owner);
         puts()
             .lock()
             .unwrap()
@@ -407,18 +410,34 @@ pub(crate) fn own_for_test(id: u64, bucket: &str) {
 }
 
 /// Whether the caller may continue the write or upload `id`. An id nothing
-/// holds is left to the op, which answers that it is not open.
+/// holds is left to the op, which answers that it is not open. An id that is
+/// open with no owner on record is refused: the op cannot say whose it is.
 fn may_continue(scope: &mut v8::PinScope, id: u64) -> bool {
-    let bucket = owners().lock().unwrap().get(&id).cloned();
-    bucket.is_none_or(|bucket| super::scoping::may_use_bucket(scope, &bucket))
+    let bucket = {
+        let owners = owners().lock().unwrap();
+        match owners.get(&id) {
+            Some(bucket) => bucket.clone(),
+            None if is_open(id) => {
+                drop(owners);
+                loader_throw(scope, "R2 write or upload has no owner on record");
+                return false;
+            }
+            None => return true,
+        }
+    };
+    super::scoping::may_use_bucket(scope, &bucket)
 }
 
-/// Forget the owner of every id no registry holds any more.
-fn forget_closed_owners() {
-    let open = |id: &u64| {
-        puts().lock().unwrap().contains_key(id) || uploads().lock().unwrap().contains_key(id)
-    };
-    owners().lock().unwrap().retain(|id, _| open(id));
+/// Whether a streaming write or a multipart upload is open under `id`. The
+/// owners lock comes before either registry's, wherever both are held.
+fn is_open(id: u64) -> bool {
+    puts().lock().unwrap().contains_key(&id) || uploads().lock().unwrap().contains_key(&id)
+}
+
+/// Forget the owner of every id no registry holds any more. The caller holds
+/// the owners lock.
+fn forget_closed_owners(owners: &mut HashMap<u64, String>) {
+    owners.retain(|id, _| is_open(*id));
 }
 
 fn uploads() -> &'static Open<UploadEntry> {
@@ -485,12 +504,10 @@ pub(super) fn op_r2_mp_begin(
             .begin_multipart(&blob_key(&bucket_name, &key), &envelope.write())
             .await
             .map_err(|error| error.to_string())?;
-        forget_closed_owners();
         let upload_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        owners()
-            .lock()
-            .unwrap()
-            .insert(upload_id, bucket_name.clone());
+        let mut owners = owners().lock().unwrap();
+        forget_closed_owners(&mut owners);
+        owners.insert(upload_id, bucket_name.clone());
         uploads().lock().unwrap().insert(
             upload_id,
             Arc::new(tokio::sync::Mutex::new(UploadEntry {

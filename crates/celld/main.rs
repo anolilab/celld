@@ -302,25 +302,41 @@ fn peer_response(mut response: HttpReply) -> HttpReply {
     response
 }
 
+/// Whether `name` is one the nodes use to talk to each other: the whole
+/// `x-cells-` namespace (the stale-route and handler-failure signals among
+/// it), and the overload and retryable-cancel signals. The calling node obeys
+/// them on the owner's reply, so a Worker's own response, or an upstream's it
+/// relays, must never set one. They are reserved in both directions: the
+/// tunnel strips them from a request before the handler sees it.
+fn is_reserved_peer_control_header(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-cells-"))
+        || name.eq_ignore_ascii_case("x-celld-overload")
+        || name.eq_ignore_ascii_case(RETRYABLE_CANCEL_HEADER)
+}
+
 /// Decides whether a Worker-set response header reaches the caller. The
 /// `connection` and `transfer-encoding` headers describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
 /// stale framing it must not repeat — except on a HEAD response, where the
 /// body the host measures is empty and the Worker's value is the only
 /// representation length the client can get. RFC 9110 forbids the header on a
-/// 1xx or 204 status, so those never carry one even on a HEAD path.
+/// 1xx or 204 status, so those never carry one even on a HEAD path. Reserved
+/// peer-control names never forward: see [`is_reserved_peer_control_header`].
 fn forwards_worker_header(
     name: &str,
     preserve_representation_length: bool,
     status: StatusCode,
 ) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection" | "transfer-encoding"
-    ) && (!name.eq_ignore_ascii_case("content-length")
-        || (preserve_representation_length
-            && !status.is_informational()
-            && status != StatusCode::NO_CONTENT))
+    !is_reserved_peer_control_header(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection" | "transfer-encoding"
+        )
+        && (!name.eq_ignore_ascii_case("content-length")
+            || (preserve_representation_length
+                && !status.is_informational()
+                && status != StatusCode::NO_CONTENT))
 }
 
 fn runtime_response(
@@ -6317,3 +6333,7 @@ mod operator_token_tests;
 #[cfg(test)]
 #[path = "main/boot_listener_tests.rs"]
 mod boot_listener_tests;
+
+#[cfg(test)]
+#[path = "main/worker_response_header_tests.rs"]
+mod worker_response_header_tests;
