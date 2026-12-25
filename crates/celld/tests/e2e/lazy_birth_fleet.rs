@@ -1508,11 +1508,14 @@ async fn s10_a_bucket_that_refuses_for_a_minute_loses_no_acknowledged_grant() {
         let cut_at = Instant::now();
         assert_eq!(acknowledged.len(), 5);
         tokio::time::sleep(Duration::from_secs(60).saturating_sub(cut_at.elapsed())).await;
-        // No object of a cell was written while the bucket refused, and no
-        // record was released.
+        // No LTX of a cell was written while the bucket refused, and no record was
+        // released. The claim marker of a `shadow` claim is under `ltx/` and was
+        // written with its record, before the cut.
         let cells = fleet.keys("cells/").await;
         assert!(
-            cells.iter().all(|key| !key.contains("/ltx/")),
+            cells
+                .iter()
+                .all(|key| !key.contains("/ltx/") || key.ends_with("/ltx/claim.json")),
             "an object of a cell was written: {cells:?}"
         );
         for key in cells.iter().filter(|key| key.ends_with("/own.json")) {
