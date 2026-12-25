@@ -1432,6 +1432,8 @@ class SqlCursor {
   }
   [Symbol.iterator]() { return this; }
 }
+const __storageClosed = () =>
+  new Error("the Durable Object was reset; this event's storage is closed");
 class SqlStorage {
   // The state is what the abort guard in `exec` reads; a storage built
   // without one would bypass the guard silently.
@@ -1451,11 +1453,8 @@ class SqlStorage {
     this._storage._assertTransactionActive("sql.exec");
     // A callback that outlived its block runs on an object that was reset,
     // whose replacement uses the same connection: a statement from it
-    // would land in the replacement's state. The KV surface drops such
-    // writes silently; SQL refuses aloud, since a cursor can carry reads.
-    if (this._state._aborted) {
-      throw new Error("the Durable Object was reset; this event's storage is closed");
-    }
+    // would land in the replacement's state.
+    if (this._state._aborted) throw __storageClosed();
     const jsonBinds = [];
     const byteBinds = [];
     for (let index = 0; index < binds.length; index++) {
@@ -1630,6 +1629,10 @@ class DurableObjectStorage {
     return status;
   }
   _assertTransactionActive(operation) {
+    // Every operation passes here first, so nothing of a reset object reaches
+    // the connection its replacement uses, or the writes queued under its scope.
+    // `sync` says so in its own words.
+    if (operation !== "sync" && this._state?._aborted) throw __storageClosed();
     const status = this._transactionStatus();
     // workerd's wording, which applications match on.
     if (status === "committed")
@@ -1643,7 +1646,7 @@ class DurableObjectStorage {
     // An admitted put can resume after its boundary flushed and ended the
     // transaction. Its promise completes without flushing a later scope.
     if (this._transactionStatus()) return false;
-    if (this._state && this._state._aborted) return false;
+    if (this._state && this._state._aborted) throw __storageClosed();
     __storage_flush_pending_puts(this._scope);
     return true;
   }
@@ -1958,8 +1961,11 @@ class DurableObjectStorage {
     }
     const root = this._transactionRoot;
     const owner = String(__io_context_id());
-    if (owner !== "" && root._transactionOwner === owner &&
-        root._activeTransaction !== null)
+    // The open transaction takes a call of its own event, and one a stub the
+    // transaction minted makes: either is part of it.
+    if (root._activeTransaction !== null &&
+        ((owner !== "" && root._transactionOwner === owner) ||
+          __carriesSection(root._scope)))
       return root._activeTransaction.transaction(f);
     // Workerd runs the callback under blockConcurrencyWhile: the input gate
     // shuts, so no other event starts in the object while the transaction is
@@ -2010,13 +2016,14 @@ class DurableObjectStorage {
         // gate closed can still be waiting for its place. Keep the owner with
         // the open transaction so only the callback's event takes the
         // savepoint path; another event still waits in line.
-        root._transactionOwner = owner;
-        ownsTransaction = true;
         // The start is a host op that can fail like any other statement, and
         // a failure there is the transaction's to report, not the block's:
-        // a throw that escaped here would reset the object.
+        // a throw that escaped here would reset the object. A start that fails
+        // has opened nothing and leaves the open transaction's owner alone.
         try {
           const savepoint = this._transactionStart();
+          root._transactionOwner = owner;
+          ownsTransaction = true;
           control = this._newTransactionControl(savepoint);
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
@@ -2992,6 +2999,7 @@ class DurableObjectState {
     const wait = {
       owner: String(__io_context_id(true)),
       reaction: String(__io_context_id()),
+      initial: place.initial,
       ended: false,
       end: undefined,
       record: undefined,
@@ -3298,8 +3306,19 @@ class DurableObjectState {
     if (__currentActorScope() !== this._scope)
       __actorBreak(this._scope, error);
   }
+  // The transaction open on this object's connection, if any, which the
+  // replacement of an aborted object would read through and commit.
+  _rollBackOpenTransaction() {
+    const root = this.storage._transactionRoot;
+    const control = (root._activeTransaction ?? root._activeSyncTransaction)
+      ?._transactionControl;
+    if (!control || control.rolledBack || control.committed) return;
+    control.rollback();
+    control.rolledBack = true;
+  }
   abort(reason) {
     if (this._aborted) return;
+    this._rollBackOpenTransaction();
     this._aborted = true;
     this._rejectResetWaiters();
     __storage_cancel_pending_puts(this._scope);
@@ -3477,6 +3496,10 @@ __celld.__endPlaceWaits = (context, byDriver) => {
     for (const wait of [...waits]) {
       if (wait.reaction !== context && !(byDriver && wait.owner === context))
         continue;
+      // A client that goes does not end what initialises the object: it would
+      // leave the object half built, to be built again over the data the block
+      // that is running is changing. Only the retirement of the event does.
+      if (wait.initial && !byDriver) continue;
       waits.delete(wait);
       wait.end?.(new Error(
         "the event ended while its call waited for its place",
@@ -4431,12 +4454,16 @@ const __withSection = (section, fn) => {
 // Does the code running now belong to the block that holds the gate of
 // `scope`? It does when it runs for the event whose caller opened the block, or
 // under the token of a stub the block minted.
+const __carriesSection = (scope) => {
+  const block = __cellBlocks.get(scope);
+  return block !== undefined && block.holder !== null &&
+    __sectionNow() === block.holder;
+};
 const __belongsToBlock = (scope) => {
   const block = __cellBlocks.get(scope);
   const holder = block?.events.get(block.holder);
   return holder !== undefined &&
-    (holder.reaction === String(__io_context_id()) ||
-      __sectionNow() === block.holder);
+    (holder.reaction === String(__io_context_id()) || __carriesSection(scope));
 };
 const __ctxError = (kind) => new Error(
   "Cannot perform I/O on behalf of a different request. I/O " +
@@ -4586,6 +4613,9 @@ const __cellRelease = (scope) => {
     released._aborted = true;
     released._rejectResetWaiters();
   }
+  // What an event still running queued for this residency must not reach the
+  // next one, which uses the same scope.
+  __storage_cancel_pending_puts(scope);
   __cellWaits.delete(scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];

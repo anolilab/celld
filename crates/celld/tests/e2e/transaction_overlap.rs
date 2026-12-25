@@ -695,3 +695,13 @@ async fn a_write_of_a_reset_object_does_not_reach_its_replacement() {
         );
     }
 }
+
+/// An abort inside a transaction rolls it back: the object that replaces it does
+/// not read what the transaction wrote and did not commit.
+#[tokio::test]
+async fn an_abort_inside_a_transaction_leaves_nothing_uncommitted_to_the_replacement() {
+    let server = start_nest().await;
+    let _ = fetch_text(&server, "/stale/abort-in-transaction").await;
+    let state: Value = server.get_json("/stale/read").await;
+    assert_eq!(state["uncommitted"], Value::Null, "{state}");
+}

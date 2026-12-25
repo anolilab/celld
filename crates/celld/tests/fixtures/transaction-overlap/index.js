@@ -637,6 +637,16 @@ export class Stale extends DurableObject {
       case "/stale/abort":
         this.ctx.abort("reset by the test");
         return new Response("aborted");
+      case "/stale/abort-in-transaction":
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("uncommitted", 1);
+          this.ctx.abort("inside a transaction");
+        });
+        return new Response("not reached");
+      case "/stale/read":
+        return Response.json({
+          uncommitted: (await this.ctx.storage.get("uncommitted")) ?? null,
+        });
       case "/stale/write": {
         // A write of the object that was reset must not reach this one.
         const old = staleCtxs[0];
