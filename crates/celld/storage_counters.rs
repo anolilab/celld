@@ -12,7 +12,7 @@ static IDS_MINTED: AtomicU64 = AtomicU64::new(0);
 static CLAIMS: AtomicU64 = AtomicU64::new(0);
 static FIRST_CLAIMS: AtomicU64 = AtomicU64::new(0);
 static EVICTIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static MARKERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static MARKERS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// What the claim marker's writer did, by what it found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub(crate) enum MarkerEvent {
     Refused,
     /// A backfill failed, and the claim went on without `marked`.
     BackfillFailed,
+    /// The first claim of an id drawn here moments ago skipped the read of its
+    /// record and the listing of its prefix.
+    Skipped,
 }
 
 pub(crate) fn marker_event(event: MarkerEvent) {
@@ -103,6 +106,7 @@ pub(crate) fn to_json() -> serde_json::Value {
             "read": MARKERS[MarkerEvent::Read as usize].load(Ordering::Relaxed),
             "refused": MARKERS[MarkerEvent::Refused as usize].load(Ordering::Relaxed),
             "backfill_failed": MARKERS[MarkerEvent::BackfillFailed as usize].load(Ordering::Relaxed),
+            "skipped_reads": MARKERS[MarkerEvent::Skipped as usize].load(Ordering::Relaxed),
         },
         "evictions": {
             "snapshot": count(EvictionOutcome::Snapshot.slot()),
