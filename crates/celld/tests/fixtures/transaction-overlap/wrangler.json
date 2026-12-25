@@ -8,8 +8,12 @@
       { "name": "CELL", "class_name": "Cell" },
       { "name": "STARTER", "class_name": "Starter" },
       { "name": "RIDER", "class_name": "Rider" },
-      { "name": "HOLDER", "class_name": "Holder" }
+      { "name": "HOLDER", "class_name": "Holder" },
+      { "name": "PAIR", "class_name": "Pair" },
+      { "name": "MIG", "class_name": "Mig" },
+      { "name": "LATE", "class_name": "Late" },
+      { "name": "ORDER", "class_name": "Order" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter", "Rider", "Holder"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter", "Rider", "Holder", "Pair", "Mig", "Late", "Order"] }]
 }

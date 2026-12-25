@@ -118,10 +118,13 @@ async fn a_constructor_block_queued_behind_a_transaction_still_holds_the_first_e
 /// Parks event B inside the object `prefix` names, waits until it is parked,
 /// then runs event A and reports how both ended, bounded from the outside well
 /// under the 30 s block limit that used to end a stall.
-async fn run_parked_and_second(prefix: &str, second: &str) -> (String, String) {
+async fn run_parked_and_second(prefix: &str, parked: &str, second: &str) -> (String, String) {
     let server = Server::start("transaction-overlap", &[]).await;
     let parked = {
-        let (client, url) = (reqwest::Client::new(), server.url(&format!("/{prefix}/b")));
+        let (client, url) = (
+            reqwest::Client::new(),
+            server.url(&format!("/{prefix}/{parked}")),
+        );
         tokio::spawn(async move { client.get(url).send().await.expect("b").text().await })
     };
     wait_until("event B to park", Duration::from_secs(10), || async {
@@ -147,7 +150,7 @@ async fn run_parked_and_second(prefix: &str, second: &str) -> (String, String) {
 /// caller, so the first event's block ends without waiting for it.
 #[tokio::test]
 async fn a_transaction_queued_behind_another_events_does_not_ride_its_gate() {
-    let (b, a) = run_parked_and_second("rider", "a").await;
+    let (b, a) = run_parked_and_second("rider", "b", "a").await;
     assert_eq!((b.as_str(), a.as_str()), ("b ok", "a ok"));
 }
 
@@ -155,6 +158,97 @@ async fn a_transaction_queued_behind_another_events_does_not_ride_its_gate() {
 /// of one another event queued for the gate.
 #[tokio::test]
 async fn a_gate_holders_transaction_does_not_wait_for_one_queued_behind_its_gate() {
-    let (b, held) = run_parked_and_second("holder", "held").await;
+    let (b, held) = run_parked_and_second("holder", "b", "held").await;
     assert_eq!((b.as_str(), held.as_str()), ("b ok", "held ok"));
+}
+
+/// A block taken by an event that is not the holder is queued like a
+/// transaction: B holds the gate by a block, and A's block, which awaits a
+/// transaction, does not wait for B's block to drain.
+#[tokio::test]
+async fn a_block_from_another_event_does_not_deadlock_with_the_holders_drain() {
+    let (a, b) = run_parked_and_second("pair", "a", "b").await;
+    assert_eq!((a.as_str(), b.as_str()), ("a ok", "b ok"));
+}
+
+/// A transaction a constructor starts and does not await holds the first event
+/// back until it has committed, without a block of its own.
+#[tokio::test]
+async fn a_constructor_transaction_without_a_block_holds_the_first_event() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    let order: Value = server.get_json("/mig").await;
+    assert_eq!(
+        order,
+        serde_json::json!(["migration done", "event ran"]),
+        "{order}"
+    );
+}
+
+/// A transaction queued behind another event's is not lost when the event that
+/// queued it answers first, over HTTP or RPC, with or without `waitUntil`.
+#[tokio::test]
+async fn a_queued_transaction_is_not_lost_when_its_event_answers_first() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    for (how, wu) in [("fetch", 0), ("fetch", 1), ("rpc", 0), ("rpc", 1)] {
+        let name = format!("{how}-{wu}");
+        let (park, hold) = if how == "rpc" {
+            ("/late/rpc-park", "/late/rpc-hold")
+        } else {
+            ("/late/park", "/late/hold")
+        };
+        let parked = {
+            let (client, url) = (
+                reqwest::Client::new(),
+                server.url(&format!("{park}?wu={wu}&name={name}")),
+            );
+            tokio::spawn(async move { client.get(url).send().await.expect("park").text().await })
+        };
+        wait_until("the event to park", Duration::from_secs(10), || async {
+            (server.get_text(&format!("/late/parked?name={name}")).await == "true").then_some(())
+        })
+        .await;
+        assert_eq!(
+            server.get_text(&format!("{hold}?name={name}")).await,
+            "held"
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(15), parked)
+            .await
+            .unwrap_or_else(|_| panic!("{how} wu={wu}: the parked event stalled"))
+            .expect("join")
+            .expect("body");
+        assert_eq!(answer, "answered", "{how} wu={wu}");
+        let stored = wait_until(
+            &format!("{how} wu={wu}: the queued transaction to commit"),
+            Duration::from_secs(15),
+            || async {
+                let body: Value = server.get_json(&format!("/late/get?name={name}")).await;
+                (body["late"] == 1).then_some(body)
+            },
+        )
+        .await;
+        assert_eq!(stored["first"], 1, "{how} wu={wu}: {stored}");
+    }
+}
+
+/// Calls run in the order they were made: a transaction made after a block
+/// starts after it, so its rollback cannot take the block's writes with it.
+#[tokio::test]
+async fn a_transaction_called_after_a_block_runs_after_it() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    let body: Value = server.get_json("/order").await;
+    let log: Vec<&str> = body["log"]
+        .as_array()
+        .expect("log")
+        .iter()
+        .map(|entry| entry.as_str().expect("entry"))
+        .collect();
+    assert_eq!(
+        log,
+        ["A", "B", "C start", "C end", "D", "D rejected"],
+        "{body}"
+    );
+    assert_eq!(
+        body["c"], 1,
+        "the block's write survives D's rollback: {body}"
+    );
 }

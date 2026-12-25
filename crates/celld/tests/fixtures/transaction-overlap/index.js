@@ -172,14 +172,166 @@ export class Holder extends DurableObject {
   }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Two events inside the object. B holds the gate by a block and lets A go on;
+// A then takes a block of its own that awaits a transaction. Neither may wait
+// for the other until the block limit.
+export class Pair extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.parked = false;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/pair/parked") return new Response(String(this.parked));
+    if (path === "/pair/a") {
+      // A wakes on timers of its own, so its turns are not B's.
+      this.parked = true;
+      while (!this.flag) await sleep(10);
+      await this.ctx.blockConcurrencyWhile(async () => {
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("a", 1);
+        });
+      });
+      return new Response("a ok");
+    }
+    await this.ctx.blockConcurrencyWhile(async () => {
+      this.flag = true;
+      await sleep(300);
+    });
+    return new Response("b ok");
+  }
+}
+
+// A constructor that starts a transaction and does not await it, with no block.
+export class Mig extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.order = [];
+    this.ctx.storage
+      .transaction(async (t) => {
+        await sleep(200);
+        await t.put("migrated", 1);
+        this.order.push("migration done");
+      })
+      .catch((error) => this.order.push(`migration failed: ${error.message}`));
+  }
+
+  async fetch() {
+    this.order.push("event ran");
+    return Response.json(this.order);
+  }
+}
+
+// An event already inside the object parks, then queues a transaction behind
+// another event's and answers without waiting for it. `park` is the parked
+// event; `hold` lets it go on and starts the transaction it queues behind.
+export class Late extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.parked = false;
+  }
+
+  async park(waitUntil) {
+    await new Promise((resolve) => {
+      this.unpark = resolve;
+      this.parked = true;
+    });
+    const second = this.ctx.storage.transaction(async (t) => {
+      await t.put("late", 1);
+    });
+    second.catch(() => {});
+    if (waitUntil) this.ctx.waitUntil(second.catch(() => {}));
+    return "answered";
+  }
+
+  hold() {
+    this.unpark();
+    this.ctx.storage.transaction(async (t) => {
+      await sleep(300);
+      await t.put("first", 1);
+    });
+    return "held";
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    switch (url.pathname) {
+      case "/late/parked":
+        return new Response(String(this.parked));
+      case "/late/get":
+        return Response.json({
+          first: (await this.ctx.storage.get("first")) ?? null,
+          late: (await this.ctx.storage.get("late")) ?? null,
+        });
+      case "/late/hold":
+        return new Response(this.hold());
+      default:
+        return new Response(await this.park(url.searchParams.get("wu") === "1"));
+    }
+  }
+
+  rpcPark(waitUntil) {
+    return this.park(waitUntil);
+  }
+
+  rpcHold() {
+    return this.hold();
+  }
+}
+
+// Calls run in the order they are made: two transactions, a block, then a
+// transaction that rolls back, which must not take the block's writes with it.
+export class Order extends DurableObject {
+  async fetch() {
+    const log = [];
+    const tx = (label, fail) =>
+      this.ctx.storage
+        .transaction(async (t) => {
+          log.push(label);
+          await t.put(label, 1);
+          await sleep(20);
+          if (fail) throw new Error("rolled back");
+        })
+        .catch(() => log.push(`${label} rejected`));
+    const a = tx("A", false);
+    const b = tx("B", false);
+    const c = this.ctx.blockConcurrencyWhile(async () => {
+      log.push("C start");
+      await this.ctx.storage.put("C", 1);
+      await sleep(50);
+      log.push("C end");
+    });
+    const d = tx("D", true);
+    await Promise.all([a, b, c, d]);
+    return Response.json({ log, c: (await this.ctx.storage.get("C")) ?? null });
+  }
+}
+
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
+    const url = new URL(request.url);
     if (new URL(request.url).pathname === "/starter") {
       return env.STARTER.get(env.STARTER.idFromName("starter")).fetch(request);
     }
     const path = new URL(request.url).pathname;
     if (path.startsWith("/rider/"))
       return env.RIDER.get(env.RIDER.idFromName("rider")).fetch(request);
+    if (path.startsWith("/pair/"))
+      return env.PAIR.get(env.PAIR.idFromName("pair")).fetch(request);
+    if (path === "/mig")
+      return env.MIG.get(env.MIG.idFromName("mig")).fetch(request);
+    if (path === "/order")
+      return env.ORDER.get(env.ORDER.idFromName("order")).fetch(request);
+    if (path.startsWith("/late/")) {
+      const stub = env.LATE.get(env.LATE.idFromName(url.searchParams.get("name") ?? "late"));
+      if (path === "/late/rpc-park")
+        return new Response(await stub.rpcPark(url.searchParams.get("wu") === "1"));
+      if (path === "/late/rpc-hold") return new Response(await stub.rpcHold());
+      return stub.fetch(request);
+    }
     if (path.startsWith("/holder/"))
       return env.HOLDER.get(env.HOLDER.idFromName("holder")).fetch(request);
     if (new URL(request.url).pathname === "/__ready") {
