@@ -3,6 +3,19 @@
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
 // JavaScript program and belongs in a .js file, like the rest of src/js/.
+// The route tables below are read and written only through these captured
+// primitives. Application code runs in this realm and can replace
+// `WeakMap.prototype.get`, `.set` and `.has`; a call through the prototype would
+// hand that code the table itself, and with it the means to read or replace a
+// route. The host checks each route it receives as well (see `scoping.rs`).
+const __primReflectApply = Reflect.apply;
+const __primWeakMapGet = WeakMap.prototype.get;
+const __primWeakMapHas = WeakMap.prototype.has;
+const __primWeakMapSet = WeakMap.prototype.set;
+const __weakGet = (map, key) => __primReflectApply(__primWeakMapGet, map, [key]);
+const __weakHas = (map, key) => __primReflectApply(__primWeakMapHas, map, [key]);
+const __weakSet = (map, key, value) =>
+  __primReflectApply(__primWeakMapSet, map, [key, value]);
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -3674,7 +3687,7 @@ __celld.__makeLoader = () => {
           (typeof v !== "object" && typeof v !== "function")) return v;
       const cached = seen.get(v);
       if (cached !== undefined) return cached;
-      const route = __outboundMeta.get(v);
+      const route = __weakGet(__outboundMeta, v);
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
         seen.set(v, marker);
@@ -3762,7 +3775,7 @@ __celld.__makeLoader = () => {
       } else if (c.globalOutbound === null) {
         outbound = null;
       } else {
-        const meta = __outboundMeta.get(c.globalOutbound);
+        const meta = __weakGet(__outboundMeta, c.globalOutbound);
         if (meta === undefined)
           throw new TypeError("globalOutbound must be a Fetcher or null.");
         // JSON carries only the host-minted route. Props use V8 structured
@@ -3783,7 +3796,7 @@ __celld.__makeLoader = () => {
       if (!Array.isArray(c.tails))
         throw new TypeError("tails must be an array of Fetchers.");
       tails = c.tails.map((tail) => {
-        if (!__outboundMeta.has(tail))
+        if (!__weakHas(__outboundMeta, tail))
           throw new TypeError("tails must be an array of Fetchers.");
         return tail;
       });
@@ -3992,7 +4005,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __outboundMeta.set(binding, { script, entrypoint, propsSc });
+  __weakSet(__outboundMeta, binding, { script, entrypoint, propsSc });
   return binding;
 };
 
@@ -4073,7 +4086,7 @@ const __rpcProject = (value) => {
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-        __stubMeta.has(v) || __svcMeta.has(v) || __doStubMeta.has(v) ||
+        __stubMeta.has(v) || __weakHas(__svcMeta, v) || __doStubMeta.has(v) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
         v instanceof Response || v instanceof ReadableStream ||
         v instanceof WritableStream || v instanceof AbortSignal ||
@@ -4566,7 +4579,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       seen.set(v, marker);
       return marker;
     }
-    const svc = __svcMeta.get(v);
+    const svc = __weakGet(__svcMeta, v);
     if (svc !== undefined) {
       if (!allowCapabilities) return v;
       // A loopback service stub (ctx.exports): name + props cross
@@ -5197,8 +5210,8 @@ const __entrypointStub = (name, props) => {
     apply: (_b, _this, args) =>
       __entrypointStub(name, args[0]?.props),
   });
-  __svcMeta.set(stub, { name, props });
-  __outboundMeta.set(stub, {
+  __weakSet(__svcMeta, stub, { name, props });
+  __weakSet(__outboundMeta, stub, {
     script: __cell.script,
     entrypoint: name,
     props,
@@ -5238,7 +5251,7 @@ const __storedLift = (value) => {
         "Durable Object stubs. This value is a transient RPC " +
         "handle that would not survive a restart.",
         "DataCloneError");
-    const svc = __svcMeta.get(v);
+    const svc = __weakGet(__svcMeta, v);
     if (svc !== undefined) {
       lifted = true;
       const marker = { "__celld$svc": svc.name };

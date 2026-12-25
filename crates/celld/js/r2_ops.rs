@@ -62,6 +62,9 @@ pub(super) fn op_r2_head(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
         let meta = head(&bucket_name, &key).await?;
@@ -88,6 +91,9 @@ pub(super) fn op_r2_get(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let request = serde_json::from_str::<GetRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 get options: {error}"));
@@ -131,6 +137,9 @@ pub(super) fn op_r2_delete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let keys = serde_json::from_str::<Vec<String>>(&args.get(1).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 delete key list: {error}"));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -152,6 +161,9 @@ pub(super) fn op_r2_list(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let request_json = args.get(1).to_rust_string_lossy(scope);
     let id =
         asyncrt::enqueue(async move { Ok(list(&bucket_name, &request_json).await?.to_string()) });
@@ -177,6 +189,9 @@ pub(super) fn op_r2_put(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let body = view_bytes(args.get(2));
     let request = serde_json::from_str::<PutRequest>(&args.get(3).to_rust_string_lossy(scope))
@@ -231,6 +246,9 @@ pub(super) fn op_r2_put_begin(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let request_json = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
@@ -404,6 +422,9 @@ pub(super) fn op_r2_mp_begin(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let request = serde_json::from_str::<PutRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 multipart options: {error}"));
@@ -452,6 +473,9 @@ pub(super) fn op_r2_mp_resume(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let upload_id = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {

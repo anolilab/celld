@@ -6574,6 +6574,27 @@ impl Worker {
     /// Collect objects left by cell adoption after an isolate becomes full.
     /// The pool calls this when completed adoptions reach the resident limit,
     /// because collecting after every adoption slows activation.
+    /// Run a snippet in this isolate with the internals bound as `__celld`
+    /// and the host ops as parameters, the position of code that holds them.
+    /// Answers what it returned, or the exception it threw, as text.
+    #[cfg(test)]
+    pub(crate) fn eval_internal_for_test(&mut self, body: &str) -> String {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        match run_internal_snippet(tc, body) {
+            Some(value) => value.to_rust_string_lossy(tc),
+            None => tc
+                .exception()
+                .map(|error| error.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "the snippet did not compile".to_string()),
+        }
+    }
+
     pub(crate) fn settle_heap(&mut self) {
         let (mut locker, _cells) = self.lock();
         settle_isolate_heap(&mut locker);
@@ -7386,6 +7407,9 @@ fn op_svc_rpc(
         return loader_throw(scope, &error);
     }
     let script = args.get(0).to_rust_string_lossy(scope);
+    if !scoping::may_call_service(scope, &script) {
+        return;
+    }
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
     let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(path) => path,
@@ -7452,6 +7476,9 @@ fn op_svc_call_impl(
         return loader_throw(scope, &error);
     }
     let script = args.get(0).to_rust_string_lossy(scope);
+    if !scoping::may_call_service(scope, &script) {
+        return;
+    }
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let stream_arg = args.get(5);
@@ -7893,9 +7920,16 @@ fn op_loader_load(
             let Some(props) = view_bytes(props_value) else {
                 return loader_throw(scope, "worker loader: env capability props are not bytes");
             };
+            // The route table is the harness's, but the script it names crosses
+            // from application code: only a service the loading Worker may call
+            // can be handed on to the loaded one.
+            let route_script = script_value.to_rust_string_lossy(scope);
+            if !scoping::may_call_service(scope, &route_script) {
+                return;
+            }
             total_size = total_size.saturating_add(props.len());
             routes.push(LoaderEnvRoute {
-                script: script_value.to_rust_string_lossy(scope),
+                script: route_script,
                 entrypoint,
                 props,
             });
@@ -7935,6 +7969,9 @@ fn op_loader_load(
                 )
             }
         };
+        if !scoping::may_call_service(scope, &route.script) {
+            return;
+        }
         let props = match view_bytes(outbound_props) {
             Some(props) => props,
             None => {

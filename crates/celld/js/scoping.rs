@@ -9,7 +9,11 @@
 //! - an op that acts on "the cell" takes that cell from the running event, and
 //!   refuses a scope argument that names another cell ([`own_cell_arg`]);
 //! - an op that routes to another cell refuses a target the script never
-//!   declared ([`Declared::allows`]).
+//!   declared ([`Declared::allows`]);
+//! - an op that names a service or an R2 bucket refuses one the script never
+//!   declared ([`Declared::allows_service`], [`Declared::allows_bucket`]). The
+//!   binding the harness mints carries that name, but a script can write the
+//!   name itself, so the host checks it again.
 use super::*;
 use std::collections::HashSet;
 
@@ -23,6 +27,12 @@ pub(super) struct Declared {
     /// key is the same for the whole fleet, so a class check would admit every
     /// database, namespace and queue in it.
     shared: HashSet<String>,
+    /// The scripts its `[[services]]` bindings target.
+    services: HashSet<String>,
+    /// The scripts a Worker Loader delegated to this isolate through its `env`.
+    loader_routes: HashSet<String>,
+    /// The bucket identities its `r2_buckets` bindings resolve to.
+    r2_buckets: HashSet<String>,
     /// The `send_email` bindings: their restrictions are the deployment's, so
     /// the op reads them here and never from the call.
     send_email: Vec<crate::email::SendEmailBinding>,
@@ -50,6 +60,21 @@ impl Declared {
         Self {
             script: config.script_name.clone(),
             classes: config.do_classes.iter().cloned().collect(),
+            services: config
+                .services
+                .iter()
+                .map(|(_, target, _)| target.clone())
+                .collect(),
+            loader_routes: config
+                .loader_env
+                .iter()
+                .flat_map(|env| env.routes.iter().map(|route| route.script.clone()))
+                .collect(),
+            r2_buckets: config
+                .r2_bindings
+                .iter()
+                .map(|(_, bucket)| bucket.clone())
+                .collect(),
             shared,
             send_email: config.send_email_bindings.clone(),
             send_in_flight: Default::default(),
@@ -72,6 +97,21 @@ impl Declared {
             .iter()
             .find(|binding| binding.environment == name)
             .cloned()
+    }
+
+    /// Whether the script may call the script `target` as a service: its own
+    /// (the `ctx.exports` loopback), one of its `[[services]]` targets, or one
+    /// a Worker Loader delegated to it.
+    pub(super) fn allows_service(&self, target: &str) -> bool {
+        target == self.script
+            || self.services.contains(target)
+            || self.loader_routes.contains(target)
+    }
+
+    /// Whether the script may use the R2 bucket `bucket`: an identity one of
+    /// its `r2_buckets` bindings resolves to.
+    pub(super) fn allows_bucket(&self, bucket: &str) -> bool {
+        self.r2_buckets.contains(bucket)
     }
 
     /// Whether the script may route to `target`: a cell of a class it
@@ -115,6 +155,30 @@ pub(super) fn may_address(scope: &mut v8::PinScope, target: &str) -> bool {
     loader_throw(
         scope,
         "this script did not declare the Durable Object it addressed",
+    );
+    false
+}
+
+/// Refuse a service the script did not declare. Throws and returns `false`.
+pub(super) fn may_call_service(scope: &mut v8::PinScope, target: &str) -> bool {
+    if actor_runtime_state(scope).declared.allows_service(target) {
+        return true;
+    }
+    loader_throw(
+        scope,
+        &format!("service {target:?} is not bound in this Worker"),
+    );
+    false
+}
+
+/// Refuse an R2 bucket the script did not declare. Throws and returns `false`.
+pub(super) fn may_use_bucket(scope: &mut v8::PinScope, bucket: &str) -> bool {
+    if actor_runtime_state(scope).declared.allows_bucket(bucket) {
+        return true;
+    }
+    loader_throw(
+        scope,
+        &format!("R2 bucket {bucket:?} is not bound in this Worker"),
     );
     false
 }
@@ -402,6 +466,190 @@ const NOT_CELL_SCOPED: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod targets {
+        use super::Declared;
+        use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
+        use std::sync::Arc;
+
+        const SCRIPT: &str = "export default { fetch() { return new Response('ok'); } };";
+
+        /// Runs `test` on a thread created after V8 initialised: the
+        /// protection-key access an isolate needs is inherited at thread
+        /// creation.
+        fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+            crate::runtime::init_v8();
+            crate::asyncrt::install_test_host_runtime();
+            std::thread::spawn(test).join().expect("engine thread");
+        }
+
+        fn config() -> WorkerConfig {
+            WorkerConfig::new(WorkerConfigOptions {
+                src: SCRIPT.to_string(),
+                script_name: "caller".to_string(),
+                r2_bindings: vec![("MINE".to_string(), "caller-bucket".to_string())],
+                compat: Compat::default(),
+                ..Default::default()
+            })
+            .with_services(vec![("FRIEND".to_string(), "friend".to_string(), None)])
+        }
+
+        fn load() -> Worker {
+            Worker::load_config(Arc::new(config())).expect("load worker")
+        }
+
+        #[test]
+        fn a_service_is_called_only_if_the_script_declared_it() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(
+                    r#"
+                    const out = [];
+                    const attempt = (name, run) => {
+                      try { run(); out.push(name + ": reached"); }
+                      catch (error) { out.push(name + ": " + String(error.message ?? error)); }
+                    };
+                    attempt("call", () => __celld.__svc_call(
+                      "stranger", "http://x/", "GET", new Uint8Array(0), "[]",
+                      undefined, undefined, undefined));
+                    attempt("rpc", () => __celld.__svc_rpc(
+                      "stranger", "", "[]", null, undefined));
+                    return out.join("\n");
+                    "#,
+                );
+                for op in ["call", "rpc"] {
+                    assert!(
+                        out.contains(&format!(
+                            "{op}: service \"stranger\" is not bound in this Worker"
+                        )),
+                        "{out}"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn an_r2_bucket_is_used_only_if_the_script_declared_it() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(
+                    r#"
+                    const out = [];
+                    const ops = {
+                      head: () => __celld.__r2_head("theirs", "k"),
+                      get: () => __celld.__r2_get("theirs", "k", "{}"),
+                      delete: () => __celld.__r2_delete("theirs", "[]"),
+                      list: () => __celld.__r2_list("theirs", "{}"),
+                      put: () => __celld.__r2_put("theirs", "k", new Uint8Array(0), "{}"),
+                      putBegin: () => __celld.__r2_put_begin("theirs", "k", "{}"),
+                      mpBegin: () => __celld.__r2_mp_begin("theirs", "k", "{}"),
+                      mpResume: () => __celld.__r2_mp_resume("theirs", "k", "1"),
+                    };
+                    for (const [name, run] of Object.entries(ops)) {
+                      try { run(); out.push(name + ": reached"); }
+                      catch (error) { out.push(name + ": " + String(error.message ?? error)); }
+                    }
+                    return out.join("\n");
+                    "#,
+                );
+                for op in [
+                    "head", "get", "delete", "list", "put", "putBegin", "mpBegin", "mpResume",
+                ] {
+                    assert!(
+                        out.contains(&format!(
+                            "{op}: R2 bucket \"theirs\" is not bound in this Worker"
+                        )),
+                        "{out}"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn a_loader_hands_on_only_services_its_caller_may_call() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(
+                    r#"
+                    const code = JSON.stringify({
+                      compatibilityDate: "2025-01-01",
+                      mainModule: "a.js",
+                      modules: { "a.js": "export default {};" },
+                    });
+                    const bytes = new Uint8Array(0);
+                    const out = [];
+                    const attempt = (name, run) => {
+                      try { run(); out.push(name + ": loaded"); }
+                      catch (error) { out.push(name + ": " + String(error.message ?? error)); }
+                    };
+                    attempt("env", () => __celld.__loader_load(
+                      code, undefined, undefined, undefined, bytes,
+                      [["stranger", null, bytes]]));
+                    attempt("outbound", () => __celld.__loader_load(
+                      code, undefined, JSON.stringify({ script: "stranger", entrypoint: null }),
+                      bytes));
+                    return out.join("\n");
+                    "#,
+                );
+                for route in ["env", "outbound"] {
+                    assert!(
+                        out.contains(&format!(
+                            "{route}: service \"stranger\" is not bound in this Worker"
+                        )),
+                        "{out}"
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn what_a_script_declared_is_allowed() {
+            let declared = Declared::of(&config());
+            assert!(declared.allows_service("friend"));
+            assert!(
+                declared.allows_service("caller"),
+                "the ctx.exports loopback"
+            );
+            assert!(!declared.allows_service("Friend"));
+            assert!(!declared.allows_service(""));
+            assert!(declared.allows_bucket("caller-bucket"));
+            assert!(
+                !declared.allows_bucket("MINE"),
+                "a binding name is not an identity"
+            );
+            assert!(!declared.allows_bucket("other"));
+        }
+
+        #[test]
+        fn a_script_cannot_reach_the_route_tables_through_the_prototype() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(
+                    r#"
+                    const proto = WeakMap.prototype;
+                    const originals = { get: proto.get, set: proto.set, has: proto.has };
+                    const seen = [];
+                    for (const name of ["get", "set", "has"]) {
+                      proto[name] = function (...args) {
+                        seen.push(this);
+                        return originals[name].apply(this, args);
+                      };
+                    }
+                    let binding;
+                    try {
+                      binding = __celld.__makeServiceBinding("friend", null);
+                    } finally {
+                      Object.assign(proto, originals);
+                    }
+                    const leaked = seen.some((table) =>
+                      originals.get.call(table, binding) !== undefined);
+                    return leaked ? "leaked" : "not leaked";
+                    "#,
+                );
+                assert_eq!(out, "not leaked");
+            });
+        }
+    }
 
     #[test]
     fn every_op_is_classified_once() {
