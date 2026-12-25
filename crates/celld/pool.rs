@@ -319,10 +319,11 @@ impl Slot {
         Affiliation(self.clone())
     }
 
-    /// Whether the pool already freed this slot's isolate. A holder of an
-    /// affiliation can trust a `false`: nothing frees an isolate that has one.
-    pub(crate) fn is_freed(&self) -> bool {
-        self.worker.try_lock().is_ok_and(|worker| worker.is_none())
+    /// Whether a cell is resident in this isolate. The pool frees an isolate
+    /// only when none is, so a holder of an affiliation that sees one can enter
+    /// the isolate; one that sees none must not, for it may be freed already.
+    pub(crate) fn has_cells(&self) -> bool {
+        self.cells.load(Ordering::Relaxed) > 0
     }
 
     /// A slot holding a Worker Loader's Worker.

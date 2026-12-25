@@ -45,6 +45,11 @@ export class Holder extends DurableObject {
     return this.received;
   }
 
+  // Runs when a timeout listener left behind sets an alarm.
+  async alarm() {
+    this.alarmRan = true;
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     switch (url.pathname) {
@@ -90,6 +95,25 @@ export class Holder extends DurableObject {
         return new Response("armed");
       case "/fired":
         return new Response(String(this.fired));
+      // A listener left behind that sets an alarm when it runs.
+      case "/leave-alarm":
+        AbortSignal.timeout(SHORT).addEventListener("abort", () => {
+          this.ctx.storage.setAlarm(Date.now() + 200);
+        });
+        return new Response("armed");
+      case "/alarm-ran":
+        return new Response(String(this.alarmRan === true));
+      // `waitUntil` work that waits for a signal that fires in an hour.
+      case "/wait-until-hour":
+        this.ctx.waitUntil(aborted(AbortSignal.timeout(HOUR)));
+        return new Response("waiting");
+      // The same, for a signal an earlier call made.
+      case "/store-hour":
+        this.hour = AbortSignal.timeout(HOUR);
+        return new Response("stored");
+      case "/wait-until-stored":
+        this.ctx.waitUntil(aborted(this.hour));
+        return new Response("waiting");
       // Sends a signal to another object and does not wait for the call.
       case "/send-signal": {
         const receiver = this.env.HOLDER.get(this.env.HOLDER.idFromName("receiver"));

@@ -500,6 +500,11 @@ pub enum OpLifetime {
     /// it and runs it at its deadline. A call the event waits on is not hung
     /// while one is pending, because it can still settle it.
     UnrefedTimer,
+    /// A timer of an object's, armed again for a live event that did not ask
+    /// for it. Like `UnrefedTimer`, except that the event cannot tell whether
+    /// it waits for it, so it does not stop looking in on what other events
+    /// settle.
+    RehomedTimer,
 }
 
 impl OpLifetime {
@@ -513,14 +518,17 @@ impl OpLifetime {
     pub(crate) fn is_unrefed(self) -> bool {
         matches!(
             self,
-            Self::Unrefed | Self::UnrefedSettled | Self::UnrefedTimer
+            Self::Unrefed | Self::UnrefedSettled | Self::UnrefedTimer | Self::RehomedTimer
         )
     }
 
     /// Whether ending the event drops an op of this lifetime, where it rejects
     /// the others: whoever holds its promise subscribes again in a later event.
     pub(crate) fn dropped_with_event(self) -> bool {
-        matches!(self, Self::Unrefed | Self::UnrefedTimer)
+        matches!(
+            self,
+            Self::Unrefed | Self::UnrefedTimer | Self::RehomedTimer
+        )
     }
 }
 
@@ -620,6 +628,13 @@ pub(crate) fn enqueue_unrefed_timer<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> u64 {
     enqueue_with_lifetime(future, OpLifetime::UnrefedTimer)
+}
+
+/// Register an unreferenced timer armed again for a live event.
+pub(crate) fn enqueue_rehomed_timer<T: Into<OpOut>>(
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue_with_lifetime(future, OpLifetime::RehomedTimer)
 }
 
 /// Whether an op this turn enqueued for `owner` (or for the running event)

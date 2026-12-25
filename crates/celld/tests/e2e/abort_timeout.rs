@@ -99,3 +99,53 @@ async fn an_entrypoint_call_waiting_for_a_timeout_signal_it_was_handed_is_not_hu
     let server = server().await;
     assert_eq!(server.get_text("/entry-signal").await, "aborted");
 }
+
+#[tokio::test]
+async fn a_timeout_listener_left_behind_can_set_an_alarm() {
+    let server = server().await;
+    assert_eq!(server.get_text("/leave-alarm/a").await, "armed");
+    wait_until("the alarm to run", Duration::from_secs(20), || async {
+        (server.get_text("/alarm-ran/a").await == "true").then_some(())
+    })
+    .await;
+}
+
+/// `waitUntil` work that waits for a timeout signal is bounded by the budget
+/// like any other, whether the signal is the event's own or one that moved to
+/// the object from an event that ended: the timer does not extend it.
+#[tokio::test]
+async fn wait_until_work_on_a_timeout_signal_still_ends_at_its_limit() {
+    let server = Server::start(
+        "abort-timeout",
+        &[BUDGET, ("CELLD_BACKGROUND_BUDGET_S", "1")],
+    )
+    .await;
+    assert_eq!(server.get_text("/wait-until-hour/a").await, "waiting");
+    wait_until("the budget to end it", Duration::from_secs(20), || async {
+        server
+            .log_text()
+            .contains("background_budget_forced")
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wait_until_work_on_a_signal_an_ended_event_made_still_ends_at_its_limit() {
+    let server = Server::start(
+        "abort-timeout",
+        &[BUDGET, ("CELLD_BACKGROUND_BUDGET_S", "1")],
+    )
+    .await;
+    assert_eq!(server.get_text("/store-hour/b").await, "stored");
+    assert_eq!(server.get_text("/wait-until-stored/b").await, "waiting");
+    wait_until("the budget to end it", Duration::from_secs(20), || async {
+        server
+            .log_text()
+            .contains("background_budget_forced")
+            .then_some(())
+    })
+    .await;
+    // The object still serves.
+    assert_eq!(server.get_text("/touch/b").await, "touched");
+}

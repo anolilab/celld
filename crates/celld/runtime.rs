@@ -842,6 +842,7 @@ impl RuntimeManager {
         )?;
         let cells = Arc::new(Mutex::new(CellRegistry::default()));
         let alarm_reporter = alarm_reporter(&cells, &core);
+        let _ = TIMER_WAKE_ALARM_REPORTER.set(alarm_reporter.clone());
         let manager = Self {
             core,
             cells,
@@ -2955,6 +2956,10 @@ async fn wake(
         // the reason this driver stops polling the isolate. A retained signal
         // listener otherwise hides the empty-op path that lets a loopback
         // entry make progress, and both events wait on each other forever.
+        // The timers the event armed itself are the exception: it waits for
+        // the soonest, as for a referenced one. A timer the host armed again
+        // for it is not, since the event may be waiting for what another event
+        // settles.
         let only_unrefed = !ops.is_empty() && !entry.has_refed_ops() && !entry.only_timers();
         let capped = if entry.cancellable() || only_unrefed {
             left.min(CANCELLATION_TICK)
@@ -3573,19 +3578,28 @@ fn report_alarm_moves(
 /// for the deadline, so the isolate may have been freed by then, and the cell
 /// released from it: the claim is taken here, and the harness ignores a cell
 /// that is no longer resident (`__timerWake`).
+/// Where an alarm that a timer's callback sets is reported. The node has one
+/// runtime, which sets it when it starts.
+static TIMER_WAKE_ALARM_REPORTER: std::sync::OnceLock<AlarmReporter> = std::sync::OnceLock::new();
+
 pub(crate) async fn run_timer_wake(slot: std::sync::Weak<crate::pool::Slot>, cell: String) {
     let Some(slot) = slot.upgrade() else {
         return;
     };
+    // Claim the isolate first, then look for a cell in it: the pool frees an
+    // isolate only when it has no cell and no claim, so with both seen this
+    // one is not freed under the turn. With no cell in it, the cell is gone.
     let affiliation = slot.affiliate();
-    if slot.is_freed() {
+    if !slot.has_cells() {
         return;
     }
     let (reply, receive) = tokio::sync::oneshot::channel();
+    // The reporter takes an alarm the callbacks set to the core, as a request's.
+    let report = TIMER_WAKE_ALARM_REPORTER.get().cloned();
     drive_cell(
         affiliation,
         CellJob::TimerWake { scope: cell, reply },
-        None,
+        report,
         None,
     )
     .await;

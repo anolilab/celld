@@ -2493,6 +2493,9 @@ struct ActorRuntimeState {
     timer_wakes: std::sync::Mutex<HashMap<String, TimerWake>>,
     /// The isolate this state belongs to, so a wake can enter it again.
     slot: OnceLock<std::sync::Weak<crate::pool::Slot>>,
+    /// The cells whose residency in this isolate ended, so a timer op dropped
+    /// afterwards sets no wake for them. Cleared when a cell comes back.
+    released_timer_cells: std::sync::Mutex<std::collections::HashSet<String>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2648,6 +2651,15 @@ impl ActorRuntimeState {
     fn forget_cell_timers(&self, origin: &str) {
         self.orphaned_timers.lock().unwrap().remove(origin);
         self.timer_wakes.lock().unwrap().remove(origin);
+        {
+            // Bounded: past it a stale wake is possible, and harmless, since
+            // the harness ignores a cell that is not resident.
+            let mut released = self.released_timer_cells.lock().unwrap();
+            if released.len() >= 4096 {
+                released.clear();
+            }
+            released.insert(origin.to_string());
+        }
         let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
         let before = rehomed.len();
         rehomed.retain(|_, op| op.origin != origin);
@@ -2681,7 +2693,7 @@ impl ActorRuntimeState {
     /// (`forget_cell_timers`). A turn that cannot say which isolate it is in
     /// (a test's) sets no wake.
     fn schedule_timer_wake(self: &Arc<Self>, origin: &str, at: Instant) {
-        if origin.is_empty() {
+        if origin.is_empty() || self.released_timer_cells.lock().unwrap().contains(origin) {
             return;
         }
         let Some(slot) = self.slot.get().cloned() else {
@@ -2702,13 +2714,18 @@ impl ActorRuntimeState {
                 },
             );
         }
-        let state = self.clone();
+        // The sleeper may outlive the isolate by up to the timer's delay, and
+        // must not keep its state alive for it.
+        let state = Arc::downgrade(self);
         let origin = origin.to_string();
         crate::asyncrt::spawn(async move {
             crate::asyncrt::select! {
                 _ = tokio::time::sleep_until(at.into()) => {}
                 _ = &mut cancelled => return,
             }
+            let Some(state) = state.upgrade() else {
+                return;
+            };
             {
                 let mut wakes = state.timer_wakes.lock().unwrap();
                 if wakes.get(&origin).is_none_or(|wake| wake.at != at) {
@@ -3629,6 +3646,9 @@ pub struct InFlight {
     /// is not hung while one is pending, and an event that waits on nothing
     /// else sleeps until its deadline.
     timer_ops: std::collections::HashSet<u64>,
+    /// The subset of `timer_ops` the host armed again for this event, which may
+    /// not be what it waits for.
+    rehomed_ops: std::collections::HashSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3948,11 +3968,13 @@ impl InFlight {
         !self.timer_ops.is_empty()
     }
 
-    /// Whether every operation this event has is a timer. It then waits for
-    /// the soonest one to end, as for a referenced timer, and needs no look in
-    /// between: nothing else it holds can move it.
+    /// Whether every operation this event has is a timer of its own. It then
+    /// waits for the soonest one to end, as for a referenced timer. A timer the
+    /// host armed again for it does not count: the event never asked for it,
+    /// and may be waiting for what another event settles, which only a look in
+    /// shows.
     pub(crate) fn only_timers(&self) -> bool {
-        self.ops == self.timer_ops
+        self.ops == self.timer_ops && self.rehomed_ops.is_empty()
     }
 
     /// Whether an operation can keep this event alive.
@@ -4285,6 +4307,7 @@ impl InFlight {
         self.runtime_state
             .hand_back_rehomed_timer_ops(self.retained_ops.drain());
         self.timer_ops.clear();
+        self.rehomed_ops.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4449,8 +4472,14 @@ impl InFlight {
             if lifetime.dropped_with_event() {
                 self.retained_ops.insert(id);
             }
-            if lifetime == asyncrt::OpLifetime::UnrefedTimer {
+            if matches!(
+                lifetime,
+                asyncrt::OpLifetime::UnrefedTimer | asyncrt::OpLifetime::RehomedTimer
+            ) {
                 self.timer_ops.insert(id);
+            }
+            if lifetime == asyncrt::OpLifetime::RehomedTimer {
+                self.rehomed_ops.insert(id);
             }
             ops.push((id, future));
         }
@@ -5229,8 +5258,14 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         if lifetime.dropped_with_event() {
             entry.retained_ops.insert(id);
         }
-        if lifetime == asyncrt::OpLifetime::UnrefedTimer {
+        if matches!(
+            lifetime,
+            asyncrt::OpLifetime::UnrefedTimer | asyncrt::OpLifetime::RehomedTimer
+        ) {
             entry.timer_ops.insert(id);
+        }
+        if lifetime == asyncrt::OpLifetime::RehomedTimer {
+            entry.rehomed_ops.insert(id);
         }
         ops.push((id, future));
     }
@@ -5390,6 +5425,7 @@ fn begin<'s>(
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
                 timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5492,6 +5528,7 @@ fn begin_entrypoint_rpc(
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
                 timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5566,6 +5603,7 @@ fn begin_tail(
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
                 timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5986,6 +6024,7 @@ fn start_cell_event<'s>(
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
                 timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -6048,6 +6087,7 @@ fn start_cell_event<'s>(
                     unrefed_ops: std::collections::HashSet::new(),
                     retained_ops: std::collections::HashSet::new(),
                     timer_ops: std::collections::HashSet::new(),
+                    rehomed_ops: std::collections::HashSet::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -6427,6 +6467,7 @@ fn deliver(
     entry.unrefed_ops.remove(&op);
     entry.retained_ops.remove(&op);
     entry.timer_ops.remove(&op);
+    entry.rehomed_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -7102,6 +7143,14 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
+        if let Some(inner) = self.inner.as_ref() {
+            inner
+                .runtime_state
+                .released_timer_cells
+                .lock()
+                .unwrap()
+                .remove(cell);
+        }
         // The source identity belongs to this installed SQLite turn. Reading
         // it from the pool after this guard drops reaches no cell connection.
         Ok(observe_alarm(cell, alarm))
@@ -10703,6 +10752,7 @@ fn op_timer(
     // for a live event.
     let unrefed = args.get(2).boolean_value(scope);
     let origin = args.get(3).to_rust_string_lossy(scope);
+    let rearmed = args.get(4).boolean_value(scope);
     let tracked = !origin.is_empty();
     let state = actor_runtime_state(scope);
     if tracked {
@@ -10725,7 +10775,11 @@ fn op_timer(
         Ok(String::new())
     };
     let id = if unrefed {
-        let id = asyncrt::enqueue_unrefed_timer(wait);
+        let id = if rearmed {
+            asyncrt::enqueue_rehomed_timer(wait)
+        } else {
+            asyncrt::enqueue_unrefed_timer(wait)
+        };
         if tracked {
             // An event that ends hands back what it dropped undelivered, even
             // a timer whose sleep had finished.

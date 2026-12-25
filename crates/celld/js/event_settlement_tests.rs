@@ -308,6 +308,22 @@ export default {
       return Response.json({ fired: globalThis.fired ?? 0 });
     }
     if (path === "/hold") await new Promise(() => {});
+    // Two timers that each clear the other when they run.
+    if (path === "/arm-pair") {
+      const first = setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; clearTimeout(second); }, 100);
+      const second = setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; clearTimeout(first); }, 100);
+      await new Promise(() => {});
+    }
+    // Waits for what another request settles, and holds nothing else.
+    if (path === "/gate-wait") {
+      globalThis.gate ??= new Promise((resolve) => { globalThis.openGate = resolve; });
+      await globalThis.gate;
+      return Response.json({ gated: true });
+    }
+    if (path === "/gate-open") {
+      globalThis.openGate?.();
+      return Response.json({ opened: true });
+    }
     if (path === "/interval") {
       setInterval(() => { globalThis.ticks = (globalThis.ticks ?? 0) + 1; }, 50);
       await new Promise(() => {});
@@ -855,5 +871,54 @@ fn an_event_that_waits_only_for_a_timer_sleeps_until_its_limit() {
             "it woke after {:?}",
             began.elapsed()
         );
+    });
+}
+
+/// A callback that clears another timer that is due at the same time stops it,
+/// though the object runs both in one pass.
+#[test]
+fn a_timer_cleared_by_a_callback_of_the_same_pass_does_not_run() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "pair");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-pair", 7401);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        HELD_OPS.with_borrow_mut(Vec::clear);
+        assert_eq!(waiting_timers(&mut worker), 2);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        worker.timer_wake_for_test(CELL);
+        assert_eq!(fetch(&mut worker, "/fired")["fired"], 1);
+    });
+}
+
+/// A timer armed again for an event that did not ask for it does not make that
+/// event stop looking in on what other events settle: one that waits for a
+/// request that opens a gate still hears of it at once, though an orphaned
+/// hour-long timer rides with it.
+#[test]
+fn a_timer_armed_for_an_event_does_not_stop_it_hearing_what_another_settles() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "gate");
+        let (mut a, _reply_a, _) = begin(&mut worker, "http://test/arm", 7501);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        let (mut b, mut reply_b, ops) = begin_ops(&mut worker, "http://test/gate-wait", 7502);
+        assert_eq!(ops.len(), 1, "the timer is armed again for B");
+        assert!(!b.only_timers(), "B would sleep through the gate opening");
+        drop(fetch(&mut worker, "/gate-open"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let began = Instant::now();
+        let woke = runtime.block_on(crate::runtime::first_wake_for_test(
+            ops,
+            &mut b,
+            std::time::Duration::from_secs(5),
+        ));
+        assert_eq!(woke, "poll");
+        assert!(began.elapsed() < std::time::Duration::from_millis(500));
+        drop(worker.turn_poll(&mut b));
+        assert!(reply_b.try_recv().is_ok(), "B did not see the gate open");
     });
 }

@@ -1474,6 +1474,8 @@ __celld.__timerWake = (origin, lostOps) => {
   __enforceOrphanCaps(origin);
   const now = __timer_now();
   for (const timer of [...(__waiting.get(origin)?.values() ?? [])]) {
+    // A callback that ran just now may have cleared this one.
+    if (__waitingAll.get(timer.id) !== timer) continue;
     if (timer.deadline > now) continue;
     __removeWaiting(timer);
     if (__stale(timer)) {
@@ -1523,7 +1525,7 @@ const __startTimeout = (cb, ms, a, unrefed) => {
     generation: __generationOf(origin),
     op: id,
     deadline: __timer_now() + delay,
-    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at),
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at, true),
     // The callback, once the sleep ended or the object ran the timer itself.
     fire: () => {
       __forgetTimer(id);
@@ -1533,13 +1535,13 @@ const __startTimeout = (cb, ms, a, unrefed) => {
   };
   // `at` is set when the timer runs unreferenced, so that it cannot keep its
   // event open, and is undefined for a referenced timer.
-  const arm = (op, left, at) => {
+  const arm = (op, left, at, rearmed) => {
     timer.op = op;
     __timers.set(id, op);
     // The host says which ops of a cell it dropped before their deadline,
     // whether or not their event told this side.
     if (origin !== "") __armedAgain.set(op, timer);
-    __op_timer(op, left, at !== undefined, origin).then(() => {
+    __op_timer(op, left, at !== undefined, origin, rearmed === true).then(() => {
       if (__timers.get(id) !== op) return;
       timer.fire();
     }, () => {
@@ -1565,7 +1567,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
     deadline: __timer_now() + delay,
     // Whether the rounds are armed again for a live event, and for which cell.
     at: undefined,
-    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at),
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at, true),
     // One round the object runs itself, as no live event took the timer: the
     // next round waits as this one did.
     fire: () => {
@@ -1574,13 +1576,13 @@ globalThis.setInterval = (cb, ms, ...a) => {
       __runInTimerFrame(frame, () => cb(...a));
     },
   };
-  const arm = (armed, left, at) => {
+  const arm = (armed, left, at, rearmed) => {
     __armedAgain.delete(timer.op);
     timer.op = armed;
     timer.at = at;
     __timers.set(id, armed);
     if (origin !== "") __armedAgain.set(armed, timer);
-    __op_timer(armed, left, at !== undefined, origin).then(() => {
+    __op_timer(armed, left, at !== undefined, origin, rearmed === true).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
@@ -1592,7 +1594,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // every later round unreferenced, or the interval would hold that
       // event open; its deadline is this round's, not the first.
       timer.deadline = __timer_now() + delay;
-      arm(__timer_alloc(), delay, timer.at);
+      arm(__timer_alloc(), delay, timer.at, timer.at !== undefined);
       __runInTimerFrame(frame, () => cb(...a));
     }, () => {
       // The op died with its event: a live one arms the round again for the
