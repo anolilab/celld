@@ -1,7 +1,11 @@
 //! What a timer does when the event that made it ends first, in a Durable
-//! Object: it waits for a live event of the object, and runs there, in the
-//! async context it was made in; a timer started by what is left of a dead
-//! event never runs; and none outlives the residency that made it.
+//! Object: the object keeps it, and it runs at its deadline in the async
+//! context it was made in; a timer started by what is left of a dead event
+//! never runs; and none outlives the residency that made it.
+
+// The tests drive a child process from the outside, so they are not part of
+// the execution boundary that the policy protects.
+#![allow(clippy::disallowed_methods)]
 
 use std::time::Duration;
 
