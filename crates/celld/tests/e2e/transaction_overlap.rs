@@ -68,8 +68,7 @@ async fn a_background_transaction_and_the_handlers_all_commit() {
 }
 
 /// A transaction queued behind one whose callback never settles waits for the
-/// object's reset at the block limit, which rejects it. It used to wait for
-/// ever, with no timeout of its own and a slot nobody released.
+/// object's reset at the block limit, which rejects it.
 #[tokio::test]
 async fn a_transaction_queued_behind_a_stalled_one_is_rejected_when_the_object_resets() {
     // The fixture keeps the outcome in a module global, so every request must
@@ -256,12 +255,12 @@ async fn a_transaction_called_after_a_block_runs_after_it() {
 /// A server whose one isolate runs every request, with a handler budget short
 /// enough for a test to wait out and long enough to leave room either side of it. The `Line` object keeps its log in a module
 /// global, and a Durable Object event's `waitUntil` limit is the handler budget.
-async fn start_line() -> Server {
+async fn start_line(budget: &str) -> Server {
     Server::start(
         "transaction-overlap",
         &[
             ("CELLD_MAX_STATELESS_ISOLATES", "1"),
-            ("CELLD_HANDLER_BUDGET_S", "4"),
+            ("CELLD_HANDLER_BUDGET_S", budget),
         ],
     )
     .await
@@ -308,18 +307,16 @@ async fn wait_for_parked(server: &Server, count: u64) {
     .await;
 }
 
-/// Three events queue behind a block that holds the gate for 6 s: `b`, then `a`
-/// which answers at once and has no `waitUntil` clock but the queued call it
-/// holds (or `waitUntil` work), then `c`. The budget is 4 s from `a`'s answer,
-/// so `a` ends while it is queued. `b` and `c` wait for their answers past the
-/// budget and are refused their client's answer at 4 s, and a second budget
-/// from then lets them wait for the block's end at 6 s. Its call is refused then, and its place is
-/// given up: `b` and `c` still run in order once the block ends, and `a`'s
-/// callback never runs.
+/// Three events queue behind a block that holds the gate for 4.2 s, each
+/// answering at once with its transaction queued: `a` at 0.2 s, `b` at 2.5 s
+/// and `c` at 2.8 s. The handler budget is 3 s from an answer, so `a` ends at
+/// 3.2 s while its call waits for the block, and the others end after it. The
+/// call of `a` is refused then, and its place is given up: `b` and `c` still
+/// run in order once the block ends, and `a`'s callback never runs.
 async fn assert_a_queued_event_ends_at_its_budget(mode: &str, resumed_by_holder: bool) {
-    let server = start_line().await;
+    let server = start_line("3").await;
     let parked = [
-        send(&server, "/line/park?name=b&mode=await"),
+        send(&server, "/line/park?name=b&after=2500&mode=wait-until"),
         send(
             &server,
             &if resumed_by_holder {
@@ -328,10 +325,10 @@ async fn assert_a_queued_event_ends_at_its_budget(mode: &str, resumed_by_holder:
                 format!("/line/park?name=a&after=200&mode={mode}")
             },
         ),
-        send(&server, "/line/park?name=c&after=400&mode=await"),
+        send(&server, "/line/park?name=c&after=2800&mode=wait-until"),
     ];
     wait_for_parked(&server, 3).await;
-    assert_eq!(server.get_text("/line/hold?ms=6000").await, "held");
+    assert_eq!(server.get_text("/line/hold?ms=4200").await, "held");
     wait_until("c to commit", Duration::from_secs(30), || async {
         line_log_when_open(&server)
             .await
@@ -389,7 +386,7 @@ async fn a_wait_until_event_queued_for_its_place_ends_at_its_budget() {
 /// fresh one at once, not when the block's own limit would have ended it.
 #[tokio::test]
 async fn an_event_that_ends_while_it_holds_the_gate_leaves_the_line_open() {
-    let server = start_line().await;
+    let server = start_line("3").await;
     let parked = send(&server, "/line/park?name=c&after=100&mode=await");
     wait_for_parked(&server, 1).await;
     assert_eq!(
@@ -419,8 +416,183 @@ async fn an_event_that_ends_while_it_holds_the_gate_leaves_the_line_open() {
 /// A transaction whose callback throws gives its place to the next.
 #[tokio::test]
 async fn a_transaction_that_throws_gives_up_its_place() {
-    let server = start_line().await;
+    let server = start_line("3").await;
     let log: Vec<String> = server.get_json("/line/throw").await;
     assert!(log.contains(&"first rejected".to_owned()), "{log:?}");
     assert!(log.contains(&"second ok".to_owned()), "{log:?}");
+}
+
+/// One isolate, so the `Nest` object's log is read from the one it was written in.
+async fn start_nest() -> Server {
+    Server::start("transaction-overlap", ONE_ISOLATE).await
+}
+
+async fn nest_log(server: &Server) -> Vec<String> {
+    let state: Value = server.get_json("/nest/log").await;
+    log_lines(&state)
+}
+
+/// Sends a request in the background and returns its answer.
+fn fetch_text(server: &Server, path: &str) -> tokio::task::JoinHandle<String> {
+    let (client, url) = (reqwest::Client::new(), server.url(path));
+    tokio::spawn(async move {
+        match client.get(url).send().await {
+            Ok(response) => response.text().await.unwrap_or_default(),
+            Err(error) => format!("request failed: {error}"),
+        }
+    })
+}
+
+async fn nest_parked(server: &Server, count: u64) {
+    wait_until("the events to park", Duration::from_secs(10), || async {
+        (server.get_json::<Value>("/nest/log").await["parked"] == count).then_some(())
+    })
+    .await;
+}
+
+async fn within(
+    seconds: u64,
+    what: &str,
+    answer: impl std::future::Future<Output = String>,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(seconds), answer)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not answer in {seconds} s"))
+}
+
+/// Event B resumes event A from its own turn, and A opens a transaction that
+/// takes 400 ms. B, which is not the holder of the gate, asks for one 100 ms
+/// later: it waits for A's, and is not told it started a transaction within one.
+#[tokio::test]
+async fn an_event_that_resumed_another_waits_for_the_transaction_it_opened() {
+    let server = start_nest().await;
+    let a = fetch_text(&server, "/nest/a-tx");
+    nest_parked(&server, 1).await;
+    let b = within(15, "b", async { server.get_text("/nest/b-tx").await }).await;
+    assert_eq!(b, "b ok");
+    assert_eq!(within(15, "a", async { a.await.expect("a") }).await, "a ok");
+    assert_eq!(
+        nest_log(&server).await,
+        ["a ran", "a end", "b ran", "b end"]
+    );
+}
+
+/// A, resumed by B, starts a job that sleeps and then opens a transaction, and
+/// waits for the job inside its block. The job is A's own work and nests under
+/// A's block: it does not wait for the block it is part of.
+#[tokio::test]
+async fn a_job_of_a_resumed_event_nests_under_the_block_that_awaits_it() {
+    let server = start_nest().await;
+    let a = fetch_text(&server, "/nest/a-job");
+    nest_parked(&server, 1).await;
+    let b = fetch_text(&server, "/nest/resume?stay=2000");
+    assert_eq!(within(10, "a", async { a.await.expect("a") }).await, "a ok");
+    assert_eq!(b.await.expect("b"), "resumed");
+}
+
+/// A block hands a callback to another object, which calls it back. The callback
+/// opens a transaction on the object whose block is running, and nests under
+/// that block, which waits for the call that carries it.
+#[tokio::test]
+async fn a_callback_a_block_hands_out_nests_under_the_block() {
+    let server = start_nest().await;
+    let answer = within(10, "the block", async {
+        server.get_text("/nest/callback").await
+    })
+    .await;
+    assert_eq!(answer, "ok");
+}
+
+/// What nests under a block or a transaction, and does not wait for it.
+#[tokio::test]
+async fn calls_that_belong_to_a_block_nest_under_it() {
+    let server = start_nest().await;
+    for path in ["/nest/method", "/nest/far", "/nest/wait-until"] {
+        let answer = within(10, path, async { server.get_text(path).await }).await;
+        assert_eq!(answer, "ok", "{path}");
+    }
+    let a = fetch_text(&server, "/nest/a-wait-until");
+    nest_parked(&server, 1).await;
+    assert_eq!(server.get_text("/nest/resume").await, "resumed");
+    assert_eq!(
+        within(10, "a", async { a.await.expect("a") }).await,
+        "a ok",
+        "the holder waits for its own waitUntil transaction, resumed by another event"
+    );
+}
+
+/// A waiter queued behind the gate is refused as soon as the object is aborted,
+/// by the event that holds the gate or by a third event, and does not wait for
+/// its own handler budget.
+async fn assert_a_waiter_is_released_by_an_abort(holder: &str, aborter: Option<&str>) {
+    let server = start_nest().await;
+    let waiter = fetch_text(&server, "/nest/waiter");
+    let aborting = aborter.map(|path| fetch_text(&server, path));
+    nest_parked(&server, 1 + u64::from(aborter.is_some())).await;
+    let held = server.get_text(holder).await;
+    let answer = within(10, "the waiter", async { waiter.await.expect("waiter") }).await;
+    assert!(
+        !answer.contains("waiter ok"),
+        "the transaction ran on the object that was aborted: {answer} ({held})"
+    );
+    if let Some(aborting) = aborting {
+        let _ = aborting.await;
+    }
+}
+
+#[tokio::test]
+async fn an_abort_by_the_holder_releases_a_waiting_event() {
+    assert_a_waiter_is_released_by_an_abort("/nest/hold-then-abort", None).await;
+}
+
+#[tokio::test]
+async fn an_abort_by_a_third_event_releases_a_waiting_event() {
+    assert_a_waiter_is_released_by_an_abort("/nest/hold", Some("/nest/aborter")).await;
+}
+
+/// A block that waits for a transaction another event starts after the block
+/// began does not see it run: the transaction is a block of its own, and takes
+/// its place behind the one that waits for it. The block ends at its 30 s limit
+/// and the object is reset, as in workerd, where `transaction()` is
+/// `blockConcurrencyWhile` and a critical section waits for the gate.
+#[tokio::test]
+async fn a_block_that_waits_for_a_transaction_queued_behind_it_ends_at_its_limit() {
+    let server = start_nest().await;
+    let other = fetch_text(&server, "/nest/other-tx");
+    nest_parked(&server, 1).await;
+    let block = fetch_text(&server, "/nest/block-awaits-other");
+    let answer = within(60, "the block", async { block.await.expect("block") }).await;
+    assert!(
+        answer.starts_with("block failed: ") && answer.contains("waited for too long"),
+        "{answer}"
+    );
+    let _ = other.await;
+}
+
+/// An event that has not answered when its budget ends is told so, and a call of
+/// it that has not started is refused with it, so a client that retries does not
+/// write twice.
+#[tokio::test]
+async fn an_unanswered_event_that_outlasts_its_budget_does_not_run_its_queued_transaction() {
+    let server = start_line("2").await;
+    let waiting = fetch_text(&server, "/line/park?name=late&mode=await");
+    wait_for_parked(&server, 1).await;
+    assert_eq!(server.get_text("/line/hold?ms=3000").await, "held");
+    let answer = within(10, "the waiting event", async {
+        waiting.await.expect("waiting")
+    })
+    .await;
+    assert!(answer.contains("budget"), "{answer}");
+    wait_until("the block to end", Duration::from_secs(20), || async {
+        line_log_when_open(&server)
+            .await
+            .is_some_and(|log| log.contains(&"hold end".to_owned()))
+            .then_some(())
+    })
+    .await;
+    let log = line_log(&server).await;
+    assert!(
+        !log.contains(&"late ran".to_owned()),
+        "the transaction of an event that ended ran later: {log:?}"
+    );
 }

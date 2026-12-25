@@ -1,5 +1,5 @@
 // Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, RpcTarget } from "cloudflare:workers";
 
 // What the second of two stalled transactions came to, kept where the object's
 // reset cannot clear it.
@@ -349,7 +349,8 @@ export class Line extends DurableObject {
         } else {
           while (!this.go) await sleep(10);
         }
-        await sleep(Number(url.searchParams.get("after") ?? 0));
+        const after = Number(url.searchParams.get("after") ?? 0);
+        if (after > 0) await sleep(after);
         const mode = url.searchParams.get("mode");
         if (mode === "await") {
           await this.tx(name);
@@ -390,6 +391,181 @@ export class Line extends DurableObject {
   }
 }
 
+// What the events of the `Nest` object did, in order.
+const nestLog = [];
+
+// A callback the block of `Nest` hands to another object, which calls it back.
+class Callback extends RpcTarget {
+  constructor(ctx) {
+    super();
+    this.ctx = ctx;
+  }
+
+  async run() {
+    await this.ctx.storage.transaction(async (t) => {
+      await t.put("callback", 1);
+    });
+    return "ran";
+  }
+}
+
+// Another object, which opens a transaction of its own and calls back.
+export class Far extends DurableObject {
+  async invoke(target) {
+    return await target.run();
+  }
+
+  async tx() {
+    await this.ctx.storage.transaction(async (t) => {
+      await t.put("far", 1);
+    });
+    return "far";
+  }
+}
+
+// Calls that nest under a block or a transaction, and events one resumes from
+// its own turn.
+export class Nest extends DurableObject {
+  async tx(name, ms = 0) {
+    await this.ctx.storage.transaction(async (t) => {
+      nestLog.push(`${name} ran`);
+      await t.put(name, 1);
+      await sleep(ms);
+      nestLog.push(`${name} end`);
+    });
+  }
+
+  // Waits until another event resumes it, from that event's turn.
+  parkUntilResumed() {
+    return new Promise((resolve) => {
+      (this.resumers ??= []).push(resolve);
+    });
+  }
+
+  resumeAll() {
+    for (const resume of this.resumers ?? []) resume();
+  }
+
+  async parkUntilGo() {
+    this.parked = (this.parked ?? 0) + 1;
+    while (!this.go) await sleep(10);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const far = () => this.env.FAR.get(this.env.FAR.idFromName("far"));
+    switch (url.pathname) {
+      case "/nest/log":
+        return Response.json({ log: nestLog, parked: this.parked ?? 0 });
+      case "/nest/method":
+        await this.ctx.blockConcurrencyWhile(() => this.tx("method"));
+        return new Response("ok");
+      case "/nest/far":
+        await this.ctx.storage.transaction(async (t) => {
+          await far().tx();
+          await t.put("near", 1);
+        });
+        return new Response("ok");
+      case "/nest/wait-until":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          const tx = this.tx("wait-until");
+          this.ctx.waitUntil(tx);
+          await tx;
+        });
+        return new Response("ok");
+      case "/nest/callback":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await far().invoke(new Callback(this.ctx));
+        });
+        return new Response("ok");
+      // Resumed by `/nest/resume`, so the call is made in that event's turn.
+      case "/nest/a-tx": {
+        this.parked = (this.parked ?? 0) + 1;
+        await this.parkUntilResumed();
+        await this.tx("a", 400);
+        return new Response("a ok");
+      }
+      case "/nest/a-job": {
+        this.parked = (this.parked ?? 0) + 1;
+        await this.parkUntilResumed();
+        // The job starts outside the block and opens its transaction inside it.
+        const job = (async () => {
+          await sleep(100);
+          await this.tx("job");
+        })();
+        await this.ctx.blockConcurrencyWhile(() => job);
+        return new Response("a ok");
+      }
+      case "/nest/a-wait-until": {
+        this.parked = (this.parked ?? 0) + 1;
+        await this.parkUntilResumed();
+        await this.ctx.blockConcurrencyWhile(async () => {
+          const tx = this.tx("a-wait-until");
+          this.ctx.waitUntil(tx);
+          await tx;
+        });
+        return new Response("a ok");
+      }
+      case "/nest/resume":
+        this.resumeAll();
+        // The resuming event keeps running, so its turns are not idle ones.
+        await sleep(Number(url.searchParams.get("stay") ?? 0));
+        return new Response("resumed");
+      case "/nest/b-tx":
+        this.resumeAll();
+        await sleep(100);
+        await this.tx("b");
+        return new Response("b ok");
+      // A waiter inside the object, and what ends the object under it.
+      case "/nest/waiter":
+        await this.parkUntilGo();
+        try {
+          await this.tx("waiter");
+          return new Response("waiter ok");
+        } catch (error) {
+          return new Response(`waiter failed: ${error.message}`);
+        }
+      case "/nest/aborter":
+        await this.parkUntilGo();
+        // After the waiter has taken its place.
+        await sleep(300);
+        this.ctx.abort("a third event aborted");
+        return new Response("aborted");
+      case "/nest/hold-then-abort":
+        this.go = true;
+        this.ctx.blockConcurrencyWhile(async () => {
+          await sleep(300);
+          this.ctx.abort("the holder aborted");
+          await sleep(10_000);
+        });
+        return new Response("held");
+      case "/nest/hold":
+        this.go = true;
+        this.ctx.blockConcurrencyWhile(() => sleep(8000));
+        return new Response("held");
+      // A block waits for a transaction another event starts after it began.
+      case "/nest/other-tx":
+        await this.parkUntilGo();
+        this.otherTx = this.tx("other");
+        this.otherTx.catch(() => {});
+        return new Response("other started");
+      case "/nest/block-awaits-other":
+        this.go = true;
+        try {
+          await this.ctx.blockConcurrencyWhile(async () => {
+            while (!this.otherTx) await sleep(10);
+            await this.otherTx;
+          });
+          return new Response("block ok");
+        } catch (error) {
+          return new Response(`block failed: ${error.message}`);
+        }
+      default:
+        return new Response("unknown", { status: 404 });
+    }
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -412,6 +588,8 @@ export default {
       if (path === "/late/rpc-hold") return new Response(await stub.rpcHold());
       return stub.fetch(request);
     }
+    if (path.startsWith("/nest/"))
+      return env.NEST.get(env.NEST.idFromName("nest")).fetch(request);
     if (path.startsWith("/line/"))
       return env.LINE.get(env.LINE.idFromName("line")).fetch(request);
     if (path.startsWith("/holder/"))
