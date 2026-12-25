@@ -109,6 +109,44 @@ async fn two_requests_in_one_isolate_share_the_budget_and_both_finish() {
     assert_eq!(second, json!({ "a": size, "b": size }));
 }
 
+/// Two requests that tee a body of exactly the tee's cap, read one copy first,
+/// and whose first network chunk is a few bytes long (the way a loaded
+/// connection cuts a body): the short chunk is charged its length, so the body
+/// still fits to the byte and nothing waits for the stall window.
+#[tokio::test]
+async fn a_body_of_exactly_the_cap_fits_when_its_first_chunk_is_short() {
+    use futures_util::StreamExt as _;
+    let server = Server::start("host-tee", &[("CELLD_MAX_STATELESS_ISOLATES", "1")]).await;
+    let size: usize = 32 << 20;
+    let url = server.url("/sequential");
+    let one = |url: String| async move {
+        // The short chunk goes out alone: the next one is held back until it
+        // has been flushed.
+        let head = futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![7_u8; 14]) })
+            .chain(futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(vec![7_u8; PIECE - 14])
+            }));
+        let rest = futures_util::stream::iter(
+            (1..size / PIECE).map(|_| Ok::<_, std::io::Error>(vec![7_u8; PIECE])),
+        );
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("client")
+            .post(url)
+            .body(reqwest::Body::wrap_stream(head.chain(rest)))
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("POST: {error}"));
+        assert!(response.status().is_success());
+        response.json::<Value>().await.expect("json")
+    };
+    let (first, second) = tokio::join!(one(url.clone()), one(url));
+    assert_eq!(first, json!({ "a": size, "b": size }));
+    assert_eq!(second, json!({ "a": size, "b": size }));
+}
+
 /// A fetch response is cloned and the copy dropped unread. Each such request
 /// leaves 8 MiB charged to the isolate's budget unless its end releases the
 /// copy; twelve of them would fill the 64 MiB isolate, and the tee after them

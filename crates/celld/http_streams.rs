@@ -122,17 +122,26 @@ struct TeeBranchCounters {
     revoked: std::sync::atomic::AtomicBool,
 }
 
-/// What one queued item costs the budget: its real size, and never less than
-/// the floor. An empty chunk and an error still occupy a queue slot and an
-/// allocation, so no item is free; a stream of empty chunks cannot queue
-/// without end. A chunk larger than the cap is charged in full too: the fan-out
-/// holds a whole copy for each branch, so what it costs is what it holds.
+/// What one queued item costs the budget: its real size. An empty chunk and
+/// an error still occupy a queue slot and an allocation, so they cost the floor
+/// and no item is free; a stream of empty chunks cannot queue without end.
+/// A chunk with bytes costs exactly its bytes, however short: a body of exactly
+/// the cap must fit whatever way the network cut it, and the queue folds short
+/// neighbours together (see [`TeeQueue::send`]) so the number of items it holds
+/// stays within a small multiple of its bytes divided by the floor. A chunk
+/// larger than the cap is charged in full too: the fan-out holds a whole copy
+/// for each branch, so what it costs is what it holds.
 fn tee_item_cost(item: &TeeItem) -> u64 {
-    let length = match item {
-        Ok(bytes) => bytes.len(),
-        Err(error) => error.len(),
-    } as u64;
-    length.max(HTTP_TEE_ITEM_FLOOR_BYTES)
+    match item {
+        Ok(bytes) if !bytes.is_empty() => bytes.len() as u64,
+        Ok(_) => HTTP_TEE_ITEM_FLOOR_BYTES,
+        Err(error) => (error.len() as u64).max(HTTP_TEE_ITEM_FLOOR_BYTES),
+    }
+}
+
+/// Whether a chunk is short enough to be folded into a short tail of a queue.
+fn is_short_chunk(bytes: &bytes::Bytes) -> bool {
+    !bytes.is_empty() && bytes.len() < HTTP_TEE_ITEM_FLOOR_BYTES as usize
 }
 
 /// Test hook: called as a branch is revoked, with the budget lock held, so a
@@ -174,10 +183,32 @@ struct TeeQueue {
 }
 
 impl TeeQueue {
+    /// Queue `item`. A short chunk that follows a short chunk nobody has taken
+    /// yet is joined to it (a copy of fewer than twice the floor), so no two
+    /// neighbours in the queue are both short and a source that sends nothing
+    /// but short chunks queues one item per floor's worth of bytes at most. The
+    /// bytes and their order are the same, and what is joined has not been
+    /// read, so no reader waits longer for it; the cost of the joined item is
+    /// the sum of the two, which is why a short chunk can be charged its real
+    /// length. A source that alternates short and long chunks still queues up
+    /// to two items per floor's worth of bytes.
     fn send(&self, item: TeeItem) -> Result<(), TeeItem> {
         let mut inner = self.inner.lock().unwrap();
         if inner.receiver_gone || inner.failure.is_some() || inner.ended {
             return Err(item);
+        }
+        if let Ok(short) = &item {
+            if is_short_chunk(short) {
+                if let Some(Ok(tail)) = inner.items.back_mut() {
+                    if is_short_chunk(tail) {
+                        let mut joined = Vec::with_capacity(tail.len() + short.len());
+                        joined.extend_from_slice(tail);
+                        joined.extend_from_slice(short);
+                        *tail = bytes::Bytes::from(joined);
+                        return Ok(());
+                    }
+                }
+            }
         }
         inner.items.push_back(item);
         let waker = inner.receiver_waker.take();
@@ -3164,7 +3195,7 @@ mod tee_budget_tests {
     }
 
     #[test]
-    fn an_item_costs_at_least_the_floor() {
+    fn an_item_costs_its_length_and_an_empty_one_the_floor() {
         assert_eq!(
             tee_item_cost(&Ok(bytes::Bytes::new())),
             HTTP_TEE_ITEM_FLOOR_BYTES
@@ -3173,6 +3204,7 @@ mod tee_budget_tests {
             tee_item_cost(&Err(String::new())),
             HTTP_TEE_ITEM_FLOOR_BYTES
         );
+        assert_eq!(tee_item_cost(&Ok(bytes::Bytes::from(vec![0; 14]))), 14);
         assert_eq!(tee_item_cost(&Ok(bytes::Bytes::from(vec![0; 4096]))), 4096);
     }
 
@@ -4197,6 +4229,152 @@ mod tee_budget_tests {
             assert!(matches!(result, Some((true, _))));
             assert!(!read_copy.counters.revoked.load(Ordering::Acquire));
         }
+    }
+
+    /// The chunks of a `size` byte body as a loaded network delivers it: 16 KiB
+    /// frames, with the first one cut into a 14 byte chunk and the rest of it.
+    fn cut_body(size: usize) -> Vec<usize> {
+        let frame = 16 << 10;
+        let mut chunks = vec![14, frame - 14];
+        chunks.extend(std::iter::repeat(frame).take(size / frame - 1));
+        assert_eq!(chunks.iter().sum::<usize>(), size);
+        chunks
+    }
+
+    /// Send `chunks` through one tee as the pump does, one chunk after the
+    /// other, and end the tee: the branches are dropped, so a reader that waits
+    /// for the end of the body sees it.
+    async fn pump_chunks(
+        service: Arc<HttpStreamService>,
+        first: HttpTeeBranch,
+        second: HttpTeeBranch,
+        chunks: &[usize],
+    ) -> Option<(bool, bool)> {
+        let termination = HttpStreamTermination::new();
+        let mut alive = (true, true);
+        for &length in chunks {
+            let sent = fan_out_http_tee_item(
+                &service,
+                &first,
+                &second,
+                7,
+                Ok(vec![0; length]),
+                &termination,
+            )
+            .await?;
+            alive = (alive.0 && sent.0, alive.1 && sent.1);
+        }
+        Some(alive)
+    }
+
+    /// Read `state` until its body ends, as a Worker does for a copy it reads
+    /// whole: after the last chunk it waits on an empty queue for the end.
+    async fn read_to_end(state: &mut TeeBranchState) -> usize {
+        let mut got = 0;
+        while let Some(item) = state.recv().await {
+            got += item.expect("a chunk").len();
+        }
+        got
+    }
+
+    /// A body of exactly the tee's cap fits whatever way the network cut it. A
+    /// 14 byte chunk used to be charged as 64, which put the last chunk of the
+    /// lagging copy 50 bytes over the cap: the pump waited for the reader of the
+    /// other copy, which waited on an empty queue for the pump, until the stall
+    /// window failed the lagging copy.
+    #[tokio::test]
+    async fn a_body_of_exactly_the_cap_fits_when_a_short_chunk_was_cut_off() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let (read_first, mut read_state) = branch(&budget, 1);
+        let (lagging, _lagging_state) = branch(&budget, 2);
+        let lagging_counters = Arc::clone(&lagging.counters);
+        let size = 32 * MIB;
+        let chunks = cut_body(size);
+        let started = crate::asyncrt::mono_ms();
+        let (sent, got) = crate::asyncrt::timeout(WINDOW * 3, async {
+            tokio::join!(
+                pump_chunks(service, read_first, lagging, &chunks),
+                read_to_end(&mut read_state),
+            )
+        })
+        .await
+        .expect("the body did not arrive");
+        assert!(
+            crate::asyncrt::mono_ms() - started < WINDOW.as_millis() as u64 / 2,
+            "waited for the stall window"
+        );
+        assert_eq!(sent, Some((true, true)));
+        assert_eq!(got, size);
+        assert!(!lagging_counters.revoked.load(Ordering::Acquire));
+        assert_eq!(lagging_counters.buffered.load(Ordering::Acquire), size as u64);
+    }
+
+    /// The same for two tees of one isolate that fill its 64 MiB to the byte.
+    #[tokio::test]
+    async fn two_bodies_of_exactly_the_cap_fit_the_isolate_with_short_chunks_cut_off() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let (a1, mut a1_state) = branch(&budget, 1);
+        let (b1, _b1_state) = branch(&budget, 2);
+        let (a2, mut a2_state) = branch(&budget, 3);
+        let (b2, _b2_state) = branch(&budget, 4);
+        let size = 32 * MIB;
+        let chunks = cut_body(size);
+        let started = crate::asyncrt::mono_ms();
+        let (one, two, got_one, got_two) = crate::asyncrt::timeout(WINDOW * 3, async {
+            tokio::join!(
+                pump_chunks(Arc::clone(&service), a1, b1, &chunks),
+                pump_chunks(Arc::clone(&service), a2, b2, &chunks),
+                read_to_end(&mut a1_state),
+                read_to_end(&mut a2_state),
+            )
+        })
+        .await
+        .expect("the bodies did not arrive");
+        assert!(
+            crate::asyncrt::mono_ms() - started < WINDOW.as_millis() as u64 / 2,
+            "waited for the stall window"
+        );
+        assert_eq!((one, two), (Some((true, true)), Some((true, true))));
+        assert_eq!((got_one, got_two), (size, size));
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+    }
+
+    /// Short chunks are charged their length and joined while they wait, in
+    /// order, so a source of one byte chunks does not queue one item per byte;
+    /// what the reader takes back gives exactly what was charged.
+    #[tokio::test]
+    async fn short_chunks_are_charged_their_length_and_joined_in_order() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let (branch_a, mut state) = branch(&budget, 1);
+        let count = 200_u8;
+        for byte in 0..count {
+            assert_eq!(
+                send(&branch_a, Ok(vec![byte])).now_or_never(),
+                Some(HttpTeeSendOutcome::Sent)
+            );
+        }
+        assert_eq!(used(&budget), u64::from(count));
+        assert!(
+            branch_a.counters.queue.queued() <= usize::from(count) / 32,
+            "short chunks were not joined"
+        );
+        let mut got = Vec::new();
+        while got.len() < usize::from(count) {
+            got.extend(state.recv().await.expect("an item").expect("bytes"));
+        }
+        assert_eq!(got, (0..count).collect::<Vec<_>>());
+        assert_eq!(used(&budget), 0);
+        // A short chunk after a long one is not joined to it: no long copy.
+        for item in [vec![1; 100], vec![2], vec![3; 100]] {
+            assert!(send(&branch_a, Ok(item)).now_or_never().is_some());
+        }
+        assert_eq!(branch_a.counters.queue.queued(), 3);
+        assert_eq!(used(&budget), 201);
     }
 
     /// A source cut off while the pump waits in the middle of a split chunk ends
