@@ -36,6 +36,35 @@ fn refusals(server: &Server) -> Vec<String> {
         .collect()
 }
 
+/// The checkpoints that the replicator ran on the databases under `project`:
+/// each one commits a row to the sequence table that seals the restarted log,
+/// and a database restored from the bucket carries the count with it.
+fn checkpoints(project: &Path) -> u64 {
+    let mut stack = vec![project.join(".celld/dev/runtime")];
+    let mut total = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|name| name == "db.sqlite") {
+                let Ok(db) = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                ) else {
+                    continue;
+                };
+                total += db
+                    .query_row("SELECT seq FROM _litestream_seq WHERE id = 1", [], |row| {
+                        row.get::<_, u64>(0)
+                    })
+                    .unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
 async fn ask(client: &reqwest::Client, url: String) -> Result<String, String> {
     let r = client
         .get(url)
@@ -220,9 +249,10 @@ async fn random_workload() {
         staller.join().unwrap();
         let refused = refusals(&server);
         eprintln!(
-            "round {round}: ok {ok} failed {} refused {}",
+            "round {round}: ok {ok} failed {} refused {} checkpoints {}",
             failed.len(),
-            refused.len()
+            refused.len(),
+            checkpoints(server.project())
         );
         refused.iter().take(3).for_each(|f| eprintln!("  {f}"));
         failed

@@ -4583,13 +4583,7 @@ impl LtxRepl {
     /// chain, as what was captured from it (`Db::check_log_chain`). A cell that
     /// is not resident has no log to check.
     async fn check_log(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        let Some(handle) = self
-            .cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_string(), epoch))
-            .cloned()
-        else {
+        let Some(handle) = self.resident_handle(cell, epoch) else {
             return Ok(());
         };
         asyncrt::blocking(move || -> anyhow::Result<()> {
