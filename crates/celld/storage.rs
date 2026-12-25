@@ -900,16 +900,100 @@ fn connection_key(connection: &Connection) -> usize {
 }
 
 /// Whether a stored `CREATE VIRTUAL TABLE` statement names a module that
-/// renames its own shadow tables. A statement that does not read as one is not
+/// renames its own shadow tables: FTS5 or fts5vocab. The statement is read
+/// the way SQLite reads it, token by token, so a comment or a quoted name can
+/// not stand in for the module. A statement that does not read as one is not
 /// trusted: its table stays unrenamable.
 fn renames_its_shadow_tables(sql: &str) -> bool {
-    static STATEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?is)^\s*CREATE\s+VIRTUAL\s+TABLE\s+(?:"(?:[^"]|"")*"|\[[^\]]*\]|`(?:[^`]|``)*`|'(?:[^']|'')*'|[^\s"'\[`(]+)\s+USING\s+fts5(?:vocab)?\s*\("#,
-        )
-        .unwrap()
-    });
-    STATEMENT.is_match(sql)
+    let mut rest = sql;
+    for keyword in ["CREATE", "VIRTUAL", "TABLE"] {
+        match sql_word(&mut rest) {
+            Some(word) if word.eq_ignore_ascii_case(keyword) => {}
+            _ => return false,
+        }
+    }
+    // The table's name, `schema.name` included.
+    if sql_name(&mut rest).is_none() {
+        return false;
+    }
+    if strip_sql_dot(&mut rest) && sql_name(&mut rest).is_none() {
+        return false;
+    }
+    if !sql_word(&mut rest).is_some_and(|word| word.eq_ignore_ascii_case("USING")) {
+        return false;
+    }
+    let Some(module) = sql_name(&mut rest) else {
+        return false;
+    };
+    (module.eq_ignore_ascii_case("fts5") || module.eq_ignore_ascii_case("fts5vocab"))
+        && skip_sql_trivia(&mut rest).is_some_and(|()| rest.starts_with('('))
+}
+
+/// Skip whitespace and comments. `None` for a comment that never ends.
+fn skip_sql_trivia(rest: &mut &str) -> Option<()> {
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(line) = trimmed.strip_prefix("--") {
+            *rest = line.find('\n').map_or("", |end| &line[end..]);
+        } else if let Some(block) = trimmed.strip_prefix("/*") {
+            // An unterminated block comment runs to the end of the statement.
+            *rest = block.find("*/").map_or("", |end| &block[end + 2..]);
+        } else {
+            *rest = trimmed;
+            return Some(());
+        }
+    }
+}
+
+/// The next bare word (identifier characters only), after trivia.
+fn sql_word<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    skip_sql_trivia(rest)?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let (word, after) = rest.split_at(end);
+    *rest = after;
+    Some(word)
+}
+
+/// The next name, bare or quoted, with its quotes taken off, after trivia.
+fn sql_name(rest: &mut &str) -> Option<String> {
+    skip_sql_trivia(rest)?;
+    let close = match rest.chars().next()? {
+        '"' => '"',
+        '`' => '`',
+        '\'' => '\'',
+        '[' => ']',
+        _ => return sql_word(rest).map(str::to_string),
+    };
+    let mut name = String::new();
+    let mut chars = rest[1..].char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c != close {
+            name.push(c);
+        } else if close != ']' && rest[1 + at + 1..].starts_with(close) {
+            // A doubled quote is one quote of the name.
+            name.push(c);
+            chars.next();
+        } else {
+            *rest = &rest[1 + at + 1..];
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Take a `.` after trivia, if the next token is one.
+fn strip_sql_dot(rest: &mut &str) -> bool {
+    let mut look = *rest;
+    if skip_sql_trivia(&mut look).is_some() && look.starts_with('.') {
+        *rest = &look[1..];
+        return true;
+    }
+    false
 }
 
 fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
@@ -6021,6 +6105,105 @@ mod defensive_mode_tests {
             "SELECT count(*) FROM docs WHERE docs MATCH 'hello';",
         ));
         ran(exec(&scope, "ALTER TABLE docs RENAME TO renamed_docs;"));
+    }
+
+    /// The module is read from the stored statement the way SQLite reads it:
+    /// text inside a comment or a quoted name is not the module.
+    #[test]
+    fn a_stored_statement_is_read_token_by_token() {
+        for fts5 in [
+            "CREATE VIRTUAL TABLE t USING fts5(body)",
+            "CREATE VIRTUAL TABLE t USING FTS5 (body)",
+            "CREATE VIRTUAL TABLE main.t USING fts5(body)",
+            "CREATE VIRTUAL TABLE \"t\" USING \"fts5\"(body)",
+            "CREATE VIRTUAL TABLE `t` USING [fts5](body)",
+            "CREATE VIRTUAL TABLE \"a using vec0(\" USING fts5(body)",
+            "CREATE VIRTUAL TABLE \"a\"\"b\"USING fts5(body)",
+            "CREATE VIRTUAL TABLE t/* c */USING fts5(body)",
+            "CREATE VIRTUAL TABLE t -- c\n USING fts5(body)",
+            "CREATE VIRTUAL TABLE t USING /* c */ fts5vocab(t, 'row')",
+        ] {
+            assert!(renames_its_shadow_tables(fts5), "{fts5}");
+        }
+        for other in [
+            "CREATE VIRTUAL TABLE t USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t/* USING fts5( */ USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t -- USING fts5(\n USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t USING /* fts5( */ vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE \"t USING fts5(\" USING vec0(embedding float[3])",
+            "CREATE VIRTUAL TABLE t USING vec0(a) /* USING fts5( */",
+            "CREATE VIRTUAL TABLE t USING fts5x(body)",
+            "CREATE VIRTUAL TABLE t USING fts5",
+            "CREATE VIRTUAL TABLE t USING /* unterminated fts5(",
+            "CREATE VIRTUAL TABLE USING fts5(body)",
+            "CREATE TABLE t (x)",
+            "",
+        ] {
+            assert!(!renames_its_shadow_tables(other), "{other}");
+        }
+    }
+
+    /// An FTS5 table stays renamable after a reopen, in every spelling SQLite
+    /// accepts for it.
+    #[test]
+    fn an_fts5_table_in_any_spelling_is_renamable_after_a_reopen() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("spellings", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE a USING \"fts5\"(body); \
+             CREATE VIRTUAL TABLE b /* note */ USING fts5(body); \
+             CREATE VIRTUAL TABLE \"c d\"USING fts5(body); \
+             CREATE VIRTUAL TABLE e -- note\n USING Fts5(body); \
+             CREATE VIRTUAL TABLE f USING fts5vocab(a, 'row');",
+        ));
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        for (from, to) in [
+            ("a", "a2"),
+            ("b", "b2"),
+            ("\"c d\"", "c2"),
+            ("e", "e2"),
+            ("f", "f2"),
+        ] {
+            ran(exec(&scope, &format!("ALTER TABLE {from} RENAME TO {to};")));
+        }
+    }
+
+    /// A vec0 table is unrenamable whatever its stored statement says in a
+    /// comment or a quoted name, before and after a reopen.
+    #[test]
+    fn a_vec0_table_is_unrenamable_whatever_its_statement_mentions() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("mentions", true);
+        let tables = [
+            ("a", "a/* USING fts5( */ USING vec0(embedding float[3])"),
+            ("b", "b -- USING fts5(\n USING vec0(embedding float[3])"),
+            ("c", "c USING /* fts5( */ vec0(embedding float[3])"),
+            (
+                "\"d USING fts5(\"",
+                "\"d USING fts5(\" USING vec0(embedding float[3])",
+            ),
+            ("E", "E UsInG VeC0(embedding float[3])"),
+            ("f", "f USING \"vec0\"(embedding float[3])"),
+        ];
+        for (_, statement) in &tables {
+            ran(exec(&scope, &format!("CREATE VIRTUAL TABLE {statement};")));
+        }
+        let refused = |scope: &str| {
+            for (name, _) in &tables {
+                assert!(
+                    exec(scope, &format!("ALTER TABLE {name} RENAME TO renamed;")).is_err(),
+                    "{name} was renamed"
+                );
+            }
+        };
+        refused(&scope);
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        refused(&scope);
     }
 
     /// SQLite authorizes a drop when it prepares the statement, which a script
