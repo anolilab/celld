@@ -301,9 +301,17 @@ async fn new_cell_cost(mode: &'static str) {
             );
             assert_eq!(record, n, "{mode} {kind}: one record for each cell");
             assert_eq!(marker, n, "{mode} {kind}: one marker for each cell");
+            // A read of `own.json` outside a claim exists (the ownership read after a
+            // bucket proof, while the ensemble is degraded under load), so "no read"
+            // is "no read for each cell": at most a few, where a read for each claim
+            // would be `n`. The listing of a cell's prefix is the claim's alone.
+            let few = n / 5;
             match (mode, kind) {
                 ("on", "named") => {
-                    assert_eq!(get, n, "on, named: the read of the record stays");
+                    assert!(
+                        (n..=n + few).contains(&get),
+                        "on, named: the read of the record stays: {get}"
+                    );
                     assert!(
                         list <= 1,
                         "on, named: the registry decides, one in 256 lists"
@@ -311,14 +319,21 @@ async fn new_cell_cost(mode: &'static str) {
                     assert!(decided >= n - 1, "on, named: decided by the registry");
                 }
                 (_, "named") => {
-                    assert_eq!(get, n, "{mode}, named: the read of the record");
+                    assert!(
+                        (n..=n + few).contains(&get),
+                        "{mode}, named: the read of the record: {get}"
+                    );
                     assert_eq!(list, n, "{mode}, named: the listing");
                 }
                 ("on", _) => {
-                    assert_eq!((get, list), (0, 0), "on, minted: no read, no listing");
+                    assert!(get <= few, "on, minted: no read for each cell: {get}");
+                    assert_eq!(list, 0, "on, minted: no listing");
                     assert_eq!(decided, 0, "on, minted: the registry is not asked");
                 }
-                _ => assert_eq!((get, list), (0, 0), "{mode}, minted: no read, no listing"),
+                _ => {
+                    assert!(get <= few, "{mode}, minted: no read for each cell: {get}");
+                    assert_eq!(list, 0, "{mode}, minted: no listing");
+                }
             }
         }
     };
