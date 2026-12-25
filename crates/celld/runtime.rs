@@ -2449,7 +2449,7 @@ async fn drive_worker(
                     // Look in once before ending it: the work may have settled
                     // since the last turn, which only a turn observes.
                     let started = slot.turn(|worker| worker.turn_poll(&mut entry)).await;
-                    if entry.has_background() {
+                    if entry.has_background() || entry.has_keep_alive() {
                         log_background_forced(&entry, budget);
                         let cause = js::CancelCause::BackgroundBudget;
                         let cancelled = slot
@@ -2647,7 +2647,7 @@ fn log_background_forced(entry: &js::InFlight, handler_budget: Duration) {
     tracing::warn!(
         event = "background_budget_forced",
         budget_s = limit.map_or(0, |limit| limit.as_secs()),
-        "waitUntil work outlived its budget after the handler answered; ending the event"
+        "waitUntil work or a call waiting for its place outlived its budget after the handler answered; ending the event"
     );
 }
 
@@ -3854,7 +3854,7 @@ async fn drive_cell_inner(
                             (started, worker.take_alarm_moves())
                         })
                         .await;
-                    if entry.has_background() {
+                    if entry.has_background() || entry.has_keep_alive() {
                         log_background_forced(&entry, budget);
                         let cause = js::CancelCause::BackgroundBudget;
                         let cancelled = slot

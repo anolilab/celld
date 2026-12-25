@@ -2026,9 +2026,29 @@ impl SetAside {
     }
 }
 
+/// The rows already reported, so that a row read again on every pass (a retained
+/// bundle is scanned on each collection tick) is counted and logged once. The
+/// set is bounded: past the bound a row is reported each time it is read.
+static NOTED_SET_ASIDE: std::sync::Mutex<
+    std::collections::BTreeSet<(String, Option<u64>, u64, u64)>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The most rows remembered as reported.
+const MAX_NOTED_SET_ASIDE: usize = 4096;
+
 /// Count and report a row that names no cell, loudly: it is an acknowledged
-/// write that recovery cannot apply.
+/// write that recovery cannot apply. A row is reported once per process.
 fn note_set_aside(source: &str, row: &SetAside) {
+    {
+        let mut noted = NOTED_SET_ASIDE.lock().unwrap();
+        let key = (source.to_string(), row.seq, row.cell_epoch, row.txid);
+        if noted.contains(&key) {
+            return;
+        }
+        if noted.len() < MAX_NOTED_SET_ASIDE {
+            noted.insert(key);
+        }
+    }
     let total = SET_ASIDE_ROWS.fetch_add(1, Ordering::Relaxed) + 1;
     error!(
         source,
@@ -11346,6 +11366,26 @@ mod log_wire_cell_tests {
             &[("bundle log/x".to_string(), aside[0].clone())],
         );
         assert!(record["rows"][0]["seq"].is_null(), "{record}");
+    }
+
+    /// A retained bundle is scanned again on every collection tick: its bad row
+    /// is counted and logged once.
+    #[test]
+    fn a_row_scanned_again_is_counted_once() {
+        let rows = || {
+            vec![celld_ltx::bundle::BundleRow {
+                cell: "a/b/c".to_string(),
+                cell_epoch: 9,
+                txid: 4242,
+                offset: 0,
+                len: 1,
+            }]
+        };
+        let before = set_aside_rows_total();
+        for _ in 0..3 {
+            split_bundle_rows(rows(), "log/dead/gen7/bundle/scanned-again.ltxb");
+        }
+        assert_eq!(set_aside_rows_total(), before + 1);
     }
 
     /// A mark is never a set-aside row: its name is a hold, not a path.

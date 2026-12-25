@@ -473,6 +473,7 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__response_stream_closed",
     "__response_stream_close",
     "__op_timer",
+    "__op_keep_alive",
     "__isolate_condemn",
     "__timer_alloc",
     "__io_context_id",
