@@ -867,6 +867,74 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
     }
 }
 
+/// The virtual tables of each cell connection, by the connection's handle.
+///
+/// The authorizer cannot ask SQLite whether a table is virtual, and one rule
+/// needs to know: `ALTER TABLE ... RENAME` of a vec0 table succeeds without
+/// renaming its shadow tables, so the renamed table is bound to whatever tables
+/// of the new name's shadow names a Worker made, and defensive mode protects
+/// only tables that are shadow tables when they are written. The set is rebuilt
+/// from the schema when a connection opens, so an entry left by a closed
+/// connection whose handle is reused is replaced before any SQL runs.
+fn virtual_tables() -> &'static std::sync::Mutex<HashMap<usize, HashSet<String>>> {
+    static TABLES: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, HashSet<String>>>> =
+        std::sync::OnceLock::new();
+    TABLES.get_or_init(Default::default)
+}
+
+/// A connection's handle address, as the key of its entry in [`virtual_tables`].
+fn connection_key(connection: &Connection) -> usize {
+    // SAFETY: the handle is only turned into an address, never dereferenced.
+    unsafe { connection.handle() as usize }
+}
+
+fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
+    let names = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|name| name.map(|name| name.to_ascii_lowercase()))
+        .collect::<Result<HashSet<_>, _>>()?;
+    virtual_tables()
+        .lock()
+        .unwrap()
+        .insert(connection_key(connection), names);
+    Ok(())
+}
+
+/// Install the authorizer on a cell connection: [`authorize_sql`], with a table
+/// altered only if it is not virtual.
+fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let handle = connection_key(connection);
+    connection.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+        match context.action {
+            AuthAction::CreateVtable { table_name, .. } => {
+                if let Some(tables) = virtual_tables().lock().unwrap().get_mut(&handle) {
+                    tables.insert(table_name.to_ascii_lowercase());
+                }
+            }
+            AuthAction::DropVtable { table_name, .. } => {
+                if let Some(tables) = virtual_tables().lock().unwrap().get_mut(&handle) {
+                    tables.remove(&table_name.to_ascii_lowercase());
+                }
+            }
+            AuthAction::AlterTable { table_name, .. } => {
+                let virtual_table = virtual_tables()
+                    .lock()
+                    .unwrap()
+                    .get(&handle)
+                    .is_some_and(|tables| tables.contains(&table_name.to_ascii_lowercase()));
+                if virtual_table {
+                    return Authorization::Deny;
+                }
+            }
+            _ => {}
+        }
+        authorize_sql_installed(context)
+    }))
+}
+
 fn without_sql_authorizer<T>(
     connection: &mut Connection,
     callback: impl FnOnce(&mut Connection) -> T,
@@ -879,7 +947,7 @@ fn without_sql_authorizer<T>(
     let result = callback(connection);
     // SQLite only fails this on allocation failure; continuing would run user
     // SQL without the authorizer.
-    if let Err(error) = connection.authorizer(Some(authorize_sql_installed)) {
+    if let Err(error) = install_sql_authorizer(connection) {
         eprintln!("celld: could not reinstall the SQL authorizer: {error}");
         std::process::abort();
     }
@@ -1045,7 +1113,8 @@ fn finish_open(
     }
     // Before the authorizer: the size cap is set with a pragma it denies.
     crate::sql_limits::install(&mut c)?;
-    c.authorizer(Some(authorize_sql_installed))?;
+    remember_virtual_tables(&c)?;
+    install_sql_authorizer(&mut c)?;
     // rusqlite's default holds 16 statements; the KV texts plus a cell's
     // few hot user statements fit in 64 without evicting each other.
     c.set_prepared_statement_cache_capacity(64);
@@ -5828,5 +5897,53 @@ mod defensive_mode_tests {
         let rows = serde_json::to_string(&response).unwrap();
         assert!(rows.contains("[1,1]") || rows.contains("1,1"), "{rows}");
         put_serialized(&scope, "key", b"value").unwrap();
+    }
+
+    /// vec0 answers a rename without renaming its shadow tables, so the table
+    /// would be bound to tables of the new name that a Worker planted, which
+    /// defensive mode does not protect: they are not shadow tables when they
+    /// are written. The rename is refused, for a table made in this session and
+    /// for one an earlier connection made.
+    #[test]
+    fn a_virtual_table_cannot_be_renamed_over_tables_a_worker_planted() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("rename", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE v USING vec0(embedding float[3], label text); \
+             INSERT INTO v (rowid, embedding, label) VALUES (1, '[1.0, 2.0, 3.0]', 'a'); \
+             CREATE VIRTUAL TABLE t USING fts5(body); \
+             CREATE TABLE plain (x); CREATE TABLE w_chunks (x); CREATE TABLE w_rowids (x);",
+        ));
+        let planted = |scope: &str| {
+            for rename in ["ALTER TABLE v RENAME TO w;", "ALTER TABLE t RENAME TO u;"] {
+                assert!(exec(scope, rename).is_err(), "{rename} ran");
+            }
+            ran(exec(
+                scope,
+                "SELECT count(*) FROM v; SELECT count(*) FROM t;",
+            ));
+        };
+        planted(&scope);
+        // A connection opened later reads the virtual tables from the schema.
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        planted(&scope);
+        ran(exec(&scope, "ALTER TABLE plain RENAME TO renamed;"));
+    }
+
+    /// A table that is dropped as a virtual table and made again as an ordinary
+    /// one is an ordinary one.
+    #[test]
+    fn a_table_that_stops_being_virtual_can_be_altered() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("redefine", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE t USING fts5(body); DROP TABLE t; CREATE TABLE t (x);",
+        ));
+        ran(exec(&scope, "ALTER TABLE t RENAME TO u;"));
     }
 }
