@@ -3319,17 +3319,21 @@ class DurableObjectState {
     for (; control; control = control.parent) layers.push(control);
     const outermost = layers.at(-1);
     if (outermost.committed || outermost.rollbackPerformed) return;
-    outermost.rollback();
-    for (const layer of layers) {
-      layer.rolledBack = true;
-      layer.rollbackPerformed = true;
+    try {
+      outermost.rollback();
+    } finally {
+      // Whether or not it worked, no layer commits after the abort.
+      for (const layer of layers) layer.rolledBack = true;
     }
+    for (const layer of layers) layer.rollbackPerformed = true;
   }
   abort(reason) {
     if (this._aborted) return;
     this._aborted = true;
-    // A rollback that fails is logged, and the abort goes on: it is what ends
-    // the object.
+    // The queued puts go first, so a flush cannot stand between the rollback and
+    // the connection. A rollback that fails is logged, and the abort goes on: it
+    // is what ends the object.
+    __storage_cancel_pending_puts(this._scope);
     try {
       this._rollBackOpenTransaction();
     } catch (rollbackError) {
