@@ -717,37 +717,48 @@ pub fn free_port() -> u16 {
 /// How many times [`delete_all`] lists and deletes.
 const CLEANUP_PASSES: usize = 8;
 
-/// Deletes every object of `store` and returns those that are still there. A
-/// store deletes a bounded number of keys in one request, and answers 503 to
-/// some of them when it is busy, so it goes on until the listing is empty.
+/// How long [`delete_all`] waits between two passes, for a busy store.
+const CLEANUP_PAUSE: Duration = Duration::from_secs(2);
+
+/// The keys of every object in `store`.
+async fn list_keys(store: &celld::bucket::Bucket) -> anyhow::Result<Vec<String>> {
+    Ok(store
+        .list("")
+        .await?
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect())
+}
+
+/// Deletes every object of `store` and returns the keys that a last listing
+/// still shows. A store deletes a bounded number of keys in one request and
+/// answers some of them with an error when it is busy, and an answer that is
+/// an error does not say that the delete did not happen, so it lists again and
+/// goes on until the listing is empty.
 pub async fn delete_all(store: &celld::bucket::Bucket) -> Vec<String> {
-    let mut left = Vec::new();
     for pass in 1..=CLEANUP_PASSES {
-        let keys: Vec<String> = store
-            .list("")
-            .await
-            .expect("list")
-            .into_iter()
-            .map(|meta| meta.location.to_string())
-            .collect();
-        if keys.is_empty() {
-            return Vec::new();
+        match list_keys(store).await {
+            Ok(keys) if keys.is_empty() => return keys,
+            Ok(keys) => {
+                let deleted: std::collections::BTreeSet<String> =
+                    store.delete_many(&keys).await.into_iter().collect();
+                if let Some(left) = keys.iter().find(|key| !deleted.contains(*key)) {
+                    // The batch reports no reason, so ask for one key alone.
+                    let reason = store.delete(left).await.err();
+                    eprintln!(
+                        "cleanup pass {pass}: {} of {} objects not confirmed deleted;                          deleting {left} alone: {reason:?}",
+                        keys.len() - deleted.len(),
+                        keys.len()
+                    );
+                }
+            }
+            Err(error) => eprintln!("cleanup pass {pass}: listing failed: {error:#}"),
         }
-        let deleted: std::collections::BTreeSet<String> =
-            store.delete_many(&keys).await.into_iter().collect();
-        left = keys
-            .into_iter()
-            .filter(|key| !deleted.contains(key))
-            .collect();
-        if !left.is_empty() {
-            eprintln!(
-                "cleanup pass {pass}: {} of {} objects were not deleted",
-                left.len(),
-                deleted.len() + left.len()
-            );
-        }
+        tokio::time::sleep(CLEANUP_PAUSE).await;
     }
-    left
+    list_keys(store)
+        .await
+        .unwrap_or_else(|error| panic!("list what the cleanup left: {error:#}"))
 }
 
 /// How many lines of each node's log a failed readiness wait prints.
