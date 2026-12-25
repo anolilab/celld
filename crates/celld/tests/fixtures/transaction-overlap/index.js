@@ -480,6 +480,16 @@ export class Nest extends DurableObject {
           await tx;
         });
         return new Response("ok");
+      // A transaction hands out a callback that opens a transaction.
+      case "/nest/tx-callback":
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("outer", 1);
+          await far().invoke(new Callback(this.ctx));
+        });
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("after", 1);
+        });
+        return Response.json(Object.fromEntries(await this.ctx.storage.list()));
       case "/nest/callback":
         await this.ctx.blockConcurrencyWhile(async () => {
           await far().invoke(new Callback(this.ctx));
@@ -587,28 +597,74 @@ export class Nest extends DurableObject {
   }
 }
 
-// An object whose constructor starts a transaction and then takes a block that
-// initialises it, which waits for its place behind the transaction.
-export class Init extends DurableObject {
+// An object whose constructor takes two places in the line: a slow block that
+// counts, and a second one behind it. A client that goes while the first runs
+// must neither rebuild the object nor run the first block twice.
+let slowBuilds = 0;
+export class Slow extends DurableObject {
   constructor(state, env) {
     super(state, env);
-    this.ctx.storage
-      .transaction(async (t) => {
-        await sleep(1500);
-        await t.put("transaction", 1);
-      })
-      .catch(() => {});
+    slowBuilds++;
     this.ctx.blockConcurrencyWhile(async () => {
-      await this.ctx.storage.put("init", 1);
-      this.initialized = true;
-    }).catch(() => {});
+      await sleep(1500);
+      const count = (await this.ctx.storage.get("count")) ?? 0;
+      await this.ctx.storage.put("count", count + 1);
+    });
+    this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.put("second", 1);
+    });
   }
 
   async fetch() {
     return Response.json({
-      init: (await this.ctx.storage.get("init")) ?? null,
-      initialized: this.initialized ?? false,
+      builds: slowBuilds,
+      count: (await this.ctx.storage.get("count")) ?? null,
+      second: (await this.ctx.storage.get("second")) ?? null,
     });
+  }
+}
+
+// Handles of the objects this class built, kept where a reset cannot clear them.
+const staleCtxs = [];
+export class Stale extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    staleCtxs.push(this.ctx);
+  }
+
+  async fetch(request) {
+    switch (new URL(request.url).pathname) {
+      case "/stale/abort":
+        this.ctx.abort("reset by the test");
+        return new Response("aborted");
+      case "/stale/write": {
+        // A write of the object that was reset must not reach this one.
+        const old = staleCtxs[0];
+        const outcomes = {};
+        for (const [name, run] of [
+          ["put", () => old.storage.put("stale", 1)],
+          ["kv", () => old.storage.kv.put("stale-kv", 1)],
+          ["get", () => old.storage.get("stale")],
+          ["sql", () => old.storage.sql.exec("select 1")],
+        ]) {
+          try {
+            await run();
+            outcomes[name] = "returned";
+          } catch (error) {
+            outcomes[name] = error.message;
+          }
+        }
+        await this.ctx.storage.put("other", 1);
+        return Response.json({
+          outcomes,
+          same: staleCtxs[0] === this.ctx,
+          stale: (await this.ctx.storage.get("stale")) ?? null,
+          staleKv: (await this.ctx.storage.get("stale-kv")) ?? null,
+        });
+      }
+      default:
+        return new Response("unknown", { status: 404 });
+    }
   }
 }
 
@@ -634,8 +690,10 @@ export default {
       if (path === "/late/rpc-hold") return new Response(await stub.rpcHold());
       return stub.fetch(request);
     }
-    if (path.startsWith("/init/"))
-      return env.INIT.get(env.INIT.idFromName("init")).fetch(request);
+    if (path.startsWith("/slow/"))
+      return env.SLOW.get(env.SLOW.idFromName("slow")).fetch(request);
+    if (path.startsWith("/stale/"))
+      return env.STALE.get(env.STALE.idFromName("stale")).fetch(request);
     if (path.startsWith("/nest/"))
       return env.NEST.get(env.NEST.idFromName("nest")).fetch(request);
     if (path.startsWith("/line/"))

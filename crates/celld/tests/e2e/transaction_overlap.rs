@@ -630,24 +630,68 @@ async fn a_stub_another_event_minted_during_a_block_queues_behind_it() {
     );
 }
 
-/// The event that builds the object goes away while the block that initialises
-/// it still waits for its place. The block did not run, so the object is
-/// discarded and the next event builds it anew and finds it initialised.
+/// The event that builds the object goes away while its first block runs and
+/// its second waits for its place. Nothing of the object is dropped under the
+/// block that runs: it is built once, and each block runs once.
 #[tokio::test]
-async fn an_object_whose_initialising_block_was_refused_is_built_again() {
+async fn a_client_that_goes_while_an_object_initialises_does_not_rebuild_it() {
     let server = start_nest().await;
     let first = tokio::spawn({
-        let url = server.url("/init/first");
+        let url = server.url("/slow/first");
         async move {
             let _ = reqwest::Client::new().get(url).send().await;
         }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
     first.abort();
     let state = within(30, "the next event", async {
-        server.get_text("/init/state").await
+        server.get_text("/slow/state").await
     })
     .await;
     let state: Value = serde_json::from_str(&state).expect("state");
-    assert_eq!(state, serde_json::json!({"init": 1, "initialized": true}));
+    assert_eq!(
+        state,
+        serde_json::json!({"builds": 1, "count": 1, "second": 1})
+    );
+}
+
+/// A transaction hands out a callback that opens a transaction: it is part of the
+/// transaction, which then goes on to open the next one.
+#[tokio::test]
+async fn a_callback_a_transaction_hands_out_joins_it() {
+    let server = start_nest().await;
+    let answer = within(15, "the transaction", async {
+        server.get_text("/nest/tx-callback").await
+    })
+    .await;
+    let stored: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+    assert_eq!(
+        stored,
+        serde_json::json!({"after": 1, "callback": 1, "outer": 1})
+    );
+}
+
+/// What a callback of an object that was reset writes, or reads, does not reach
+/// the object that replaced it: every call is refused before it queues anything.
+#[tokio::test]
+async fn a_write_of_a_reset_object_does_not_reach_its_replacement() {
+    let server = start_nest().await;
+    let _ = fetch_text(&server, "/stale/abort").await;
+    let state: Value = within(15, "the replacement", async {
+        server.get_text("/stale/write").await
+    })
+    .await
+    .parse::<serde_json::Value>()
+    .expect("state");
+    assert_eq!(state["same"], false, "{state}");
+    assert_eq!(state["stale"], Value::Null, "{state}");
+    assert_eq!(state["staleKv"], Value::Null, "{state}");
+    for call in ["put", "kv", "get", "sql"] {
+        assert!(
+            state["outcomes"][call]
+                .as_str()
+                .is_some_and(|text| text.contains("storage is closed")),
+            "{call}: {state}"
+        );
+    }
 }
