@@ -426,7 +426,7 @@ fn a_clean_reload_prune_waits_out_the_restores_in_flight() {
             }
             // Epoch 1 is the cell's preserved copy, which the prune keeps.
             let keep = std::collections::BTreeSet::from([(CELL.to_string(), 1)]);
-            let pruning = rig.ltx.prune_for_reload(&keep);
+            let pruning = rig.ltx.prepare_for_reload(&keep, || async { Ok(()) });
             let release = async {
                 // Give the prune the chance to list before the restore ends.
                 for _ in 0..16 {
@@ -461,5 +461,122 @@ fn a_clean_reload_prune_waits_out_the_restores_in_flight() {
             })
             .await;
         assert!(late.is_err(), "the closed gate refuses an activation");
+    });
+}
+
+/// An evicted cell and a restore of its next epoch that stalls on its first
+/// read, as on a slow bucket. Returns the gate that lets it go.
+async fn restore_stalled_on_a_slow_bucket(rig: &Rig) -> Arc<tokio::sync::Semaphore> {
+    let path = first_lifetime(rig).await;
+    synced(rig).await;
+    write(&path, "INSERT INTO t VALUES (2);");
+    synced(rig).await;
+    rig.ltx
+        .evict(CELL, 1, Retained::Base, None)
+        .await
+        .expect("eviction");
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.store.get_gate.lock().unwrap() = Some(gate.clone());
+    gate
+}
+
+async fn until_the_restore_reads(rig: &Rig) {
+    while rig.store.gated_gets.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn restore_of_epoch_two() -> ActivationOptions<'static> {
+    ActivationOptions {
+        took_over: true,
+        ..options(2, false, false)
+    }
+}
+
+/// The reload stops the resident set after the gate is shut, not before: an
+/// activation that starts while the closes run would open a database the
+/// prune has already passed.
+#[test]
+fn a_clean_reload_refuses_an_activation_while_it_stops_the_resident_set() {
+    run(async {
+        let rig = rig();
+        first_lifetime(&rig).await;
+        let keep = std::collections::BTreeSet::from([(CELL.to_string(), 1)]);
+
+        let pruned = rig
+            .ltx
+            .prepare_for_reload(&keep, || async {
+                let during = rig.ltx.activate(restore_of_epoch_two()).await;
+                assert!(
+                    during.is_err(),
+                    "an activation started while the resident set was stopping"
+                );
+                Ok(())
+            })
+            .await;
+
+        pruned.expect("the reload prepares");
+    });
+}
+
+/// The reload does not stop the resident set until the activations in flight
+/// have written their last page.
+#[test]
+fn a_clean_reload_stops_the_resident_set_after_the_restores_in_flight() {
+    run(async {
+        let rig = rig();
+        let gate = restore_stalled_on_a_slow_bucket(&rig).await;
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let restoring = async {
+            let restored = rig.ltx.activate(restore_of_epoch_two()).await;
+            finished.store(true, Ordering::SeqCst);
+            restored
+        };
+        let reloading = async {
+            until_the_restore_reads(&rig).await;
+            let keep = std::collections::BTreeSet::from([(CELL.to_string(), 1)]);
+            let reload = rig.ltx.prepare_for_reload(&keep, || async {
+                assert!(
+                    finished.load(Ordering::SeqCst),
+                    "the resident set was stopped under a restore in flight"
+                );
+                Ok(())
+            });
+            let release = async {
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                gate.add_permits(1_000);
+            };
+            futures_util::future::join(reload, release).await.0
+        };
+
+        let (restored, reloaded) = futures_util::future::join(restoring, reloading).await;
+
+        restored.expect("the restore in flight completes");
+        reloaded.expect("the reload prepares");
+    });
+}
+
+/// The reload says which activations it waits for.
+#[test]
+fn the_activations_a_clean_reload_waits_for_are_listed() {
+    run(async {
+        let rig = rig();
+        let gate = restore_stalled_on_a_slow_bucket(&rig).await;
+        assert_eq!(rig.ltx.activations_in_flight(), []);
+        let restoring = rig.ltx.activate(restore_of_epoch_two());
+        let watching = async {
+            until_the_restore_reads(&rig).await;
+            let waiting = rig.ltx.activations_in_flight();
+            gate.add_permits(1_000);
+            waiting
+        };
+
+        let (restored, waiting) = futures_util::future::join(restoring, watching).await;
+
+        restored.expect("the restore completes");
+        assert_eq!(waiting, [(CELL.to_string(), 2)]);
+        assert_eq!(rig.ltx.activations_in_flight(), []);
     });
 }
