@@ -35,6 +35,20 @@ pub(crate) fn cell_of_ltx_key<'a>(prefix: &str, key: &'a str) -> Option<&'a str>
     (!cell.is_empty() && tail.starts_with("ltx/")).then_some(cell)
 }
 
+/// The cell whose per-cell tree holds `key` as LTX: [`cell_of_ltx_key`] without
+/// the claim marker, which sits under `ltx/` as a trace of a claim and is no LTX.
+/// What the registry is audited against is the cells that have LTX.
+pub(crate) fn cell_of_ltx_object<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
+    let cell = cell_of_ltx_key(prefix, key)?;
+    let name = key
+        .strip_prefix(prefix)?
+        .strip_prefix("cells/")?
+        .split_once('/')?
+        .1
+        .strip_prefix("ltx/")?;
+    (name != celld_logic::claim_marker::MARKER_NAME).then_some(cell)
+}
+
 /// The key of a cell: the first 16 bytes of the SHA-256 of its scope.
 pub(crate) fn key_of(cell: &str) -> reg::Key {
     Sha256::digest(cell.as_bytes())[..16]
