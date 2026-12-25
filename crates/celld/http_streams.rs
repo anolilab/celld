@@ -113,8 +113,8 @@ struct TeeBranchCounters {
     orphaned: std::sync::atomic::AtomicBool,
     /// How many live holders the branch has: a response body that took it
     /// (until the body ends or is dropped) and a read in flight. A held copy is
-    /// never an orphan; one with no holder is, when its request ends, even if
-    /// it was read before.
+    /// not failed as an orphan while it is held; one with no holder is, once
+    /// its request has ended, even if it was read before.
     holders: std::sync::atomic::AtomicUsize,
     /// Set when the branch was failed or dropped and its bytes were returned
     /// to the budget: later sends are refused and later receives return
@@ -354,15 +354,15 @@ impl TeeSkewBudget {
     /// needs room that the isolate's total denies it, orphans are failed first,
     /// at once and largest first, instead of making the pump wait for the
     /// stall window. A copy with a live holder (a response body that took it, a
-    /// read in flight) is not an orphan, and any later read clears the mark.
+    /// read in flight) is not failed as one while it is held (`pick_orphans`)
+    /// and is again once its holder is gone; a read that polls after the
+    /// request ended clears the mark.
     pub(crate) fn orphan(&self, ids: (u64, u64)) {
         {
             let inner = self.inner.lock().unwrap();
             for id in [ids.0, ids.1] {
                 if let Some(counters) = inner.branches.get(&id) {
-                    if counters.holders.load(Ordering::Acquire) == 0 {
-                        counters.orphaned.store(true, Ordering::Release);
-                    }
+                    counters.orphaned.store(true, Ordering::Release);
                 }
             }
         }
@@ -4566,6 +4566,47 @@ mod tee_budget_tests {
         drop(body);
         assert_eq!(e.counters.holders.load(Ordering::Acquire), 0);
         assert_eq!(used(&budget), 0);
+    }
+
+    /// A read in flight when the request ends protects its copy only while it
+    /// lasts: once the read is dropped the copy is an orphan, and gives way at
+    /// once when room is needed.
+    #[tokio::test]
+    async fn a_copy_whose_read_is_dropped_after_its_request_ended_is_an_orphan() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let (dropped, mut dropped_state) = branch(&budget, 1);
+        let (_sibling, _sibling_state) = branch(&budget, 2);
+        let mut read = Box::pin(dropped_state.recv());
+        assert!(read.as_mut().now_or_never().is_none());
+        fill(&dropped, 10);
+        budget.orphan((1, 2));
+        let (x1, _x1_state) = branch(&budget, 3);
+        let (x2, _x2_state) = branch(&budget, 4);
+        let (y, _y_state) = branch(&budget, 5);
+        let (z, _z_state) = branch(&budget, 6);
+        fill(&x1, 32);
+        fill(&x2, 20);
+        fill(&y, 2);
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+        // While the read is in flight, the copy is not touched.
+        let held = crate::asyncrt::timeout(
+            WINDOW / 4,
+            send_http_tee_item_for_test(&service, &y, &z, Ok(vec![0; MIB])),
+        )
+        .await;
+        assert!(held.is_err(), "the pump failed a copy that is being read");
+        assert!(!dropped.counters.revoked.load(Ordering::Acquire));
+        drop(read);
+        let outcome = crate::asyncrt::timeout(
+            WINDOW / 4,
+            send_http_tee_item_for_test(&service, &y, &z, Ok(vec![0; MIB])),
+        )
+        .await
+        .expect("the pump waited for the window instead of failing the orphan");
+        assert_eq!(outcome, HttpTeeSendOutcome::Sent);
+        assert!(dropped.counters.revoked.load(Ordering::Acquire));
     }
 
     /// A copy that was read once and then abandoned has no live holder: when its
