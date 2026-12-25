@@ -174,6 +174,25 @@ stopped.
   Without an object store, it resolves after the local commit.
 - A transaction and `blockConcurrencyWhile()` have a 30-second limit. A timeout
   resets the object and rolls back an open transaction.
+- A transaction is a `blockConcurrencyWhile()` block, as in workerd. Blocks and
+  transactions start one at a time, in the order they were called. A call that
+  belongs to the block that holds the gate nests under it: one the event that
+  opened the block makes, or one a stub the block created makes. Any other call
+  waits for its turn, so a block that awaits a transaction another event starts
+  after the block began never sees it run. The block ends at the 30-second limit
+  and the object resets.
+- A call that waits for its turn is refused when its event is aborted or
+  retired, or when its client has gone before the event answered, so a client
+  that retries does not run it twice. The exception for `waitUntil` is per event,
+  not per call: an event with any `waitUntil` work keeps all its queued calls,
+  and a retry of such an event can run them twice. A block that the constructor
+  takes is never refused for a client that goes, since a half-built object
+  would be built again over what the running block changes. Only the retirement
+  of its event refuses it, and then the object is dropped for the next event to
+  build.
+- After an object is reset or aborted, every storage and SQL call of its
+  callbacks that still run fails with "storage is closed" before it queues
+  anything. An abort inside a transaction rolls it back.
 - A failed handler still waits for the durability of any value or write that it
   can expose. A celld-generated failure that exposes no object value returns
   immediately.

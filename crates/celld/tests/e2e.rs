@@ -52,6 +52,7 @@ mod e2e {
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod retire;
+    pub mod rewriter_limits;
     pub mod rpc_streams;
     pub mod runtime_pool;
     pub mod scoping;
@@ -60,6 +61,7 @@ mod e2e {
     pub mod send_email;
     pub mod sockets;
     pub mod telemetry_http;
+    pub mod transaction_overlap;
     pub mod transform_backpressure;
     pub mod version;
     pub mod version_metadata;

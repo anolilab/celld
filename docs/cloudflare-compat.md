@@ -138,6 +138,11 @@ unavailable.
   `DecompressionStream` objects. The constructor past that throws a
   `RangeError`. A stream is released when it ends, errors, or is cancelled or
   aborted, and when it is garbage collected.
+- A decompression call, `node:zlib` or a `DecompressionStream` push, produces at
+  most 128 MiB, or what the isolate has left of its backing-store budget if that
+  is less. Past it the call throws a `RangeError` and a stream ends. A
+  `DecompressionStream` that outputs more in total, over many pushes, is not
+  limited.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 

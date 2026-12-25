@@ -41,7 +41,10 @@ const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is alread
 pub(crate) const HTTP_TEE_MAX_SKEW_BYTES: u64 = 32 << 20;
 /// What all the tees of one isolate may hold together: room for two tees to sit
 /// at their own cap at once. Past this a pump waits for others to be read,
-/// whichever request they belong to; nothing is failed for it.
+/// whichever request they belong to. Orphans (copies whose request ended and
+/// that nobody reads) are failed at once to make room, and after a whole stall
+/// window without a read anywhere the deadlock breaker fails the largest unread
+/// copy; no other copy is failed for it.
 pub(crate) const HTTP_TEE_ISOLATE_BYTES: u64 = 64 << 20;
 /// The least a queued tee item is charged, whatever its length.
 const HTTP_TEE_ITEM_FLOOR_BYTES: u64 = 64;
@@ -60,9 +63,11 @@ pub(crate) const HTTP_TEE_SKEW_MESSAGE: &str =
 /// The budget shared by every tee branch one isolate creates: all of its tees
 /// draw on one total of [`HTTP_TEE_ISOLATE_BYTES`], and each tee on its own cap
 /// of [`HTTP_TEE_MAX_SKEW_BYTES`] inside it. Past either, a pump waits.
-/// `inner` makes each pump's check-add-send atomic against other pumps and
-/// against revocations, so the totals never exceed their caps and no byte is
-/// lost or double-counted. It is never held across an await or another lock.
+/// `inner` makes each pump's check-add-send atomic against other pumps, receives
+/// and revocations, so the totals never exceed their caps and no byte is lost or
+/// double-counted. It is never held across an await. It is held while a branch's
+/// queue lock is taken and while the reader of that queue is woken (a send), so
+/// nothing that runs under it may take the budget lock again.
 pub(crate) struct TeeSkewBudget {
     inner: std::sync::Mutex<TeeBudgetInner>,
     /// Wakes a pump that waits for room: a receive gave bytes back, a branch
@@ -464,8 +469,10 @@ impl TeeBranchState {
                 self.0.waiting.store(false, Ordering::Release);
             }
         }
-        let _waiting = Waiting(Arc::clone(&self.counters));
+        // Dropped in reverse: the waiting mark goes first, then the holder, whose
+        // drop wakes the pumps that wait for room, so what they look at is final.
         let _holder = TeeHolder::new(&self.counters, &self.budget);
+        let _waiting = Waiting(Arc::clone(&self.counters));
         futures_util::future::poll_fn(|context| self.poll_item(context)).await
     }
 }
@@ -484,20 +491,30 @@ impl Drop for TeeBranchState {
 /// One live holder of a branch (see `TeeBranchCounters::holders`). Counted under
 /// the budget lock, so a concurrent `orphan` either sees it or has its mark
 /// cleared here.
-struct TeeHolder(Arc<TeeBranchCounters>);
+struct TeeHolder {
+    counters: Arc<TeeBranchCounters>,
+    budget: Arc<TeeSkewBudget>,
+}
 
 impl TeeHolder {
-    fn new(counters: &Arc<TeeBranchCounters>, budget: &TeeSkewBudget) -> Self {
+    fn new(counters: &Arc<TeeBranchCounters>, budget: &Arc<TeeSkewBudget>) -> Self {
         let _inner = budget.inner.lock().unwrap();
         counters.holders.fetch_add(1, Ordering::AcqRel);
         counters.orphaned.store(false, Ordering::Release);
-        Self(Arc::clone(counters))
+        Self {
+            counters: Arc::clone(counters),
+            budget: Arc::clone(budget),
+        }
     }
 }
 
 impl Drop for TeeHolder {
     fn drop(&mut self) {
-        self.0.holders.fetch_sub(1, Ordering::AcqRel);
+        self.counters.holders.fetch_sub(1, Ordering::AcqRel);
+        // A copy with no holder and no waiting reader can be failed as an
+        // orphan: a pump that waits for room looks again now, not when its sleep
+        // ends.
+        self.budget.room.notify_waiters();
     }
 }
 
@@ -1459,9 +1476,13 @@ impl HttpStreamService {
     /// chunks drop with it. A checked-out branch (a pull is in flight) is
     /// removed instead: the in-flight pull ends terminally, its state drops
     /// on settle, and later checkouts fail closed. Either way the branch
-    /// stops buffering, which is what bounds the tee's memory.
+    /// stops buffering, which is what bounds the tee's memory. The poisoned
+    /// entry gets a whole idle timeout from now: a copy nobody read for a while
+    /// may be failed late in its life, and its reader must get `message`, not
+    /// the expiry error.
     pub(crate) fn fail_tee_branch(&self, stream_id: u64, message: String) {
         let mut drain = HttpStreamDrain::default();
+        let now_ms = self.owner.get().and_then(|owner| owner.mono_ms().ok());
         {
             let mut state = self.state.lock().unwrap();
             let Some(entry) = state.sources.get_mut(&stream_id) else {
@@ -1469,6 +1490,9 @@ impl HttpStreamService {
             };
             match &mut entry.source {
                 HttpStreamSourceSlot::Available(HttpStreamSource::TeeBranch(_)) => {
+                    if let Some(now_ms) = now_ms {
+                        entry.deadline_ms = now_ms.saturating_add(HTTP_STREAM_IDLE_TIMEOUT_MS);
+                    }
                     // The branch's queue can hold the whole budget, and its
                     // drop takes the budget lock: free it after this lock is
                     // released, like the leased branch below, not while every
@@ -2299,10 +2323,11 @@ fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
 /// may drain one fully before touching the other — so a bounded fan-out
 /// deadlocks once the lagging branch's buffer fills while the drained branch
 /// starves for the pump's next item. Skewed data still cannot grow without
-/// bound: every branch created under one request draws on the same `budget`
-/// (see [`TeeSkewBudget`]), and the send that would push the request's total
-/// past its caps waits for room, and fails its own copy only after a stall, while the others keep
-/// flowing to completion.
+/// bound: every branch the isolate creates draws on the same `budget` (see
+/// [`TeeSkewBudget`]), and the send that would push a total past its caps waits
+/// for room. It fails a copy of its own tee only after a stall, and a copy of
+/// another tee only as an orphan or as the deadlock breaker's pick, while the
+/// others keep flowing to completion.
 pub(crate) type HttpTeePump = Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2396,8 +2421,10 @@ fn choose_tee_victim(candidates: &[TeeVictimCandidate], excess: u64, stalled: bo
 /// The check, the adds and the send are one critical section on the isolate's
 /// budget, so two pumps cannot both slip past a cap, and no revocation can
 /// interleave the add with a failing send's take-back (revocations take the
-/// same lock). A concurrent receive only lowers the totals, which keeps the
-/// check conservative. The lock is never held across an await or another lock.
+/// same lock). A concurrent receive takes the same lock and only lowers the
+/// totals, which keeps the check conservative. The lock is never held across an
+/// await; it is held while the branch's queue lock is taken and its reader is
+/// woken by the send.
 ///
 /// Two caps apply: what this tee's two branches hold between them
 /// ([`HTTP_TEE_MAX_SKEW_BYTES`]) and what all the isolate's tees hold
@@ -2406,8 +2433,10 @@ fn choose_tee_victim(candidates: &[TeeVictimCandidate], excess: u64, stalled: bo
 /// is over its own cap, its other reader is starved on an empty queue, and
 /// nothing was taken from either branch for the stall window does it fail one
 /// of its own two branches (which may be this one): see `choose_tee_victim`.
-/// A tee that waits only because other tees fill the isolate never fails
-/// anything. A kill returns the victim's bytes to the totals under the budget
+/// When only the isolate's total stops it, orphans are failed first, at once
+/// (see `pick_orphans`); a tee over its own cap fails none, for they would not
+/// let it in. A tee that waits only because other tees fill the isolate never
+/// fails a copy of its own. A kill returns the victim's bytes to the totals under the budget
 /// lock, so the re-check never waits for an in-flight pull of the victim to
 /// settle, and a branch that is gone is no longer a candidate.
 async fn send_http_tee_item(
@@ -2435,6 +2464,9 @@ async fn send_http_tee_item(
     let mut idle_since = asyncrt::mono_ms();
     let mut budget_seen = branch.budget.consumed.load(Ordering::Acquire);
     let mut budget_idle_since = asyncrt::mono_ms();
+    // Whether the piece went in to a reader waiting on an empty queue, which
+    // admits it past the caps (see `tee_over`).
+    let mut admitted_starved = false;
     loop {
         // Registered before the check, so a receive between the check and the
         // wait is not missed.
@@ -2459,6 +2491,9 @@ async fn send_http_tee_item(
             } else if tee_over(&inner, branch, sibling, bytes).is_some() {
                 Outcome::Over
             } else {
+                // Read before the add, under the lock that makes the add atomic.
+                admitted_starved = branch.counters.waiting.load(Ordering::Acquire)
+                    && branch.counters.buffered.load(Ordering::Acquire) == 0;
                 inner.used += bytes;
                 branch.counters.buffered.fetch_add(bytes, Ordering::AcqRel);
                 match branch
@@ -2481,8 +2516,13 @@ async fn send_http_tee_item(
             Outcome::Sent => {
                 // A piece admitted past the isolate's total (see `tee_over`)
                 // gives orphans their end: they are failed until the total is
-                // back, so abandoned small tees cannot pile up.
-                let orphans = {
+                // back, so abandoned small tees cannot pile up. Not for a piece
+                // that a waiting reader is about to take: it is in already, the
+                // total comes back as the reader takes it, and an orphan failed
+                // for it would be lost for nothing.
+                let orphans = if admitted_starved {
+                    Vec::new()
+                } else {
                     let inner = branch.budget.inner.lock().unwrap();
                     pick_orphans(&inner, inner.used.saturating_sub(HTTP_TEE_ISOLATE_BYTES))
                 };
@@ -2494,15 +2534,22 @@ async fn send_http_tee_item(
             Outcome::Closed => return HttpTeeSendOutcome::BranchClosed,
             Outcome::Terminated => return HttpTeeSendOutcome::SourceTerminated,
             Outcome::Over => {
-                // The isolate's total is in the way: orphans give way first,
-                // at once, without the stall window.
+                // Only the isolate's total is in the way (`Some(0)`: the tee is
+                // within its own cap): orphans give way first, at once, without
+                // the stall window. A tee over its own cap is not let in by
+                // room in the isolate, so no orphan is failed for it. Checked and
+                // picked under one lock, so the pick is for what the check saw.
                 let orphans = {
                     let inner = branch.budget.inner.lock().unwrap();
-                    let over = inner
-                        .used
-                        .saturating_add(bytes)
-                        .saturating_sub(HTTP_TEE_ISOLATE_BYTES);
-                    pick_orphans(&inner, over)
+                    if tee_over(&inner, branch, sibling, bytes) == Some(0) {
+                        let over = inner
+                            .used
+                            .saturating_add(bytes)
+                            .saturating_sub(HTTP_TEE_ISOLATE_BYTES);
+                        pick_orphans(&inner, over)
+                    } else {
+                        Vec::new()
+                    }
                 };
                 if !orphans.is_empty() {
                     for orphan in orphans {
@@ -2624,8 +2671,8 @@ fn pick_orphans(inner: &TeeBudgetInner, over: u64) -> Vec<u64> {
 
 /// Two cases let one tee's state touch another tee's copy, and no others.
 /// The first: orphans (see `pick_orphans`) are failed first, at once, whenever
-/// the isolate's total is what stops a pump, because their request is gone and
-/// nobody is known to want them. The second is the deadlock breaker below.
+/// the isolate's total is all that stops a pump (its own tee is within its cap),
+/// because their request is gone and nobody is known to want them. The second is the deadlock breaker below.
 ///
 /// The deadlock breaker, the second case. Every tee in the isolate can sit under its own cap while together
 /// they fill the isolate (three tees each reading one copy first, each holding
@@ -2954,6 +3001,14 @@ pub(crate) fn prepare_http_stream_tee(
                 break;
             };
             match event {
+                // An empty chunk carries nothing for either branch, and charged
+                // as the floor it would make a tee that holds exactly its cap
+                // wait out the stall window for it.
+                HttpTransferredEvent::Chunk(bytes) if bytes.is_empty() => {
+                    // A source that is always ready with empty chunks never
+                    // returns to the runtime otherwise.
+                    tokio::task::consume_budget().await;
+                }
                 HttpTransferredEvent::Chunk(bytes) => {
                     let Some((first, second)) = fan_out_http_tee_item(
                         &service,
@@ -3019,10 +3074,21 @@ mod tee_budget_tests {
     /// The stall window the tests run with.
     const WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 
+    /// The stall window of a test that must never reach it: the whole suite runs
+    /// on a shared, loaded machine, so what such a test asserts is that the pump
+    /// did not wait for the window, which a window this long makes plain
+    /// whatever the scheduling does.
+    const WIDE_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
+
     /// A budget with the test window; every test has its own, so the windows of
     /// tests running in parallel never touch each other.
     fn test_budget() -> Arc<TeeSkewBudget> {
         Arc::new(TeeSkewBudget::with_stall(WINDOW))
+    }
+
+    /// A budget whose window a pump is not expected to wait out.
+    fn wide_budget() -> Arc<TeeSkewBudget> {
+        Arc::new(TeeSkewBudget::with_stall(WIDE_WINDOW))
     }
 
     /// A branch registered with `budget`, as `prepare_http_stream_tee` does,
@@ -3682,11 +3748,14 @@ mod tee_budget_tests {
     /// The breaker runs on the isolate's idle time, not the tee's: a pump whose
     /// own tee has been quiet for a whole window, while another tee's reader took
     /// something halfway through it, wakes when the isolate's window ends (one
-    /// and a half windows in), not a whole window after its own.
+    /// and a half windows in), not a whole window after its own (two windows in).
+    /// The window is long enough that scheduling delays on a loaded machine stay
+    /// well inside the gap between those two moments.
     #[tokio::test]
     async fn the_breaker_sleeps_until_the_isolates_window_ends_not_the_tees() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = test_budget();
+        let window = std::time::Duration::from_secs(6);
+        let budget = Arc::new(TeeSkewBudget::with_stall(window));
         let mut tees = Vec::new();
         for tee in 0..3_u64 {
             let (u, u_state) = branch(&budget, 10 + tee * 2);
@@ -3702,46 +3771,56 @@ mod tee_budget_tests {
         assert!(waiting.as_mut().now_or_never().is_none());
         // Halfway through the window another tee's reader takes something, which
         // restarts the isolate's window and not this tee's.
-        let early = crate::asyncrt::timeout(WINDOW / 2, &mut waiting).await;
+        let early = crate::asyncrt::timeout(window / 2, &mut waiting).await;
         assert!(early.is_err());
         assert!(bystander_state.recv().now_or_never().is_some());
-        let outcome = crate::asyncrt::timeout(WINDOW * 2, &mut waiting)
+        let outcome = crate::asyncrt::timeout(window * 2, &mut waiting)
             .await
             .expect("the isolate deadlocked");
         assert_eq!(outcome, HttpTeeSendOutcome::Sent);
         let elapsed = crate::asyncrt::mono_ms() - started;
+        let window_ms = window.as_millis() as u64;
         assert!(
-            elapsed < WINDOW.as_millis() as u64 * 9 / 5,
+            elapsed < window_ms * 37 / 20,
             "the breaker fired a window late: {elapsed} ms"
         );
-        assert!(elapsed >= WINDOW.as_millis() as u64 * 14 / 10);
+        assert!(elapsed >= window_ms * 14 / 10);
     }
 
-    /// A notify that lands between a pump's check and its wait is not lost: the
-    /// pump registers for it before it looks, so freeing room from another
-    /// thread never leaves it asleep for a whole window.
+    /// A receive wakes a pump that waits for room, whichever thread takes it, and
+    /// one that lands between a pump's check and its wait is not lost either: the
+    /// pump registers for the wake-up before it looks. The stall window is long,
+    /// so a pump that is not woken by the receive sleeps past the test's bound.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn room_freed_while_a_pump_checks_is_never_missed() {
         crate::asyncrt::install_test_host_runtime();
-        for _ in 0..200 {
+        let bound = std::time::Duration::from_secs(5);
+        for round in 0..200 {
             let budget = Arc::new(TeeSkewBudget::with_stall(std::time::Duration::from_secs(
                 30,
             )));
             let (a, mut a_state) = branch(&budget, 1);
             let (b, _b_state) = branch(&budget, 2);
             fill(&a, 32);
+            let mut waiting = std::pin::pin!(send_to(&b, &a, Ok(vec![0; MIB])));
+            let parked = round % 2 == 0;
+            if parked {
+                // The pump has looked and is asleep when the room is freed.
+                assert!(waiting.as_mut().now_or_never().is_none());
+            }
+            // Taken without a read future, so no holder is dropped, and the branch
+            // outlives the pump (its drop wakes pumps too): the only wake-up the
+            // pump can get is the receive's own.
             let freer = crate::asyncrt::spawn(async move {
                 tokio::task::yield_now().await;
-                a_state.recv().now_or_never();
+                futures_util::future::poll_fn(|context| a_state.poll_item(context)).now_or_never();
+                a_state
             });
-            let outcome = crate::asyncrt::timeout(
-                std::time::Duration::from_secs(5),
-                send_to(&b, &a, Ok(vec![0; MIB])),
-            )
-            .await
-            .expect("a pump slept through the room that freed");
+            let outcome = crate::asyncrt::timeout(bound, &mut waiting)
+                .await
+                .expect("a pump slept through the room that freed");
             assert_eq!(outcome, HttpTeeSendOutcome::Sent);
-            let _ = freer.await;
+            drop(freer.await);
         }
     }
 
@@ -4197,12 +4276,15 @@ mod tee_budget_tests {
     }
 
     /// Two requests that each read one copy of a 32 MiB body first both finish
-    /// without waiting for the stall window: the starved reader's piece is let in
-    /// when the lagging copy has just filled the tee's cap.
+    /// without waiting for the stall window. The copy read first is the first
+    /// branch the pump sends to, so the starved-reader rule is not what lets
+    /// them through (`a_body_of_the_cap_read_second_branch_first_does_not_wait_for_the_window`
+    /// proves that rule): this is the budget arithmetic of two tees that fill
+    /// the isolate to the byte.
     #[tokio::test]
     async fn two_read_first_tees_of_32_mib_both_finish_without_the_window() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = test_budget();
+        let budget = wide_budget();
         let service = Arc::new(HttpStreamService::default());
         let termination = HttpStreamTermination::new();
         let (a1, mut a1_state) = branch(&budget, 1);
@@ -4220,7 +4302,7 @@ mod tee_budget_tests {
             read_bytes(&mut a2_state, size),
         );
         assert!(
-            crate::asyncrt::mono_ms() - started < WINDOW.as_millis() as u64 / 2,
+            crate::asyncrt::mono_ms() - started < WIDE_WINDOW.as_millis() as u64 / 2,
             "waited for the stall window"
         );
         assert_eq!((got_one, got_two), (size, size));
@@ -4285,7 +4367,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn a_body_of_exactly_the_cap_fits_when_a_short_chunk_was_cut_off() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = test_budget();
+        let budget = wide_budget();
         let service = Arc::new(HttpStreamService::default());
         let (read_first, mut read_state) = branch(&budget, 1);
         let (lagging, _lagging_state) = branch(&budget, 2);
@@ -4293,7 +4375,7 @@ mod tee_budget_tests {
         let size = 32 * MIB;
         let chunks = cut_body(size);
         let started = crate::asyncrt::mono_ms();
-        let (sent, got) = crate::asyncrt::timeout(WINDOW * 3, async {
+        let (sent, got) = crate::asyncrt::timeout(WIDE_WINDOW * 3, async {
             tokio::join!(
                 pump_chunks(service, read_first, lagging, &chunks),
                 read_to_end(&mut read_state),
@@ -4302,7 +4384,7 @@ mod tee_budget_tests {
         .await
         .expect("the body did not arrive");
         assert!(
-            crate::asyncrt::mono_ms() - started < WINDOW.as_millis() as u64 / 2,
+            crate::asyncrt::mono_ms() - started < WIDE_WINDOW.as_millis() as u64 / 2,
             "waited for the stall window"
         );
         assert_eq!(sent, Some((true, true)));
@@ -4318,7 +4400,7 @@ mod tee_budget_tests {
     #[tokio::test]
     async fn two_bodies_of_exactly_the_cap_fit_the_isolate_with_short_chunks_cut_off() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = test_budget();
+        let budget = wide_budget();
         let service = Arc::new(HttpStreamService::default());
         let (a1, mut a1_state) = branch(&budget, 1);
         let (b1, _b1_state) = branch(&budget, 2);
@@ -4327,7 +4409,7 @@ mod tee_budget_tests {
         let size = 32 * MIB;
         let chunks = cut_body(size);
         let started = crate::asyncrt::mono_ms();
-        let (one, two, got_one, got_two) = crate::asyncrt::timeout(WINDOW * 3, async {
+        let (one, two, got_one, got_two) = crate::asyncrt::timeout(WIDE_WINDOW * 3, async {
             tokio::join!(
                 pump_chunks(Arc::clone(&service), a1, b1, &chunks),
                 pump_chunks(Arc::clone(&service), a2, b2, &chunks),
@@ -4338,7 +4420,7 @@ mod tee_budget_tests {
         .await
         .expect("the bodies did not arrive");
         assert!(
-            crate::asyncrt::mono_ms() - started < WINDOW.as_millis() as u64 / 2,
+            crate::asyncrt::mono_ms() - started < WIDE_WINDOW.as_millis() as u64 / 2,
             "waited for the stall window"
         );
         assert_eq!((one, two), (Some((true, true)), Some((true, true))));
@@ -4570,11 +4652,13 @@ mod tee_budget_tests {
 
     /// A read in flight when the request ends protects its copy only while it
     /// lasts: once the read is dropped the copy is an orphan, and gives way at
-    /// once when room is needed.
+    /// once when room is needed. The pump that was waiting while the read lived is
+    /// woken by the drop itself: one send stays pending across it, and nothing
+    /// else sends or reads afterwards.
     #[tokio::test]
     async fn a_copy_whose_read_is_dropped_after_its_request_ended_is_an_orphan() {
         crate::asyncrt::install_test_host_runtime();
-        let budget = test_budget();
+        let budget = wide_budget();
         let service = Arc::new(HttpStreamService::default());
         let (dropped, mut dropped_state) = branch(&budget, 1);
         let (_sibling, _sibling_state) = branch(&budget, 2);
@@ -4591,20 +4675,21 @@ mod tee_budget_tests {
         fill(&y, 2);
         assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
         // While the read is in flight, the copy is not touched.
-        let held = crate::asyncrt::timeout(
-            WINDOW / 4,
-            send_http_tee_item_for_test(&service, &y, &z, Ok(vec![0; MIB])),
-        )
-        .await;
-        assert!(held.is_err(), "the pump failed a copy that is being read");
+        let mut waiting = std::pin::pin!(send_http_tee_item_for_test(
+            &service,
+            &y,
+            &z,
+            Ok(vec![0; MIB])
+        ));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "the pump failed a copy that is being read"
+        );
         assert!(!dropped.counters.revoked.load(Ordering::Acquire));
         drop(read);
-        let outcome = crate::asyncrt::timeout(
-            WINDOW / 4,
-            send_http_tee_item_for_test(&service, &y, &z, Ok(vec![0; MIB])),
-        )
-        .await
-        .expect("the pump waited for the window instead of failing the orphan");
+        let outcome = crate::asyncrt::timeout(std::time::Duration::from_secs(5), &mut waiting)
+            .await
+            .expect("the pump slept on after the read that held the copy was dropped");
         assert_eq!(outcome, HttpTeeSendOutcome::Sent);
         assert!(dropped.counters.revoked.load(Ordering::Acquire));
     }
@@ -4637,5 +4722,235 @@ mod tee_budget_tests {
         .expect("the pump waited for the window instead of failing the orphan");
         assert_eq!(outcome, HttpTeeSendOutcome::Sent);
         assert!(abandoned.counters.revoked.load(Ordering::Acquire));
+    }
+
+    /// A tee blocked by its own cap does not get room from an orphan: failing one
+    /// frees nothing that lets the pump in, so the copy kept by an earlier
+    /// request survives however full the isolate is.
+    #[tokio::test]
+    async fn a_tee_over_its_own_cap_fails_no_orphan() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let (kept, _kept_state) = branch(&budget, 1);
+        let (_kept_sibling, _kept_sibling_state) = branch(&budget, 2);
+        let (download, _download_state) = branch(&budget, 3);
+        let (download_sibling, _download_sibling_state) = branch(&budget, 4);
+        // A copy of 32 MiB kept in a global, its request long over.
+        fill(&kept, 32);
+        budget.orphan((1, 2));
+        // A download whose tee holds its own 32 MiB: the isolate is full too.
+        fill(&download, 32);
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+        let mut waiting = std::pin::pin!(send_http_tee_item_for_test(
+            &service,
+            &download,
+            &download_sibling,
+            Ok(vec![0; MIB]),
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        assert!(
+            !kept.counters.revoked.load(Ordering::Acquire),
+            "an orphan was failed although that cannot let the pump in"
+        );
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+    }
+
+    /// The pump drops an empty chunk: a tee holding exactly its cap does not wait
+    /// out the stall window for the floor an empty chunk would cost.
+    #[tokio::test]
+    async fn an_empty_chunk_at_exactly_the_cap_does_not_wait() {
+        crate::asyncrt::install_test_host_runtime();
+        let service = http_stream_service();
+        let budget = wide_budget();
+        // 16 MiB on each branch is 32 MiB held, exactly the cap; then an empty
+        // chunk, then the end of the body.
+        let mut chunks: Vec<Result<Vec<u8>, String>> = (0..16).map(|_| Ok(vec![0; MIB])).collect();
+        chunks.push(Ok(Vec::new()));
+        let id = register_http_stream(HttpStreamSource::Stream(Box::pin(
+            futures_util::stream::iter(chunks),
+        )))
+        .expect("the service registers the source");
+        let source = service.checkout_transfer(id, None).expect("checks out");
+        let (ids, pump) = prepare_http_stream_tee(&service, Arc::clone(&budget), source)
+            .expect("the tee is prepared");
+        crate::asyncrt::timeout(std::time::Duration::from_secs(5), pump)
+            .await
+            .expect("the pump waited for the stall window on an empty chunk");
+        assert_eq!(used(&budget), HTTP_TEE_MAX_SKEW_BYTES);
+        service.cancel_source(ids.0);
+        service.cancel_source(ids.1);
+    }
+
+    /// A body of exactly the cap, read second branch first: the lagging first
+    /// copy fills the tee's cap, and the starved reader's last piece is let in
+    /// at once. Without that rule the pump waits out the stall window and then
+    /// fails the lagging copy.
+    #[tokio::test]
+    async fn a_body_of_the_cap_read_second_branch_first_does_not_wait_for_the_window() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = wide_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let (lagging, _lagging_state) = branch(&budget, 1);
+        let (read_first, mut read_state) = branch(&budget, 2);
+        let size = 32 * MIB;
+        let (sent, got) = crate::asyncrt::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                fan_out_http_tee_item(
+                    &service,
+                    &lagging,
+                    &read_first,
+                    7,
+                    Ok(vec![0; size]),
+                    &termination,
+                ),
+                read_bytes(&mut read_state, size),
+            )
+        })
+        .await
+        .expect("the pump waited for the stall window");
+        assert_eq!(sent, Some((true, true)));
+        assert_eq!(got, size);
+        assert!(!lagging.counters.revoked.load(Ordering::Acquire));
+    }
+
+    /// A copy that was failed stays registered for a whole idle timeout, so its
+    /// reader gets the budget's error and not "expired or is not registered":
+    /// failing it counts as activity on its entry.
+    #[tokio::test]
+    async fn a_failed_copy_is_kept_for_a_whole_idle_timeout() {
+        crate::asyncrt::install_test_host_runtime();
+        let service = http_stream_service();
+        let budget = test_budget();
+        let id = 9_999_021;
+        let (_handle, state) = branch(&budget, id);
+        let near = crate::asyncrt::mono_ms() + 10_000;
+        service.state.lock().unwrap().sources.insert(
+            id,
+            HttpStreamEntry::new(1, near, HttpStreamSource::TeeBranch(state)),
+        );
+        let before = crate::asyncrt::mono_ms();
+        fail_tee_victim(&service, &budget, id, HTTP_TEE_SKEW_MESSAGE);
+        let deadline = service
+            .state
+            .lock()
+            .unwrap()
+            .sources
+            .get(&id)
+            .map(|entry| entry.deadline_ms)
+            .expect("the failed copy is still registered");
+        assert!(
+            deadline >= before + HTTP_STREAM_IDLE_TIMEOUT_MS,
+            "the failed copy expires {} ms after it was failed",
+            deadline.saturating_sub(before)
+        );
+        service.cancel_source(id);
+    }
+
+    /// A copy kept by an earlier request (an orphan of 32 MiB) next to a second
+    /// tee that sends a `size` byte body in 64 KiB chunks, with the copy of
+    /// `read_branch` really read while the other lags. The starved reader's piece
+    /// is admitted by rule, which can put the isolate one chunk over its total
+    /// until the reader takes it; that must not cost the kept copy its life,
+    /// since the piece is already in.
+    async fn a_kept_copy_survives_a_tee_whose_reader_is_admitted(size: usize, read_second: bool) {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let termination = HttpStreamTermination::new();
+        let (first, mut first_state) = branch(&budget, 1);
+        let (second, mut second_state) = branch(&budget, 2);
+        let (kept, _kept_state) = branch(&budget, 3);
+        let (_kept_sibling, _kept_sibling_state) = branch(&budget, 4);
+        fill(&kept, 32);
+        budget.orphan((3, 4));
+        let chunk = 64 << 10;
+        let pump = async {
+            let mut sent = 0;
+            while sent < size {
+                let length = chunk.min(size - sent);
+                let result = fan_out_http_tee_item(
+                    &service,
+                    &first,
+                    &second,
+                    7,
+                    Ok(vec![0; length]),
+                    &termination,
+                )
+                .await;
+                assert!(result.is_some());
+                sent += length;
+            }
+        };
+        let reader_state = if read_second {
+            &mut second_state
+        } else {
+            &mut first_state
+        };
+        crate::asyncrt::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(pump, read_bytes(reader_state, size))
+        })
+        .await
+        .expect("the reader did not get the whole body");
+        assert!(
+            !kept.counters.revoked.load(Ordering::Acquire),
+            "the kept copy was failed for a piece that was already in"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_survives_a_32_mib_body_read_second_branch_first() {
+        a_kept_copy_survives_a_tee_whose_reader_is_admitted(32 * MIB, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_survives_a_32_mib_body_read_first_branch_first() {
+        a_kept_copy_survives_a_tee_whose_reader_is_admitted(32 * MIB, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_survives_a_33_mib_body_read_second_branch_first() {
+        a_kept_copy_survives_a_tee_whose_reader_is_admitted(33 * MIB, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_survives_a_33_mib_body_read_first_branch_first() {
+        a_kept_copy_survives_a_tee_whose_reader_is_admitted(33 * MIB, false).await;
+    }
+
+    /// A source that is always ready with empty chunks does not keep the pump on
+    /// its thread for ever: the pump spends its share of the runtime's budget on
+    /// each, so another task runs before it has read them all.
+    #[tokio::test]
+    async fn a_source_of_empty_chunks_does_not_starve_the_runtime() {
+        crate::asyncrt::install_test_host_runtime();
+        let service = http_stream_service();
+        let budget = wide_budget();
+        let other_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_before_the_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut left = 100_000_u32;
+        let (flag, record) = (Arc::clone(&other_ran), Arc::clone(&ran_before_the_end));
+        let source: HttpChunkStream = Box::pin(futures_util::stream::poll_fn(move |_| {
+            if left == 0 {
+                record.store(flag.load(Ordering::SeqCst), Ordering::SeqCst);
+                return std::task::Poll::Ready(None);
+            }
+            left -= 1;
+            std::task::Poll::Ready(Some(Ok(Vec::new())))
+        }));
+        let id = register_http_stream(HttpStreamSource::Stream(source))
+            .expect("the service registers the source");
+        let source = service.checkout_transfer(id, None).expect("checks out");
+        let (_ids, pump) =
+            prepare_http_stream_tee(&service, budget, source).expect("the tee is prepared");
+        // Polled by one task, so the only way the second future runs before the
+        // first has read everything is the first returning to the runtime.
+        let flag = Arc::clone(&other_ran);
+        tokio::join!(pump, async move { flag.store(true, Ordering::SeqCst) });
+        assert!(
+            ran_before_the_end.load(Ordering::SeqCst),
+            "the pump read every empty chunk before another task could run"
+        );
     }
 }

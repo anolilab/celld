@@ -152,64 +152,6 @@ export default {
       ctx.waitUntil(count(copy.body).catch(() => {}));
       return new Response(res.body);
     }
-    if (pathname === "/keep") {
-      // A copy kept in a global and read by a later event.
-      const res = await fetch(new URL("/big", request.url));
-      kept.copy = res.clone();
-      return Response.json({ a: await count(res.body) });
-    }
-    if (pathname === "/kept") return Response.json({ a: await count(kept.copy.body) });
-    if (pathname === "/shared") {
-      // Two events sharing one in-flight fetch, each reading a clone.
-      inflight ??= fetch(new URL("/big", request.url));
-      const copy = (await inflight).clone();
-      return Response.json({ a: await count(copy.body) });
-    }
-    if (pathname === "/late-arm") {
-      // A reaction that tees after the request that armed it has ended.
-      const res = await fetch(new URL("/big", request.url));
-      new Promise((resolve) => (gate = resolve)).then(() => {
-        kept.late = res.body.tee();
-      });
-      return Response.json({ armed: true });
-    }
-    if (pathname === "/late-fire") {
-      gate();
-      await sleep(100);
-      return Response.json({ fired: true });
-    }
-    if (pathname === "/late-read") {
-      const [x, y] = kept.late;
-      return Response.json({ a: await message(count(x)), b: await message(count(y)) });
-    }
-    if (pathname === "/big") return new Response(new Uint8Array(8 << 20));
-    if (pathname === "/abandon") {
-      // A fetch response is cloned and only the original is read: the copy
-      // is dropped unread, and must not outlive the request.
-      const res = await fetch(new URL("/big", request.url));
-      const copy = res.clone();
-      void copy;
-      return Response.json({ a: await count(res.body) });
-    }
-    if (pathname === "/handback") {
-      // One copy is the answer, the other is drained after it.
-      const res = await fetch(new URL("/big", request.url));
-      const copy = res.clone();
-      ctx.waitUntil(count(copy.body).catch(() => {}));
-      return new Response(res.body);
-    }
-    if (pathname === "/relay") {
-      // One copy goes on to another request while the original is read.
-      const res = await fetch(new URL("/big", request.url));
-      const copy = res.clone();
-      const echoed = await fetch(new URL("/echo", request.url), {
-        method: "POST",
-        body: copy.body,
-        duplex: "half",
-      });
-      const [a, b] = await Promise.all([count(res.body), count(echoed.body)]);
-      return Response.json({ a, b });
-    }
     return new Response("no route", { status: 404 });
   },
 };
