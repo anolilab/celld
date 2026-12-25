@@ -3,6 +3,7 @@
 mod e2e {
     pub mod ai;
     pub mod alarms;
+    pub mod assets_binding;
     pub mod body_clone;
     pub mod boot_recovery_kill;
     pub mod burst_lease;
