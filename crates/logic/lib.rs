@@ -8050,6 +8050,8 @@ fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
 #[cfg(test)]
 mod absent_log_tests;
 #[cfg(test)]
+mod alarm_coverage_model;
+#[cfg(test)]
 mod alarm_tests;
 #[cfg(test)]
 mod dead_owner_tests;

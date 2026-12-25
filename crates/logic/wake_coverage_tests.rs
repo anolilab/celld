@@ -1,3 +1,6 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+
 //! Coverage of an armed alarm by a durable wake entry, and what a report of
 //! it may and may not do to the cell it describes.
 
