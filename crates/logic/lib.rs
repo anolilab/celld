@@ -754,6 +754,9 @@ struct ShedCut {
     bytes: u64,
     /// The residency the cut was taken at.
     cells: usize,
+    /// Of those, cells still on their way in (`unweighed_cells`): counted as
+    /// occupied, but holding no memory in `bytes` yet.
+    unweighed: usize,
 }
 
 /// All authoritative coordination state for the first vertical slice.
@@ -7037,7 +7040,19 @@ impl State {
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
             let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
-            if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
+            // A cell on its way in at the cut whose memory has landed since
+            // hides what the cut gave back: one cell left, one arrived, and
+            // the sample reads flat. Judged on that, the stop held the latch
+            // with no cut left to measure, and nothing changed again. Such a
+            // cut says nothing about yield, so take a fresh one. Admission is
+            // closed while latched, so this re-cuts only as often as cells
+            // already in flight land.
+            let landed_since = self.unweighed_cells() < cut.unweighed;
+            if cut_landed
+                && !rose
+                && !landed_since
+                && !self.shedding_can_reach_resume_line(cut, sample_bytes)
+            {
                 return;
             }
         }
@@ -7049,8 +7064,27 @@ impl State {
             metric,
             bytes: sample_bytes,
             cells: load.resident_cells,
+            unweighed: self.unweighed_cells(),
         });
         self.shed_toward_floor(effects);
+    }
+
+    /// Cells that count as occupied but are still on their way in:
+    /// acquiring, restoring or starting, before their database and heap are
+    /// open, so a memory sample holds nothing of theirs yet.
+    fn unweighed_cells(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Acquiring { dormant: false, .. }
+                        | Phase::ReconcilingAcquire { dormant: false, .. }
+                        | Phase::Restoring { .. }
+                        | Phase::Starting { .. }
+                )
+            })
+            .count()
     }
 
     /// Is there a heap this walk down can still take back whole?
@@ -8095,6 +8129,8 @@ mod session_leave_tests;
 mod session_take_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod shed_recut_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
