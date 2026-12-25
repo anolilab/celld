@@ -1801,6 +1801,10 @@ enum WsAdmit {
 pub struct WsBacklog {
     queued: std::sync::atomic::AtomicUsize,
     overflowed: std::sync::atomic::AtomicBool,
+    /// When the backlog filled, set before `overflowed` is, so whoever sees the
+    /// flag finds the time. The overflow is final for the socket: nothing resets
+    /// either, later frames are dropped and a close takes their place.
+    overflowed_at: std::sync::OnceLock<tokio::time::Instant>,
     /// Whether a close was admitted: later ones are dropped.
     close_admitted: std::sync::atomic::AtomicBool,
     /// Wakes whoever waits for the backlog to fill, so a write already in
@@ -1839,6 +1843,7 @@ impl WsBacklog {
         if admitted {
             return WsAdmit::Send;
         }
+        self.overflowed_at.get_or_init(tokio::time::Instant::now);
         if self.overflowed.swap(true, Ordering::SeqCst) {
             return WsAdmit::Drop;
         }
@@ -1865,6 +1870,11 @@ impl WsBacklog {
     /// should not be waited on for long.
     pub fn is_overflowed(&self) -> bool {
         self.overflowed.load(Ordering::SeqCst)
+    }
+
+    /// When the backlog filled, `None` while it has not.
+    pub fn overflowed_at(&self) -> Option<tokio::time::Instant> {
+        self.overflowed_at.get().copied()
     }
 
     pub fn queued(&self) -> usize {
