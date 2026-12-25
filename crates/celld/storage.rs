@@ -925,29 +925,31 @@ fn renames_its_shadow_tables(sql: &str) -> bool {
     let Some(module) = sql_name(&mut rest) else {
         return false;
     };
-    (module.eq_ignore_ascii_case("fts5") || module.eq_ignore_ascii_case("fts5vocab"))
-        && skip_sql_trivia(&mut rest).is_some_and(|()| rest.starts_with('('))
+    (module.eq_ignore_ascii_case("fts5") || module.eq_ignore_ascii_case("fts5vocab")) && {
+        skip_sql_trivia(&mut rest);
+        rest.starts_with('(')
+    }
 }
 
-/// Skip whitespace and comments. `None` for a comment that never ends.
-fn skip_sql_trivia(rest: &mut &str) -> Option<()> {
+/// Skip whitespace and comments. A block comment that never ends runs to the
+/// end of the statement.
+fn skip_sql_trivia(rest: &mut &str) {
     loop {
         let trimmed = rest.trim_start();
         if let Some(line) = trimmed.strip_prefix("--") {
             *rest = line.find('\n').map_or("", |end| &line[end..]);
         } else if let Some(block) = trimmed.strip_prefix("/*") {
-            // An unterminated block comment runs to the end of the statement.
             *rest = block.find("*/").map_or("", |end| &block[end + 2..]);
         } else {
             *rest = trimmed;
-            return Some(());
+            return;
         }
     }
 }
 
 /// The next bare word (identifier characters only), after trivia.
 fn sql_word<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    skip_sql_trivia(rest)?;
+    skip_sql_trivia(rest);
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()))
         .unwrap_or(rest.len());
@@ -961,7 +963,7 @@ fn sql_word<'a>(rest: &mut &'a str) -> Option<&'a str> {
 
 /// The next name, bare or quoted, with its quotes taken off, after trivia.
 fn sql_name(rest: &mut &str) -> Option<String> {
-    skip_sql_trivia(rest)?;
+    skip_sql_trivia(rest);
     let close = match rest.chars().next()? {
         '"' => '"',
         '`' => '`',
@@ -989,11 +991,12 @@ fn sql_name(rest: &mut &str) -> Option<String> {
 /// Take a `.` after trivia, if the next token is one.
 fn strip_sql_dot(rest: &mut &str) -> bool {
     let mut look = *rest;
-    if skip_sql_trivia(&mut look).is_some() && look.starts_with('.') {
-        *rest = &look[1..];
-        return true;
-    }
-    false
+    skip_sql_trivia(&mut look);
+    let Some(after) = look.strip_prefix('.') else {
+        return false;
+    };
+    *rest = after;
+    true
 }
 
 fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
