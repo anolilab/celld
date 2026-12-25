@@ -218,6 +218,17 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- A Queue batch whose message bodies do not fit the consumer isolate's budget,
+  or that finds no stateless slot to run in, is refused before the handler runs.
+  That is not a delivery, so the broker releases the lease without spending an
+  attempt and offers the batch again after a delay that doubles from one second
+  (five seconds when the node had no slot) up to five minutes. The free
+  releases stop after six refusals in a row, or one minute after the first:
+  each further refusal spends an attempt, so a batch that never fits reaches
+  `max_retries` and its dead-letter queue instead of waiting for retention. A
+  batch whose bodies exceed the whole budget spends the attempt at once. A
+  handler that throws, `retry()` and a lease that expires unsettled still spend
+  an attempt, and a delivery that runs clears the count.
 
 ## WebSockets
 

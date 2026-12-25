@@ -2717,6 +2717,21 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
     };
     let result = match result {
         Ok(result) => result,
+        Err(error) if celld::js::queue_refusal(&error).is_some() => {
+            let refusal = celld::js::queue_refusal(&error).expect("checked above");
+            let action =
+                release_refused_batch(app, &scope, &queue, &lease_id, &leases, refusal).await;
+            tracing::warn!(
+                %scope,
+                %queue,
+                %script,
+                %error,
+                ?refusal,
+                ?action,
+                "Queue batch refused for want of capacity; the action says whether its lease was released or its attempt charged"
+            );
+            return;
+        }
         Err(error) => {
             tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
             return;
@@ -2787,6 +2802,93 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
             %error,
             "Queue settlement dispatcher dropped; its lease will expire"
         ),
+    }
+}
+
+/// Report a refused batch to the queue cell, which decides whether the lease is
+/// released without spending an attempt or the attempt is charged.
+///
+/// The request carries the settlement's own fence, the lease id and every
+/// member's identity, sequence and generation, so a report that lost a race
+/// with a newer lease clears nothing. A report that fails is logged and the
+/// lease is left to expire, which costs the attempt this path exists to save;
+/// the message is never dropped.
+async fn release_refused_batch(
+    app: AppHandle,
+    scope: &str,
+    queue: &str,
+    lease_id: &str,
+    leases: &[celld::host_channels::QueueLeaseRef],
+    refusal: celld::js::QueueRefusal,
+) -> Option<String> {
+    let (kind, unfittable) = match refusal {
+        celld::js::QueueRefusal::Budget { unfittable } => ("budget", unfittable),
+        celld::js::QueueRefusal::Pressure => ("pressure", false),
+    };
+    let body = serde_json::json!({
+        "leaseId": lease_id,
+        "leases": leases,
+        "kind": kind,
+        "unfittable": unfittable,
+    });
+    let body = celld::js::RequestBody::Bytes(body.to_string().into_bytes().into());
+    let (reply, receive) = oneshot::channel();
+    dispatch_do_call(
+        app,
+        DoCallReq {
+            request_id: None,
+            cancel: None,
+            deliver_abort_to_handler: false,
+            scope: scope.to_string(),
+            name: None,
+            url: "https://queue.celld.internal/__qRefuse".to_string(),
+            method: "POST".to_string(),
+            body_guard: celld::js::RequestBodyGuard::of(&body),
+            body,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            reply,
+            order: None,
+            parent: None,
+            // The host's own call, like the settlement: the queue cell answers
+            // only calls the host marks.
+            operator_ingress: true,
+        },
+    )
+    .await;
+    match receive.await {
+        Ok(Ok(response)) if (200..300).contains(&response.status) => Some(
+            serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|body| body.get("action")?.as_str().map(str::to_string))
+                .unwrap_or_else(|| "released".to_string()),
+        ),
+        Ok(Ok(response)) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                status = response.status,
+                "Queue refusal report was refused; its lease will expire"
+            );
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                %error,
+                "Queue refusal report routing failed; its lease will expire"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                %error,
+                "Queue refusal report dispatcher dropped; its lease will expire"
+            );
+            None
+        }
     }
 }
 

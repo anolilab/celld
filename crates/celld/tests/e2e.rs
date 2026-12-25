@@ -54,6 +54,7 @@ mod e2e {
     pub mod operator_branches;
     pub mod operator_token;
     pub mod ownership;
+    pub mod queue_refusal;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod retire;

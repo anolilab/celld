@@ -8841,7 +8841,7 @@ class __QueueCell {
   _matchingLease(body) {
     if (typeof body.leaseId !== "string" || !Array.isArray(body.leases)) return null;
     const matchQuery =
-      `SELECT seq, id, attempts, lease_generation, purge_on_settle
+      `SELECT seq, id, attempts, visible_at, lease_generation, purge_on_settle
          FROM ${__QUEUE_MESSAGES}
         WHERE lease_id = ?
         ORDER BY seq`;
@@ -8866,6 +8866,87 @@ class __QueueCell {
       })),
     });
     return matches ? rows : null;
+  }
+
+  _refusalPolicy(now, kind, unfittable) {
+    const count = Number(this._meta("refusal_count") ?? "0");
+    const startedAt = Number(this._meta("refusal_started_at") ?? "0");
+    const at = Number(this._meta("refusal_at") ?? "0");
+    const priorKind = this._meta("refusal_kind");
+    const known = Number.isSafeInteger(count) && count > 0 &&
+      Number.isSafeInteger(startedAt) && startedAt > 0 &&
+      Number.isSafeInteger(at) && at > 0 &&
+      (priorKind === "budget" || priorKind === "pressure");
+    return __queuePolicy({
+      op: "refusal",
+      now,
+      kind,
+      unfittable,
+      priorCount: known ? count : null,
+      priorKind: known ? priorKind : null,
+      priorStartedAt: known ? startedAt : null,
+      priorAt: known ? at : null,
+    });
+  }
+
+  // A batch the consumer isolate could not take never ran a line of the
+  // handler, so the delivery attempt is not the consumer's to spend. The policy
+  // decides between two outcomes, and the decision is stored with the rows:
+  //
+  //   release: clear the lease and make the rows visible after a backoff, so a
+  //     full isolate is not dispatched to in a loop and the rows land behind
+  //     whatever is already waiting;
+  //   charge: spend the attempt. The lease is ended now and the rows are held
+  //     back by the backoff, so the expiry that `_leaseBatch` already runs for
+  //     a lease that ran out spends the attempt, applies the retry delay or
+  //     moves the message to its dead-letter queue. That is what ends a batch
+  //     that can never fit, or a squeeze that outlasts the free releases.
+  //
+  // The fence is the settlement's own, so a report that lost a race with a new
+  // lease clears nothing. A settlement clears the streak, so refusals that
+  // come and go never push a healthy queue into charging.
+  async _refuse(body) {
+    const rows = this._matchingLease(body);
+    if (rows === null) return null;
+    const now = Date.now();
+    const kind = body.kind === "pressure" ? "pressure" : "budget";
+    const refusal = this._refusalPolicy(now, kind, body.unfittable === true);
+    const sql = this._open();
+    this.ctx.storage.transactionSync(() => {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (refusal.action === "charge") {
+          sql.exec(
+            `UPDATE ${__QUEUE_MESSAGES}
+                SET leased_until = ?, visible_at = ?
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            now,
+            Math.max(row.visible_at, now + refusal.delayMs),
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+        } else {
+          sql.exec(
+            `UPDATE ${__QUEUE_MESSAGES}
+                SET lease_id = NULL, leased_until = NULL, visible_at = ?
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            now + refusal.delayMs,
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+        }
+      }
+      // With the rows in one transaction: a stop before it commits leaves the
+      // lease to expire as before, so no attempt is spent twice.
+      this._setMeta("refusal_count", refusal.count);
+      this._setMeta("refusal_kind", refusal.kind);
+      this._setMeta("refusal_started_at", refusal.startedAt);
+      this._setMeta("refusal_at", now);
+    });
+    await this._rearm(now);
+    return refusal.action;
   }
 
   async _settle(body) {
@@ -8956,6 +9037,14 @@ class __QueueCell {
         );
       }
     });
+    // A consumer ran, so whatever refused the isolate is over: the next refusal
+    // starts free instead of resuming the old streak.
+    if (this._meta("refusal_count") !== undefined) {
+      this._setMeta("refusal_count", null);
+      this._setMeta("refusal_kind", null);
+      this._setMeta("refusal_started_at", null);
+      this._setMeta("refusal_at", null);
+    }
     try {
       await this._driveDlq();
     } catch (error) {
@@ -9153,6 +9242,14 @@ class __QueueCell {
         return await this._settle(body)
           ? new Response(null, { status: 204 })
           : new Response("stale Queue settlement", { status: 409 });
+      }
+      // The host reports a batch its consumer isolate could not take. The cell
+      // releases the lease or charges the attempt, and answers which.
+      if (path === "/__qRefuse") {
+        const action = await this._refuse(body);
+        return action === null
+          ? new Response("stale Queue lease", { status: 409 })
+          : Response.json({ action });
       }
       if (body.op === "info") {
         const metrics = this._metrics();
