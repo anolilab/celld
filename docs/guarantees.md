@@ -131,7 +131,13 @@ session granted, and a claim that is entered in the chunk's taken table. A later
 claim of such a cell can still write one. A missing record next to a marker or
 LTX under `cells/<cell>/ltx/` means that the record was lost, for example to a
 manual deletion. celld then refuses to acquire the cell, because a new record at
-epoch 1 would start it with an empty database. Each request that must read the
+epoch 1 would start it with an empty database. The first claim of an id that
+`newUniqueId` drew in the same process less than 5 seconds ago does not look for
+these traces, while a fleet sample at most 20 seconds old shows that every live
+node writes the marker. Its create-only writes take the place of the check: if
+another claim's record was lost in that time, the marker refuses the cell. If
+that claim was made by a node of a build that writes no marker, which joined
+after the sample, the loss is not detected. Each request that must read the
 record, to acquire the cell or to find its owner, fails, and the node writes
 `celld ownership record lost` to stderr. The node then refuses the cell for 10
 seconds without a bucket request, so it writes the line at most once in that
