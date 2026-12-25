@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 // Asset download and cache maintenance execute outside the Actor execution
 // domain.
@@ -1417,13 +1418,17 @@ fn decode_path(path: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode_str(path).decode_utf8().ok()?.into_owned();
-    if decoded.contains('\\')
-        || decoded.contains('\0')
-        || decoded.split('/').skip(1).any(|segment| {
-            segment.is_empty() && decoded != "/" || segment == "." || segment == ".."
-        })
-    {
+    if decoded.contains('\\') || decoded.contains('\0') {
         return None;
+    }
+    // One trailing slash is the canonical form of a directory: it is where
+    // `auto-trailing-slash` redirects to, so refusing it left `dir/index.html`
+    // unreachable at `dir/`. Any other empty segment, `.` and `..` stay refused.
+    let mut segments = decoded.split('/').skip(1).peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "." || segment == ".." || (segment.is_empty() && segments.peek().is_some()) {
+            return None;
+        }
     }
     Some(decoded)
 }
@@ -1467,7 +1472,8 @@ fn leaves_origin(template: &str, destination: &str) -> bool {
 /// uses this same predicate because publishing an index with a second decoded
 /// spelling would make every node reject the complete deployment.
 pub(crate) fn is_canonical_asset_path(path: &str) -> bool {
-    decode_path(path).as_deref() == Some(path)
+    // A request path may end in a slash. A file never does.
+    !path.ends_with('/') && decode_path(path).as_deref() == Some(path)
 }
 
 fn route_pattern_matches(pattern: &str, path: &str) -> bool {
@@ -1565,5 +1571,71 @@ mod redirect_tests {
     #[test]
     fn a_stored_path_is_judged_as_it_was_before() {
         assert!(is_canonical_asset_path("/a\u{1}b"));
+    }
+}
+
+#[cfg(test)]
+mod directory_index_tests {
+    use super::*;
+    use crate::protocol::{AssetConfig, AssetEntry, AssetIndex};
+
+    fn index(html_handling: Option<&str>) -> AssetIndex {
+        let entries = ["/index.html", "/sub/index.html", "/about.html"]
+            .into_iter()
+            .map(|path| {
+                let entry = AssetEntry {
+                    sha256: "0".repeat(64),
+                    bytes: 10,
+                    content_type: Some("text/html".into()),
+                };
+                (path.to_string(), entry)
+            })
+            .collect();
+        AssetIndex {
+            schema_version: 1,
+            entries,
+            config: AssetConfig {
+                html_handling: html_handling.map(str::to_string),
+                ..AssetConfig::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_directory_index_is_served_at_the_directory() {
+        let index = index(None);
+        assert_eq!(decode_request_path("/sub/").as_deref(), Some("/sub/"));
+        match route(&index, "/sub", false) {
+            Route::Redirect { location, .. } => assert_eq!(location, "/sub/"),
+            _ => panic!("/sub redirects to /sub/"),
+        }
+        match route(&index, "/sub/", false) {
+            Route::Asset { path, status, .. } => {
+                assert_eq!(path, "/sub/index.html");
+                assert_eq!(status, StatusCode::OK);
+            }
+            _ => panic!("/sub/ serves the directory index"),
+        }
+    }
+
+    #[test]
+    fn only_one_trailing_slash_is_a_path() {
+        assert_eq!(decode_path("/sub//"), None);
+        assert_eq!(decode_path("//"), None);
+        assert_eq!(decode_path("/a//b"), None);
+        assert_eq!(decode_path("/sub/../index.html"), None);
+        assert_eq!(decode_path("/sub/./"), None);
+        assert_eq!(decode_path("/"), Some("/".into()));
+    }
+
+    #[test]
+    fn a_control_byte_is_still_refused_before_a_trailing_slash() {
+        assert_eq!(decode_request_path("/en/%09/"), None);
+    }
+
+    #[test]
+    fn an_asset_entry_never_ends_in_a_slash() {
+        assert!(!is_canonical_asset_path("/sub/"));
+        assert!(is_canonical_asset_path("/sub/index.html"));
     }
 }
