@@ -583,9 +583,14 @@ write the same name itself. celld checks the target on the host:
 - An R2 operation addresses only a bucket that one of the script's `r2_buckets`
   bindings resolves to. A streaming write or a multipart upload continues only
   for a caller that declared the bucket it was opened on.
-- The tables the harness keeps for these routes are read through primitives it
-  captured at start-up, so a script that replaces `WeakMap.prototype.get`, `set`
-  or `has` does not receive them.
+- The tables the harness keeps for these routes, and for what an RPC stub or a
+  Durable Object stub stands for, are read through primitives it captured at
+  start-up, so a script that replaces `WeakMap.prototype.get`, `set` or `has`
+  does not receive them.
+- A call that names a loaded Worker by id reaches only a Worker that the
+  calling isolate loaded; any other number is an unknown Worker. The assets
+  binding serves the script's own assets, and a Queue dispatch leaves the cell
+  of the queue it names.
 
 ### Upgrading: declared services and buckets
 
@@ -597,9 +602,13 @@ crosses nodes, so a rolling upgrade has no mixed-version window.
 
 ## HTMLRewriter ownership
 
-A rewriter answers only the request that created it. Its id is random, and an
-op that carries another request's id behaves as if the rewriter did not exist:
-it reads nothing, writes nothing and frees nothing.
+A rewriter answers only the isolate that created it. Its id is random, and an
+op that carries another isolate's id behaves as if the rewriter did not exist:
+it reads nothing, writes nothing and frees nothing. The requests of one isolate
+share its rewriters, because a stateless request carries no identity of its
+own: a rewriter whose handler waits on a promise another request started is
+still driven to the end of its body. Retiring a request frees the rewriters it
+created.
 
 ## Reserved response headers
 
@@ -608,8 +617,13 @@ The whole `x-cells-` namespace, `x-celld-overload` and `x-celld-retryable-cancel
 are dropped from a Worker's response, including the answer to a tunnelled
 WebSocket upgrade, before celld adds its own. A Worker that set one of them
 (an application header should not use the prefix) no longer sends it. Other
-`x-celld-` names are not reserved. A rolling upgrade has no mixed-version
-window: the headers are filtered on the node that runs the Worker.
+`x-celld-` names are not reserved.
+
+The headers are filtered on the node that runs the Worker, so a rolling
+upgrade has a mixed-version window: until every node is upgraded, a node that
+still runs the old release passes these headers through from a Worker's
+response, so the rule holds for a Worker's response only when the node that
+runs the Worker is upgraded, and for the fleet only once every node is.
 
 ## Node log cell names
 
@@ -619,6 +633,15 @@ A row of the node log names a cell, and recovery turns that name into the path
 is a facet stream, `<scope>/facets/<32 hex digits>`, at any depth. These are all
 the forms celld writes. A mark keeps its own name format: it names a hold, not
 a path.
+
+An append that a peer sends is refused whole when one row fails this check. A
+row that was stored earlier, or that a tail reply carries back, is an
+acknowledged write, so one bad name does not hide the rows around it: the batch
+and the reply are read as they are, and recovery sets that row aside. It logs an
+error, counts the row, builds no path or key from the name, and applies every
+other row. The seal goes ahead, but it is not reported as one that left nothing
+out: a permanent record, `log/<leader>.e<epoch>.set-aside.json`, lists each row
+that was set aside and the member that returned it.
 
 ## Cell ownership
 
