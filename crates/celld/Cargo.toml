@@ -137,6 +137,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+unicode-ident.workspace = true
 url.workspace = true
 urlpattern.workspace = true
 v8.workspace = true
