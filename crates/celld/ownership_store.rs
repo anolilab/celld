@@ -159,12 +159,15 @@ fn lease_format(lease: &NodeLeaseWire, now: u64) -> u32 {
     lease.session.as_ref().map_or(0, |session| session.format)
 }
 
-/// The lowest session format among the live leases, 0 when a read fails.
-async fn lowest_lease_format(bucket: &Bucket, reads: &AtomicU64, lists: &AtomicU64) -> u32 {
+/// The lowest session format among the live leases, and whether the leases were
+/// really read. A read that fails answers 0 with `false`: it fails closed, but
+/// says nothing about the leases, where a lease that advertises no format is a
+/// real 0.
+async fn lowest_lease_format(bucket: &Bucket, reads: &AtomicU64, lists: &AtomicU64) -> (u32, bool) {
     let wall = now_ms();
     lists.fetch_add(1, Ordering::Relaxed);
     let Ok(listed) = bucket.list("nodes/").await else {
-        return 0;
+        return (0, false);
     };
     let nodes: Vec<String> = listed
         .iter()
@@ -184,16 +187,20 @@ async fn lowest_lease_format(bucket: &Bucket, reads: &AtomicU64, lists: &AtomicU
         load_lease_wire(bucket, node)
     });
     let mut lowest = u32::MAX;
+    let mut real = true;
     for lease in futures_util::future::join_all(leases).await {
         match lease {
             Ok(Some(lease)) if lease.expires_ms > wall => {
                 lowest = lowest.min(lease_format(&lease, wall));
             }
             Ok(_) => {}
-            Err(_) => lowest = 0,
+            Err(_) => {
+                lowest = 0;
+                real = false;
+            }
         }
     }
-    lowest
+    (lowest, real)
 }
 
 async fn load_lease_wire(bucket: &Bucket, node: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
@@ -593,47 +600,152 @@ const RECORDS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// it: the read in flight when it arrived, and then its own.
 const RECORDS_FRESH_WAIT_MS: u64 = 6_000;
 
-/// The reads of the records gate. They run in tasks of their own, one at a time,
-/// so a caller that is cancelled or gives up does not take its read with it.
-struct RecordsReads {
+/// The reads of one gate of leases (the records gate, the marks gate). They run
+/// in tasks of their own, one at a time, so a caller that is cancelled or gives
+/// up does not take its read with it. `A` is what a read answers.
+struct GateReads<A> {
+    /// The newest answer and when its read began. The kept answer that a caller
+    /// takes without a read of its own.
+    gate: Arc<std::sync::Mutex<(u64, A)>>,
     /// How many reads have begun.
     started: AtomicU64,
     /// The number of the last read that published.
     done: tokio::sync::watch::Sender<u64>,
+    /// Decides which read a caller joins or starts.
+    start: std::sync::Mutex<()>,
     /// The answers of the last few reads, by number. A caller that waited for
     /// read N takes N's answer, not whatever a later read has since written to
     /// the shared gate: reads run one at a time, so a later one can publish
-    /// before the caller is scheduled, and it may have failed.
-    recent: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u32)>>,
+    /// before the caller is scheduled, and it may have failed. The flag says
+    /// whether the read really observed the leases: a read that failed or timed
+    /// out answers no, but says nothing about the leases.
+    recent: std::sync::Mutex<std::collections::VecDeque<(u64, u64, A, bool)>>,
 }
 
 /// How many published reads are kept for the callers that waited for them.
 const RECORDS_RECENT_KEPT: usize = 16;
 
-impl RecordsReads {
+impl<A: Clone> GateReads<A> {
+    fn new(gate: Arc<std::sync::Mutex<(u64, A)>>) -> Self {
+        Self {
+            gate,
+            started: AtomicU64::new(0),
+            done: tokio::sync::watch::channel(0).0,
+            start: std::sync::Mutex::new(()),
+            recent: std::sync::Mutex::default(),
+        }
+    }
+
     /// Publish read `seq`: its answer to the gate and the ring, then its number.
-    fn publish(&self, gate: &std::sync::Mutex<(u64, u32)>, seq: u64, began: u64, lowest: u32) {
-        *gate.lock().unwrap() = (began, lowest);
+    /// `real` is false for a read that failed or ran past its bound.
+    fn publish(&self, seq: u64, began: u64, answer: A, real: bool) {
+        *self.gate.lock().unwrap() = (began, answer.clone());
         {
             let mut recent = self.recent.lock().unwrap();
             if recent.len() == RECORDS_RECENT_KEPT {
                 recent.pop_front();
             }
-            recent.push_back((seq, began, lowest));
+            recent.push_back((seq, began, answer, real));
         }
         self.done.send_replace(seq);
     }
 
-    /// The `(began, lowest format)` of read `seq`, or of the newest read when it
-    /// has left the ring (only a caller that was not scheduled for sixteen reads).
-    fn answer_of(&self, gate: &std::sync::Mutex<(u64, u32)>, seq: u64) -> (u64, u32) {
+    /// The `(began, answer)` of read `seq`, or of the newest read when it has
+    /// left the ring (only a caller that was not scheduled for sixteen reads).
+    ///
+    /// A later read that really observed the leases and said no beats the answer
+    /// of `seq`: `overrule` folds each such answer into it. A later read that
+    /// failed is not folded in, it says nothing about the leases.
+    fn answer_of(&self, seq: u64, overrule: impl Fn(&mut A, &A)) -> (u64, A) {
         let recent = self.recent.lock().unwrap();
-        match recent.iter().find(|(number, ..)| *number == seq) {
-            Some(&(_, began, lowest)) => (began, lowest),
-            None => *gate.lock().unwrap(),
+        let Some((_, began, own, _)) = recent.iter().find(|(number, ..)| *number == seq) else {
+            return self.gate.lock().unwrap().clone();
+        };
+        let mut answer = own.clone();
+        for (_, _, later, _) in recent
+            .iter()
+            .filter(|(number, _, _, real)| *number > seq && *real)
+        {
+            overrule(&mut answer, later);
+        }
+        (*began, answer)
+    }
+
+    /// Answer a caller from the kept answer, or from a read: the one in flight,
+    /// or one that `begin` starts in a task of its own. `fresh` takes only a read
+    /// that began after the caller arrived. `judge` turns the answer of the read
+    /// the caller waited for, with when it began, into the caller's answer, or
+    /// `None` when that read does not answer the caller's question (another
+    /// ensemble), and the caller waits for the next. `None` also when the
+    /// caller's bound of `wait_ms` runs out first: the caller declines.
+    async fn ask<R>(
+        &self,
+        fresh: bool,
+        wait_ms: u64,
+        kept: impl Fn() -> Option<R>,
+        begin: impl Fn(u64),
+        overrule: impl Fn(&mut A, &A),
+        judge: impl Fn(u64, A) -> Option<R>,
+    ) -> Option<R> {
+        let arrival_seq = self.started.load(Ordering::SeqCst);
+        if let Some(answer) = kept() {
+            return Some(answer);
+        }
+        let deadline = crate::asyncrt::mono_ms() + wait_ms;
+        let mut done = self.done.subscribe();
+        loop {
+            // The read this caller needs: one that began after it arrived if it
+            // must be fresh, any that is in flight otherwise; started now when
+            // there is none.
+            let (target, needed) = {
+                let _start = self.start.lock().unwrap();
+                let started = self.started.load(Ordering::SeqCst);
+                let in_flight = started > *done.borrow();
+                if fresh && started > arrival_seq {
+                    (arrival_seq + 1, true)
+                } else if in_flight {
+                    (started, !fresh)
+                } else if let Some(answer) = kept() {
+                    return Some(answer);
+                } else {
+                    self.started.store(started + 1, Ordering::SeqCst);
+                    begin(started + 1);
+                    (started + 1, true)
+                }
+            };
+            let wait = deadline.saturating_sub(crate::asyncrt::mono_ms());
+            let finished = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(wait),
+                done.wait_for(|finished| *finished >= target),
+            )
+            .await;
+            if !matches!(finished, Ok(Ok(_))) {
+                return None;
+            }
+            if needed {
+                let (began, answer) = self.answer_of(target, &overrule);
+                if let Some(answer) = judge(began, answer) {
+                    return Some(answer);
+                }
+            }
         }
     }
 }
+
+/// What a read of the members' leases answers for the marks gate.
+#[derive(Clone, Default)]
+struct MarksAnswer {
+    /// Every member is live and advertises the format.
+    allowed: bool,
+    /// The members the read was for.
+    ensemble: Vec<String>,
+    /// The soonest expiry of the leases it saw: the answer is not kept past it.
+    soonest: u64,
+}
+
+/// How long a caller of the marks gate waits for a read of the members' leases:
+/// the bound of the read itself and a margin. Past it the caller declines.
+const MARKS_WAIT_MS: u64 = RECORDS_READ_TIMEOUT.as_millis() as u64 + 500;
 
 /// The answer is read again in the background when it is this old, so that a grant
 /// finds one younger than [`GRANT_LEASES_MAX_AGE_MS`]; and for this long after the
@@ -703,7 +815,10 @@ pub struct BucketOwnership {
     /// Whether the leases of an ensemble carry the capability, and when that was
     /// read, for which members: at most every [`MARKS_GATE_MS`]. Liveness is not
     /// cached; see `ensemble_live`.
-    marks_gate: std::sync::Mutex<(u64, bool, Vec<String>, u64)>,
+    marks_gate: Arc<std::sync::Mutex<(u64, MarksAnswer)>>,
+    /// The reads of the marks gate: one at a time, in a task of their own with a
+    /// bound, so a stalled read declines its callers and never queues them.
+    marks: Arc<GateReads<MarksAnswer>>,
     /// Whether the node log has an installed ensemble that proves marks now: the
     /// state the ship loop proves with. Set once by the process that owns the log;
     /// without it the stored log record alone decides.
@@ -726,14 +841,8 @@ pub struct BucketOwnership {
     /// older build would misread.
     /// The lowest session format among the live leases, with the time it was read.
     records_gate: Arc<std::sync::Mutex<(u64, u32)>>,
-    /// One read of the members' leases at a time for the marks answer: a caller
-    /// that finds its gate cold waits for the read in flight and takes its answer,
-    /// instead of reading every lease itself.
-    marks_flight: tokio::sync::Mutex<()>,
-    /// The reads of the records gate, and the lock that decides which one a caller
-    /// joins or starts.
-    records: Arc<RecordsReads>,
-    records_start: std::sync::Mutex<()>,
+    /// The reads of the records gate.
+    records: Arc<GateReads<u32>>,
     /// How many lists and lease reads the gates made, for the tests of the single
     /// flight.
     lease_reads: Arc<AtomicU64>,
@@ -974,6 +1083,8 @@ impl BucketOwnership {
         node: String,
         probe_public_key: String,
     ) -> Self {
+        let marks_gate = Arc::new(std::sync::Mutex::new((0, MarksAnswer::default())));
+        let records_gate = Arc::new(std::sync::Mutex::new((0, 0)));
         Self {
             bucket,
             lease_bucket,
@@ -992,7 +1103,8 @@ impl BucketOwnership {
             gate_hold: crate::registry_seed::hold(),
             k5: crate::session_reader::K5Plans::default(),
             expected: crate::session_reader::Expected::default(),
-            marks_gate: std::sync::Mutex::new((0, false, Vec::new(), 0)),
+            marks_gate: marks_gate.clone(),
+            marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
             member_caps: std::sync::Mutex::default(),
             wanted_members: std::sync::Mutex::default(),
@@ -1000,14 +1112,8 @@ impl BucketOwnership {
             lease_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
             #[cfg(test)]
             chunk_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
-            records_gate: Arc::new(std::sync::Mutex::new((0, 0))),
-            marks_flight: tokio::sync::Mutex::new(()),
-            records: Arc::new(RecordsReads {
-                started: AtomicU64::new(0),
-                done: tokio::sync::watch::channel(0).0,
-                recent: std::sync::Mutex::default(),
-            }),
-            records_start: std::sync::Mutex::new(()),
+            records_gate: records_gate.clone(),
+            records: Arc::new(GateReads::new(records_gate)),
             lease_reads: Arc::new(AtomicU64::new(0)),
             lease_lists: Arc::new(AtomicU64::new(0)),
             last_grant_ask: std::sync::atomic::AtomicU64::new(0),
@@ -1855,58 +1961,114 @@ impl BucketOwnership {
     /// format, so that a round to them may carry marks. Asked when a grant is
     /// made and again when a round is shipped. The answer is kept for a few
     /// seconds for the same members, never past the soonest expiry it saw.
+    ///
+    /// The leases are read by the same machinery as the records gate (see
+    /// [`Self::all_leases_at`]): a task of its own, one read at a time, with a
+    /// bound of [`RECORDS_READ_TIMEOUT`]. A caller waits for the read for at most
+    /// [`MARKS_WAIT_MS`]. A read that fails, runs past its bound, or is not
+    /// finished by then declines the caller: nothing is granted on it, and no
+    /// caller queues behind another's read.
     pub async fn members_read_marks(&self, ensemble: &[String]) -> bool {
         if ensemble.is_empty() {
             return false;
         }
         let ensemble = ensemble.to_vec();
-        let kept = |ensemble: &[String]| {
+        let kept = || {
             let now = crate::asyncrt::mono_ms();
             let gate = self.marks_gate.lock().unwrap();
             (gate.0 != 0
                 && now.saturating_sub(gate.0) < MARKS_GATE_MS
-                && gate.2 == ensemble
-                && now_ms() < gate.3)
-                .then_some(gate.1)
+                && gate.1.ensemble == ensemble
+                && now_ms() < gate.1.soonest)
+                .then_some(gate.1.allowed)
         };
-        if let Some(answer) = kept(&ensemble) {
-            return answer;
-        }
-        // One read at a time: callers that arrive while it runs take its answer.
-        let _flight = self.marks_flight.lock().await;
-        if let Some(answer) = kept(&ensemble) {
-            return answer;
-        }
-        let now = crate::asyncrt::mono_ms();
-        // Every member must advertise the format and be live. The answer is kept
-        // for a few seconds, but never past the soonest expiry it saw.
-        let wall = now_ms();
-        let mut allowed = true;
-        let mut soonest = u64::MAX;
-        // The members' leases are read together, not one after the other.
-        let reads = ensemble.iter().map(|member| async move {
-            #[cfg(test)]
-            {
-                let delay = *self.lease_read_delay.lock().unwrap();
-                crate::asyncrt::sleep(delay).await;
+        let judge = |began: u64, answer: MarksAnswer| {
+            // A read for other members says nothing about these.
+            (answer.ensemble == ensemble).then(|| {
+                answer.allowed
+                    && crate::asyncrt::mono_ms().saturating_sub(began) < MARKS_GATE_MS
+                    && now_ms() < answer.soonest
+            })
+        };
+        // A newer read that really found a member wanting beats an older yes.
+        let overrule = |own: &mut MarksAnswer, later: &MarksAnswer| {
+            if later.ensemble == own.ensemble && !later.allowed {
+                own.allowed = false;
             }
-            self.read_lease(member).await
-        });
-        for lease in futures_util::future::join_all(reads).await {
-            match lease {
-                Ok(Some(lease)) if lease_capable(&lease, wall) => {
-                    soonest = soonest.min(lease.expires_ms);
-                }
-                _ => allowed = false,
-            }
-        }
-        *self.marks_gate.lock().unwrap() = (now.max(1), allowed, ensemble, soonest);
-        allowed
+        };
+        self.marks
+            .ask(
+                false,
+                MARKS_WAIT_MS,
+                kept,
+                |seq| self.start_marks_read(seq, ensemble.clone()),
+                overrule,
+                judge,
+            )
+            .await
+            .unwrap_or(false)
     }
 
-    async fn read_lease(&self, node: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
-        self.lease_reads.fetch_add(1, Ordering::Relaxed);
-        load_lease_wire(&self.bucket, node).await
+    /// Begin read number `seq` of the marks gate, for `ensemble`, in a task of its
+    /// own. Every member must advertise the format and be live. The answer is
+    /// kept for a few seconds, but never past the soonest expiry it saw.
+    fn start_marks_read(&self, seq: u64, ensemble: Vec<String>) {
+        let (bucket, marks, reads) = (
+            self.bucket.clone(),
+            self.marks.clone(),
+            self.lease_reads.clone(),
+        );
+        #[cfg(test)]
+        let delay = *self.lease_read_delay.lock().unwrap();
+        crate::asyncrt::spawn(async move {
+            let began = crate::asyncrt::mono_ms().max(1);
+            let wall = now_ms();
+            // The members' leases are read together, not one after the other.
+            let read = async {
+                let leases = ensemble.iter().map(|member| {
+                    let (bucket, reads) = (&bucket, &reads);
+                    async move {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        // A test makes the read slow here.
+                        #[cfg(test)]
+                        crate::asyncrt::sleep(delay).await;
+                        load_lease_wire(bucket, member).await
+                    }
+                });
+                futures_util::future::join_all(leases).await
+            };
+            let (allowed, soonest, real) =
+                match crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read).await {
+                    Ok(leases) => {
+                        let (mut allowed, mut soonest, mut real) = (true, u64::MAX, true);
+                        for lease in leases {
+                            match lease {
+                                Ok(Some(lease)) if lease_capable(&lease, wall) => {
+                                    soonest = soonest.min(lease.expires_ms);
+                                }
+                                Ok(_) => allowed = false,
+                                Err(_) => {
+                                    allowed = false;
+                                    real = false;
+                                }
+                            }
+                        }
+                        (allowed, soonest, real)
+                    }
+                    Err(_) => (false, u64::MAX, false),
+                };
+            marks.publish(
+                seq,
+                began,
+                MarksAnswer {
+                    allowed,
+                    ensemble,
+                    soonest,
+                },
+                real,
+            );
+        })
+        .detach();
     }
 
     /// Tell the store how to ask whether the node log's ensemble can prove a mark
@@ -1941,67 +2103,39 @@ impl BucketOwnership {
     /// returned, and a fresh one began after the caller arrived (compared by the
     /// number of the read, never by the clock).
     pub(crate) async fn all_leases_at(&self, format: u32, max_age_ms: u64) -> bool {
-        let arrival_seq = self.records.started.load(Ordering::SeqCst);
-        let kept = |max_age_ms: u64| {
+        let fresh = max_age_ms == 0;
+        let wait_ms = if fresh {
+            RECORDS_FRESH_WAIT_MS
+        } else {
+            max_age_ms
+        };
+        let kept = || {
             let now = crate::asyncrt::mono_ms();
             let gate = self.records_gate.lock().unwrap();
             (gate.0 != 0 && now.saturating_sub(gate.0) < max_age_ms).then_some(gate.1 >= format)
         };
-        if let Some(answer) = kept(max_age_ms) {
-            return answer;
-        }
-        let fresh = max_age_ms == 0;
-        let deadline = crate::asyncrt::mono_ms()
-            + if fresh {
-                RECORDS_FRESH_WAIT_MS
-            } else {
-                max_age_ms
-            };
-        let mut done = self.records.done.subscribe();
-        loop {
-            // The read this caller needs: one that began after it arrived if it
-            // must be fresh, any that is in flight otherwise; started now when
-            // there is none.
-            let (target, needed) = {
-                let _start = self.records_start.lock().unwrap();
-                let started = self.records.started.load(Ordering::SeqCst);
-                let in_flight = started > *done.borrow();
-                if fresh && started > arrival_seq {
-                    (arrival_seq + 1, true)
-                } else if in_flight {
-                    (started, !fresh)
-                } else if let Some(answer) = kept(max_age_ms) {
-                    return answer;
-                } else {
-                    self.records.started.store(started + 1, Ordering::SeqCst);
-                    self.start_records_read(started + 1);
-                    (started + 1, true)
-                }
-            };
-            let wait = deadline.saturating_sub(crate::asyncrt::mono_ms());
-            let finished = crate::asyncrt::timeout(
-                std::time::Duration::from_millis(wait),
-                done.wait_for(|finished| *finished >= target),
+        let judge = |began: u64, lowest: u32| {
+            let now = crate::asyncrt::mono_ms();
+            Some((fresh || now.saturating_sub(began) < max_age_ms) && lowest >= format)
+        };
+        // A newer read that really observed a lower format beats this one's.
+        let overrule = |own: &mut u32, later: &u32| *own = (*own).min(*later);
+        self.records
+            .ask(
+                fresh,
+                wait_ms,
+                kept,
+                |seq| self.start_records_read(seq),
+                overrule,
+                judge,
             )
-            .await;
-            if !matches!(finished, Ok(Ok(_))) {
-                return false;
-            }
-            if needed {
-                let now = crate::asyncrt::mono_ms();
-                let gate = self.records.answer_of(&self.records_gate, target);
-                return (fresh || now.saturating_sub(gate.0) < max_age_ms) && gate.1 >= format;
-            }
-        }
+            .await
+            .unwrap_or(false)
     }
 
     /// Begin read number `seq` of the records gate in a task of its own.
     fn start_records_read(&self, seq: u64) {
-        let (bucket, gate, records) = (
-            self.bucket.clone(),
-            self.records_gate.clone(),
-            self.records.clone(),
-        );
+        let (bucket, records) = (self.bucket.clone(), self.records.clone());
         let (reads, lists) = (self.lease_reads.clone(), self.lease_lists.clone());
         #[cfg(test)]
         let delay = *self.lease_read_delay.lock().unwrap();
@@ -2014,10 +2148,10 @@ impl BucketOwnership {
                 crate::asyncrt::sleep(delay).await;
                 lowest_lease_format(&bucket, &reads, &lists).await
             };
-            let lowest = crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read)
+            let (lowest, real) = crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read)
                 .await
-                .unwrap_or(0);
-            records.publish(&gate, seq, began, lowest);
+                .unwrap_or((0, false));
+            records.publish(seq, began, lowest, real);
         })
         .detach();
     }
@@ -2983,12 +3117,8 @@ mod grant_tests {
         assert!(futures_util::poll!(caller.as_mut()).is_pending());
 
         let began = crate::asyncrt::mono_ms().max(1);
-        ownership
-            .records
-            .publish(&ownership.records_gate, 1, began, BIRTH_FORMAT);
-        ownership
-            .records
-            .publish(&ownership.records_gate, 2, began, 0);
+        ownership.records.publish(1, began, BIRTH_FORMAT, true);
+        ownership.records.publish(2, began, 0, false);
 
         assert_eq!(
             ownership.records_gate.lock().unwrap().1,
@@ -2996,6 +3126,56 @@ mod grant_tests {
             "later read failed"
         );
         assert!(caller.await, "the first read's answer, not the second's");
+    }
+
+    /// A later read that really answers no (a lease below the format, not a read
+    /// that failed) beats the yes of the read a waiting caller was told to wait
+    /// for: the yes is older than a no that is already published.
+    #[tokio::test]
+    async fn a_real_no_of_a_later_read_beats_the_yes_a_waiter_waited_for() {
+        let (_dir, _bucket, ownership) = world();
+        ownership.records.started.store(1, Ordering::SeqCst);
+        let mut caller = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        assert!(futures_util::poll!(caller.as_mut()).is_pending());
+
+        let began = crate::asyncrt::mono_ms().max(1);
+        ownership.records.publish(1, began, BIRTH_FORMAT, true);
+        // Read 2 listed a lease that advertises no format: a real no.
+        ownership.records.publish(2, began, 0, true);
+        assert!(!caller.await, "a newer real no wins");
+    }
+
+    /// Twenty callers ask whether the members read marks while one lease read
+    /// stalls. Every caller declines within its bound, and the read is made once.
+    #[tokio::test]
+    async fn a_stalled_lease_read_declines_every_marks_caller_within_the_bound() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        let ensemble = vec!["m".to_string()];
+        let began = crate::asyncrt::mono_ms();
+        let asks = (0..20).map(|_| ownership.members_read_marks(&ensemble));
+        let answers = crate::asyncrt::timeout(
+            std::time::Duration::from_secs(8),
+            futures_util::future::join_all(asks),
+        )
+        .await
+        .expect("every caller returned within the bound");
+        assert!(
+            answers.iter().all(|answer| !answer),
+            "a stalled read grants"
+        );
+        assert!(crate::asyncrt::mono_ms() - began < 5_000, "bounded");
+        assert_eq!(
+            ownership.lease_reads.load(Ordering::Relaxed),
+            1,
+            "one read for all callers"
+        );
     }
 
     /// A caller that needs the answer within a bound does not take a read that
@@ -3239,7 +3419,7 @@ mod grant_tests {
         .await;
         assert!(ownership.marks_allowed().await);
         // The same member, expired: the cached answer is not reused.
-        *ownership.marks_gate.lock().unwrap() = (0, false, Vec::new(), 0);
+        *ownership.marks_gate.lock().unwrap() = (0, MarksAnswer::default());
         bucket.delete("nodes/m.json").await.unwrap();
         put_lease(
             &bucket,

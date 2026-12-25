@@ -218,10 +218,11 @@ fleets can share one bucket. Without a prefix, the objects stay at the
 bucket root.
 
 The store must provide conditional writes, exact ranged reads, and
-read-after-write consistency. Amazon S3, Cloudflare R2, Google Cloud
-Storage, Tigris, and Azure Blob Storage qualify; Backblaze B2, Hetzner,
-and DigitalOcean Spaces do not. MinIO (community edition) passes the
-storage test but is not qualified for production; do not use
+read-after-write and list-after-write consistency. Amazon S3, Cloudflare
+R2, Google Cloud Storage, Tigris, and Azure Blob Storage qualify; a Tigris
+Global or Dual-region bucket only with all fleet nodes in one region.
+Backblaze B2, Hetzner, and DigitalOcean Spaces do not. MinIO (community
+edition) passes the storage test but is not qualified for production; do not use
 RELEASE.2025-09-06T17-38-46Z, which rejects the first deploy
 (denoland/celld#162). See [what celld guarantees](guarantees.md).
 
