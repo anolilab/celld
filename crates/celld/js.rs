@@ -4118,7 +4118,11 @@ impl InFlight {
     pub fn time_out(&mut self, budget: Duration) {
         // The budget has ended it; nothing is left to linger for.
         let bounded = std::mem::take(&mut self.ends_at_budget);
-        self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
+        let reason = format!("handler exceeded {}s budget", budget.as_secs());
+        // The event is over as a hang-up ends it: what a continuation of it
+        // starts later is refused, and the timers it armed belong to the object.
+        self.context.end(&reason);
+        self.fail(anyhow!("{reason}"));
         if bounded {
             self.background = None;
             self.context.seal_wait_until();
@@ -4130,6 +4134,7 @@ impl InFlight {
     /// request could resolve — which the pump concealed, because it settled
     /// every entry on every turn whoever the turn belonged to.
     pub fn stuck(&mut self) {
+        self.context.end("handler is waiting on nothing");
         self.fail(anyhow!("handler is waiting on nothing"));
         self.background = None;
         self.context.seal_wait_until();
