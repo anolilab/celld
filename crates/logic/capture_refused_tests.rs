@@ -176,3 +176,62 @@ fn a_refusal_for_another_epoch_or_cell_is_ignored() {
         Some(Phase::Resident { .. })
     ));
 }
+
+/// The capture inside an eviction's stop is the one refused. The host gives up
+/// on the stop and keeps the database open; the cell must not start again on
+/// it, at the epoch it was refused at.
+#[test]
+fn a_refusal_in_the_stop_of_an_eviction_resets_the_cell_instead_of_restarting_it() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let epoch = resident(&mut shell);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("the eviction's proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Ok(()),
+    });
+    let stop = shell.expect("the eviction's stop", |effect| match effect {
+        Effect::StopRuntime { op, .. } => Some(*op),
+        _ => None,
+    });
+
+    shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch,
+    });
+    shell.send(Event::RuntimeStopFailed { op: stop });
+
+    assert!(reset_stop(&mut shell).is_some(), "{:?}", shell.inbox);
+    assert!(!matches!(
+        shell.state.phase("a"),
+        Some(Phase::Starting { .. } | Phase::Resident { .. })
+    ));
+}
+
+/// Whichever way a refused cell comes back to serving at its epoch, it is
+/// reset there: the refusal does not wait for one phase.
+#[test]
+fn a_refused_cell_is_reset_when_it_would_serve_again() {
+    let mut shell = Shell::new(crate::test_support::config());
+    let epoch = resident(&mut shell);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("the eviction's proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::CaptureRefused {
+        cell: "a".into(),
+        epoch,
+    });
+    // The proof of the eviction fails: the cell returns to Resident, and the
+    // refusal it was told of resets it.
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Err(Failure::Ambiguous),
+    });
+
+    assert!(reset_stop(&mut shell).is_some(), "{:?}", shell.inbox);
+}

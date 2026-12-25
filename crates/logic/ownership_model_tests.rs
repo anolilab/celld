@@ -155,6 +155,31 @@ fn pass_configs() -> Vec<(&'static str, ModelConfig)> {
             },
         ),
         (
+            "a capture is refused inside an eviction's stop, bucket proofs",
+            ModelConfig {
+                refusals: 1,
+                refuse_in_stop: true,
+                durability: Durability::Bucket,
+                crashes: 0,
+                ambiguous: 0,
+                evicts: 1,
+                ..config(2, 2)
+            },
+        ),
+        (
+            "a capture is refused inside an eviction's stop and reported late, bucket proofs",
+            ModelConfig {
+                refusals: 1,
+                refuse_in_stop: true,
+                report_late: true,
+                durability: Durability::Bucket,
+                crashes: 0,
+                ambiguous: 0,
+                evicts: 1,
+                ..config(2, 2)
+            },
+        ),
+        (
             "a runtime start fails, a lost record, bucket proofs",
             ModelConfig {
                 start_failures: 1,
@@ -189,6 +214,7 @@ const REQUIRED_LABELS: &[&str] = &[
     "restart",
     "resumed",
     "capture_refused",
+    "capture_refused_in_stop",
     "proof_refused",
     "start_failed",
     "takeover_applied",
@@ -424,6 +450,13 @@ fn mutant_config(mutant: ShellMutant) -> ModelConfig {
             durability: Durability::Bucket,
             ..base
         },
+        ShellMutant::StopRefusalNotReported => ModelConfig {
+            refusals: 1,
+            refuse_in_stop: true,
+            durability: Durability::Bucket,
+            evicts: 1,
+            ..base
+        },
         _ => base,
     }
 }
@@ -448,6 +481,10 @@ fn each_shell_mutant_breaks_an_invariant_its_control_keeps() {
         (ShellMutant::SkipBackfill, "record_without_trace"),
         (ShellMutant::LegacyIgnoresMarker, STALLED_CREATE),
         (ShellMutant::ProveAfterRefusal, "uploaded_after_refusal"),
+        (
+            ShellMutant::StopRefusalNotReported,
+            "served_from_refused_database",
+        ),
         (
             ShellMutant::FailedStartUploads,
             "uploaded_unopened_database",

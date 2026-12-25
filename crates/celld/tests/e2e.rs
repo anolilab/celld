@@ -8,6 +8,7 @@ mod e2e {
     pub mod boot_recovery_kill;
     pub mod boot_stack;
     pub mod burst_lease;
+    pub mod capture_workload;
     pub mod claim_provenance;
     pub mod client_streams;
     pub mod container_exec;

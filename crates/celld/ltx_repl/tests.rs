@@ -16,6 +16,7 @@ mod capture_continuity;
 mod close;
 mod compaction;
 mod confirm;
+mod damage_below_the_captured_position;
 mod failed_start;
 mod gate;
 mod l0_retention;

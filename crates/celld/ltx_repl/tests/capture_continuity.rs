@@ -179,23 +179,43 @@ async fn capture(rig: &Rig, object: &rusqlite::Connection, how: Capture) {
     }
 }
 
+/// A checkpoint of the replicator's own: it folds the log into the database,
+/// and the log restarts at the next write.
+fn checkpoint(rig: &Rig, mode: celld_ltx::db::CheckpointMode) {
+    let handle = resident(rig, 1);
+    let mut replica = handle.replica.lock().unwrap();
+    managed_db_mut(&mut replica)
+        .expect("database")
+        .checkpoint(mode)
+        .expect("checkpoint");
+}
+
 /// Every way of capturing a cell whose log was damaged leaves every row it
-/// acknowledged in the bucket.
+/// acknowledged in the bucket, with the damage landing after a checkpoint of
+/// our own as well: the replicator then accepts a log that restarted, and
+/// that must not let damage through.
 #[test]
 fn a_damaged_log_never_replaces_the_acknowledged_rows() {
     run(async {
         let mut lost = Vec::new();
-        for how in CAPTURES {
-            for damage in DAMAGES {
-                let rig = rig();
-                let (path, object) = six_rows_captured(&rig).await;
-                damage_log(&path, damage);
-                capture(&rig, &object, how).await;
-                let rows = rows_in_the_bucket(&rig).await;
-                if !ACKED.iter().all(|row| rows.contains(row)) {
-                    lost.push(format!(
-                        "{how:?} with the log {damage:?}: the bucket reads {rows:?}"
-                    ));
+        for checkpointed in [false, true] {
+            for how in CAPTURES {
+                for damage in DAMAGES {
+                    let rig = rig();
+                    let (path, object) = six_rows_captured(&rig).await;
+                    if checkpointed {
+                        checkpoint(&rig, celld_ltx::db::CheckpointMode::Passive);
+                        synced(&rig).await;
+                    }
+                    damage_log(&path, damage);
+                    capture(&rig, &object, how).await;
+                    let rows = rows_in_the_bucket(&rig).await;
+                    if !ACKED.iter().all(|row| rows.contains(row)) {
+                        lost.push(format!(
+                            "{how:?} with the log {damage:?} (own checkpoint: {checkpointed}): \
+                             the bucket reads {rows:?}"
+                        ));
+                    }
                 }
             }
         }
@@ -205,6 +225,24 @@ fn a_damaged_log_never_replaces_the_acknowledged_rows() {
             lost.join("\n")
         );
     });
+}
+
+/// The core knows the root of a facet, not the stream of its database: a
+/// refusal of the stream is reported as the root's.
+#[test]
+fn a_refused_facet_is_reported_as_its_root() {
+    use crate::ltx_repl::root_of_stream;
+    assert_eq!(root_of_stream("Class:id"), "Class:id");
+    assert_eq!(
+        root_of_stream("Class:id/facets/00112233445566778899aabbccddeeff"),
+        "Class:id"
+    );
+    assert_eq!(
+        root_of_stream(
+            "Class:id/facets/00112233445566778899aabbccddeeff/facets/ffeeddccbbaa99887766554433221100"
+        ),
+        "Class:id"
+    );
 }
 
 /// A capture refused for the log is reported once, and the proof of the write

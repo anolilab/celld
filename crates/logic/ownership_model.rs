@@ -186,6 +186,9 @@ pub(crate) enum ShellMutant {
     /// proving, and uploads, from a log that no longer continues what was
     /// captured.
     ProveAfterRefusal,
+    /// The capture refused inside the stop of an eviction is not reported to
+    /// the core: the stop only gives up.
+    StopRefusalNotReported,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +212,11 @@ pub(crate) struct ModelConfig {
     /// log no longer continues the captured position. The shell then fails
     /// every later proof of that runtime, and the core stops the cell.
     pub refusals: u8,
+    /// A refusal lands inside the stop of an eviction, and the host gives up on
+    /// that stop with the database still open.
+    pub refuse_in_stop: bool,
+    /// The report of that refusal reaches the core after the stop's failure.
+    pub report_late: bool,
     /// Nodes may renew their leases, and a renewal that finds its lease
     /// fenced ends the process.
     pub renew: bool,
@@ -238,6 +246,8 @@ impl ModelConfig {
             flushes: 0,
             start_failures: 0,
             refusals: 0,
+            refuse_in_stop: false,
+            report_late: false,
             renew: false,
             token: TokenKind::PerWrite,
             durability: Durability::Mixed,
@@ -949,6 +959,14 @@ impl Ownership {
                         if let Some(req) = proc.reqs.get_mut(&request) {
                             req.active = true;
                         }
+                        if proc.local.as_ref().is_some_and(|local| local.refused) {
+                            world.ghost.violations.push(Violation::new(
+                                "served_from_refused_database",
+                                format!(
+                                    "node {node} served a request from a database whose capture was refused"
+                                ),
+                            ));
+                        }
                     }
                     Ok(Route::Remote { .. }) => {
                         labels.push("routed_to_owner");
@@ -1093,6 +1111,39 @@ impl Ownership {
                         local.open = true;
                     }
                     queue.push(Event::RuntimeStopped { op });
+                    return;
+                }
+                let refused_here = self.cfg.refuse_in_stop
+                    && world.budget.refusals > 0
+                    && matches!(cause, StopCause::Evict { .. })
+                    && world.procs[node]
+                        .as_ref()
+                        .and_then(|p| p.local.as_ref())
+                        .is_some_and(|local| !local.refused);
+                if refused_here {
+                    // The capture inside the stop is refused, so the host gives
+                    // up on the stop and keeps the database open.
+                    world.budget.refusals -= 1;
+                    labels.push("capture_refused_in_stop");
+                    if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                        local.refused = true;
+                    }
+                    // The queue is last in, first out: the report that is pushed
+                    // last reaches the core first.
+                    let report =
+                        (self.cfg.mutant != ShellMutant::StopRefusalNotReported).then(|| {
+                            Event::CaptureRefused {
+                                cell: CELL.into(),
+                                epoch,
+                            }
+                        });
+                    if self.cfg.report_late {
+                        queue.extend(report);
+                        queue.push(Event::RuntimeStopFailed { op });
+                    } else {
+                        queue.push(Event::RuntimeStopFailed { op });
+                        queue.extend(report);
+                    }
                     return;
                 }
                 match cause {

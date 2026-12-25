@@ -1516,7 +1516,7 @@ where
         let refused = error
             .downcast_ref::<crate::replication::ProofRefused>()
             .is_some();
-        if deadline_mono_ms.is_some_and(|deadline| refused || crate::asyncrt::mono_ms() >= deadline)
+        if refused || deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline)
         {
             tracing::warn!(
                 event,

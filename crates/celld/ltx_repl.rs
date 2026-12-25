@@ -3920,8 +3920,10 @@ impl LtxRepl {
         // exactly like the over-budget path (compaction pause held, no trim,
         // L0-chain fallback with its own proof), so refusal behaviour is
         // unchanged.
-        let (snapshot, compaction_pause, skip_snapshot) =
-            self.prepare_handoff_snapshot(&handle).await?;
+        let (snapshot, compaction_pause, skip_snapshot) = self
+            .prepare_handoff_snapshot(&handle)
+            .await
+            .map_err(|error| refusal_or(&handle, error))?;
         if skip_snapshot {
             info!(
                 event = "eviction_snapshot_skipped",
@@ -3985,6 +3987,11 @@ impl LtxRepl {
         let artifact = match artifact {
             Some(artifact) => artifact,
             None => {
+                // This pass captures nothing for a database that holds nothing
+                // the prefix lacks, and the file it keeps is the base of the
+                // next epoch: the log it folds in must still read as what was
+                // captured from it.
+                self.check_log(cell, epoch).await?;
                 // A skip declined the snapshot only for a database that holds
                 // nothing the per-cell prefix lacks (`local_chain_complete`),
                 // so its final pass proves the L0 chain with no capture: the
@@ -4002,7 +4009,10 @@ impl LtxRepl {
                             SyncWait::Durable
                         )
                     {
-                        return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+                        return Err(refusal_or(
+                            &handle,
+                            anyhow!("final durability failed for {cell} epoch {epoch}"),
+                        ));
                     }
                 }
                 // The gate asked the bucket for this same position while the
@@ -4569,6 +4579,36 @@ impl LtxRepl {
         .is_some_and(|complete| complete)
     }
 
+    /// The log of the cell's database must still read, through its checksum
+    /// chain, as what was captured from it (`Db::check_log_chain`). A cell that
+    /// is not resident has no log to check.
+    async fn check_log(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let Some(handle) = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        asyncrt::blocking(move || -> anyhow::Result<()> {
+            let mut slot = handle.replica.lock().unwrap();
+            let Some(db) = slot.as_mut().and_then(|replica| replica.db_mut()) else {
+                return Ok(());
+            };
+            db.check_log_chain().map_err(|error| {
+                capture_failed(&handle, &error);
+                refusal_or(
+                    &handle,
+                    anyhow!("check the log of {}: {error}", handle.identity.0),
+                )
+            })
+        })
+        .await
+        .map_err(|error| anyhow!("join log check task: {error}"))?
+    }
+
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         self.final_durability_barrier_mode(cell, epoch, Capture::Final)
             .await
@@ -4581,6 +4621,9 @@ impl LtxRepl {
         capture: Capture,
     ) -> anyhow::Result<()> {
         let barrier_started_mono_ms = asyncrt::mono_ms();
+        // The capture below finds nothing to read when everything is captured,
+        // and the close that follows folds the log into the database file.
+        self.check_log(cell, epoch).await?;
         match self
             .sync_wait_mode(cell, epoch, Duration::from_secs(10), capture)
             .await
@@ -4592,7 +4635,11 @@ impl LtxRepl {
                 ));
             }
             SyncWait::Failed => {
-                return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+                let error = anyhow!("final durability failed for {cell} epoch {epoch}");
+                return Err(match self.resident_handle(cell, epoch) {
+                    Some(handle) => refusal_or(&handle, error),
+                    None => error,
+                });
             }
         }
         info!(
@@ -5491,8 +5538,10 @@ fn capture_failed(handle: &Cell, error: &celld_ltx::Error) {
     if !matches!(error, celld_ltx::Error::ContinuityBreak(_)) {
         return;
     }
+    // The flag first: a waiter that wakes reads it.
+    let first = !handle.continuity_broken.swap(true, Ordering::SeqCst);
     handle.ready.notify_waiters();
-    if handle.continuity_broken.swap(true, Ordering::SeqCst) {
+    if !first {
         return;
     }
     let (cell, epoch) = &handle.identity;
@@ -5505,7 +5554,29 @@ fn capture_failed(handle: &Cell, error: &celld_ltx::Error) {
         "a capture would have replaced the captured position by a state that holds less; \
          nothing was uploaded and the cell will restart from the bucket"
     );
-    crate::host_channels::report_capture_refused(cell.clone(), *epoch);
+    // A facet is no cell of the core, which knows its root: the root stops
+    // with it, at the epoch they share.
+    crate::host_channels::report_capture_refused(root_of_stream(cell).to_string(), *epoch);
+}
+
+/// The cell of the core that a replication stream belongs to: a facet's
+/// stream is nested under its root's (`<root>/facets/<hash>`) and lives and
+/// dies at its epoch.
+fn root_of_stream(stream: &str) -> &str {
+    stream.split("/facets/").next().unwrap_or(stream)
+}
+
+/// A stop that failed because a capture was refused cannot succeed by being
+/// retried: it ends the retries (`ProofRefused`) and the core resets the cell.
+fn refusal_or(handle: &Cell, error: anyhow::Error) -> anyhow::Error {
+    if handle.continuity_broken.load(Ordering::SeqCst) {
+        anyhow::Error::new(crate::replication::ProofRefused {
+            cell: handle.identity.0.clone(),
+            epoch: handle.identity.1,
+        })
+    } else {
+        error
+    }
 }
 
 /// How a capture treats a log that no longer matches the last captured file.

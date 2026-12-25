@@ -564,8 +564,10 @@ struct Cell {
     /// so the instance that latched the error may still be the one serving.
     /// A queued recycle report stays until the cell is resident again.
     stop_failed: bool,
-    /// A capture of this cell was refused while its eviction was proving it:
-    /// when the proof fails the cell is reset instead of returning to service.
+    /// A capture of this cell was refused: the database it holds at this epoch
+    /// is in doubt. The cell is never served again at this epoch, whichever
+    /// phase it is in when the refusal arrives and whichever way it returns to
+    /// `Resident`; it is reset, and the flag ends when the database is gone.
     capture_refused: bool,
     /// When this cell was last nominated for a recycle.
     last_recycle_mono_ms: Option<u64>,
@@ -786,6 +788,9 @@ pub struct State {
     /// Cells whose runtime reported an unusable instance and wait for the
     /// pump to nominate them, within its room and the per-cell back-off.
     recycle_pending: BTreeSet<CellId>,
+    /// Cells whose capture was refused, until the sweep that resets them finds
+    /// them stopped.
+    refused_cells: BTreeSet<CellId>,
     /// Cells whose owner-record release is in flight. This index makes both
     /// drain pacing and the 50 ms shell status poll independent of fleet size.
     releasing_cells: BTreeSet<CellId>,
@@ -1016,6 +1021,7 @@ impl State {
             drain_handoff_ceiling: 0,
             quiescing_cells: BTreeSet::new(),
             recycle_pending: BTreeSet::new(),
+            refused_cells: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
             current_generation: 0,
@@ -5969,9 +5975,26 @@ impl State {
             self.cells.insert(id, cell);
             return;
         }
+        // A stop without a deadline gives up only when its capture was
+        // refused, since no later capture will find otherwise. The database
+        // the host kept open is the one that was refused: it is not served
+        // again, so the stop goes on as a reset.
+        let unbounded_evict = matches!(cause, StopCause::Evict { .. }) && self.draining;
+        if cell.capture_refused || unbounded_evict || matches!(cause, StopCause::Cleanup) {
+            if matches!(cause, StopCause::Evict { .. }) {
+                self.finish_eviction(op, Err(error), effects);
+            }
+            cell.isolate = None;
+            cell.evict_rebalance = false;
+            cell.handoff = false;
+            self.eviction_permits.remove(&id);
+            self.begin_stop(&id, &mut cell, epoch, StopCause::Reset, effects);
+            self.cells.insert(id, cell);
+            return;
+        }
         assert!(
             matches!(cause, StopCause::Evict { .. }),
-            "only an eviction stop or a failed swap restart is bounded"
+            "only an eviction stop, a cleanup or a failed swap restart gives up"
         );
         self.finish_eviction(op, Err(error), effects);
 
@@ -6016,22 +6039,39 @@ impl State {
     }
 
     /// A capture of the cell was refused: its log does not continue the
-    /// captured position. A resident cell stops as it does when a proof fails,
-    /// so nothing it holds is acknowledged and the next activation restores
-    /// from the bucket. A cell whose eviction is proving it is reset when the
-    /// proof fails. Any other phase has no runtime to discard.
+    /// captured position, so the open database holds less than what was
+    /// captured. A resident cell is reset at once, as when a proof fails: the
+    /// next activation restores from the bucket. In any other phase that holds
+    /// the database at this epoch the refusal is remembered, so that the cell
+    /// is reset the moment it would serve again, however the stop it is in
+    /// ends (a proof that fails, a stop that gives up and restarts the runtime
+    /// on the open database, a swap).
     fn capture_refused(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
         let Some(cell) = self.cells.get_mut(id) else {
             return;
         };
-        match cell.phase {
-            Phase::Resident { epoch: current } if current == epoch => {
-                self.reset_cell(id, epoch, effects);
+        if database_epoch(&cell.phase) != Some(epoch) {
+            return;
+        }
+        cell.capture_refused = true;
+        self.refused_cells.insert(id.to_string());
+        self.reset_refused(effects);
+    }
+
+    /// Reset every refused cell that is serving again.
+    fn reset_refused(&mut self, effects: &mut Vec<Effect>) {
+        let refused: Vec<CellId> = self.refused_cells.iter().cloned().collect();
+        for id in refused {
+            match self.cells.get(&id) {
+                Some(cell) if cell.capture_refused => {
+                    if let Phase::Resident { epoch } = cell.phase {
+                        self.reset_cell(&id, epoch, effects);
+                    }
+                }
+                _ => {
+                    self.refused_cells.remove(&id);
+                }
             }
-            Phase::EnsuringDurability { epoch: current, .. } if current == epoch => {
-                cell.capture_refused = true;
-            }
-            _ => {}
         }
     }
 
@@ -6343,12 +6383,8 @@ impl State {
             Err(reason) => {
                 set_phase(&mut self.occupied, cell, Phase::Resident { epoch });
                 cell.eviction_refused_mono_ms = Some(now);
-                let refused = std::mem::take(&mut cell.capture_refused);
                 self.eviction_permits.remove(&id);
                 self.finish_eviction(op, Err(EvictError::Failed(reason)), effects);
-                if refused {
-                    self.reset_cell(&id, epoch, effects);
-                }
             }
         }
     }
@@ -7956,6 +7992,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::ReleaseAll => state.release_all(&mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
+    state.reset_refused(&mut effects);
     state.pump_activations(&mut effects);
     state.pump_release(&mut effects);
     state.pump_swap(&mut effects);
@@ -8048,11 +8085,9 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if !keeps_resume(&phase) {
         cell.resumable = false;
     }
-    // A refused capture is only waited on while the cell is proving itself.
-    if !matches!(
-        &phase,
-        Phase::Resident { .. } | Phase::EnsuringDurability { .. }
-    ) {
+    // A refusal is about the database the cell holds. When the cell holds
+    // none, it ends.
+    if database_epoch(&phase).is_none() {
         cell.capture_refused = false;
     }
     // Ownership follows the confirmed phases and survives the transient
@@ -8152,6 +8187,15 @@ fn phase_owned_epoch(phase: &Phase) -> Option<Epoch> {
         | Phase::Dormant { epoch }
         | Phase::Resident { epoch } => Some(*epoch),
         _ => None,
+    }
+}
+
+/// The epoch of the database a cell holds open in this phase: a runtime's, or
+/// the open handle a restart in place starts on.
+fn database_epoch(phase: &Phase) -> Option<Epoch> {
+    match phase {
+        Phase::Starting { epoch, .. } => Some(*epoch),
+        other => runtime_epoch(other),
     }
 }
 
