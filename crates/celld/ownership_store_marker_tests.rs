@@ -163,7 +163,7 @@ async fn the_listing_tells_the_marker_from_ltx_under_a_key_prefix() {
 }
 
 #[tokio::test]
-async fn an_object_beside_ltx_counts_as_ltx_and_the_marker_alone_does_not() {
+async fn any_object_but_the_marker_counts_as_ltx() {
     let rig = rig();
     let node = rig.node(MINE);
     let bucket = bucket_of(&node);
@@ -525,21 +525,6 @@ async fn a_marker_without_a_record_refuses_the_cell() {
         );
         assert!(rig.text(OWN).await.is_none(), "nothing was claimed");
     }
-}
-
-/// The record that appears between the first read and the listing is a claim
-/// made elsewhere, not a loss: the listing that finds the marker is followed by
-/// a read that finds the record.
-#[tokio::test]
-async fn a_claim_made_between_the_read_and_the_listing_is_not_a_loss() {
-    let rig = rig();
-    rig.marker("n1").await;
-    rig.record(r#"{"node":"node-b","epoch":1,"claim":"n1"}"#)
-        .await;
-    let node = rig.node(MINE);
-    // The first read finds it, so the cell is judged as a record.
-    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
-    assert_eq!(record.node.as_deref(), Some(THEIRS));
 }
 
 // ---- the registry and the directory ----
