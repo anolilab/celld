@@ -565,6 +565,10 @@
     export(options = {}) {
       validateObject(options, "options");
       validateExportOptions(options, this.type);
+      // A key that cannot be exported through Web Crypto cannot be through
+      // here either.
+      if (!this[kHandle].extractable)
+        throw new TypeError("Unable to export non-extractable key");
       const bytes = keyMaterial(this[kHandle]);
       if (options.format === "jwk" && this.type === "secret") {
         return {

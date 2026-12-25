@@ -40,16 +40,6 @@
   const _aesKeySizes = (name) =>
     _AES_KEY_BYTES[name].map((bytes) => bytes * 8).join(", ")
       .replace(/, (\d+)$/, " or $1");
-  // Key Wrap keys exist to wrap and unwrap, and Web Crypto refuses any other
-  // usage when one is imported or generated.
-  const _checkKwUsages = (usages) => {
-    if (!Array.from(usages || []).every(
-      (usage) => usage === "wrapKey" || usage === "unwrapKey")) {
-      throw new DOMException(
-        "AES-KW keys can only be used for: wrapKey, unwrapKey",
-        "SyntaxError");
-    }
-  };
   // Key Wrap has no default size: `length` is required, and is 128, 192 or
   // 256 bits.
   const _kwLength = (length) => {
@@ -101,6 +91,81 @@
   // spelling would report the uppercased lookup key.
   const _ASYM_ALGS = new Set(Object.keys(_ASYM_NAMES));
 
+  // The usages Web Crypto lets each algorithm's key carry, by the key's type.
+  // A public ECDH or X25519 key has no operation of its own: it is passed as
+  // `public` to a derive call, so it carries none.
+  const _KEY_USAGES = {
+    "HMAC": { secret: ["sign", "verify"] },
+    "AES-GCM": { secret: ["encrypt", "decrypt", "wrapKey", "unwrapKey"] },
+    "AES-CBC": { secret: ["encrypt", "decrypt", "wrapKey", "unwrapKey"] },
+    "AES-CTR": { secret: ["encrypt", "decrypt", "wrapKey", "unwrapKey"] },
+    "AES-KW": { secret: ["wrapKey", "unwrapKey"] },
+    "HKDF": { secret: ["deriveKey", "deriveBits"] },
+    "PBKDF2": { secret: ["deriveKey", "deriveBits"] },
+    "RSASSA-PKCS1-V1_5": { public: ["verify"], private: ["sign"] },
+    "RSA-PSS": { public: ["verify"], private: ["sign"] },
+    "RSA-OAEP": { public: ["encrypt", "wrapKey"], private: ["decrypt", "unwrapKey"] },
+    "ECDSA": { public: ["verify"], private: ["sign"] },
+    "ECDH": { public: [], private: ["deriveKey", "deriveBits"] },
+    "ED25519": { public: ["verify"], private: ["sign"] },
+    "NODE-ED25519": { public: ["verify"], private: ["sign"] },
+    "X25519": { public: [], private: ["deriveKey", "deriveBits"] },
+  };
+
+  // The usages a call asked for, as a list of strings without repeats.
+  function _requestedUsages(usages) {
+    return [...new Set(Array.from(usages || [], (usage) => String(usage)))];
+  }
+
+  // The usages a key of `name` and `type` is made with: every one asked for
+  // must be one the algorithm defines for that type, and a secret or private
+  // key must keep at least one. They are kept in the algorithm's own order,
+  // whatever order they were asked in. `verb` is "import" or "generate".
+  function _checkedUsages(name, type, usages, verb) {
+    const reported = _ASYM_NAMES[name] ?? name;
+    const allowed = (_KEY_USAGES[name] ?? {})[type] ?? [];
+    for (const usage of usages) {
+      if (!allowed.includes(usage)) {
+        const subject = verb === "generate" ? reported : `${type} ${reported}`;
+        throw new DOMException(
+          `Attempt to ${verb} ${subject} key with invalid usage "${usage}".`,
+          "SyntaxError");
+      }
+    }
+    const kept = allowed.filter((usage) => usages.includes(usage));
+    if (type !== "public" && kept.length === 0) {
+      throw new DOMException(
+        "Secret/private CryptoKeys must have at least one usage.",
+        "SyntaxError");
+    }
+    return kept;
+  }
+
+  // The usages of the two halves of a generated pair: each asked-for usage
+  // belongs to one half, and the private half keeps at least one.
+  function _generatedPairUsages(name, usages) {
+    const reported = _ASYM_NAMES[name] ?? name;
+    const table = _KEY_USAGES[name] ?? {};
+    const publicAllowed = table.public ?? [];
+    const privateAllowed = table.private ?? [];
+    for (const usage of usages) {
+      if (!publicAllowed.includes(usage) && !privateAllowed.includes(usage)) {
+        throw new DOMException(
+          `Attempt to generate ${reported} key with invalid usage "${usage}".`,
+          "SyntaxError");
+      }
+    }
+    if (!usages.some((usage) => privateAllowed.includes(usage))) {
+      throw new DOMException(
+        "Attempt to generate asymmetric keys with no valid private key usages.",
+        "SyntaxError");
+    }
+    return {
+      publicUsages: publicAllowed.filter((usage) => usages.includes(usage)),
+      privateUsages: privateAllowed.filter((usage) => usages.includes(usage)),
+    };
+  }
+
   function _toBuf(data) {
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
     if (ArrayBuffer.isView(data)) {
@@ -134,8 +199,8 @@
   }
 
   // A key's state lives only in these slots: its type, algorithm, usages and
-  // the raw material. The properties a guest can read are frozen copies built
-  // from them, so code holding a non-extractable key cannot read its bytes, and
+  // the raw material. The properties a guest can read are copies built from
+  // them, so code holding a non-extractable key cannot read its bytes, and
   // changing what `key.algorithm` reports cannot change what an operation uses
   // (`sign` takes the hash from the slot, not from the property).
   //
@@ -160,44 +225,50 @@
     return slots;
   }
 
-  // A detached, frozen copy of a key algorithm dictionary. Typed arrays (the
-  // RSA public exponent) cannot be frozen, so they are copied only.
-  function _frozenCopy(value) {
+  // A detached copy of a key algorithm dictionary, as deep as the dictionary.
+  // The copy is not frozen: workerd's own `key.algorithm` is a decoy a script
+  // can change (what it reports changes, what the key does does not), and the
+  // operations read the slots.
+  function _copyKeyAlgorithm(value) {
     if (ArrayBuffer.isView(value)) return value.slice();
-    if (Array.isArray(value)) return Object.freeze(value.map(_frozenCopy));
+    if (Array.isArray(value)) return value.map(_copyKeyAlgorithm);
     if (value !== null && typeof value === "object") {
       const copy = {};
       for (const [name, member] of Object.entries(value)) {
-        copy[name] = _frozenCopy(member);
+        copy[name] = _copyKeyAlgorithm(member);
       }
-      return Object.freeze(copy);
+      return copy;
     }
     return value;
   }
 
-  class CryptoKey {
-    constructor(token, type, algorithm, extractable, usages, material) {
-      // Only `_makeKey` holds the token, so a guest cannot construct a key.
-      if (token !== _KEY_CONSTRUCTION) {
-        throw new TypeError("Illegal constructor");
-      }
-      const slots = {
-        type,
-        algorithm,
-        extractable: Boolean(extractable),
-        usages: Object.freeze(Array.from(usages || [])),
-        material,
-      };
-      _APPLY(_KEY_SLOTS_SET, _KEY_SLOTS, [this, slots]);
-      Object.defineProperties(this, {
-        type: { value: slots.type, enumerable: true },
-        algorithm: { value: _frozenCopy(slots.algorithm), enumerable: true },
-        extractable: { value: slots.extractable, enumerable: true },
-        usages: { value: slots.usages, enumerable: true },
-      });
+  // A function, not a class: `CryptoKey.call()` is an "Illegal constructor"
+  // here as on workerd, where a class would say it cannot be invoked without
+  // `new`, and the constructor takes no arguments a script can see.
+  function CryptoKey(token, type, algorithm, extractable, usages, material) {
+    // Only `_makeKey` holds the token, so a guest cannot construct a key.
+    if (token !== _KEY_CONSTRUCTION) {
+      throw new TypeError("Illegal constructor");
     }
-    get [Symbol.toStringTag]() { return "CryptoKey"; }
+    const slots = {
+      type,
+      algorithm,
+      extractable: Boolean(extractable),
+      usages: Object.freeze(Array.from(usages || [])),
+      material,
+    };
+    _APPLY(_KEY_SLOTS_SET, _KEY_SLOTS, [this, slots]);
+    Object.defineProperties(this, {
+      type: { value: slots.type, enumerable: true },
+      algorithm: { value: _copyKeyAlgorithm(slots.algorithm), enumerable: true },
+      extractable: { value: slots.extractable, enumerable: true },
+      usages: { value: Array.from(slots.usages), enumerable: true },
+    });
   }
+  Object.defineProperty(CryptoKey, "length", { value: 0 });
+  Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag, {
+    get() { return "CryptoKey"; }, configurable: true,
+  });
 
   function _makeKey(type, algorithm, extractable, usages, material) {
     return new CryptoKey(
@@ -275,25 +346,49 @@
   // `encrypt` and `decrypt` for the operations of that name, `wrapKey` and
   // `unwrapKey` when the same cipher runs under them.
   // Answers the key's slots, which the caller reads from here on.
-  function _checkKeyUse(name, key, usage) {
+  // `requested` is the algorithm as the caller spelled it. The two spellings
+  // of Ed25519 are two algorithms here, as the key's own name decides.
+  function _checkKeyUse(name, key, usage, requested = name) {
     const slots = _keySlots(key);
-    const keyName = _algorithmName(slots.algorithm);
-    if (keyName !== name &&
-        !(_ED25519_ALGS.has(keyName) && _ED25519_ALGS.has(name))) {
+    if (_algorithmName(slots.algorithm) !== name) {
       throw new DOMException(
-        `key is not a ${name} key`, "InvalidAccessError");
+        `Requested algorithm "${requested}" does not match this CryptoKey's ` +
+          `algorithm "${slots.algorithm.name}".`,
+        "InvalidAccessError");
     }
     if (!slots.usages.includes(usage)) {
       throw new DOMException(
-        `key does not permit ${usage}`, "InvalidAccessError");
+        `Requested key usage "${usage}" does not match any usage listed in ` +
+          "this CryptoKey.",
+        "InvalidAccessError");
     }
     return slots;
+  }
+
+  // The algorithm as the caller spelled it, for the message of a mismatch.
+  function _requestedName(algorithm) {
+    return typeof algorithm === "string"
+      ? algorithm
+      : String(algorithm?.name ?? "");
+  }
+
+  // Web IDL's check of a `CryptoKey` argument, in workerd's words: a value
+  // that is not a key, whatever prototype it has, is a TypeError. `index` is
+  // the argument's place in the call, counting from one.
+  function _requireKey(method, index, key) {
+    if (_peekKey(key) === undefined) {
+      throw new TypeError(
+        `Failed to execute '${method}' on 'SubtleCrypto': parameter ${index} ` +
+          "is not of type 'CryptoKey'.");
+    }
   }
 
   // The derivation shared by `deriveBits` and `deriveKey`. Each asks for its
   // own usage, so a key granted only one of them cannot be used for the other.
   function _derive(algorithm, baseKey, length, usage) {
-    const base = _checkKeyUse(_algorithmName(algorithm), baseKey, usage);
+    _requireKey(usage, 2, baseKey);
+    const base = _checkKeyUse(
+      _algorithmName(algorithm), baseKey, usage, _requestedName(algorithm));
     const name = _algorithmName(algorithm);
     if (name === "HKDF" || name === "PBKDF2") {
       const bits = Number(length);
@@ -364,24 +459,8 @@
     return length;
   }
 
-  // The usages an imported EC key may carry. A public ECDH key is used by
-  // being passed as `public` to a derive call, so it holds none.
-  const _EC_USAGES = {
-    ECDSA: { public: ["verify"], private: ["sign"] },
-    ECDH: { public: [], private: ["deriveKey", "deriveBits"] },
-  };
-  function _checkEcUsages(name, visibility, usages) {
-    const allowed = _EC_USAGES[name][visibility];
-    if (!Array.from(usages || []).every((usage) => allowed.includes(usage))) {
-      throw new DOMException(
-        `a ${visibility} ${name} key can only be used for: ` +
-          (allowed.join(", ") || "nothing"),
-        "SyntaxError");
-    }
-  }
-
   function _aes(name, algorithm, key, data, encrypting, usage) {
-    const slots = _checkKeyUse(name, key, usage);
+    const slots = _checkKeyUse(name, key, usage, _requestedName(algorithm));
     if (name === "AES-GCM" && _toBuf(algorithm.iv).byteLength === 0) {
       throw new DOMException("AES-GCM IV must not be empty.", "OperationError");
     }
@@ -412,17 +491,9 @@
 
   // RFC 3394 key wrap. `wrapKey` and `unwrapKey` are the only operations
   // Web Crypto defines for AES-KW.
-  function _aesKw(key, data, wrapping) {
-    const slots = _keySlots(key);
-    if (_algorithmName(slots.algorithm) !== "AES-KW") {
-      throw new DOMException(
-        "key is not an AES-KW key", "InvalidAccessError");
-    }
-    const usage = wrapping ? "wrapKey" : "unwrapKey";
-    if (!slots.usages.includes(usage)) {
-      throw new DOMException(
-        `key does not permit ${usage}`, "InvalidAccessError");
-    }
+  function _aesKw(key, data, wrapping, requested) {
+    const slots = _checkKeyUse(
+      "AES-KW", key, wrapping ? "wrapKey" : "unwrapKey", requested);
     let out;
     try {
       out = (wrapping ? _aesEncrypt : _aesDecrypt)(
@@ -449,6 +520,7 @@
 
     async importKey(format, keyData, algorithm, extractable, usages) {
       const name = _algorithmName(algorithm);
+      const requested = _requestedUsages(usages);
       if (format === "raw" && (name === "HKDF" || name === "PBKDF2")) {
         // The spec makes KDF secrets non-extractable, so the password
         // material cannot come back out through exportKey.
@@ -457,13 +529,14 @@
             name + " keys must not be extractable", "SyntaxError");
         }
         return _makeKey(
-          "secret", { name }, false, usages,
+          "secret", { name }, false,
+          _checkedUsages(name, "secret", requested, "import"),
           { bytes: _toBuf(keyData).slice() },
         );
       }
       if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
         const raw = _toBuf(keyData).slice();
-        if (name === "AES-KW") _checkKwUsages(usages);
+        const keyUsages = _checkedUsages(name, "secret", requested, "import");
         // Only Key Wrap checks the size here; the other modes fail at use.
         if (name === "AES-KW" && !_AES_KEY_BYTES[name].includes(raw.byteLength)) {
           throw new DOMException(
@@ -473,7 +546,7 @@
           ? { name, hash: { name: _hashName(algorithm?.hash) }, length: raw.byteLength * 8 }
           : { name, length: raw.byteLength * 8 };
         return _makeKey(
-          "secret", normalized, extractable, usages, { bytes: raw },
+          "secret", normalized, extractable, keyUsages, { bytes: raw },
         );
       }
       // A Secure Curves public key has a `raw` form: the 32-byte point on
@@ -485,8 +558,8 @@
       const ec = name === "ECDSA" || name === "ECDH";
       if (format === "raw" && (ec || _OKP_CURVES[name] !== undefined)) {
         let curve = _OKP_CURVES[name];
+        const keyUsages = _checkedUsages(name, "public", requested, "import");
         if (ec) {
-          _checkEcUsages(name, "public", usages);
           curve = _canonicalEcCurve(algorithm?.namedCurve);
           if (curve === undefined) {
             throw _notSupported(
@@ -509,7 +582,7 @@
           "public",
           _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
           extractable,
-          usages,
+          keyUsages,
           {
             bytes: Uint8Array.from(imported.der),
             keyType: imported.keyType,
@@ -542,9 +615,7 @@
           format === "pkcs8" || (jwk && keyData?.d !== undefined)
             ? "private"
             : "public";
-        if (name === "ECDSA" || name === "ECDH") {
-          _checkEcUsages(name, visibility, usages);
-        }
+        const keyUsages = _checkedUsages(name, visibility, requested, "import");
         const imported = _extra("asym-key-import", {
           key: jwk ? keyData : Array.from(_toBuf(keyData)),
           format: jwk ? "jwk" : "der",
@@ -556,7 +627,7 @@
           visibility,
           _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
           extractable,
-          usages,
+          keyUsages,
           {
             bytes: Uint8Array.from(imported.der),
             keyType: imported.keyType,
@@ -568,11 +639,13 @@
     }
 
     async exportKey(format, key) {
-      // Anything that is not a genuine key has no slots and exports nothing.
+      _requireKey("exportKey", 2, key);
       const slots = _peekKey(key);
       // Extractability is checked before the format is considered.
-      if (slots?.material && !slots.extractable) {
-        throw new DOMException("key is not extractable", "InvalidAccessError");
+      if (!slots.extractable) {
+        throw new DOMException(
+          `Attempt to export non-extractable ${slots.algorithm.name} key.`,
+          "InvalidAccessError");
       }
       // Only a public EC or Secure Curves key has a `raw` form.
       if (format === "raw" && slots?.type === "private" &&
@@ -590,7 +663,9 @@
       if (format === "raw" && slots?.type === "public" &&
           ["ed25519", "x25519", "ec"].includes(slots.material?.keyType)) {
         if (!slots.extractable) {
-          throw new DOMException("key is not extractable", "InvalidAccessError");
+          throw new DOMException(
+            `Attempt to export non-extractable ${slots.algorithm.name} key.`,
+            "InvalidAccessError");
         }
         return Uint8Array.from(_extra("asym-key-raw-public", {
           der: Array.from(slots.material.bytes),
@@ -601,14 +676,18 @@
       if (format === "raw" && slots?.material?.bytes &&
           slots.material.keyType === undefined) {
         if (!slots.extractable) {
-          throw new DOMException("key is not extractable", "InvalidAccessError");
+          throw new DOMException(
+            `Attempt to export non-extractable ${slots.algorithm.name} key.`,
+            "InvalidAccessError");
         }
         const raw = slots.material.bytes;
         return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
       }
       if (format === "jwk" && slots?.material?.jwk) {
         if (!slots.extractable) {
-          throw new DOMException("key is not extractable", "InvalidAccessError");
+          throw new DOMException(
+            `Attempt to export non-extractable ${slots.algorithm.name} key.`,
+            "InvalidAccessError");
         }
         return structuredClone(slots.material.jwk);
       }
@@ -617,7 +696,9 @@
       const material = slots?.material;
       if (material?.keyType !== undefined) {
         if (!slots.extractable) {
-          throw new DOMException("key is not extractable", "InvalidAccessError");
+          throw new DOMException(
+            `Attempt to export non-extractable ${slots.algorithm.name} key.`,
+            "InvalidAccessError");
         }
         const visibility = slots.type;
         if (format === "jwk") {
@@ -678,7 +759,9 @@
 
     async generateKey(algorithm, extractable, usages) {
       const name = _algorithmName(algorithm);
+      const requested = _requestedUsages(usages);
       if (_SECRET_KEY_ALGS.has(name)) {
+        const keyUsages = _checkedUsages(name, "secret", requested, "generate");
         let byteLength;
         if (name === "HMAC") {
           const defaults = {
@@ -698,12 +781,11 @@
             "secret",
             { name, hash: { name: hash }, length: raw.byteLength * 8 },
             extractable,
-            usages,
+            keyUsages,
             { bytes: raw },
           );
         }
         if (name === "AES-KW") {
-          _checkKwUsages(usages);
           byteLength = _kwLength(algorithm?.length) / 8;
         } else {
           byteLength = Number(algorithm?.length || 256) / 8;
@@ -718,7 +800,7 @@
           "secret",
           { name, length: raw.byteLength * 8 },
           extractable,
-          usages,
+          keyUsages,
           { bytes: raw },
         );
       }
@@ -737,6 +819,7 @@
       };
       const kind = ASYM_GENERATE[name];
       if (kind !== undefined) {
+        const { publicUsages, privateUsages } = _generatedPairUsages(name, requested);
         const options = { type: kind };
         if (kind === "rsa") {
           // Only 3 and 65537 are legal exponents, and celld generates with
@@ -783,27 +866,28 @@
         // hash is what sign() then hashes with, so a caller that mutates
         // `publicKey.algorithm.hash.name` on a shared object would change
         // what the private key signs.
-        const half = (der, type, allowed) =>
+        const half = (der, type, keyUsages) =>
           _makeKey(type,
             _keyAlgorithm(name, algorithm, pair.keyType, pair.details),
             type === "public" ? true : extractable,
-            (usages || []).filter((usage) => allowed.includes(usage)), {
+            keyUsages, {
               bytes: Uint8Array.from(der),
               keyType: pair.keyType,
               details: pair.details,
             });
         return {
-          publicKey: half(pair.publicDer, "public", ["verify", "encrypt"]),
-          privateKey: half(pair.privateDer, "private",
-            ["sign", "decrypt", "deriveKey", "deriveBits"]),
+          publicKey: half(pair.publicDer, "public", publicUsages),
+          privateKey: half(pair.privateDer, "private", privateUsages),
         };
       }
       throw _notSupported("unsupported key algorithm: " + name);
     }
 
     async sign(algorithm, key, data) {
+      _requireKey("sign", 2, key);
       const name = _algorithmName(algorithm || _peekKey(key)?.algorithm);
-      const slots = _checkKeyUse(name, key, "sign");
+      const slots = _checkKeyUse(
+        name, key, "sign", algorithm ? _requestedName(algorithm) : name);
       const bytes = _toBuf(data);
       if (name === "HMAC") {
         const hash = _hashName(slots.algorithm?.hash);
@@ -842,8 +926,10 @@
     }
 
     async verify(algorithm, key, signature, data) {
+      _requireKey("verify", 2, key);
       const name = _algorithmName(algorithm || _peekKey(key)?.algorithm);
-      const slots = _checkKeyUse(name, key, "verify");
+      const slots = _checkKeyUse(
+        name, key, "verify", algorithm ? _requestedName(algorithm) : name);
       if (name === "HMAC") {
         return _hmacVerify(
           _hashName(slots.algorithm?.hash),
@@ -887,10 +973,12 @@
     }
 
     async encrypt(algorithm, key, data) {
+      _requireKey("encrypt", 2, key);
       return _encrypt(algorithm, key, data, "encrypt");
     }
 
     async decrypt(algorithm, key, data) {
+      _requireKey("decrypt", 2, key);
       return _decrypt(algorithm, key, data, "decrypt");
     }
 
@@ -898,6 +986,8 @@
     // spec defines them: export + encrypt, and decrypt + import. A
     // jwk-format key crosses as its JSON bytes.
     async wrapKey(format, key, wrappingKey, wrapAlgorithm) {
+      _requireKey("wrapKey", 2, key);
+      _requireKey("wrapKey", 3, wrappingKey);
       const exported = await this.exportKey(format, key);
       let raw = format === "jwk"
         ? new TextEncoder().encode(JSON.stringify(exported))
@@ -911,7 +1001,7 @@
           padded.set(raw);
           raw = padded;
         }
-        return _aesKw(wrappingKey, raw, true);
+        return _aesKw(wrappingKey, raw, true, _requestedName(wrapAlgorithm));
       }
       return _encrypt(wrapAlgorithm, wrappingKey, raw, "wrapKey");
     }
@@ -920,8 +1010,9 @@
       format, wrapped, unwrappingKey, unwrapAlgorithm,
       algorithm, extractable, usages,
     ) {
+      _requireKey("unwrapKey", 3, unwrappingKey);
       const raw = _algorithmName(unwrapAlgorithm) === "AES-KW"
-        ? _aesKw(unwrappingKey, wrapped, false)
+        ? _aesKw(unwrappingKey, wrapped, false, _requestedName(unwrapAlgorithm))
         : await _decrypt(unwrapAlgorithm, unwrappingKey, wrapped, "unwrapKey");
       const keyData = format === "jwk"
         ? JSON.parse(new TextDecoder().decode(raw))
@@ -936,7 +1027,7 @@
       return _aes(name, algorithm, key, data, true, usage);
     }
     if (name === "RSA-OAEP") {
-      const slots = _checkKeyUse(name, key, usage);
+      const slots = _checkKeyUse(name, key, usage, _requestedName(algorithm));
       const hash = _hashName(slots.algorithm?.hash);
       if (!_RSA_OAEP_HASHES.has(hash)) {
         throw _notSupported("unsupported RSA-OAEP hash: " + hash);
@@ -949,6 +1040,9 @@
       });
       return Uint8Array.from(result.bytes).buffer;
     }
+    // The key is asked first: a key that cannot be used for the operation says
+    // so before the algorithm is found unsupported.
+    _checkKeyUse(name, key, usage, _requestedName(algorithm));
     throw _notSupported("unsupported encrypt algorithm: " + name);
   }
 
@@ -958,7 +1052,7 @@
       return _aes(name, algorithm, key, data, false, usage);
     }
     if (name === "RSA-OAEP") {
-      const slots = _checkKeyUse(name, key, usage);
+      const slots = _checkKeyUse(name, key, usage, _requestedName(algorithm));
       const hash = _hashName(slots.algorithm?.hash);
       if (!_RSA_OAEP_HASHES.has(hash)) {
         throw _notSupported("unsupported RSA-OAEP hash: " + hash);
@@ -971,6 +1065,7 @@
       });
       return Uint8Array.from(result.bytes).buffer;
     }
+    _checkKeyUse(name, key, usage, _requestedName(algorithm));
     throw _notSupported("unsupported decrypt algorithm: " + name);
   }
 
