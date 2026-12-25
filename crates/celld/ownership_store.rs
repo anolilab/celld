@@ -2307,7 +2307,10 @@ impl BucketOwnership {
     /// lease answers for the very process that the round goes to (the lease's
     /// generation is the member's), `None` when any member has no fresh answer or
     /// another process holds its name now. Reads nothing: the answers come from
-    /// [`Self::refresh_member_capability`], which runs off the ship path.
+    /// [`Self::refresh_member_capability`] and from the read that decides a grant
+    /// ([`Self::start_marks_read`]), which both run off the ship path. A round that
+    /// finds none after an idle spell goes without its marks, and whoever queued
+    /// one asks again, as a grant does.
     ///
     /// The members must advertise at least `min_format`.
     pub fn members_cached_at(&self, members: &[(String, String)], min_format: u32) -> Option<bool> {
@@ -3982,18 +3985,19 @@ mod grant_tests {
         // Idle: nothing was asked, so the refresh reads nothing and no answer is kept.
         ownership.refresh_member_capability_for(false).await;
         assert!(ownership.member_caps.lock().unwrap().is_empty());
-        assert_eq!(ownership.members_cached_at(&members, SESSION_FORMAT), None);
-        // A grant is decided: its own read leaves the member's answer, so a round
-        // that carries the mark finds it without any refresh.
+        // A grant is decided: its own read leaves the member's answer.
         assert!(ownership.members_read_marks(&["m".to_string()]).await);
+        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
+        // The grant alone wakes the refresh, which goes on reading for a while. No
+        // round has asked yet: that would wake it as well.
+        ownership.member_caps.lock().unwrap().clear();
+        ownership.refresh_member_capability_for(false).await;
+        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
+        // A round that carries the mark finds the answer.
         assert_eq!(
             ownership.members_cached_at(&members, SESSION_FORMAT),
             Some(true)
         );
-        // Asked just now, the refresh reads, and goes on reading for a while.
-        ownership.member_caps.lock().unwrap().clear();
-        ownership.refresh_member_capability_for(false).await;
-        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
     }
 
     #[test]
