@@ -7195,6 +7195,7 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__op_keep_alive" => op_keep_alive,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -10018,6 +10019,50 @@ fn op_timer(
     rv.set(p);
 }
 
+/// `__op_keep_alive(id)`: an operation that keeps its event alive, even after
+/// its handler answered, until `__timer_cancel(id)` ends it. A call that waits
+/// for its place in a queue holds its event with it, as `waitUntil` would.
+fn op_keep_alive(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    // The wait counts as a queued claim on the cell's gate, which is what keeps
+    // an answered event whole while its call waits for its place.
+    let Some((context, owner_context)) = current_reaction_io_context(scope).zip(
+        operation_continuation_id(scope).and_then(|id| actor_runtime_state(scope).io_context(id)),
+    ) else {
+        let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+        rv.set(promise);
+        return;
+    };
+    // A call made in another event's turn keeps its own event whole as an
+    // origin claim does for a block, or the event retires with the call queued.
+    let origin = if Arc::ptr_eq(&context, &owner_context) {
+        None
+    } else {
+        let Some(claim) = context.claim_cross_entry_gate() else {
+            let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+            rv.set(promise);
+            return;
+        };
+        Some(claim)
+    };
+    let queued = Queued::new(cell, owner_context.continuation_id());
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    let id = asyncrt::enqueue_io_context(async move {
+        let _queued = queued;
+        let _origin = origin;
+        let _ = cancel_rx.await;
+        timer_cancels().lock().unwrap().remove(&timer_id);
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
 /// `__io_context_id(operationDriver = false)` — return the live context id.
 ///
 /// The default returns the resource origin. A true argument returns the
@@ -10055,6 +10100,53 @@ fn return_gate_acquisition(
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
+/// Queued until taken or refused, either way once: the guard counts the
+/// event out when the future ends, however it ends.
+pub(crate) struct Queued {
+    cell: String,
+    owner: Option<u64>,
+}
+impl Queued {
+    pub(crate) fn new(cell: String, owner: Option<u64>) -> Self {
+        if let Some(owner) = owner {
+            *cell_gates()
+                .lock()
+                .unwrap()
+                .entry(cell.clone())
+                .or_default()
+                .queued
+                .entry(owner)
+                .or_default() += 1;
+            GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { cell, owner }
+    }
+}
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner else {
+            return;
+        };
+        let mut gates = cell_gates().lock().unwrap();
+        let remove = if let Some(gate) = gates.get_mut(&self.cell) {
+            if let Some(count) = gate.queued.get_mut(&owner) {
+                *count -= 1;
+                if *count == 0 {
+                    gate.queued.remove(&owner);
+                }
+            }
+            gate.is_unused()
+        } else {
+            false
+        };
+        if remove {
+            gates.remove(&self.cell);
+        }
+        drop(gates);
+        GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `__gate_acquire(scope)` — take the cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
@@ -10086,52 +10178,6 @@ fn op_gate_acquire(
     // The harness installs the driver before acquisition. A missing driver
     // is rejected above instead of transferring a stale block to its origin.
     let owner = owner_context.continuation_id();
-    // Queued until taken or refused, either way once: the guard counts the
-    // event out when the future ends, however it ends.
-    struct Queued {
-        cell: String,
-        owner: Option<u64>,
-    }
-    impl Queued {
-        fn new(cell: String, owner: Option<u64>) -> Self {
-            if let Some(owner) = owner {
-                *cell_gates()
-                    .lock()
-                    .unwrap()
-                    .entry(cell.clone())
-                    .or_default()
-                    .queued
-                    .entry(owner)
-                    .or_default() += 1;
-                GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
-            }
-            Self { cell, owner }
-        }
-    }
-    impl Drop for Queued {
-        fn drop(&mut self) {
-            let Some(owner) = self.owner else {
-                return;
-            };
-            let mut gates = cell_gates().lock().unwrap();
-            let remove = if let Some(gate) = gates.get_mut(&self.cell) {
-                if let Some(count) = gate.queued.get_mut(&owner) {
-                    *count -= 1;
-                    if *count == 0 {
-                        gate.queued.remove(&owner);
-                    }
-                }
-                gate.is_unused()
-            } else {
-                false
-            };
-            if remove {
-                gates.remove(&self.cell);
-            }
-            drop(gates);
-            GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
     let mut origin = if Arc::ptr_eq(&context, &owner_context) {
         None
     } else {

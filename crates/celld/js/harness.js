@@ -1612,7 +1612,7 @@ class DurableObjectStorage {
     this._transactionControl = transactionControl;
     if (!transactionRoot) {
       this._transactionSerial = 0;
-      this._transactionTail = Promise.resolve();
+      this._heldTail = undefined;
       this._transactionOwner = "";
       this._activeTransaction = null;
       this._activeSyncTransaction = null;
@@ -1970,148 +1970,99 @@ class DurableObjectStorage {
     // rolls back and rejects, and must not reset the object the way a failed
     // critical section does.
     //
-    // The tail orders transactions one event starts concurrently, which the
-    // gate does not separate. Its slot is taken here, in call order: taken
-    // inside the block it would be taken in the order the gate woke the
-    // callers, which is not theirs to keep. The slot is also waited for here,
-    // before the block takes the gate. The gate wakes its waiters
-    // asynchronously, so a transaction started after an `await` on an earlier
-    // one could take the gate ahead of the earlier one still queued for it,
-    // then wait inside the block for a slot the queued one holds, while that
-    // one waits outside for the gate: a cycle only the 30 s block limit
-    // ended. Waiting first keeps gate order and slot order the same. The slot
-    // is released inside the block, when the callback has settled, and not
-    // when the block has: a second
-    // transaction the same event starts while the first runs rides the
-    // outer hold as a nested block, and the outer block waits for nested
-    // ones before it releases, so a slot held until the block's end would
-    // wait on itself.
+    // Every transaction and block that does not nest takes its place in one
+    // line, in call order, in `_blockConcurrencyWhile`, and runs when the places
+    // ahead of it are done. That keeps them in order, puts the call on the
+    // readiness gate at once, and keeps its event alive while it waits.
     //
-    // A caller whose event holds the gate by a block of its own is not queued
-    // behind callers that wait for the gate: they cannot start until it opens,
-    // and the block may wait for this very transaction. It waits only for the
-    // transactions that are running, and for the earlier ones of its own kind.
-    const holdsGate = root._state._heldBy(String(__io_context_id(true)));
-    let release;
-    const slot = new Promise((resolve) => { release = resolve; });
-    let previous;
-    if (holdsGate) {
-      previous = Promise.all([root._heldTail, root._transactionRunning]);
-      root._heldTail = slot;
-      root._transactionTail = Promise.all([root._transactionTail, slot]);
-    } else {
-      previous = root._transactionTail;
-      root._transactionTail = slot;
-    }
-    // The slot ahead can stay held past the block limit, which resets the
-    // object while its callback still runs. A caller queued behind it then has
-    // no timeout of its own, so the reset rejects it, and it frees its slot for
-    // the callers behind it.
-    let finished;
+    // The caller that holds the gate by a block of its own does not queue:
+    // callers waiting for the gate cannot start until it opens, and the block
+    // may wait on this very transaction. It nests under its own hold, after the
+    // transactions it nested before.
     const state = root._state;
-    state._lastQueuedDone = new Promise((resolve) => { finished = resolve; });
-    try {
-      state._queuedTransactions = (state._queuedTransactions ?? 0) + 1;
-      try {
-        await state._untilSlotOrReset(previous);
-      } catch (error) {
-        release();
-        throw error;
-      } finally {
-        state._queuedTransactions--;
-      }
-      // Who the caller is is read here, outside the wrapper that binds the
-      // gate: inside it the driver is that of the turn which resumed this
-      // continuation, and a slot freed by another event's turn would name that
-      // event. A caller whose own id cannot be read has ended, and is refused
-      // while a block is open: it must not ride that block.
-      const driver = String(__io_context_id(true));
-      if (driver === "" && state._blockDepth > 0) {
-        release();
-        throw new Error(
-          "the cell event ended before it could acquire an input gate");
-      }
-      const nests = state._gateOwner() === undefined || state._heldBy(driver);
-      let control = null;
-      let started = false;
-      let abandoned = null;
-      const guarded = async () => {
-        started = true;
-        let ownsTransaction = false;
-        try {
-          // The block ended while this waited for the gate, or the object was
-          // reset under it by an enclosing block that failed: the caller has
-          // its rejection and the gate is open again, so starting the
-          // transaction now would run it beside whatever the object serves.
-          if (abandoned !== null) return { error: abandoned };
-          if (root._state._aborted) {
-            return { error: new Error("the Durable Object was reset before the transaction started") };
-          }
-          // A callback can compose a helper which reaches the root
-          // `ctx.storage` handle instead of the transaction view. The input
-          // gate excludes other events, but an event which entered before the
-          // gate closed can still be waiting for this slot. Keep the owner with
-          // the open transaction so only the callback's event takes the
-          // savepoint path; another event still waits on the tail.
-          root._transactionOwner = owner;
-          root._transactionRunning = slot;
-          ownsTransaction = true;
-          // The start is a host op that can fail like any other statement, and
-          // a failure there is the transaction's to report, not the block's:
-          // a throw that escaped here would reset the object.
-          try {
-            const savepoint = this._transactionStart();
-            control = this._newTransactionControl(savepoint);
-            return { value: await this._runTransactionWith(f, savepoint, control) };
-          } catch (error) {
-            return { error };
-          }
-        } finally {
-          if (ownsTransaction && root._transactionOwner === owner) {
-            root._activeTransaction = null;
-            root._transactionOwner = "";
-          }
-          if (root._transactionRunning === slot)
-            root._transactionRunning = undefined;
-          release();
-        }
-      };
-      let outcome;
-      try {
-        outcome = await __with_input_gate_context(
-          () => root._state._blockConcurrencyWhile(guarded, true, nests));
-      } catch (error) {
-        // The block itself failed: its limit ended the callback while it still
-        // ran, or the block ahead of it failed and this one never started. A
-        // transaction the callback still holds would otherwise stay open on
-        // the connection the object's replacement uses, and the callback's
-        // late commit would carry the replacement's writes with it. Roll it
-        // back now, unless the callback's continuation committed in the same
-        // tick the limit won; the callback's own commit is skipped from here
-        // on. The slot stays with the callback until it settles: the callback
-        // still runs on the connection, and a transaction started beside it
-        // would interleave with its remaining statements. A routed child must
-        // release its savepoint before this layer rolls back, so a live child
-        // leaves the rollback for `_runTransactionWith`. A block that failed
-        // before the callback started holds nothing, so its slot is released
-        // here or nothing ever would.
-        abandoned = error;
-        if (control && !control.rolledBack && !control.committed) {
-          try {
-            if (control.pending.size === 0) control.rollback();
-            control.rolledBack = true;
-          } catch (rollbackError) {
-            this._abortAfterFailedRollback(rollbackError, error);
-          }
-        }
-        if (!started) release();
-        throw error;
-      }
-      if ("error" in outcome) throw outcome.error;
-      return outcome.value;
-    } finally {
-      finished();
+    const nests = state._nests();
+    let release = () => {};
+    let previous = null;
+    if (nests) {
+      previous = root._heldTail;
+      const slot = new Promise((resolve) => { release = resolve; });
+      root._heldTail = slot;
     }
+    let control = null;
+    let started = false;
+    let abandoned = null;
+    const guarded = async () => {
+      started = true;
+      let ownsTransaction = false;
+      try {
+        if (previous) await previous;
+        // The block ended while this waited for the gate, or the object was
+        // reset under it by an enclosing block that failed: the caller has
+        // its rejection and the gate is open again, so starting the
+        // transaction now would run it beside whatever the object serves.
+        if (abandoned !== null) return { error: abandoned };
+        if (root._state._aborted) {
+          return { error: new Error("the Durable Object was reset before the transaction started") };
+        }
+        // A callback can compose a helper which reaches the root
+        // `ctx.storage` handle instead of the transaction view. The input
+        // gate excludes other events, but an event which entered before the
+        // gate closed can still be waiting for its place. Keep the owner with
+        // the open transaction so only the callback's event takes the
+        // savepoint path; another event still waits in line.
+        root._transactionOwner = owner;
+        ownsTransaction = true;
+        // The start is a host op that can fail like any other statement, and
+        // a failure there is the transaction's to report, not the block's:
+        // a throw that escaped here would reset the object.
+        try {
+          const savepoint = this._transactionStart();
+          control = this._newTransactionControl(savepoint);
+          return { value: await this._runTransactionWith(f, savepoint, control) };
+        } catch (error) {
+          return { error };
+        }
+      } finally {
+        if (ownsTransaction && root._transactionOwner === owner) {
+          root._activeTransaction = null;
+          root._transactionOwner = "";
+        }
+        release();
+      }
+    };
+    let outcome;
+    try {
+      outcome = await __with_input_gate_context(
+        () => state._blockConcurrencyWhile(guarded, nests));
+    } catch (error) {
+      // The block itself failed: its limit ended the callback while it still
+      // ran, or the block ahead of it failed and this one never started. A
+      // transaction the callback still holds would otherwise stay open on
+      // the connection the object's replacement uses, and the callback's
+      // late commit would carry the replacement's writes with it. Roll it
+      // back now, unless the callback's continuation committed in the same
+      // tick the limit won; the callback's own commit is skipped from here
+      // on. The slot stays with the callback until it settles: the callback
+      // still runs on the connection, and a transaction started beside it
+      // would interleave with its remaining statements. A routed child must
+      // release its savepoint before this layer rolls back, so a live child
+      // leaves the rollback for `_runTransactionWith`. A block that failed
+      // before the callback started holds nothing, so its slot is released
+      // here or nothing ever would.
+      abandoned = error;
+      if (control && !control.rolledBack && !control.committed) {
+        try {
+          if (control.pending.size === 0) control.rollback();
+          control.rolledBack = true;
+        } catch (rollbackError) {
+          this._abortAfterFailedRollback(rollbackError, error);
+        }
+      }
+      if (!started) release();
+      throw error;
+    }
+    if ("error" in outcome) throw outcome.error;
+    return outcome.value;
   }
 }
 class DurableObjectId {
@@ -2966,22 +2917,31 @@ class DurableObjectState {
   blockConcurrencyWhile(f) {
     // The native context binds the gate and its operations to one driver.
     // Its async continuations keep that driver even inside a foreign turn.
-    return __with_input_gate_context(() => this._blockConcurrencyWhile(f));
+    const nests = this._nests();
+    return __with_input_gate_context(() => this._blockConcurrencyWhile(f, nests));
   }
-  // A transaction (`ownTransaction`) nests under an open block only when `nests`:
-  // its caller is the event that holds the gate.
-  _blockConcurrencyWhile(f, ownTransaction = false, nests = true) {
+  // Does the caller belong to the event whose block holds the gate now? It is
+  // read where the call is made, outside the wrapper that binds the gate: inside
+  // it the driver is that of the turn which runs the checkpoint, which another
+  // event's turn can be. A caller whose own id cannot be read has ended, and the
+  // nested path refuses it.
+  _nests() {
+    if (this._blockDepth === 0) return false;
+    const driver = String(__io_context_id(true));
+    const owner = this._gateOwner();
+    return driver === "" || owner === undefined || owner === driver;
+  }
+  // A block nests under an open one only when its caller is the event that holds
+  // the gate. Every other block and transaction takes its place in one line, in
+  // call order, and takes the gate when the places ahead of it are done.
+  _blockConcurrencyWhile(f, nests = false) {
     if (typeof f !== "function")
       throw new TypeError("blockConcurrencyWhile() requires a function");
     if (this._blockDepth >= 64)
       throw new Error(
         "blockConcurrencyWhile() calls are nested too deeply.",
       );
-    // A transaction must not ride the hold of a block another event owns: it
-    // would run inside that event's critical section without having waited for
-    // the gate. Only the event that holds the gate nests; any other queues for
-    // it.
-    if (this._blockDepth > 0 && (!ownTransaction || nests)) {
+    if (this._blockDepth > 0 && nests) {
       // A stale reaction can run while an unrelated live block makes this
       // actor's depth nonzero. It cannot ride that hold when either half of
       // its retained [origin, driver] pair has already retired.
@@ -3003,23 +2963,64 @@ class DurableObjectState {
       (this._nestedBlocks ||= []).push(nested.then(() => null, __describeFailure));
       return nested;
     }
-    // A transaction takes its place in line before it asks for the gate. A
-    // block called after one that still waits for its place must not take the
-    // gate first: its body can wait on that transaction, which then waits for
-    // the gate, and nothing would move until the reset. Transactions queued
-    // before this call run before it, as they would if they had asked for the
-    // gate in call order.
-    if (!ownTransaction && (this._queuedTransactions ?? 0) > 0) {
-      const delayed = this._untilSlotOrReset(this._lastQueuedDone).then(
-        () => __with_input_gate_context(() => this._blockConcurrencyWhile(f)));
-      // A block a constructor takes runs inside the event being delivered, so
-      // only `_gate` holds that event back. It must see this block now, not
-      // when the transactions ahead of it are done, or the event is let in
-      // before the block starts.
-      this._gate = Promise.all([this._gate, delayed]).then(() => undefined);
-      this._gate.catch(() => {});
-      return delayed;
+    const place = this._takePlace();
+    if (place.previous === null) return this._holdGate(f, place, false);
+    // Places are ahead. The call is on the readiness gate now, so a constructor's
+    // event is held back from the call, and not from when its turn comes.
+    let settleReady;
+    let rejectReady;
+    const ready = new Promise((resolve, reject) => {
+      settleReady = resolve;
+      rejectReady = reject;
+    });
+    this._gate = Promise.all([this._gate, ready]).then(() => undefined);
+    this._gate.catch(() => {});
+    const queued = this._waitForPlace(place.previous).then(
+      () => this._holdGate(f, place, true),
+      (error) => {
+        place.release();
+        throw error;
+      },
+    );
+    queued.then(settleReady, rejectReady);
+    return queued;
+  }
+  // The next place in line. `previous` is the place to wait for, or null when
+  // nothing is ahead, and the gate can be taken in this very call.
+  _takePlace() {
+    const previous = (this._lineLength ?? 0) > 0 ? this._lineTail : null;
+    let done;
+    this._lineTail = new Promise((resolve) => { done = resolve; });
+    this._lineLength = (this._lineLength ?? 0) + 1;
+    let released = false;
+    return {
+      previous,
+      release: () => {
+        if (released) return;
+        released = true;
+        this._lineLength--;
+        done();
+      },
+    };
+  }
+  // Waits for the place ahead. The wait holds its event open, as an operation
+  // does, so an event that answers while its call waits is not retired and
+  // loses nothing; and it fails if the object resets or the event ends first.
+  async _waitForPlace(previous) {
+    const id = __timer_alloc();
+    const alive = __op_keep_alive(id, this._scope).then(() => new Promise(() => {}));
+    alive.catch(() => {});
+    const turn = this._untilSlotOrReset(previous);
+    turn.catch(() => {});
+    try {
+      await Promise.race([turn, alive]);
+    } finally {
+      __timer_cancel(id);
     }
+  }
+  // Takes the gate for the place `place` holds, and releases the place with it.
+  // `gated` says the call is on the readiness gate already.
+  _holdGate(f, place, gated) {
     // The host owns the gate (celld_logic::gate::InputGate). It replaces a
     // promise chain that could only order blocks against each other; the
     // gate sits at the delivery points, so nothing else is delivered to this
@@ -3044,7 +3045,10 @@ class DurableObjectState {
     // An empty owner is an immediate refusal. Return its already-rejected
     // promise before recording the block, because no driver exists to settle
     // native work or to repair a readiness gate installed for stale work.
-    if (owner === "") return acquired;
+    if (owner === "") {
+      place.release();
+      return acquired;
+    }
     const event = Number(eventText);
     const { block, record } = __blockEnter(this._scope, event, owner);
     const next = (async () => {
@@ -3088,6 +3092,9 @@ class DurableObjectState {
         // Also on a rejected `acquired`: the block ahead failed, this one
         // never ran, and the cell must not stay shut on its behalf.
         __blockLeave(this._scope, block, event);
+        // After the gate is released, so whoever waits for this place takes
+        // the gate in the same turn, before any event is delivered.
+        place.release();
       }
     })();
     // `_ready()` awaits this. The host gate stops *other* events, but a
@@ -3095,11 +3102,13 @@ class DurableObjectState {
     // being delivered, so nothing external can hold that event back -- the
     // promise does. Concurrent blocks within one event go through
     // `_blockDepth` above and never reach here.
-    this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
-    // `_ready()` observes the original promise. This extra handler prevents
-    // a constructor-time rejection from becoming unhandled before an event
-    // reaches `_ready()`.
-    this._gate.catch(() => {});
+    if (!gated) {
+      this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
+      // `_ready()` observes the original promise. This extra handler prevents
+      // a constructor-time rejection from becoming unhandled before an event
+      // reaches `_ready()`.
+      this._gate.catch(() => {});
+    }
     next.then(record.settleReady, record.rejectReady);
     return next;
   }
@@ -3107,10 +3116,6 @@ class DurableObjectState {
   _gateOwner() {
     const block = __cellBlocks.get(this._scope);
     return block?.events.get(block.holder)?.owner;
-  }
-  // Is `driver` the event whose block holds the gate now?
-  _heldBy(driver) {
-    return this._blockDepth > 0 && driver !== "" && this._gateOwner() === driver;
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
