@@ -114,3 +114,52 @@ async fn an_exec_issued_during_a_start_is_bound_to_that_run() {
         "{targets:?}"
     );
 }
+
+/// A request to a port of the container reaches the address of the container
+/// with the authority the Worker gave it as its `Host`, the one header of a
+/// request that a Worker's own never sets.
+#[tokio::test]
+async fn a_request_to_a_container_port_carries_the_authority_the_worker_gave() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => head.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let host = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("host")
+                            .then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let body = format!("host={host}");
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let engine = FakeEngine::start().await;
+    engine.set_container_ip("127.0.0.1");
+    engine.expose_ports(&[&format!("{port}/tcp")]);
+    let server = server(&engine).await;
+    let out: Value = server.get_json(&format!("/port-fetch?port={port}")).await;
+    assert_eq!(out, json!({ "ok": "host=virtual-host.test" }), "{out}");
+}

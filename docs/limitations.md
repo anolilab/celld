@@ -198,6 +198,13 @@ and its value.
   must provide confidentiality.
 - The fleet bucket controls the fleet. Give its credentials access to one fleet
   only. See [Security](security.md).
+- The host sets the framing headers of every request it sends, to an origin and
+  to a peer: a `Content-Length`, `Transfer-Encoding`, `Connection`,
+  `Keep-Alive`, `TE`, `Trailer` or `Upgrade` (other than a WebSocket handshake)
+  that a Worker sets on a request is not sent, nor is one it sets on its own
+  response. A Worker that sets `Host` on an outbound `fetch()` to reach a virtual
+  host loses it, as on workerd: the request names the host of its URL. A request
+  with no body that is not a `GET` or a `HEAD` states a length of zero.
 
 ## Object storage credentials
 
