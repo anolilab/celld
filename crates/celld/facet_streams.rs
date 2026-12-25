@@ -956,7 +956,7 @@ mod tests {
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let deadline = crate::asyncrt::mono_ms() + 300;
 
-        let stopped = tokio::time::timeout(
+        let stopped = crate::asyncrt::timeout(
             std::time::Duration::from_secs(10),
             streams.stop_root(
                 "root",
