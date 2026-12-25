@@ -4028,10 +4028,16 @@ impl State {
                 );
             }
             Err(_) => {
+                // The re-arm keeps the fired alarm for at-least-once, but the
+                // database may hold the newer state staged behind it, and a
+                // wake entry covers the cell only if it covers that state
+                // too. Until the retry or a later observation settles it,
+                // eviction must not take a cell nothing in the bucket wakes.
+                let staged_uncovered = observed.as_ref().is_some_and(|(_, staged)| !staged);
                 cell.alarm = Some(AlarmState::Armed {
                     at_ms,
                     generation,
-                    covered,
+                    covered: covered && !staged_uncovered,
                 });
                 self.cells.insert(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
@@ -8043,6 +8049,8 @@ fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
 
 #[cfg(test)]
 mod absent_log_tests;
+#[cfg(test)]
+mod alarm_coverage_model;
 #[cfg(test)]
 mod alarm_tests;
 #[cfg(test)]
