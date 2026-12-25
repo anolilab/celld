@@ -717,8 +717,8 @@ pub(super) fn op_hr_create(
     let budget = ThreadBudget::node();
     let principal = scope
         .get_slot::<ThreadPrincipal>()
-        .cloned()
-        .unwrap_or_else(|| ThreadPrincipal::new("", 0));
+        .expect("Worker isolate has a thread principal")
+        .clone();
     let slot = match budget.take(&budget.counter(&principal), &isolate) {
         Ok(slot) => slot,
         Err(refusal) => return throw_range_error(scope, &refusal),
