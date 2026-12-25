@@ -2446,10 +2446,26 @@ enum EgressPolicy {
     Broker(OutboundBroker),
 }
 
+/// What a cell's timers that outlived their events ask of its next live event.
+#[derive(Default)]
+struct OrphanedTimers {
+    /// The ops that were lost with their event, for the harness to take back.
+    lost: Vec<u64>,
+    /// When the soonest timer that waits is due.
+    soonest: Option<Instant>,
+}
+
+/// A live event arms again the waiting timers due within this long. The rest
+/// wait for the cell's own wake: arming every one of a thousand timers for
+/// every event costs each of them more than the timers do.
+const REARM_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A timer op armed again for a live event, and what the host needs to hand it
 /// back.
 struct RehomedTimerOp {
     origin: String,
+    /// Whether the cell is a facet.
+    facet: bool,
     timer_id: u64,
     /// Set once the sleep has finished, though its result may not be delivered.
     done: Arc<AtomicBool>,
@@ -2480,11 +2496,11 @@ struct ActorRuntimeState {
     tmp_tokens: AtomicBool,
     /// The stateless requests that hold a `/tmp` token, by that token.
     tmp_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
-    /// The cells (the empty name for stateless code) with a timer whose event
-    /// ended before its deadline, and the timer ops armed again that were lost
-    /// with their event. The next turn of a live event of the same cell arms
-    /// them again for the time they have left.
-    orphaned_timers: std::sync::Mutex<HashMap<String, Vec<u64>>>,
+    /// The cells with a timer whose event ended before its deadline: the timer
+    /// ops that were lost with their event, and when the soonest of the timers
+    /// that wait is due. A live event of the cell arms the lost ones again, and
+    /// the waiting ones that are due soon, for the time they have left.
+    orphaned_timers: std::sync::Mutex<HashMap<String, OrphanedTimers>>,
     /// The timer ops armed again for a live event, by the op the host runs, with
     /// the cell and the id the harness knows them by. An event that ends
     /// without delivering one hands it back, finished or not.
@@ -2641,22 +2657,23 @@ impl ActorRuntimeState {
                 if let Some(op) = rehomed.remove(&id) {
                     self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
                     if op.done.load(Ordering::Acquire) {
-                        due.push(op.origin.clone());
+                        due.push((op.origin.clone(), op.facet));
                     }
-                    lost.entry(op.origin).or_default().push(op.timer_id);
+                    lost.entry(op.origin).or_default().lost.push(op.timer_id);
                 }
             }
         }
-        for origin in due {
-            self.schedule_timer_wake(&origin, Instant::now());
+        for (origin, facet) in due {
+            self.schedule_timer_wake(&origin, Instant::now(), facet);
         }
     }
 
-    /// A cell's residency ended: nothing of its timers outlives it.
-    fn forget_cell_timers(&self, origin: &str) {
+    /// A cell's timers are gone: its residency ended (`released`), or its
+    /// object was reset and the next one starts with none.
+    fn forget_cell_timers(&self, origin: &str, released: bool) {
         self.orphaned_timers.lock().unwrap().remove(origin);
         self.timer_wakes.lock().unwrap().remove(origin);
-        {
+        if released {
             // Bounded: past it a stale wake is possible, and harmless, since
             // the harness ignores a cell that is not resident.
             let mut released = self.released_timer_cells.lock().unwrap();
@@ -2678,7 +2695,8 @@ impl ActorRuntimeState {
         self.orphaned_timers
             .lock()
             .unwrap()
-            .remove(origin)
+            .get_mut(origin)
+            .map(|orphans| std::mem::take(&mut orphans.lost))
             .unwrap_or_default()
     }
 
@@ -2697,7 +2715,7 @@ impl ActorRuntimeState {
     /// evicted nor holds a slot, and it ends with the residency
     /// (`forget_cell_timers`). A turn that cannot say which isolate it is in
     /// (a test's) sets no wake.
-    fn schedule_timer_wake(self: &Arc<Self>, origin: &str, at: Instant) {
+    fn schedule_timer_wake(self: &Arc<Self>, origin: &str, at: Instant, facet: bool) {
         if origin.is_empty() || self.released_timer_cells.lock().unwrap().contains(origin) {
             return;
         }
@@ -2738,7 +2756,7 @@ impl ActorRuntimeState {
                 }
                 wakes.remove(&origin);
             }
-            crate::runtime::run_timer_wake(slot, origin).await;
+            crate::runtime::run_timer_wake(slot, origin, facet).await;
         })
         .detach();
     }
@@ -7154,14 +7172,6 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
-        if let Some(inner) = self.inner.as_ref() {
-            inner
-                .runtime_state
-                .released_timer_cells
-                .lock()
-                .unwrap()
-                .remove(cell);
-        }
         // The source identity belongs to this installed SQLite turn. Reading
         // it from the pool after this guard drops reaches no cell connection.
         Ok(observe_alarm(cell, alarm))
@@ -10784,7 +10794,13 @@ fn op_timer(
     // and is dropped with it: an `AbortSignal.timeout`, and a timer armed again
     // for a live event.
     let unrefed = args.get(2).boolean_value(scope);
-    let origin = args.get(3).to_rust_string_lossy(scope);
+    // A caller that passes none (the timeout of a critical section) has no cell
+    // to keep the timer for.
+    let origin = if args.get(3).is_string() {
+        args.get(3).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
     let rearmed = args.get(4).boolean_value(scope);
     let tracked = !origin.is_empty();
     let state = actor_runtime_state(scope);
@@ -10792,10 +10808,12 @@ fn op_timer(
         state.note_slot();
     }
     let done = Arc::new(AtomicBool::new(false));
+    let facet = tracked && is_facet_scope(&origin);
     let guard = TimerGuard {
         timer_id,
         deadline: Instant::now() + std::time::Duration::from_millis(ms),
         rehomed: tracked.then(|| (origin.clone(), state.clone())),
+        facet,
         done: done.clone(),
     };
     let wait = async move {
@@ -10818,6 +10836,7 @@ fn op_timer(
             // a timer whose sleep had finished.
             let op = RehomedTimerOp {
                 origin,
+                facet,
                 timer_id,
                 done,
             };
@@ -10854,6 +10873,8 @@ struct TimerGuard {
     timer_id: u64,
     deadline: Instant,
     rehomed: Option<(String, Arc<ActorRuntimeState>)>,
+    /// Whether the cell is a facet, which only a turn can tell.
+    facet: bool,
     done: Arc<AtomicBool>,
 }
 
@@ -10868,8 +10889,9 @@ impl Drop for TimerGuard {
                 .unwrap()
                 .entry(origin.clone())
                 .or_default()
+                .lost
                 .push(self.timer_id);
-            state.schedule_timer_wake(&origin, self.deadline);
+            state.schedule_timer_wake(&origin, self.deadline, self.facet);
         }
     }
 }
@@ -10885,6 +10907,11 @@ fn op_timer_now(
     static START: OnceLock<Instant> = OnceLock::new();
     let elapsed = START.get_or_init(Instant::now).elapsed();
     rv.set(v8::Number::new(scope, elapsed.as_secs_f64() * 1000.0).into());
+}
+
+/// Whether `scope` names a facet that is open in this process.
+pub(crate) fn is_facet_scope(scope: &str) -> bool {
+    storage::facet_opening(scope).is_some()
 }
 
 /// The cell an event belongs to, or the empty string for stateless code. A
@@ -10922,15 +10949,16 @@ fn op_timer_origin(
     rv.set(origin.into());
 }
 
-/// `__timers_forget(origin)`: a cell's residency ended, and none of the timers
-/// it left behind may outlive it.
+/// `__timers_forget(origin, released)`: a cell's timers are gone, because its
+/// residency ended (`released`) or because its object was reset.
 fn op_timers_forget(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let origin = args.get(0).to_rust_string_lossy(scope);
-    actor_runtime_state(scope).forget_cell_timers(&origin);
+    let released = args.get(1).boolean_value(scope);
+    actor_runtime_state(scope).forget_cell_timers(&origin, released);
 }
 
 /// `__timers_orphaned(origin, dropped, waiting, left)`: timers lost their event
@@ -10951,23 +10979,27 @@ fn op_timers_orphaned(
             "a cell kept more timers from ended events than it may; the oldest were dropped"
         );
     }
-    // Nothing waits in a cell whose timers were all dropped, so it has no entry.
-    if args.get(2).integer_value(scope).unwrap_or(0) > 0 {
-        let state = actor_runtime_state(scope);
-        state
-            .orphaned_timers
-            .lock()
-            .unwrap()
-            .entry(origin.clone())
-            .or_default();
-        let left = args.get(3).number_value(scope).unwrap_or(-1.0);
-        if left >= 0.0 {
-            state.note_slot();
-            state.schedule_timer_wake(
-                &origin,
-                Instant::now() + std::time::Duration::from_millis(timer_delay_ms(left)),
-            );
+    let state = actor_runtime_state(scope);
+    let left = args.get(3).number_value(scope).unwrap_or(-1.0);
+    let waiting = args.get(2).integer_value(scope).unwrap_or(0) > 0 && left >= 0.0;
+    let soonest = Instant::now() + std::time::Duration::from_millis(timer_delay_ms(left));
+    {
+        let mut orphans = state.orphaned_timers.lock().unwrap();
+        // Nothing waits in a cell whose timers were all dropped, so it has no
+        // entry, unless ops are still to be taken back.
+        if waiting {
+            orphans.entry(origin.clone()).or_default().soonest = Some(soonest);
+        } else if let Some(entry) = orphans.get_mut(&origin) {
+            entry.soonest = None;
+            if entry.lost.is_empty() {
+                orphans.remove(&origin);
+            }
         }
+    }
+    if waiting {
+        state.note_slot();
+        let facet = is_facet_scope(&origin);
+        state.schedule_timer_wake(&origin, soonest, facet);
     }
 }
 
@@ -10987,15 +11019,24 @@ fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
     {
         return;
     }
-    let origin = timer_origin(&entry.context);
-    let Some(lost) = entry
-        .runtime_state
-        .orphaned_timers
-        .lock()
-        .unwrap()
-        .remove(&origin)
-    else {
+    // An event that holds the cell's input gate, or is queued for it, runs
+    // alone: a callback armed for it would join its transaction, and be
+    // rolled back with it. The timers wait for the cell's own wake, which
+    // takes the gate in its turn.
+    if entry.engages_gate() {
         return;
+    }
+    let origin = timer_origin(&entry.context);
+    let lost = {
+        let mut orphans = entry.runtime_state.orphaned_timers.lock().unwrap();
+        let Some(orphaned) = orphans.get_mut(&origin) else {
+            return;
+        };
+        let soon = Instant::now() + REARM_WINDOW;
+        if orphaned.lost.is_empty() && orphaned.soonest.is_none_or(|due| due > soon) {
+            return;
+        }
+        std::mem::take(&mut orphaned.lost)
     };
     // They run for this event now, and a wake of the cell's own is not needed
     // unless this event ends first, which sets it again.

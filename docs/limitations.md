@@ -38,29 +38,43 @@ APIs, and Wrangler configuration.
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
   rejects, not waits for ever. The timers of a Durable Object (`setTimeout`,
-  `setInterval` and `AbortSignal.timeout`) do not end with their event: the
-  object keeps them, and their callbacks never run before their deadline. At
-  its deadline a timer runs from a live event of the object that has work in
-  hand, which arms it again for the time it has left, and otherwise in an event
-  of the object's own. Either way it runs in the async context it was made in,
-  with the budgets of the event that runs it, and it does not keep that event
-  open or extend the time its `waitUntil` work may take. A timer holds no
-  isolate, admission slot or generation, and does not keep the object loaded: an
-  object that is evicted or moves to another node drops its timers, and they
-  never run after it wakes. An `AbortSignal.timeout` is such a timer, and it
-  holds nothing at all: it lets an answered event end, and any call, listener
-  or `fetch` that later uses the signal still sees it abort. A timer that a
+  `setInterval` and `AbortSignal.timeout`), and of a facet, do not end with
+  their event: the object keeps them, and their callbacks never run before
+  their deadline. A live event of the object that has work in hand takes the
+  timers due within the next second, and arms them again for the time they have
+  left, unless it holds the object's input gate (a callback would join its
+  transaction and be rolled back with it). Any other timer runs at its
+  deadline in an event of the object's own, which waits for the gate as every
+  event does, and whose writes open the durability barrier a WebSocket
+  lifecycle handler's do. A callback runs in the async context it was made in,
+  with the budgets of the event that runs it, and its timer does not keep that
+  event open or extend the time its `waitUntil` work may take. Timers due
+  together run in the order they were made. A timer holds no isolate,
+  admission slot or generation. It does not keep the object loaded either, and
+  here it differs from the platform, where a pending timer can keep an object
+  from being evicted for up to 15 minutes: an object that is evicted or moves
+  to another node drops its timers, and they never run after it wakes, while
+  an object that stays loaded runs them, so an interval left behind runs until
+  the object leaves the node (idle eviction is off unless `CELLD_IDLE_EVICT_S`
+  is set). The same holds when `ctx.abort()`, a failed `blockConcurrencyWhile`
+  or a constructor that throws drops the instance: the timers it made never run
+  for the next one. An `AbortSignal.timeout` is such a timer, and it holds
+  nothing at all: it lets an answered event end, and any call, listener or
+  `fetch` that later uses the signal still sees it abort. A timer that a
   continuation of an ended event starts never fires. A stateless Worker keeps no
-  timer past its request: its callbacks do not run for another request, and
-  a promise built on one stays pending for whoever awaits it. An object keeps at
-  most 1024 timers whose events ended, and an isolate 16384; past that the oldest
-  are dropped and the node logs `orphaned_timers_dropped`. A timer can run a
-  little after its deadline when the isolate is busy. A timeout signal passed
-  to an entrypoint call of the same Worker (`ctx.exports`) is not mistaken for
-  one that can never settle. An operation that cannot keep an event alive, such
-  as a retained container exec read, is dropped with the event and not
-  rejected, since its holder subscribes again in a later event;
-  `container.monitor()` is rejected, as every other operation is. A write the
+  timer past its request: its callbacks do not run for another request, and a
+  promise built on one stays pending for whoever awaits it. An object keeps at
+  most 1024 timers whose events ended, and an isolate 16384; past that the
+  oldest are dropped, the timeout signals' first, and the node logs
+  `orphaned_timers_dropped`. At most 8 async callbacks of an object's timers
+  run at once: a due timer waits for the next wake, and an interval round that
+  finds the limit is skipped, with a warning. A timer can run a little after its
+  deadline when the isolate is busy. A timeout signal passed to an entrypoint
+  call of the same Worker (`ctx.exports`) is not mistaken for one that can never
+  settle. An operation that cannot keep an event alive, such as a retained
+  container exec read, is dropped with the event and not rejected, since its
+  holder subscribes again in a later event; `container.monitor()` is rejected,
+  as every other operation is. A write the
   ended event had not committed is not acknowledged. The handlers that rejection runs cannot write: a storage
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing

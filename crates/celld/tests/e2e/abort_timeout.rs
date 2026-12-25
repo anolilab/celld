@@ -3,6 +3,10 @@
 //! alive, and the timer still fires at its deadline for whatever waits on the
 //! signal, whether that event ended long before or not.
 
+// The tests drive a child process from the outside, so they are not part of
+// the execution boundary that the policy protects.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use super::harness::{wait_until, Server};
@@ -148,4 +152,58 @@ async fn wait_until_work_on_a_signal_an_ended_event_made_still_ends_at_its_limit
     .await;
     // The object still serves.
     assert_eq!(server.get_text("/touch/b").await, "touched");
+}
+
+/// Timers that are due together run in the order they were made, whichever
+/// order the host dropped them in.
+#[tokio::test]
+async fn timers_due_together_run_in_the_order_they_were_made() {
+    let server = server().await;
+    assert_eq!(server.get_text("/order-arm/a").await, "armed");
+    wait_until("the listeners to run", Duration::from_secs(20), || async {
+        let order = server.get_text("/order/a").await;
+        (!order.is_empty()).then_some(order)
+    })
+    .await;
+    assert_eq!(server.get_text("/order/a").await, "0,1,2,3,4,5,6,7");
+}
+
+/// A call that holds the object in a transaction does not take a due timer: its
+/// callback's write would be rolled back with the transaction. The object runs
+/// it when the call is over.
+#[tokio::test]
+async fn a_call_in_a_transaction_does_not_take_a_due_timer() {
+    let server = server().await;
+    assert_eq!(server.get_text("/gate-arm/a").await, "armed");
+    assert_eq!(server.get_text("/gate-tx/a").await, "rolled back");
+    wait_until("the callback's write", Duration::from_secs(10), || async {
+        (server.get_text("/gate-cb/a").await == "ran").then_some(())
+    })
+    .await;
+}
+
+/// An interval whose callbacks outlast its period does not run one more on
+/// every round for as long as the object lives: past a limit the object skips
+/// the round, and says so.
+#[tokio::test]
+async fn an_interval_that_outlasts_its_period_does_not_pile_up_callbacks() {
+    let server = Server::start("abort-timeout", &[("CELLD_HANDLER_BUDGET_S", "60")]).await;
+    // The client leaves before the first round, so the event ends with the
+    // interval pending.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(150))
+        .build()
+        .expect("client");
+    assert!(client
+        .get(server.url("/slow-interval/a"))
+        .send()
+        .await
+        .is_err());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let most: u32 = server.get_text("/most/a").await.parse().expect("count");
+    assert!(most <= 9, "{most} callbacks ran at once");
+    assert!(
+        server.log_text().contains("an interval round was skipped"),
+        "the skipped rounds were not logged"
+    );
 }

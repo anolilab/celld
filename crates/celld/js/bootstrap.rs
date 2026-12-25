@@ -1096,6 +1096,13 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     }
     let name = storage::get_actor_name(cell).context("read actor name")?;
     register_actor_name(tc, cell, name.as_deref())?;
+    // The cell is resident again, a facet as much as a root: what its timers
+    // set from here on is the new residency's.
+    actor_runtime_state(tc)
+        .released_timer_cells
+        .lock()
+        .unwrap()
+        .remove(cell);
     Ok(storage::get_alarm(cell))
 }
 

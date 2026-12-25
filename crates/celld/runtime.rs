@@ -1782,6 +1782,15 @@ impl RuntimeManager {
         let _ = cell;
     }
 
+    /// Whether `cell` is resident on this node.
+    pub(crate) fn is_published(&self, cell: &str) -> bool {
+        self.cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .contains_key(cell)
+    }
+
     pub fn published_epoch(&self, cell: &str) -> Option<u64> {
         self.cells
             .lock()
@@ -3579,33 +3588,80 @@ fn report_alarm_moves(
 /// runtime, which sets it when it starts.
 static TIMER_WAKE_ALARM_REPORTER: std::sync::OnceLock<AlarmReporter> = std::sync::OnceLock::new();
 
+/// The node's handle, for the route and the durability barrier of a wake. The
+/// node sets it when it starts.
+static TIMER_WAKE_APP: std::sync::OnceLock<crate::actor::AppHandle> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn set_timer_wake_app(app: crate::actor::AppHandle) {
+    let _ = TIMER_WAKE_APP.set(app);
+}
+
 /// Run the timers of a cell that came due while no event of it was live, in an
 /// event of their own. The caller holds no claim on the isolate while it waits
 /// for the deadline, so the isolate may have been freed by then, and the cell
 /// released from it: the claim is taken here, and the harness ignores a cell
 /// that is no longer resident (`__timerWake`).
-pub(crate) async fn run_timer_wake(slot: std::sync::Weak<crate::pool::Slot>, cell: String) {
+///
+/// A cell that the node owns is routed like a WebSocket event of it, and what
+/// the callbacks write opens the barrier a lifecycle handler's write does. A
+/// facet has neither, as for its other events.
+pub(crate) async fn run_timer_wake(
+    slot: std::sync::Weak<crate::pool::Slot>,
+    cell: String,
+    facet: bool,
+) {
+    let app = TIMER_WAKE_APP.get().filter(|_| !facet);
+    let mut routed = None;
+    if let Some(app) = app {
+        let Some(runtime) = app.runtime.as_ref() else {
+            return;
+        };
+        // Only a cell resident here: a request for another would start it.
+        if !runtime.is_published(&cell) {
+            return;
+        }
+        match app.request(cell.clone()).await {
+            Ok(crate::actor::Routed {
+                request,
+                route: celld_logic::Route::Local,
+            }) => routed = Some((app, request)),
+            _ => return,
+        }
+    }
+    let _activity = routed.map(|(app, request)| app.activity(request, cell.clone()));
     let Some(slot) = slot.upgrade() else {
         return;
     };
     // Claim the isolate first, then look for a cell in it: the pool frees an
     // isolate only when it has no cell and no claim, so with both seen this
-    // one is not freed under the turn. With no cell in it, the cell is gone.
+    // one is not freed under the turn. With no cell in it, the cell is gone. A
+    // loaded Worker's isolate houses no cell of the pool's, and is held by the
+    // record of the Worker.
     let affiliation = slot.affiliate();
-    if !slot.has_cells() {
+    if !slot.has_cells() && !slot.is_loaded_worker() {
         return;
     }
     let (reply, receive) = tokio::sync::oneshot::channel();
     // The reporter takes an alarm the callbacks set to the core, as a request's.
-    let report = TIMER_WAKE_ALARM_REPORTER.get().cloned();
+    let report = if facet {
+        None
+    } else {
+        TIMER_WAKE_ALARM_REPORTER.get().cloned()
+    };
     drive_cell(
         affiliation,
-        CellJob::TimerWake { scope: cell, reply },
+        CellJob::TimerWake {
+            scope: cell.clone(),
+            reply,
+        },
         report,
         None,
     )
     .await;
-    drop(receive);
+    if let (Some((app, request)), Ok(answer)) = (routed, receive.await) {
+        app.gate_lifecycle_write(request, &cell, &answer).await;
+    }
 }
 
 /// Drive one cell event to completion, one turn at a time.

@@ -275,6 +275,11 @@ export default {
       setTimeout(() => {}, 3600000);
       await new Promise(() => {});
     }
+    // The same, due soon enough for a live event to take it.
+    if (path === "/arm-soon") {
+      setTimeout(() => {}, 600);
+      await new Promise(() => {});
+    }
     // Starts many timers and never answers.
     if (path === "/arm-many") {
       for (let n = 0; n < 16; n++) setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 100);
@@ -338,7 +343,17 @@ export default {
         globalThis.ticks = (globalThis.ticks ?? 0) + 1;
       }
     }
-    if (path === "/fired") return Response.json({ fired: globalThis.fired ?? 0, ticks: globalThis.ticks ?? 0 });
+    // Three timers and five timeout signals, all due at once, never answered.
+    if (path === "/mix") {
+      for (let n = 0; n < 3; n++) setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 100);
+      for (let n = 0; n < 5; n++) {
+        AbortSignal.timeout(100).addEventListener("abort", () => {
+          globalThis.aborted = (globalThis.aborted ?? 0) + 1;
+        });
+      }
+      await new Promise(() => {});
+    }
+    if (path === "/fired") return Response.json({ fired: globalThis.fired ?? 0, ticks: globalThis.ticks ?? 0, aborted: globalThis.aborted ?? 0 });
     if (path === "/conversions") {
       let calls = 0;
       setTimeout(() => {}, { valueOf() { calls++; return 10; } });
@@ -524,7 +539,7 @@ fn a_timer_that_completed_is_not_armed_again() {
         let (id, future) = ops.remove(0);
         let result = runtime.block_on(future);
         // Another event orphans a timer of its own, and arms it for itself.
-        let (mut d, _reply_d, _) = begin(&mut worker, "http://test/arm", 9_102);
+        let (mut d, _reply_d, _) = begin(&mut worker, "http://test/arm-soon", 9_102);
         hang_up(&mut worker, &mut d);
         drop(d);
         let (c, _reply_c, armed) = begin_ops(&mut worker, "http://test/hold", 9_103);
@@ -894,12 +909,12 @@ fn a_timer_cleared_by_a_callback_of_the_same_pass_does_not_run() {
 /// A timer armed again for an event that did not ask for it does not make that
 /// event stop looking in on what other events settle: one that waits for a
 /// request that opens a gate still hears of it at once, though an orphaned
-/// hour-long timer rides with it.
+/// timer due soon rides with it.
 #[test]
 fn a_timer_armed_for_an_event_does_not_stop_it_hearing_what_another_settles() {
     on_engine_thread(|| {
         let mut worker = load(MANY_TIMERS, "gate");
-        let (mut a, _reply_a, _) = begin(&mut worker, "http://test/arm", 7501);
+        let (mut a, _reply_a, _) = begin(&mut worker, "http://test/arm-soon", 7501);
         hang_up(&mut worker, &mut a);
         drop(a);
         let (mut b, mut reply_b, ops) = begin_ops(&mut worker, "http://test/gate-wait", 7502);
@@ -920,5 +935,27 @@ fn a_timer_armed_for_an_event_does_not_stop_it_hearing_what_another_settles() {
         assert!(began.elapsed() < std::time::Duration::from_millis(500));
         drop(worker.turn_poll(&mut b));
         assert!(reply_b.try_recv().is_ok(), "B did not see the gate open");
+    });
+}
+
+/// Past the cap a timeout signal's timer goes before a timer the code set
+/// itself, so a loop that makes a signal per request cannot push out a real
+/// `setTimeout`.
+#[test]
+fn the_cap_drops_timeout_signals_before_timers_the_code_set() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "cap-order");
+        worker.call_internal_for_test("__setOrphanCaps", &[4.0, 1_000_000.0]);
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/mix", 7601);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        HELD_OPS.with_borrow_mut(Vec::clear);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        // The signals' timers join the waiting ones when the object takes back
+        // the ops it lost, and the cap holds then.
+        worker.timer_wake_for_test(CELL);
+        let state = fetch(&mut worker, "/fired");
+        assert_eq!(state["fired"], 3, "{state}");
+        assert_eq!(state["aborted"], 1, "{state}");
     });
 }

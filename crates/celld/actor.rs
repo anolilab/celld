@@ -1911,6 +1911,40 @@ impl AppHandle {
         receive.await.map_err(|_| ActorStopped)
     }
 
+    /// Open the barrier a lifecycle handler's write needs.
+    ///
+    /// `webSocketOpen`, `webSocketClose` and the timers an object runs with no
+    /// event of its own answer nothing a client sees, so a write they made
+    /// opens a barrier with no frames behind it, whether the handler returned
+    /// or failed after it committed. A read-only batch or response that follows
+    /// then trails that barrier instead of revealing the write while a crash
+    /// can still lose it (#715).
+    pub async fn gate_lifecycle_write(
+        &self,
+        request: u64,
+        scope: &str,
+        answer: &anyhow::Result<Option<u64>>,
+    ) {
+        let position = match answer {
+            Ok(position) => *position,
+            Err(error) => crate::js::failed_write_position(error),
+        };
+        if let Some(position) = position {
+            tracing::debug!(
+                scope,
+                position,
+                failed = answer.is_err(),
+                "gate lifecycle write"
+            );
+            if let Err(stopped) = self
+                .ws_output(request, scope.to_string(), Vec::new(), Some(position), None)
+                .await
+            {
+                tracing::warn!(scope, position, %stopped, "no barrier for a lifecycle handler's write");
+            }
+        }
+    }
+
     pub async fn websocket_opened(
         &self,
         cell: String,

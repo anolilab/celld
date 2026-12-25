@@ -4,6 +4,11 @@
   "no_bundle": true,
   "compatibility_date": "2026-01-01",
   "compatibility_flags": ["nodejs_compat"],
-  "durable_objects": { "bindings": [{ "name": "LC", "class_name": "Lifecycle" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle"] }]
+  "durable_objects": {
+    "bindings": [
+      { "name": "LC", "class_name": "Lifecycle" },
+      { "name": "FLAKY", "class_name": "Flaky" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle", "Flaky"] }]
 }

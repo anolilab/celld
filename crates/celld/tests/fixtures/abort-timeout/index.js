@@ -95,6 +95,49 @@ export class Holder extends DurableObject {
         return new Response("armed");
       case "/fired":
         return new Response(String(this.fired));
+      // Eight listeners with one deadline, which must run in the order made.
+      case "/order-arm":
+        this.order = [];
+        for (let n = 0; n < 8; n++) {
+          AbortSignal.timeout(SHORT).addEventListener("abort", () => {
+            this.order.push(n);
+          });
+        }
+        return new Response("armed");
+      case "/order":
+        return new Response((this.order ?? []).join(","));
+      // A listener that writes, and a call that holds the object in a
+      // transaction it rolls back while the listener is due.
+      case "/gate-arm":
+        AbortSignal.timeout(300).addEventListener("abort", () => {
+          this.ctx.storage.put("cb", "ran");
+        });
+        return new Response("armed");
+      case "/gate-tx":
+        try {
+          await this.ctx.storage.transaction(async (txn) => {
+            await txn.put("tx", 1);
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            txn.rollback();
+          });
+        } catch {}
+        return new Response("rolled back");
+      case "/gate-cb":
+        return new Response(String((await this.ctx.storage.get("cb")) ?? "none"));
+      // An interval whose callbacks outlast its period, left behind by a
+      // request whose client hung up.
+      case "/slow-interval":
+        this.inflight = 0;
+        this.most = 0;
+        setInterval(async () => {
+          this.most = Math.max(this.most, ++this.inflight);
+          await new Promise((resolve) => setTimeout(resolve, 12000));
+          this.inflight--;
+        }, 200);
+        await new Promise(() => {});
+        break;
+      case "/most":
+        return new Response(String(this.most ?? 0));
       // A listener left behind that sets an alarm when it runs.
       case "/leave-alarm":
         AbortSignal.timeout(SHORT).addEventListener("abort", () => {

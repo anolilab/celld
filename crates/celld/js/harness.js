@@ -1347,13 +1347,20 @@ const __dropTimer = (timer) => {
   __droppedTimers++;
 };
 // Past a cap the oldest waiting timer is dropped, and its callback never runs.
+// A timeout signal's timer goes before a timer the code set itself: one that
+// nothing waits on is the cheapest to lose, and a loop that makes a signal per
+// request must not push a real `setTimeout` out.
+const __oldestToDrop = (timers) => {
+  for (const timer of timers.values()) if (timer.abort) return timer;
+  return timers.values().next().value;
+};
 const __enforceOrphanCaps = (origin) => {
   const timers = __waiting.get(origin);
   while (timers !== undefined && timers.size > __orphanCaps.cell) {
-    __dropTimer(timers.values().next().value);
+    __dropTimer(__oldestToDrop(timers));
   }
   while (__waitingAll.size > __orphanCaps.total) {
-    __dropTimer(__waitingAll.values().next().value);
+    __dropTimer(__oldestToDrop(__waitingAll));
   }
 };
 // How long until the first waiting timer of a cell is due, or -1 for none.
@@ -1364,7 +1371,9 @@ const __earliestLeft = (origin) => {
   for (const timer of timers.values()) {
     if (timer.deadline < earliest) earliest = timer.deadline;
   }
-  return Math.max(0, earliest - __timer_now());
+  const left = Math.max(0, earliest - __timer_now());
+  // Timers that are due and cannot run yet are tried again shortly, not at once.
+  return __saturated(origin) ? Math.max(left, 100) : left;
 };
 // One call to the host for all the timers an event orphans, not one each.
 const __orphanedOrigins = new Set();
@@ -1395,6 +1404,10 @@ const __reportOrphans = (origin) => {
 // belongs to the residency it was made in, and one of an earlier residency never
 // runs in a later one, whose state it would overwrite.
 const __cellGeneration = new Map();
+// A cell's timers are all gone when its generation is raised, so an entry that
+// is forgotten costs nothing but the check it would have made; the map is kept
+// from growing with every cell the isolate has run.
+const __MAX_GENERATIONS = 4096;
 const __generationOf = (origin) => __cellGeneration.get(origin) ?? 0;
 const __stale = (timer) => timer.generation !== __generationOf(timer.origin);
 // Runs a timer callback in the async context it was made in, with the I/O
@@ -1427,6 +1440,23 @@ const __orphanTimer = (timer) => {
   __enforceOrphanCaps(timer.origin);
   __reportOrphans(timer.origin);
 };
+// The timers of an object that is gone, or reset, never run for the next one.
+// `released` says that the cell itself has left the isolate.
+const __dropCellTimers = (scope, released) => {
+  if (__cellGeneration.size >= __MAX_GENERATIONS) __cellGeneration.clear();
+  __cellGeneration.set(scope, __generationOf(scope) + 1);
+  for (const timer of [...(__waiting.get(scope)?.values() ?? [])]) {
+    __removeWaiting(timer);
+    __timers.delete(timer.id);
+  }
+  for (const [op, timer] of [...__armedAgain]) {
+    if (timer.origin !== scope) continue;
+    __armedAgain.delete(op);
+    __timers.delete(timer.id);
+    __timer_cancel(op);
+  }
+  __timers_forget(scope, released);
+};
 const __clearTimer = (id) => {
   __forgetTimer(id);
   const armed = __timers.get(id);
@@ -1447,17 +1477,27 @@ const __absorbLostTimers = (lostOps) => {
     __addWaiting(timer);
   }
 };
+// The timers of a cell that wait, those due by `by` first, in the order they
+// are due, and in the order they were made when due together.
+const __dueTimers = (origin, by) => {
+  const due = [];
+  for (const timer of __waiting.get(origin)?.values() ?? []) {
+    if (timer.deadline <= by) due.push(timer);
+  }
+  return due.sort((a, b) => a.deadline - b.deadline || a.id - b.id);
+};
+// A live event takes the timers that are due within `__REARM_WINDOW` ms. The
+// rest wait for the cell's own wake, which the host sets from what is
+// reported here.
+const __REARM_WINDOW = 1000;
 __celld.__rehomeTimers = (origin, lostOps) => {
   __absorbLostTimers(lostOps);
   __enforceOrphanCaps(origin);
-  const waiting = __waiting.get(origin);
-  if (waiting !== undefined) {
-    for (const timer of [...waiting.values()]) {
-      __removeWaiting(timer);
-      timer.rearm(origin);
-    }
+  for (const timer of __dueTimers(origin, __timer_now() + __REARM_WINDOW)) {
+    __removeWaiting(timer);
+    timer.rearm(origin);
   }
-  if (__droppedTimers > 0) __reportOrphans(origin);
+  if (__waiting.has(origin) || __droppedTimers > 0) __reportOrphans(origin);
 };
 // Makes a cell resident for the host's test of `__timerWake`, which no
 // Durable Object class stands behind there.
@@ -1472,11 +1512,10 @@ __celld.__timerWake = (origin, lostOps) => {
   if (__cell.instances[origin] === undefined) return;
   __absorbLostTimers(lostOps);
   __enforceOrphanCaps(origin);
-  const now = __timer_now();
-  for (const timer of [...(__waiting.get(origin)?.values() ?? [])]) {
+  for (const timer of __dueTimers(origin, __timer_now())) {
     // A callback that ran just now may have cleared this one.
     if (__waitingAll.get(timer.id) !== timer) continue;
-    if (timer.deadline > now) continue;
+    if (__saturated(origin)) break;
     __removeWaiting(timer);
     if (__stale(timer)) {
       __timers.delete(timer.id);
@@ -1514,6 +1553,46 @@ const __abortAfter = (controller, ms) => {
   }
   __startTimeout(abort, ms, [], true);
 };
+// How many async callbacks of a cell's timers may run at once before the object
+// stops starting more. An interval whose callbacks outlast its period would
+// otherwise run one more on every round for as long as the object lives. A
+// round that finds the object at its limit does not run, and says so; a due
+// timer that finds it waits for the next wake.
+const __MAX_RUNNING_CALLBACKS = 8;
+const __runningCallbacks = new Map();
+const __saturated = (origin) =>
+  (__runningCallbacks.get(origin) ?? 0) >= __MAX_RUNNING_CALLBACKS;
+const __trackCallback = (origin, result) => {
+  if (typeof result?.then !== "function") return;
+  __runningCallbacks.set(origin, (__runningCallbacks.get(origin) ?? 0) + 1);
+  const done = () => {
+    const left = __runningCallbacks.get(origin) - 1;
+    if (left > 0) __runningCallbacks.set(origin, left);
+    else __runningCallbacks.delete(origin);
+  };
+  result.then(done, done);
+};
+// The ops of timers armed again for an event end in no order of their own, so
+// the first to end runs every timer of the cell that is due with it, in the
+// order they are due. The others' ops end later, and find nothing left to run.
+const __fireDueRearmed = (first) => {
+  const now = __timer_now();
+  const due = [first];
+  for (const timer of __armedAgain.values()) {
+    if (timer !== first && timer.origin === first.origin && timer.rearmed &&
+        timer.deadline <= now) due.push(timer);
+  }
+  due.sort((a, b) => a.deadline - b.deadline || a.id - b.id);
+  for (const timer of due) {
+    if (__timers.get(timer.id) !== timer.op) continue;
+    try {
+      timer.fire();
+    } catch (error) {
+      if (timer === first) throw error;
+      __reportHandlerError("timer callback", error);
+    }
+  }
+};
 const __startTimeout = (cb, ms, a, unrefed) => {
   const id = __timer_alloc();
   const origin = __timer_origin();
@@ -1525,12 +1604,14 @@ const __startTimeout = (cb, ms, a, unrefed) => {
     generation: __generationOf(origin),
     op: id,
     deadline: __timer_now() + delay,
+    // A timeout signal's timer, which nothing waits on.
+    abort: unrefed,
     rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at, true),
     // The callback, once the sleep ended or the object ran the timer itself.
     fire: () => {
       __forgetTimer(id);
       __timers.delete(id);
-      __runInTimerFrame(frame, () => cb(...a));
+      __trackCallback(origin, __runInTimerFrame(frame, () => cb(...a)));
     },
   };
   // `at` is set when the timer runs unreferenced, so that it cannot keep its
@@ -1541,9 +1622,11 @@ const __startTimeout = (cb, ms, a, unrefed) => {
     // The host says which ops of a cell it dropped before their deadline,
     // whether or not their event told this side.
     if (origin !== "") __armedAgain.set(op, timer);
+    timer.rearmed = rearmed === true;
     __op_timer(op, left, at !== undefined, origin, rearmed === true).then(() => {
       if (__timers.get(id) !== op) return;
-      timer.fire();
+      if (timer.rearmed) __fireDueRearmed(timer);
+      else timer.fire();
     }, () => {
       // The op died with its event, not at its deadline.
       if (__timers.get(id) !== op) return;
@@ -1573,8 +1656,20 @@ globalThis.setInterval = (cb, ms, ...a) => {
     fire: () => {
       timer.deadline = __timer_now() + delay;
       __addWaiting(timer);
-      __runInTimerFrame(frame, () => cb(...a));
+      round(true);
     },
+  };
+  // One run of the callback. An interval whose callbacks pile up at the
+  // object's limit skips the round: the callback has not finished the last
+  // ones, so it is no later for it.
+  const round = (byObject) => {
+    if (byObject && __saturated(origin)) {
+      __log("warn",
+        "an interval round was skipped: " + __MAX_RUNNING_CALLBACKS +
+        " callbacks of this object's timers are still running");
+      return;
+    }
+    __trackCallback(origin, __runInTimerFrame(frame, () => cb(...a)));
   };
   const arm = (armed, left, at, rearmed) => {
     __armedAgain.delete(timer.op);
@@ -1595,7 +1690,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // event open; its deadline is this round's, not the first.
       timer.deadline = __timer_now() + delay;
       arm(__timer_alloc(), delay, timer.at, timer.at !== undefined);
-      __runInTimerFrame(frame, () => cb(...a));
+      round(timer.at !== undefined);
     }, () => {
       // The op died with its event: a live one arms the round again for the
       // time it has left.
@@ -3349,6 +3444,7 @@ class DurableObjectState {
     if (this._aborted) return;
     this._aborted = true;
     __storage_cancel_pending_puts(this._scope);
+    __dropCellTimers(this._scope, false);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3363,6 +3459,7 @@ class DurableObjectState {
     if (this._aborted) return;
     this._aborted = true;
     __storage_cancel_pending_puts(this._scope);
+    __dropCellTimers(this._scope, false);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3459,7 +3556,13 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    inst = new cls(state, __cell.env);
+    try {
+      inst = new cls(state, __cell.env);
+    } catch (error) {
+      // What the constructor armed before it threw belongs to no instance.
+      __dropCellTimers(scope, false);
+      throw error;
+    }
     Object.defineProperty(inst, "__celldState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
     // DurableObject` unless the js_rpc compat flag is on. Decided
@@ -3557,6 +3660,7 @@ __celld.__retireInputGateContext = (context) => {
     const instance = __cell.instances[scope];
     if (instance !== undefined) instance.__celldState._aborted = true;
     __storage_cancel_pending_puts(scope);
+    __dropCellTimers(scope, false);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     for (const record of block.events.values()) {
@@ -4574,18 +4678,7 @@ const __actorBreak = (scope, reason) => {
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
-  __cellGeneration.set(scope, __generationOf(scope) + 1);
-  for (const timer of [...(__waiting.get(scope)?.values() ?? [])]) {
-    __removeWaiting(timer);
-    __timers.delete(timer.id);
-  }
-  for (const [op, timer] of [...__armedAgain]) {
-    if (timer.origin !== scope) continue;
-    __armedAgain.delete(op);
-    __timers.delete(timer.id);
-    __timer_cancel(op);
-  }
-  __timers_forget(scope);
+  __dropCellTimers(scope, true);
   __cell.instances[scope]?.ctx?.facets?._release();
   delete __cell.instances[scope];
   delete __cell.idNames[scope];

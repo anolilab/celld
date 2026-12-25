@@ -19,9 +19,8 @@ export class Lifecycle extends DurableObject {
       // A debounced write of this residency, with its event ended before it,
       // and its deadline after the object has been evicted.
       case "/evict-arm":
-        setTimeout(() => this.ctx.storage.put("ran", "old"), 5000);
-        await new Promise(() => {});
-        break;
+        setTimeout(() => this.ctx.storage.put("ran", "old"), 9000);
+        return new Response("armed");
       // Wakes the object, and lives long enough to run what is armed for it.
       case "/evict-wake":
         await this.ctx.storage.put("woke", "yes");
@@ -48,6 +47,28 @@ export class Lifecycle extends DurableObject {
         return new Response("released");
       case "/ticks":
         return new Response(String(this.ticks));
+      // An interval that writes each round, left behind by an event that ends.
+      case "/interval-arm":
+        setInterval(() => {
+          this.ctx.storage.put("tick", (globalThis.written = (globalThis.written ?? 0) + 1));
+        }, 100);
+        return new Response("armed");
+      // The same, then an object that is reset by a failed critical section.
+      case "/bcw-fail":
+        setInterval(() => {
+          this.ctx.storage.put("tick", (globalThis.written = (globalThis.written ?? 0) + 1));
+        }, 100);
+        try {
+          await this.ctx.blockConcurrencyWhile(async () => {
+            throw new Error("boom");
+          });
+        } catch {}
+        return new Response("reset");
+      case "/abort":
+        this.ctx.abort();
+        return new Response("not reached");
+      case "/tick":
+        return new Response(String((await this.ctx.storage.get("tick")) ?? 0));
       // Timers made under an AsyncLocalStorage store, with their event ended.
       case "/als-arm":
         als.run("stored", () => {
@@ -71,6 +92,31 @@ export class Lifecycle extends DurableObject {
   }
 }
 
+// An object whose first construction arms timers and then throws, so the
+// timers have no instance to belong to.
+export class Flaky extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    if (!globalThis.flakyBuilt) {
+      globalThis.flakyBuilt = true;
+      setInterval(() => {
+        state.storage.put("tick", (globalThis.flakyTicks = (globalThis.flakyTicks ?? 0) + 1));
+      }, 100);
+      setTimeout(() => state.storage.put("late", "old"), 200);
+      throw new Error("the first construction fails");
+    }
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/flaky-late")
+      return new Response((await this.ctx.storage.get("late")) ?? "none");
+    if (path === "/flaky-tick")
+      return new Response(String((await this.ctx.storage.get("tick")) ?? 0));
+    return new Response("built");
+  }
+}
+
 export default {
   async fetch(request, env) {
     const object = env.LC.get(env.LC.idFromName("lc"));
@@ -85,6 +131,8 @@ export default {
       await call.catch(() => {});
       return new Response("aborted");
     }
+    if (new URL(request.url).pathname.startsWith("/flaky"))
+      return env.FLAKY.get(env.FLAKY.idFromName("flaky")).fetch(request);
     return object.fetch(request);
   },
 };

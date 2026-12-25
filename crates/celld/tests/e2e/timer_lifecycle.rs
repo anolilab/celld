@@ -25,14 +25,17 @@ async fn the_timers_of_an_evicted_object_do_not_run_in_its_next_incarnation() {
     let server = Server::start(
         "timer-lifecycle",
         &[
-            BUDGET,
+            ("CELLD_HANDLER_BUDGET_S", "5"),
+            // The answered event gives up its leftover timer at once, so the
+            // object is idle and can be evicted before the deadline.
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
             ("CELLD_RESUME_DORMANT_LOCAL", "1"),
             ("CELLD_IDLE_EVICT_S", "1"),
         ],
     )
     .await;
     let armed = tokio::time::Instant::now();
-    leave(&server, "/evict-arm").await;
+    assert_eq!(server.get_text("/evict-arm").await, "armed");
     wait_until("the object's eviction", Duration::from_secs(60), || async {
         server
             .log_text()
@@ -43,12 +46,104 @@ async fn the_timers_of_an_evicted_object_do_not_run_in_its_next_incarnation() {
     // The timer's deadline has passed, and the woken object must not run it:
     // it belongs to an instance that is gone.
     assert!(
-        armed.elapsed() < Duration::from_secs(5),
+        armed.elapsed() < Duration::from_secs(8),
         "the object was evicted after the timer's deadline"
     );
-    tokio::time::sleep_until(armed + Duration::from_millis(5500)).await;
+    tokio::time::sleep_until(armed + Duration::from_millis(9500)).await;
     assert_eq!(server.get_text("/evict-wake").await, "woke");
     assert_eq!(server.get_text("/evict-read").await, "never ran");
+}
+
+/// The interval an object left behind writes while the object lives, and stops
+/// with the instance: after `ctx.abort()`, a failed critical section or a
+/// constructor that throws, the new instance finds no old callback writing.
+async fn ticks_stop_after(server: &Server, end: &str) {
+    // The first call that is answered reaches the new instance, and builds it:
+    // one that comes while the old critical section is cut short waits for it.
+    wait_until("the new instance", Duration::from_secs(20), || async {
+        let response = reqwest::get(server.url(end)).await.ok()?;
+        response.status().is_success().then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = server.get_text("/tick").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        server.get_text("/tick").await,
+        before,
+        "an old instance's interval kept writing"
+    );
+}
+
+#[tokio::test]
+async fn the_timers_of_an_aborted_object_do_not_write_for_the_next_instance() {
+    let server = Server::start(
+        "timer-lifecycle",
+        &[
+            ("CELLD_HANDLER_BUDGET_S", "5"),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/interval-arm").await, "armed");
+    // The first event gives up its interval, and the object runs it.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_ne!(
+        server.get_text("/tick").await,
+        "0",
+        "the interval never ran"
+    );
+    let _ = reqwest::get(server.url("/abort")).await;
+    ticks_stop_after(&server, "/ticks").await;
+}
+
+#[tokio::test]
+async fn the_timers_of_an_object_reset_by_a_failed_block_do_not_write_for_the_next_instance() {
+    let server = Server::start(
+        "timer-lifecycle",
+        &[
+            ("CELLD_HANDLER_BUDGET_S", "5"),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/bcw-fail").await, "reset");
+    ticks_stop_after(&server, "/ticks").await;
+}
+
+async fn a_constructor_that_threw(build_after: Duration) {
+    let server = Server::start(
+        "timer-lifecycle",
+        &[
+            ("CELLD_HANDLER_BUDGET_S", "5"),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    let first = reqwest::get(server.url("/flaky")).await.expect("request");
+    assert!(
+        !first.status().is_success(),
+        "the first construction passed"
+    );
+    tokio::time::sleep(build_after).await;
+    assert_eq!(server.get_text("/flaky").await, "built");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(server.get_text("/flaky-late").await, "none");
+    assert_eq!(server.get_text("/flaky-tick").await, "0");
+}
+
+/// The new instance is built while the old one's timers are pending.
+#[tokio::test]
+async fn the_timers_a_constructor_armed_before_it_threw_never_run_for_the_next_instance() {
+    a_constructor_that_threw(Duration::from_millis(20)).await;
+}
+
+/// Their deadlines pass with no instance to run them. This holds without the
+/// timers being dropped: the harness ignores a wake for an object it does not
+/// hold.
+#[tokio::test]
+async fn the_timers_a_constructor_armed_before_it_threw_do_not_run_late() {
+    a_constructor_that_threw(Duration::from_millis(700)).await;
 }
 
 /// Starts a loop in a continuation of the object's event, ends the event as
