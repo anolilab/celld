@@ -2022,6 +2022,7 @@ fn decode_entry_from(buf: &mut &[u8], source: RowSource) -> anyhow::Result<Entry
 }
 
 /// An incoming row: see [`RowSource::Incoming`].
+#[cfg(test)]
 fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     decode_entry_from(buf, RowSource::Incoming)
 }
