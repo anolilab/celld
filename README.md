@@ -380,9 +380,11 @@ calculates the working set as `memory.current` less `inactive_file` from
 `memory.stat`, then it removes the measured allocator slack. This calculation
 includes active kernel charges that process RSS does not report, and it excludes
 file pages and allocator pages that celld cannot return by shedding a cell. It
-also excludes pages that RSS counts and the kernel does not charge to the cgroup
-(`MADV_FREE` and transparent huge pages), which would otherwise keep a node
-unready under a limit it is not near.
+also excludes pages that `MADV_FREE` released but that RSS still counts: the
+kernel keeps charging them to the cgroup and lists them as `inactive_file`,
+which the working set subtracts. Left in, they would keep a node unready under
+a limit it is not near. A `memory.current` of 0 is not a reading, so the process
+measurement decides then.
 Before each sample, celld returns the memory that the C allocator keeps after
 a cell stops, so a hibernated cell does not hold its storage cache in RSS. The
 `/state` route reports all four input measurements.
