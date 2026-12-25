@@ -122,6 +122,8 @@ struct State {
     delete_errors: std::collections::VecDeque<String>,
     resize_error: Option<String>,
     resizes: Vec<(String, u64, u64)>,
+    /// The ports, as `8080/tcp`, that an image inspect reports the image exposes.
+    exposed_ports: Vec<String>,
 }
 
 pub struct FakeEngine {
@@ -211,6 +213,11 @@ esac
                 (tagged == id).then(|| reference.to_string())
             })
             .unwrap_or_else(|| panic!("no image was tagged for {dockerfile}: {log}"))
+    }
+
+    /// Make every image inspect report these exposed ports, as `8080/tcp`.
+    pub fn expose_ports(&self, ports: &[&str]) {
+        self.state.lock().unwrap().exposed_ports = ports.iter().map(|p| p.to_string()).collect();
     }
 
     /// The `containers/create` bodies of the application containers.
@@ -594,7 +601,14 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
     let gone = |what: &str| Action::Reply(404, message(what));
     let mut guard = state.lock().unwrap();
     match (request.method.as_str(), segments.as_slice()) {
-        ("GET", ["images", ..]) => Action::Reply(200, json!({})),
+        ("GET", ["images", ..]) => {
+            let ports: serde_json::Map<String, Value> = guard
+                .exposed_ports
+                .iter()
+                .map(|port| (port.clone(), json!({})))
+                .collect();
+            Action::Reply(200, json!({ "Config": { "ExposedPorts": ports } }))
+        }
         ("GET", ["networks", _]) => gone("no such network"),
         ("POST", ["networks", "create"]) => Action::Reply(201, json!({"Id": "net"})),
         ("DELETE", ["networks", _]) => Action::Reply(204, Value::Null),

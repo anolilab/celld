@@ -1497,6 +1497,29 @@ impl ContainerEngine {
 
     /// Make the class's image present in the engine, loading it from the
     /// bucket when it is not. Idempotent and serialized per image.
+    /// The image's exposed TCP ports, from the engine's image inspect. Empty,
+    /// not an error, when the inspect fails or the image exposes nothing: the
+    /// container then publishes nothing, which `PublishAllPorts` did for such an
+    /// image, and it still starts.
+    async fn image_exposed_ports(&self, image: &str) -> Vec<u16> {
+        let Ok(reply) = self
+            .docker
+            .call("GET", &format!("/images/{image}/json"), None)
+            .await
+        else {
+            return Vec::new();
+        };
+        if !reply.status.is_success() {
+            return Vec::new();
+        }
+        reply
+            .json()
+            .ok()
+            .as_ref()
+            .map(exposed_tcp_ports)
+            .unwrap_or_default()
+    }
+
     pub async fn ensure_image(&self, image: &str) -> anyhow::Result<()> {
         let lock = self
             .images
@@ -2206,9 +2229,18 @@ impl ContainerEngine {
         // daemon's seccomp profile, and a process ceiling. What a class
         // legitimately needs beyond this is a config question for later,
         // not a default. The kernel boundary itself is the runtime's.
+        // Off Linux the node reaches a container only through published ports.
+        // `PublishAllPorts` binds them on every interface of the machine, so the
+        // image's exposed TCP ports are published explicitly on loopback, the
+        // daemon still choosing the host port. Linux publishes nothing.
+        let exposed_ports = if cfg!(target_os = "linux") {
+            Vec::new()
+        } else {
+            self.image_exposed_ports(&cell.spec.image).await
+        };
         let mut host_config = json!({
             "NetworkMode": if offline { &internal } else { &open },
-            "PublishAllPorts": !cfg!(target_os = "linux"),
+            "PublishAllPorts": false,
             "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges"],
             "PidsLimit": PIDS_LIMIT,
@@ -2218,6 +2250,9 @@ impl ContainerEngine {
             // fork bomb left exactly these behind.
             "Init": true,
         });
+        if !cfg!(target_os = "linux") {
+            host_config["PortBindings"] = Value::Object(loopback_port_bindings(&exposed_ports));
+        }
         // A class can name its own runtime, else the node default. A class
         // that needs isolation names `runsc`, and the node's daemon must
         // have it or the start fails, so the class runs only where its
@@ -3194,6 +3229,41 @@ mod endpoint_tests {
     }
 }
 
+/// The image's exposed TCP ports from an image-inspect body
+/// (`Config.ExposedPorts`, keys such as `"8080/tcp"`). UDP entries are ignored,
+/// as the node only dials TCP, and a key that does not parse is skipped.
+fn exposed_tcp_ports(inspect: &Value) -> Vec<u16> {
+    inspect
+        .pointer("/Config/ExposedPorts")
+        .and_then(Value::as_object)
+        .map(|ports| {
+            ports
+                .keys()
+                .filter_map(|key| {
+                    key.strip_suffix("/tcp")?
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port != 0)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Bindings that publish each port on loopback. An empty `HostPort` leaves the
+/// choice of host port to the daemon, as `PublishAllPorts` did.
+fn loopback_port_bindings(ports: &[u16]) -> serde_json::Map<String, Value> {
+    ports
+        .iter()
+        .map(|port| {
+            (
+                format!("{port}/tcp"),
+                json!([{ "HostIp": "127.0.0.1", "HostPort": "" }]),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod image_tests {
     use super::*;
@@ -3210,6 +3280,25 @@ mod image_tests {
             max_instances: None,
             runtime: None,
         }
+    }
+
+    #[test]
+    fn exposed_ports_are_the_tcp_ones_that_parse() {
+        let inspect = json!({ "Config": { "ExposedPorts": {
+            "3000/tcp": {}, "53/udp": {}, "not-a-port/tcp": {}, "0/tcp": {}, "70000/tcp": {},
+        } } });
+        assert_eq!(exposed_tcp_ports(&inspect), vec![3000]);
+        assert!(exposed_tcp_ports(&json!({})).is_empty());
+        assert!(exposed_tcp_ports(&json!({ "Config": {} })).is_empty());
+    }
+
+    #[test]
+    fn a_port_is_published_on_loopback_with_a_host_port_the_daemon_picks() {
+        assert_eq!(
+            Value::Object(loopback_port_bindings(&[3000])),
+            json!({ "3000/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }] })
+        );
+        assert!(loopback_port_bindings(&[]).is_empty());
     }
 
     #[test]
@@ -3956,6 +4045,31 @@ mod engine_tests {
         fn settle(&self) {
             self.runtime
                 .block_on(async { tokio::time::sleep(Duration::from_millis(3500)).await });
+        }
+    }
+
+    /// A container's exposed ports are reachable from the host only where the
+    /// node cannot dial the bridge. They are published on loopback there, never
+    /// on the interfaces of the machine, and nowhere on Linux.
+    #[test]
+    fn published_ports_are_bound_on_loopback_only() {
+        let rig = rig(crate::docker::LIFECYCLE_TIMEOUT);
+        rig.fake.expose_ports(&["8080/tcp", "3000/tcp", "53/udp"]);
+        let cell = rig.cell("Runner:ports");
+        rig.start(&cell);
+        let host = rig.fake.created()[0]["HostConfig"].clone();
+        assert_eq!(host["PublishAllPorts"], json!(false), "{host}");
+        if cfg!(target_os = "linux") {
+            assert!(host.get("PortBindings").is_none(), "{host}");
+        } else {
+            assert_eq!(
+                host["PortBindings"],
+                json!({
+                    "3000/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }],
+                    "8080/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }],
+                }),
+                "{host}"
+            );
         }
     }
 
