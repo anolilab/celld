@@ -286,7 +286,7 @@ async fn a_request_that_loads_fs_mid_flight_gets_no_tmp_until_the_next_request()
 #[tokio::test]
 async fn a_lazy_global_that_cannot_load_throws_and_loads_later() {
     let server = Server::start("lazy-globals", &[]).await;
-    for name in ["Buffer", "setImmediate", "clearImmediate", "URLPattern"] {
+    for name in ["Buffer", "setImmediate", "URLPattern"] {
         let result: serde_json::Value = server.get_json(&format!("/{name}")).await;
         assert_eq!(
             result,

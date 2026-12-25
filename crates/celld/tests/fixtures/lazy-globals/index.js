@@ -1,6 +1,7 @@
 // Reads a global that celld loads on its first use at the bottom of an
 // exhausted stack, where its script cannot run, and then again with room.
-const NAMES = ["Buffer", "setImmediate", "clearImmediate", "URLPattern"];
+// One name for each script: the first read of a group defines its other names.
+const NAMES = ["Buffer", "setImmediate", "URLPattern"];
 
 function readAtTheBottom(name) {
   const errors = [];
@@ -19,7 +20,7 @@ function readAtTheBottom(name) {
     }
   };
   dive();
-  return errors.every((error) => error instanceof Error);
+  return errors.length > 0 && errors.every((error) => error instanceof Error);
 }
 
 export default {
