@@ -235,3 +235,31 @@ fn a_refused_cell_is_reset_when_it_would_serve_again() {
 
     assert!(reset_stop(&mut shell).is_some(), "{:?}", shell.inbox);
 }
+
+/// A stop that only ran out of time is restarted in place, as before, even when
+/// a drain began while it was waiting: only a refusal discards.
+#[test]
+fn a_bounded_stop_that_timed_out_restarts_the_cell_when_a_drain_began_meanwhile() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    shell.send(Event::Evict { cell: "a".into() });
+    let proof = shell.expect("the eviction's proof", |effect| match effect {
+        Effect::EnsureDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurabilityChecked {
+        op: proof,
+        result: Ok(()),
+    });
+    let stop = shell.expect("the eviction's stop", |effect| match effect {
+        Effect::StopRuntime {
+            op, bounded: true, ..
+        } => Some(*op),
+        _ => None,
+    });
+
+    shell.send(Event::ReleaseAll);
+    shell.send(Event::RuntimeStopFailed { op: stop });
+
+    assert!(reset_stop(&mut shell).is_none(), "{:?}", shell.inbox);
+}

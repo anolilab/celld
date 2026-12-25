@@ -569,6 +569,10 @@ struct Cell {
     /// phase it is in when the refusal arrives and whichever way it returns to
     /// `Resident`; it is reset, and the flag ends when the database is gone.
     capture_refused: bool,
+    /// The eviction stop in flight has a deadline, so the shell gives up at it
+    /// and reports `RuntimeStopFailed`; a stop without one gives up only when
+    /// its capture was refused.
+    stop_bounded: bool,
     /// When this cell was last nominated for a recycle.
     last_recycle_mono_ms: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -729,6 +733,7 @@ impl Default for Cell {
             recycle: false,
             stop_failed: false,
             capture_refused: false,
+            stop_bounded: false,
             last_recycle_mono_ms: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -5979,7 +5984,7 @@ impl State {
         // refused, since no later capture will find otherwise. The database
         // the host kept open is the one that was refused: it is not served
         // again, so the stop goes on as a reset.
-        let unbounded_evict = matches!(cause, StopCause::Evict { .. }) && self.draining;
+        let unbounded_evict = matches!(cause, StopCause::Evict { .. }) && !cell.stop_bounded;
         if cell.capture_refused || unbounded_evict || matches!(cause, StopCause::Cleanup) {
             if matches!(cause, StopCause::Evict { .. }) {
                 self.finish_eviction(op, Err(error), effects);
@@ -6363,6 +6368,7 @@ impl State {
                 }
                 self.cell_ops.insert(stop, id.clone());
                 let rebalance = cell.evict_rebalance;
+                cell.stop_bounded = !self.draining;
                 set_phase(
                     &mut self.occupied,
                     cell,

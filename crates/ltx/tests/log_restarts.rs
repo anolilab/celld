@@ -386,3 +386,102 @@ fn a_long_transaction_after_a_truncate_is_never_refused() {
 fn app_of(db: &Db) -> Connection {
     app(db)
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Hurt {
+    Emptied,
+    HeaderZeroed,
+    SaltOverwritten,
+    FramesZeroed,
+}
+
+fn hurt(db: &Db, how: Hurt) {
+    let file = log(db);
+    let length = file.metadata().unwrap().len();
+    match how {
+        Hurt::Emptied => file.set_len(0).unwrap(),
+        Hurt::HeaderZeroed => file.write_all_at(&[0; 32], 0).unwrap(),
+        Hurt::SaltOverwritten => file.write_all_at(&[0x77; 8], 16).unwrap(),
+        Hurt::FramesZeroed => file
+            .write_all_at(&vec![0; (length - 32) as usize], 32)
+            .unwrap(),
+    }
+}
+
+/// After a checkpoint of ours that a reader pinned halfway (the log did not
+/// restart, and the rows written since live only in the log), a damaged log is
+/// not captured, whatever the damage: the allowance for a restart of our own
+/// does not cover a log that SQLite did not write.
+#[test]
+fn a_damaged_log_after_a_pinned_checkpoint_is_not_captured() {
+    for how in [
+        Hurt::Emptied,
+        Hurt::HeaderZeroed,
+        Hurt::SaltOverwritten,
+        Hurt::FramesZeroed,
+    ] {
+        let (_d, mut db, app) = open();
+        app.execute_batch("INSERT INTO t VALUES (2, NULL); INSERT INTO t VALUES (3, NULL);")
+            .unwrap();
+        db.sync().unwrap();
+        let reader = Connection::open(db.path()).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM t;")
+            .unwrap();
+        app.execute_batch("INSERT INTO t VALUES (4, NULL); INSERT INTO t VALUES (5, NULL);")
+            .unwrap();
+        db.sync().unwrap();
+        db.checkpoint(CheckpointMode::Passive).unwrap();
+        app.execute_batch("INSERT INTO t VALUES (6, NULL);")
+            .unwrap();
+        db.sync().unwrap();
+        let captured = db.pos().unwrap().txid;
+
+        hurt(&db, how);
+        let _ = app.execute_batch("INSERT INTO t VALUES (7, NULL);");
+        let result = db.sync();
+
+        assert!(result.is_err(), "{how:?}: the capture went on: {result:?}");
+        assert_eq!(db.pos().unwrap().txid, captured, "{how:?}: it wrote");
+        drop(reader);
+    }
+}
+
+/// A checkpoint that a reader pinned halfway checks only the frames above what
+/// it backfilled; damage there is still found before the next checkpoint folds
+/// it into the database.
+#[test]
+fn damage_above_the_last_backfill_is_found_before_the_next_checkpoint() {
+    let (_d, mut db, app) = open();
+    app.execute_batch(
+        "INSERT INTO t VALUES (2, randomblob(3000)); INSERT INTO t VALUES (3, randomblob(3000));",
+    )
+    .unwrap();
+    db.sync().unwrap();
+    let reader = Connection::open(db.path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    app.execute_batch(
+        "INSERT INTO t VALUES (4, randomblob(3000)); INSERT INTO t VALUES (5, randomblob(3000));",
+    )
+    .unwrap();
+    db.sync().unwrap();
+    db.checkpoint(CheckpointMode::Passive).unwrap();
+    app.execute_batch("INSERT INTO t VALUES (6, randomblob(3000));")
+        .unwrap();
+    db.sync().unwrap();
+    // A frame above the last backfill and below the last captured one, which
+    // the capture's own page check does not look at.
+    let length = log(&db).metadata().unwrap().len();
+    let frame = 32 + ((length - 32) / FRAME - 3) * FRAME;
+    log(&db).write_all_at(&vec![0; 4096], frame + 24).unwrap();
+
+    let result = db.checkpoint(CheckpointMode::Passive);
+
+    assert!(
+        matches!(result, Err(celld_ltx::Error::ContinuityBreak(_))),
+        "{result:?}"
+    );
+    drop(reader);
+}

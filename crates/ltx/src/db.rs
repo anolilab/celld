@@ -188,6 +188,7 @@ fn snapshot_reason_code(reason: &str) -> u8 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChainStamp {
     txid: TXID,
+    from: i64,
     len: u64,
     modified_unix_millis: i64,
 }
@@ -1174,17 +1175,23 @@ impl Db {
     /// read in bounded steps, so a large one is not held in memory, and a log
     /// that has not been written since the last check is not read again.
     pub fn check_log_chain(&mut self) -> Result<()> {
+        self.check_log_chain_from(WAL_HEADER_SIZE as i64)
+    }
+
+    /// `check_log_chain` for the frames from `from` on, which a caller checked
+    /// before (a checkpoint has folded the ones below it into the database).
+    fn check_log_chain_from(&mut self, from: i64) -> Result<()> {
         let pos = self.pos()?;
         if pos.txid == TXID(0) || self.wal_file_size()? < WAL_HEADER_SIZE as i64 {
             return Ok(());
         }
-        let stamp = self.chain_stamp(pos.txid);
+        let stamp = self.chain_stamp(pos.txid, from);
         if stamp.is_some() && stamp == self.chain_checked {
             return Ok(());
         }
         let (last, _) = self.last_l0_header(pos.txid)?;
         let captured_end = last.wal_offset + last.wal_size;
-        let Some((valid_end, salt)) = self.read_log_chain(captured_end)? else {
+        let Some((valid_end, salt)) = self.read_log_chain(captured_end, from)? else {
             let wal_size = self.wal_file_size()?;
             return Err(self.continuity_break(
                 "the header of the log cannot be read",
@@ -1201,7 +1208,7 @@ impl Db {
     /// What identifies the log for `check_log_chain`, or `None` while the log
     /// was written too recently for the modification time to tell a later
     /// write from this one.
-    fn chain_stamp(&mut self, txid: TXID) -> Option<ChainStamp> {
+    fn chain_stamp(&mut self, txid: TXID, from: i64) -> Option<ChainStamp> {
         let metadata = self.host.metadata(&self.wal_path()).ok()?;
         let age = self
             .host
@@ -1209,6 +1216,7 @@ impl Db {
             .saturating_sub(metadata.modified_unix_millis);
         (metadata.modified_unix_millis != 0 && age >= 1_000).then_some(ChainStamp {
             txid,
+            from,
             len: metadata.len,
             modified_unix_millis: metadata.modified_unix_millis,
         })
@@ -1217,7 +1225,11 @@ impl Db {
     /// Where the checksum chain of the log ends, up to `limit`: the end of the
     /// last committed frame that follows from the header, and the salts of the
     /// header. `None` when the log has no readable header.
-    fn read_log_chain(&mut self, limit: i64) -> Result<Option<(i64, (u32, u32))>> {
+    ///
+    /// The frames below `from` are taken as read: a caller that checked them
+    /// before, or that does not care for them, starts the chain there. When the
+    /// frame before `from` does not read, the chain is read from the header.
+    fn read_log_chain(&mut self, limit: i64, from: i64) -> Result<Option<(i64, (u32, u32))>> {
         let frame_size = self.page_size as usize + WAL_FRAME_HEADER_SIZE;
         Ok(self.with_wal_file(|file| {
             let file_len = file.file_len()? as usize;
@@ -1232,48 +1244,19 @@ impl Db {
             let complete_end =
                 WAL_HEADER_SIZE + ((file_len - WAL_HEADER_SIZE) / frame_size) * frame_size;
             let end = complete_end.min(usize::try_from(limit).unwrap_or(0));
-            let mut valid_end = WAL_HEADER_SIZE;
-            let mut at = WAL_HEADER_SIZE;
-            let mut page = vec![0u8; frame_size - WAL_FRAME_HEADER_SIZE];
-            while at < end {
-                let chunk_end = (at + CHAIN_CHECK_FRAMES * frame_size).min(end);
-                // After the first step, one frame earlier than the step: the
-                // reader takes the running checksum from the frame before its
-                // offset, which the step before has verified.
-                let first_step = at == WAL_HEADER_SIZE;
-                let read_from = if first_step { at } else { at - frame_size };
-                let mut bytes = header.clone();
-                bytes.extend(file.read_exact_at(read_from as u64, chunk_end - read_from)?);
-                let reader = if first_step {
-                    WalReader::new(&bytes)
-                } else {
-                    WalReader::new_with_offset_over_tail(
-                        &bytes,
-                        read_from as i64,
-                        at as i64,
-                        salt.0,
-                        salt.1,
-                    )
-                };
-                let Ok(mut reader) = reader else {
-                    break;
-                };
-                let frames = (chunk_end - at) / frame_size;
-                let mut read = 0;
-                while read < frames {
-                    let Ok((_, commit)) = reader.read_frame(&mut page) else {
-                        break;
-                    };
-                    read += 1;
-                    if commit != 0 {
-                        valid_end = reader.offset() as usize + frame_size;
-                    }
-                }
-                if read < frames {
-                    break;
-                }
-                at = chunk_end;
+            let from = usize::try_from(from).unwrap_or(0);
+            let seeded = from > WAL_HEADER_SIZE + frame_size
+                && from <= end
+                && (from - WAL_HEADER_SIZE).is_multiple_of(frame_size);
+            let mut valid_end = None;
+            if seeded {
+                valid_end = scan_log_chain(file, &header, salt, from, end, frame_size)?;
             }
+            let valid_end = match valid_end {
+                Some(valid_end) => valid_end,
+                None => scan_log_chain(file, &header, salt, WAL_HEADER_SIZE, end, frame_size)?
+                    .unwrap_or(WAL_HEADER_SIZE),
+            };
             Ok(Some((valid_end as i64, salt)))
         })?)
     }
@@ -2416,8 +2399,10 @@ impl Db {
         // and a restart of the log then erases them: a frame that was damaged
         // in place would be in the database for good, and the boundary
         // snapshot that follows would publish it. The log must still read as
-        // what was captured from it.
-        self.check_log_chain()?;
+        // what was captured from it. The frames below the last backfill were
+        // folded in by an earlier checkpoint, after it checked them.
+        let backfilled = self.checkpointed_wal_offset;
+        self.check_log_chain_from(backfilled)?;
 
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let pre_checkpoint_frame_n = if self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
@@ -2718,6 +2703,64 @@ impl Db {
         // The connection is dropped here, closing it.
         Ok(())
     }
+}
+
+/// Reads the checksum chain of a log from the frame at `start` to `end`, in
+/// steps of `CHAIN_CHECK_FRAMES` frames, and answers the end of the last
+/// committed frame it reaches (`start` when it reaches none). A chain that
+/// starts after the header is seeded by the frame before `start`; when that
+/// frame does not read, the answer is `None`.
+fn scan_log_chain(
+    file: &mut crate::HostFile,
+    header: &[u8],
+    salt: (u32, u32),
+    start: usize,
+    end: usize,
+    frame_size: usize,
+) -> std::io::Result<Option<usize>> {
+    let mut valid_end = start;
+    let mut at = start;
+    let mut page = vec![0u8; frame_size - WAL_FRAME_HEADER_SIZE];
+    while at < end {
+        let chunk_end = (at + CHAIN_CHECK_FRAMES * frame_size).min(end);
+        // After the header, one frame earlier than the step: the reader takes
+        // the running checksum from the frame before its offset, which the
+        // step before has verified.
+        let from_header = at == WAL_HEADER_SIZE;
+        let read_from = if from_header { at } else { at - frame_size };
+        let mut bytes = header.to_vec();
+        bytes.extend(file.read_exact_at(read_from as u64, chunk_end - read_from)?);
+        let reader = if from_header {
+            WalReader::new(&bytes)
+        } else {
+            WalReader::new_with_offset_over_tail(
+                &bytes,
+                read_from as i64,
+                at as i64,
+                salt.0,
+                salt.1,
+            )
+        };
+        let Ok(mut reader) = reader else {
+            return Ok((at != start).then_some(valid_end));
+        };
+        let frames = (chunk_end - at) / frame_size;
+        let mut read = 0;
+        while read < frames {
+            let Ok((_, commit)) = reader.read_frame(&mut page) else {
+                break;
+            };
+            read += 1;
+            if commit != 0 {
+                valid_end = reader.offset() as usize + frame_size;
+            }
+        }
+        if read < frames {
+            break;
+        }
+        at = chunk_end;
+    }
+    Ok(Some(valid_end))
 }
 
 // ── free functions ─────────────────────────────────────────────────────────
