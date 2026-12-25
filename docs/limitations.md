@@ -157,13 +157,32 @@ and its value.
   the cell moves to another node, so the application must store the
   connection intent and reconnect.
 - A node limits the resident cells and outbound WebSockets.
-- A client that stops reading has limited time to take what is queued for it.
-  After the queue passes 16 MiB, it has 60 s from that moment to take what is
-  queued, the 1011 close included. After a close, celld waits at most 5 s for a
-  frame the client left half written, and 10 s in all for the frames queued
-  behind it and the close echo. When a limit runs out, celld drops the
-  connection without finishing the frame or the close, and the client sees
-  1006. The cell's close handler runs either way.
+- A client that stops reading is given up on once celld has to end the
+  connection, and only then. Two events start the clock:
+  - The queue for the client passes 16 MiB. From that moment the client has to
+    take what is queued, the 1011 close included.
+  - The client closes. Then the frame celld is writing, the frames queued
+    behind it and the close echo have to go out.
+
+  In both cases the client may take bytes as slowly as it likes, but celld ends
+  the connection when the client takes no byte for 5 s, or when 60 s have
+  passed since the queue passed 16 MiB or since the close, whichever comes
+  first. A client that keeps reading at a rate that finishes inside the cap, such
+  as 1 MiB/s while it closes during an 8 MiB frame, therefore receives the
+  whole frame and a clean close, and a client that trickles bytes cannot hold a socket for good. When a
+  limit runs out, celld drops the connection without finishing the frame or the
+  close, and the client sees 1006. The cell's close handler runs either way.
+- A ping from the client is answered between frames, never in the middle of
+  one, and celld keeps only the newest unanswered ping, as RFC 6455 section
+  5.5.3 allows. A frame the client is slow to take therefore never delays
+  reading its later messages, a close among them, and a burst of pings does
+  not lengthen any limit above.
+- Without either event there is no time limit. A client that stops reading in
+  the middle of a frame, with less than 16 MiB queued, keeps the connection
+  and the registration until it reads again or goes away. This includes a
+  cell that closes the socket first: its close waits behind the frame that is
+  stuck, and nothing bounds that wait until the queue passes 16 MiB. This is
+  the same as before and is not bounded yet.
 
 ## Platforms
 
