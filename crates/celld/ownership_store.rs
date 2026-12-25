@@ -899,6 +899,23 @@ impl<A: Clone> GateReads<A> {
     }
 }
 
+/// The separator in a member key that names a process: `node`, then `generation`.
+/// Control characters are not part of a node name or a generation.
+const MEMBER_KEY_SEPARATOR: char = '\u{1f}';
+
+/// How the marks gate names a member of an ensemble whose process matters.
+fn member_key(node: &str, generation: &str) -> String {
+    format!("{node}{MEMBER_KEY_SEPARATOR}{generation}")
+}
+
+/// The node of a member key, and the generation it names when it names one.
+fn split_member_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once(MEMBER_KEY_SEPARATOR) {
+        Some((node, generation)) => (node, Some(generation)),
+        None => (key, None),
+    }
+}
+
 /// What a read of the members' leases answers for the marks gate.
 #[derive(Clone, Default)]
 struct MarksAnswer {
@@ -1021,6 +1038,14 @@ pub struct BucketOwnership {
     /// state the ship loop proves with. Set once by the process that owns the log;
     /// without it the stored log record alone decides.
     ensemble_live: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// The members of the installed ensemble, each with the generation of the
+    /// process whose lease named it. The ship gate compares generations, so the
+    /// grant gate must too. Set once, beside `ensemble_live`.
+    ensemble_members: std::sync::OnceLock<Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>>,
+    /// Members of the installed ensemble whose lease, as the grant gate read it,
+    /// now names another process (the member restarted): `(node, generation the
+    /// ensemble names)`. The node log takes them to form the ensemble again.
+    replaced_members: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
     /// What the last refresh read of each member's lease: its process
     /// generation (the identity of the lease), whether it can read marks, when
     /// it was read and when it expires. Consulted at ship time; never filled
@@ -1319,6 +1344,8 @@ impl BucketOwnership {
             marks_gate: marks_gate.clone(),
             marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
+            ensemble_members: std::sync::OnceLock::new(),
+            replaced_members: Arc::default(),
             member_caps: Arc::default(),
             cap_need: std::sync::atomic::AtomicU64::new(0),
             wanted_members: std::sync::Mutex::default(),
@@ -2381,6 +2408,22 @@ impl BucketOwnership {
             Some(log) if log.state == "open" && !log.ensemble.is_empty() => log.ensemble.clone(),
             _ => return false,
         };
+        // The members as the ship loop sees them, each with its process: a member
+        // that restarted has the same name and another generation, and a mark to
+        // it would be dropped at ship time, so the gate must not say yes.
+        let ensemble = match self.ensemble_members.get() {
+            Some(installed) => {
+                let installed = installed();
+                if installed.is_empty() {
+                    return false;
+                }
+                installed
+                    .iter()
+                    .map(|(node, generation)| member_key(node, generation))
+                    .collect()
+            }
+            None => ensemble,
+        };
         self.members_read_marks(&ensemble).await
     }
 
@@ -2550,11 +2593,12 @@ impl BucketOwnership {
     /// own. Every member must advertise the format and be live. The answer is
     /// kept for a few seconds, but never past the soonest expiry it saw.
     fn start_marks_read(&self, seq: u64, ensemble: Vec<String>) {
-        let (bucket, marks, reads, caps) = (
+        let (bucket, marks, reads, caps, replaced) = (
             self.bucket.clone(),
             self.marks.clone(),
             self.lease_reads.clone(),
             self.member_caps.clone(),
+            self.replaced_members.clone(),
         );
         #[cfg(test)]
         let delay = *self.lease_read_delay.lock().unwrap();
@@ -2563,14 +2607,14 @@ impl BucketOwnership {
             let wall = now_ms();
             // The members' leases are read together, not one after the other.
             let read = async {
-                let leases = ensemble.iter().map(|member| {
+                let leases = ensemble.iter().map(|key| {
                     let (bucket, reads) = (&bucket, &reads);
                     async move {
                         reads.fetch_add(1, Ordering::Relaxed);
                         // A test makes the read slow here.
                         #[cfg(test)]
                         crate::asyncrt::sleep(delay).await;
-                        load_lease_wire(bucket, member).await
+                        load_lease_wire(bucket, split_member_key(key).0).await
                     }
                 });
                 futures_util::future::join_all(leases).await
@@ -2579,16 +2623,30 @@ impl BucketOwnership {
                 match crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read).await {
                     Ok(leases) => {
                         let (mut allowed, mut soonest, mut real) = (true, u64::MAX, true);
-                        for (member, lease) in ensemble.iter().zip(leases) {
+                        for (key, lease) in ensemble.iter().zip(leases) {
+                            let (node, named) = split_member_key(key);
                             // The answers that these reads gave are what the ship
                             // loop needs for the round that carries the mark, so
                             // the members' leases are not read a second time for it.
                             if let Ok(Some(lease)) = &lease {
                                 caps.lock()
                                     .unwrap()
-                                    .insert(member.clone(), member_cap(lease, wall, began));
+                                    .insert(node.to_string(), member_cap(lease, wall, began));
                             }
                             match lease {
+                                // The lease names another process than the one the
+                                // ensemble was built with: the member restarted.
+                                Ok(Some(lease))
+                                    if named.is_some_and(|named| lease.generation != named) =>
+                                {
+                                    allowed = false;
+                                    if let Some(named) = named {
+                                        replaced
+                                            .lock()
+                                            .unwrap()
+                                            .insert((node.to_string(), named.to_string()));
+                                    }
+                                }
                                 Ok(Some(lease)) if lease_capable(&lease, wall) => {
                                     soonest = soonest.min(lease.expires_ms);
                                 }
@@ -2621,6 +2679,24 @@ impl BucketOwnership {
     /// now. Called once, where the log is built.
     pub fn set_ensemble_probe(&self, live: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.ensemble_live.set(Box::new(live));
+    }
+
+    /// Tell the store which members the installed ensemble has, each with the
+    /// generation of the process that the ensemble was built with. Called once,
+    /// where the log is built.
+    pub fn set_ensemble_members(
+        &self,
+        members: impl Fn() -> Vec<(String, String)> + Send + Sync + 'static,
+    ) {
+        let _ = self.ensemble_members.set(Box::new(members));
+    }
+
+    /// The members that the grant gate found restarted since the last call, as
+    /// `(node, generation the ensemble names)`.
+    pub fn take_replaced_members(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.replaced_members.lock().unwrap())
+            .into_iter()
+            .collect()
     }
 
     /// Whether every live lease advertises the session format. A first-form
@@ -4362,6 +4438,33 @@ mod grant_tests {
         );
         assert!(session.is_pending_scope(&scope), "the cell is pending");
         assert!(!session.is_granted(0), "no mark was appended");
+    }
+
+    /// A member that restarted has the same name and another generation. The ship
+    /// loop drops every mark to it, so the grant gate must not say yes, and the
+    /// node log is told which member to replace.
+    #[tokio::test]
+    async fn a_member_that_restarted_does_not_open_the_gate_and_is_reported() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        // The ensemble was built with the process whose generation was "old"; the
+        // lease names the process "k".
+        let built_with = vec![member_key("m", "old")];
+        assert!(!ownership.members_read_marks(&built_with).await);
+        assert_eq!(
+            ownership.take_replaced_members(),
+            vec![("m".to_string(), "old".to_string())]
+        );
+        assert!(ownership.take_replaced_members().is_empty(), "taken once");
+        // The same process: yes, and nothing to replace.
+        let same = vec![member_key("m", "k")];
+        assert!(ownership.members_read_marks(&same).await);
+        assert!(ownership.take_replaced_members().is_empty());
     }
 
     /// The write of a first-form record asks for a fresh read of the leases. When

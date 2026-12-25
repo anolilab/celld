@@ -4828,6 +4828,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             bucket_ownership.set_ensemble_probe(move || {
                 probe.upgrade().is_some_and(|manager| manager.proving())
             });
+            let members = Arc::downgrade(&manager);
+            bucket_ownership.set_ensemble_members(move || {
+                members
+                    .upgrade()
+                    .map(|manager| manager.installed_members())
+                    .unwrap_or_default()
+            });
             let gate = bucket_ownership.clone();
             celld::session::set_mark_gate(Box::new(move |members, min_format| {
                 gate.members_cached_at(members, min_format)

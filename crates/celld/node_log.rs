@@ -7596,6 +7596,50 @@ impl NodeLogManager {
         })
     }
 
+    /// The members of the installed ensemble, each with the generation of the
+    /// process that the ensemble named when it was built; empty without an
+    /// active shipper. What the ship loop checks every round, so what the grant
+    /// gate must check too.
+    pub fn installed_members(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|shipper| shipper.is_active())
+            .map(|shipper| {
+                shipper
+                    .members
+                    .iter()
+                    .map(|member| (member.node.clone(), member.generation.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Form the ensemble again when a member of it restarted. The lease of such a
+    /// member names a new process, so no mark can be proven through it, and when
+    /// nothing is appended nothing fails to say so: the grant gate finds it when a
+    /// grant is asked and leaves the member here. A shipper that still names the
+    /// old process is degraded, and the posture repair that follows takes the
+    /// members from the leases as they are now.
+    pub fn degrade_replaced_members(&self) {
+        let replaced = self.ownership.take_replaced_members();
+        if replaced.is_empty() {
+            return;
+        }
+        let inner = self.inner.lock().unwrap();
+        let Some(shipper) = inner.as_ref() else {
+            return;
+        };
+        if shipper.members.iter().any(|member| {
+            replaced
+                .iter()
+                .any(|(node, generation)| *node == member.node && *generation == member.generation)
+        }) {
+            shipper.degrade("a member restarted");
+        }
+    }
+
     fn shutdown_local_fallback(&self) {
         self.task_stop.request_stop();
         self.closing.store(true, Ordering::SeqCst);
@@ -8632,6 +8676,7 @@ fn spawn_maintenance(
             };
             watcher.probe_followers();
             watcher.evict_gray_followers();
+            watcher.degrade_replaced_members();
             // Posture repair does not wait for the 30 s maintenance tick:
             // while the shipper is absent or degraded, retry about once a
             // second — the first attempt after an eviction usually loses

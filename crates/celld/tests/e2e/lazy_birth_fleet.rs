@@ -2433,6 +2433,60 @@ async fn a_node_that_begins_a_stop_publishes_it_in_its_lease_before_it_exits() {
     }
 }
 
+/// A member of an ensemble restarts while the fleet is idle. Its lease then names
+/// another process, and the ship loop drops every mark that it would carry to
+/// the old one; nothing is appended, so nothing fails and nothing evicts the old
+/// member. New agents on the minting node must not wait for the proof of a mark
+/// that cannot come (a 503 after 10 s each, for as long as the fleet stays
+/// quiet): the grant gate sees the new process, the id takes the standard path,
+/// and the ensemble is formed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_restarted_while_the_fleet_was_idle_does_not_hold_new_agents() {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let epoch = fleet.object("nodes/lazy-0.json").await.unwrap()["log"]["epoch"]
+            .as_u64()
+            .expect("the epoch of the log");
+        fleet.respawn(2, READ).await;
+        for turn in 0..6 {
+            let asked = Instant::now();
+            let out = fleet.try_get_json(0, "/spawn?n=1").await;
+            assert!(
+                out.is_ok(),
+                "agent {turn} after the restart was refused after {:?}: {out:?}",
+                asked.elapsed()
+            );
+            assert!(
+                asked.elapsed() < Duration::from_secs(6),
+                "agent {turn} after the restart took {:?}",
+                asked.elapsed()
+            );
+        }
+        // The ensemble is formed again, though no append ever failed.
+        wait_until(
+            "node 0 to form its ensemble again",
+            Duration::from_secs(30),
+            || async {
+                let lease = fleet.object("nodes/lazy-0.json").await?;
+                (lease["log"]["state"] == "open" && lease["log"]["epoch"].as_u64()? > epoch)
+                    .then_some(())
+            },
+        )
+        .await;
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// S15, the `shadow` and `read` halves. Sessions in `shadow`, then in `read`,
 /// hand their cells to peers in a drain. Delete `own.json` of every handed-off cell:
 /// each is refused, and no granted id of a session of either mode is taken by a
