@@ -1298,6 +1298,37 @@ impl Bucket {
         }
     }
 
+    /// The names of the first `limit` objects under `prefix/`, below that prefix,
+    /// from the first page of one listing: the same request as [`Self::list_any`].
+    pub async fn list_head(&self, prefix: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        let path = Path::from(self.key(prefix.trim_end_matches('/')));
+        let below = format!("{path}/");
+        let mut listing = self.store.list(Some(&path));
+        let mut names = Vec::new();
+        while names.len() < limit {
+            match listing.next().await {
+                None => break,
+                Some(Ok(meta)) => {
+                    let location = meta.location.to_string();
+                    names.push(
+                        location
+                            .strip_prefix(&below)
+                            .unwrap_or(&location)
+                            .to_owned(),
+                    );
+                }
+                Some(Err(error)) => {
+                    return Err(anyhow!(error).context(format!(
+                        "list {}://{}/{path}",
+                        self.scheme(),
+                        self.name
+                    )))
+                }
+            }
+        }
+        Ok(names)
+    }
+
     /// One provider page of objects under `prefix/`.
     ///
     /// The opaque token resumes the same listing with the same prefix and

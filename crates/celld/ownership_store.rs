@@ -10,6 +10,7 @@
 use crate::bucket::Bucket;
 use crate::host_services::HostMetricsSample;
 use anyhow::Context;
+use celld_logic::claim_marker::{self, Listing, Marks};
 use celld_logic::{
     CapacityPeer, CasGuard, CasOutcome, LeaseCasOutcome, NodeLeaseRecord, OwnerRecord,
 };
@@ -66,6 +67,15 @@ struct OwnerWire<'a> {
     /// that a reader runs over it when no grant covers it (P3).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     birth: bool,
+    /// A first claim whose claim marker this record does not confirm yet: the
+    /// marker's nonce. See `celld_logic::claim_marker`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim: Option<&'a str>,
+    /// Permanent proof of the record's claim exists: the marker, or the session's
+    /// chunk. Set only from a record that says so, or from a marker that this
+    /// claim has just confirmed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    marked: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,16 +92,98 @@ struct OwnerWireOwned {
     leave: Option<String>,
     #[serde(default)]
     birth: bool,
+    #[serde(default)]
+    claim: Option<String>,
+    #[serde(default)]
+    marked: bool,
 }
 
 /// The form of a record beyond its node, epoch and `by`: a first-form record
 /// has a nonce and the nonces it replaced, a leave-form record a leave nonce.
+/// `claim` and `marked` are the two fields of the claim marker, which every
+/// writer of a record carries over as the rules of `claim_marker` say.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnerForm {
     pub(crate) nonce: Option<String>,
     pub(crate) over: Vec<String>,
     pub(crate) leave: Option<String>,
     pub(crate) birth: bool,
+    pub(crate) claim: Option<String>,
+    pub(crate) marked: bool,
+}
+
+impl OwnerForm {
+    /// The two fields of the claim marker.
+    pub(crate) fn marks(&self) -> Marks {
+        Marks {
+            claim: self.claim.clone(),
+            marked: self.marked,
+        }
+    }
+}
+
+/// The claim marker object, `cells/<cell>/ltx/claim.json`. Only `nonce` decides;
+/// the rest is for an operator who reads it.
+#[derive(Serialize)]
+struct MarkerWire<'a> {
+    v: u32,
+    nonce: &'a str,
+    node: &'a str,
+    epoch: u64,
+}
+
+#[derive(Deserialize)]
+struct MarkerWireOwned {
+    nonce: String,
+}
+
+/// What the claim path read of a record, which the compare-and-swap that
+/// replaces it needs: the record's two fields, and whether the read already
+/// compared its marker.
+#[derive(Clone, Debug)]
+struct SeenRecord {
+    etag: String,
+    epoch: u64,
+    marks: Marks,
+    confirmed: bool,
+}
+
+/// The records the claim path read, by cell. A form travels from the read to the
+/// write by the record's etag, as the first-form plan does. A write whose read
+/// is not here reads the record again.
+#[derive(Default)]
+pub(crate) struct SeenRecords(std::sync::Mutex<std::collections::HashMap<String, SeenRecord>>);
+
+/// The most records kept; past it the map starts again.
+const SEEN_RECORDS_CAP: usize = 4_096;
+
+impl SeenRecords {
+    fn set(&self, cell: &str, seen: SeenRecord) {
+        let mut map = self.0.lock().unwrap();
+        if map.len() >= SEEN_RECORDS_CAP {
+            map.clear();
+        }
+        map.insert(cell.to_string(), seen);
+    }
+
+    /// The read of the record with this etag, used once.
+    fn take(&self, cell: &str, etag: &str) -> Option<SeenRecord> {
+        let mut map = self.0.lock().unwrap();
+        match map.get(cell) {
+            Some(seen) if seen.etag == etag => map.remove(cell),
+            _ => None,
+        }
+    }
+}
+
+/// What the comparison of a record's claim with the marker found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkerCheck {
+    /// The marker holds the record's nonce, or this check wrote it.
+    Proven,
+    /// The marker holds another nonce: the record is not the claim that it
+    /// proves, and the cell is refused.
+    Refused,
 }
 
 /// The session a node lease advertises: its tag, the tags of a preserved
@@ -812,6 +904,9 @@ pub struct BucketOwnership {
     pub(crate) k5: crate::session_reader::K5Plans,
     /// The epoch at which the reader rules said a cell is claimed.
     pub(crate) expected: crate::session_reader::Expected,
+    /// The record the claim path last read of each cell, which its replacement
+    /// carries the two fields of the claim marker from.
+    seen_records: SeenRecords,
     /// Whether the leases of an ensemble carry the capability, and when that was
     /// read, for which members: at most every [`MARKS_GATE_MS`]. Liveness is not
     /// cached; see `ensemble_live`.
@@ -1103,6 +1198,7 @@ impl BucketOwnership {
             gate_hold: crate::registry_seed::hold(),
             k5: crate::session_reader::K5Plans::default(),
             expected: crate::session_reader::Expected::default(),
+            seen_records: SeenRecords::default(),
             marks_gate: marks_gate.clone(),
             marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
@@ -1221,6 +1317,8 @@ impl BucketOwnership {
             over: owner.over,
             leave: owner.leave,
             birth: owner.birth,
+            claim: owner.claim,
+            marked: owner.marked,
         };
         let record = OwnerRecord {
             node: (!owner.node.is_empty()).then_some(owner.node),
@@ -1231,11 +1329,96 @@ impl BucketOwnership {
         Ok(Some((record, form)))
     }
 
-    /// Whether the bucket holds any LTX for `cell`. LTX exists only under an
-    /// epoch that a claim opened, and the claim writes the ownership record
-    /// first, so LTX proves that a record existed before the listing.
-    pub async fn ltx_exists(&self, cell: &str) -> anyhow::Result<bool> {
-        self.bucket.list_any(&format!("cells/{cell}/ltx")).await
+    /// What the bucket holds under `cells/<cell>/ltx/`: nothing, the claim marker
+    /// only, or LTX. LTX exists only under an epoch that a claim opened, and the
+    /// claim writes the ownership record first, so LTX proves that a record
+    /// existed before the listing. So does the marker, which a first claim
+    /// writes after its record. One listing of at most two objects answers: the
+    /// marker sorts before every epoch prefix.
+    pub async fn ltx_listing(&self, cell: &str) -> anyhow::Result<Listing> {
+        let names = self
+            .bucket
+            .list_head(&format!("cells/{cell}/ltx"), 2)
+            .await?;
+        Ok(Listing::classify(names.iter().map(String::as_str)))
+    }
+
+    /// Compare the marker with the nonce of a record's claim. An absent marker is
+    /// written with that nonce, create-only: the claimer of the record stopped
+    /// between its two writes. A failed read or write is an error; the claim is
+    /// then settled by a read, and the check runs again.
+    pub(crate) async fn confirm_marker(
+        &self,
+        cell: &str,
+        nonce: &str,
+        epoch: u64,
+    ) -> anyhow::Result<MarkerCheck> {
+        let key = format!("cells/{cell}/ltx/{}", claim_marker::MARKER_NAME);
+        let read = self.read_marker(&key).await?;
+        let proven = match claim_marker::confirm(nonce, &read) {
+            claim_marker::Confirm::Proven => true,
+            claim_marker::Confirm::Refuse => false,
+            claim_marker::Confirm::Finish => {
+                let body = serde_json::to_vec(&MarkerWire {
+                    v: 1,
+                    nonce,
+                    node: &self.node,
+                    epoch,
+                })?;
+                let applied = self.bucket.put_cas(&key, body, None).await?.is_some();
+                let after = if applied {
+                    claim_marker::MarkerRead::Absent
+                } else {
+                    self.read_marker(&key).await?
+                };
+                claim_marker::finished(nonce, applied, &after) == claim_marker::Confirm::Proven
+            }
+        };
+        Ok(if proven {
+            MarkerCheck::Proven
+        } else {
+            MarkerCheck::Refused
+        })
+    }
+
+    async fn read_marker(&self, key: &str) -> anyhow::Result<claim_marker::MarkerRead> {
+        Ok(
+            match load_json::<MarkerWireOwned>(&self.bucket, key).await? {
+                None => claim_marker::MarkerRead::Absent,
+                Some((marker, _)) => claim_marker::MarkerRead::Holds(marker.nonce),
+            },
+        )
+    }
+
+    /// Remember what the claim path read of a record, for the write that
+    /// replaces it.
+    pub(crate) fn note_record_read(
+        &self,
+        cell: &str,
+        record: &OwnerRecord,
+        form: &OwnerForm,
+        confirmed: bool,
+    ) {
+        self.seen_records.set(
+            cell,
+            SeenRecord {
+                etag: record.etag.clone(),
+                epoch: record.epoch,
+                marks: form.marks(),
+                confirmed,
+            },
+        );
+    }
+
+    /// The refusal of a cell whose marker names another claim: held and logged
+    /// like any lost record.
+    pub(crate) fn refuse_marker(&self, cell: &str) {
+        eprintln!(
+            "celld ownership record lost: {cell}: the claim marker holds another claim; \
+             refusing the cell for {} s. See the ownership record repair in docs/guarantees.md.",
+            LOST_RECORD_RECHECK_MS / 1_000
+        );
+        self.hold_lost_record(cell, crate::asyncrt::mono_ms());
     }
 
     /// What the fleet directory says about `cell`, or `None` on a node without
@@ -1708,8 +1891,8 @@ impl BucketOwnership {
     /// keeps naming whoever it names, and nothing was lost.
     pub async fn release_owner(&self, cell: &str, epoch: u64) -> anyhow::Result<CasOutcome> {
         self.gate_hold.wait().await;
-        let Some(current) = self
-            .resolve_owner(cell, RecordReader::Release { epoch })
+        let Some((current, form)) = self
+            .resolve_owner_form(cell, RecordReader::Release { epoch })
             .await?
         else {
             return Ok(CasOutcome::Rejected);
@@ -1732,6 +1915,10 @@ impl BucketOwnership {
         }
         let key = format!("cells/{cell}/own.json");
         let by = crate::session::current().map(|session| session.tag());
+        // A release writes the fields it read. It never promotes: this process
+        // may not have seen the marker, as after a preserved restart that resumed
+        // a cell that an older binary claimed.
+        let marks = claim_marker::copied(&form.marks());
         let body = serde_json::to_vec(&OwnerWire {
             node: "",
             epoch,
@@ -1740,6 +1927,8 @@ impl BucketOwnership {
             over: &[],
             leave: None,
             birth: false,
+            claim: marks.claim.as_deref(),
+            marked: marks.marked,
         })?;
         match self.bucket.put_cas(&key, body, Some(&current.etag)).await? {
             Some(_) => Ok(CasOutcome::Applied),
@@ -1780,6 +1969,8 @@ impl BucketOwnership {
         }
         // Only `by` changes: the nonce and the nonces it replaced, or the leave
         // nonce, stay, so a reader still judges the record as the form it is.
+        // The two fields of the claim marker stay as they were read.
+        let marks = claim_marker::copied(&form.marks());
         let body = serde_json::to_vec(&OwnerWire {
             node: &self.node,
             epoch,
@@ -1788,6 +1979,8 @@ impl BucketOwnership {
             over: &form.over,
             leave: form.leave.as_deref(),
             birth: form.birth,
+            claim: marks.claim.as_deref(),
+            marked: marks.marked,
         })?;
         match self.bucket.put_cas(&key, body, Some(&current.etag)).await {
             Ok(applied) => Ok(applied.is_some()),
@@ -2421,6 +2614,16 @@ impl BucketOwnership {
         {
             return Ok(CasOutcome::Rejected);
         }
+        // A claim over a record carries the two fields of the claim marker, and
+        // compares the record's claim with the marker first. A first claim writes
+        // neither field: this build does not write the marker.
+        let marks = match &guard {
+            CasGuard::Absent => Marks::default(),
+            CasGuard::Match(etag) => match self.marks_of_replaced(cell, etag).await? {
+                Some(marks) => marks,
+                None => return Ok(CasOutcome::Rejected),
+            },
+        };
         let body = serde_json::to_vec(&OwnerWire {
             node: &self.node,
             epoch,
@@ -2431,6 +2634,8 @@ impl BucketOwnership {
             birth: matches!(guard, CasGuard::Absent)
                 && epoch == 1
                 && session.is_some_and(|session| session.is_birth_scope(cell)),
+            claim: marks.claim.as_deref(),
+            marked: marks.marked,
         })?;
         let etag = match &guard {
             CasGuard::Absent => None,
@@ -2516,6 +2721,43 @@ impl BucketOwnership {
                 Ok(CasOutcome::Applied)
             }
             None => Ok(CasOutcome::Rejected),
+        }
+    }
+
+    /// The two fields of the record that a claim over the record with this etag
+    /// writes: the fields it read, promoted only from a record that says so or
+    /// from a marker that this claim confirmed. A record whose claim the marker
+    /// does not confirm is refused: the error is the claim's answer, and the
+    /// hold makes the read that settles it refuse too. The record is read again
+    /// when the claim path did not leave its read here, and the claim is lost
+    /// when that read finds another record (`None`).
+    async fn marks_of_replaced(&self, cell: &str, etag: &str) -> anyhow::Result<Option<Marks>> {
+        let seen = match self.seen_records.take(cell, etag) {
+            Some(seen) => seen,
+            None => match self.resolve_owner_form(cell, RecordReader::Claim).await? {
+                Some((record, form)) if record.etag == etag => SeenRecord {
+                    etag: record.etag,
+                    epoch: record.epoch,
+                    marks: form.marks(),
+                    confirmed: false,
+                },
+                _ => return Ok(None),
+            },
+        };
+        if seen.confirmed {
+            return Ok(Some(claim_marker::promoted(&seen.marks, true)));
+        }
+        match claim_marker::need(&seen.marks) {
+            claim_marker::Need::Nothing => Ok(Some(claim_marker::promoted(&seen.marks, false))),
+            claim_marker::Need::Marker(nonce) => {
+                match self.confirm_marker(cell, &nonce, seen.epoch).await? {
+                    MarkerCheck::Proven => Ok(Some(claim_marker::promoted(&seen.marks, true))),
+                    MarkerCheck::Refused => {
+                        self.refuse_marker(cell);
+                        anyhow::bail!("the claim marker of {cell} holds another claim")
+                    }
+                }
+            }
         }
     }
 
@@ -2891,6 +3133,8 @@ mod session_wire_tests {
             over: &[],
             leave: None,
             birth: false,
+            claim: None,
+            marked: false,
         })
         .unwrap();
         assert_eq!(body, br#"{"node":"n1","epoch":7}"#);
@@ -2902,6 +3146,8 @@ mod session_wire_tests {
             over: &[],
             leave: None,
             birth: false,
+            claim: None,
+            marked: false,
         })
         .unwrap();
         assert_eq!(body, br#"{"node":"n1","epoch":7,"by":"ab"}"#);
@@ -3697,3 +3943,7 @@ mod grant_tests {
         format!("Agent:{}", crate::engine_api::durable_object_id_hex(&id))
     }
 }
+
+#[cfg(test)]
+#[path = "ownership_store_marker_tests.rs"]
+mod claim_marker_tests;
