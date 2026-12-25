@@ -119,6 +119,7 @@ pub(crate) use crate::http_streams::HttpStreamSource;
 pub(crate) use crate::http_streams::HttpTransferredStream;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
+pub(crate) use crate::http_streams::TeeSkewBudget;
 pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
 pub(crate) use crate::http_streams::HTTP_STREAM_REGISTRATION_CLOSED;
 pub use crate::wake_entry::forget_wake_entry;
@@ -2388,6 +2389,10 @@ struct HeapLimitState {
     /// When the budget may buy another collection before a turn.
     external_nudge: Mutex<array_buffer_budget::NudgeBackoff>,
     external_nudges: AtomicUsize,
+    /// What every host tee this isolate starts may hold between its branches,
+    /// in total. An isolate runs one tenant's script, so the isolate is the
+    /// boundary: requests inside it share the budget.
+    tee: Arc<TeeSkewBudget>,
     /// The limit V8 gave this isolate, before any emergency extension.
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
@@ -6810,6 +6815,7 @@ impl Worker {
             external: backing_stores,
             external_nudge: Mutex::new(array_buffer_budget::NudgeBackoff::default()),
             external_nudges: AtomicUsize::new(0),
+            tee: Arc::new(TeeSkewBudget::new()),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
         });
@@ -10542,11 +10548,22 @@ fn op_asset_fetch(
     rv.set(promise_for(scope, id));
 }
 
+/// The skew budget of the isolate this scope belongs to: every tee the isolate
+/// starts draws on it. A scope that is not on a Worker isolate has nothing to
+/// charge and tees under a budget of its own.
+fn tee_budget(scope: &mut v8::PinScope) -> Arc<TeeSkewBudget> {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .map(|state| state.tee.clone())
+        .unwrap_or_else(|| Arc::new(TeeSkewBudget::new()))
+}
+
 fn tee_http_stream(
     service: &Arc<HttpStreamService>,
+    budget: Arc<TeeSkewBudget>,
     source: HttpTransferredStream,
 ) -> Result<(u64, u64), &'static str> {
-    let (ids, pump) = prepare_http_stream_tee(service, source)?;
+    let (ids, pump) = prepare_http_stream_tee(service, budget, source)?;
     asyncrt::op_handle().spawn(pump);
     Ok(ids)
 }
@@ -10582,7 +10599,8 @@ fn op_http_stream_tee(
         scope.throw_exception(exception);
         return;
     };
-    let ids = match tee_http_stream(&service, source) {
+    let budget = tee_budget(scope);
+    let ids = match tee_http_stream(&service, budget.clone(), source) {
         Ok(ids) => ids,
         Err(error) => {
             let message = v8::String::new(scope, error).unwrap();
@@ -10591,7 +10609,17 @@ fn op_http_stream_tee(
             return;
         }
     };
-    current_context().replace_body_stream(stream_id, &service, ids);
+    // Copies of a request-owned source are the request's, as the source was.
+    // Copies of an unowned source (a fetch response) stay unowned and readable,
+    // but the request that teed them is remembered: when it ends they become
+    // orphans, which another tee may fail to get room. No request, or a
+    // retired one, makes them orphans at once.
+    if !current_context().replace_body_stream(stream_id, &service, ids) {
+        match body_owner_context(scope) {
+            Some(context) => context.note_unowned_tee(budget, ids),
+            None => budget.orphan(ids),
+        }
+    }
     let json = serde_json::to_string(&ids).unwrap();
     rv.set(v8::String::new(scope, &json).unwrap().into());
 }
@@ -12211,6 +12239,9 @@ pub struct IoContext {
     /// an id out before its target takes ownership, so only one request can
     /// reclaim an unread tail.
     body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
+    /// Tees of unowned sources this request made; their copies become orphans
+    /// when it ends.
+    unowned_tees: Mutex<Vec<UnownedTee>>,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -12492,6 +12523,7 @@ impl IoContext {
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            unowned_tees: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -12535,6 +12567,7 @@ impl IoContext {
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
+            unowned_tees: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -12863,17 +12896,18 @@ impl IoContext {
     }
 
     /// Replace one request-owned source with the two sources created by a
-    /// native tee. Response streams are not request-owned, so they keep the
-    /// registry's ordinary unowned lifecycle.
+    /// native tee, and say whether the source was owned. Response streams are
+    /// not request-owned, so their copies keep the registry's ordinary unowned
+    /// lifecycle (see `note_unowned_tee`).
     fn replace_body_stream(
         &self,
         stream_id: u64,
         service: &Arc<HttpStreamService>,
         branches: (u64, u64),
-    ) {
+    ) -> bool {
         let original = self.body_streams.lock().unwrap().remove(&stream_id);
         let Some(original) = original else {
-            return;
+            return false;
         };
         debug_assert!(Arc::ptr_eq(&original.service, service));
         let mut branch_claims = Vec::new();
@@ -12893,8 +12927,18 @@ impl IoContext {
         // a no-op. Replaced claims still release through their bound service.
         drop(original);
         drop(replaced);
+        true
+    }
+
+    /// Remember a tee of an unowned source, only to mark its copies orphans
+    /// when this request ends.
+    fn note_unowned_tee(&self, budget: Arc<TeeSkewBudget>, ids: (u64, u64)) {
+        self.unowned_tees.lock().unwrap().push((budget, ids));
     }
 }
+
+/// A tee of an unowned source: its budget and the ids of its two copies.
+type UnownedTee = (Arc<TeeSkewBudget>, (u64, u64));
 
 /// A Worker socket lives and dies with its request, exactly as it does on
 /// Cloudflare. Closing it here rather than at each of the drive loops' exits
@@ -12915,6 +12959,9 @@ impl Drop for IoContext {
         // keeps reading after the request has answered.
         let handed_off = std::mem::take(self.handed_off_sockets.get_mut().unwrap());
         ws_retire_handoff_readers(handed_off);
+        for (budget, ids) in self.unowned_tees.get_mut().unwrap().drain(..) {
+            budget.orphan(ids);
+        }
         let mut claims = self
             .body_streams
             .get_mut()
@@ -13058,6 +13105,21 @@ fn op_event_end<'s>(
 /// is retired, so it must not fall back to the request driving this turn.
 fn reaction_or_current_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     reaction_context_or(scope, || Some(current_context()))
+}
+
+/// The request whose code is running now, even inside another request's
+/// microtask checkpoint (a stateless request is named by its `/tmp` token, a
+/// cell event by its continuation). `None` when that request has retired, or
+/// when no request is running at all (not the thread's default context, which
+/// is never dropped). Code that carries no token (a stateless request before
+/// `node:fs` loaded) cannot be told apart and takes the current request; the
+/// worst that costs is an orphan mark that comes early, and orphans stay
+/// readable until room is needed.
+fn body_owner_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
+    if let Some(id) = tmp_token_id(scope) {
+        return actor_runtime_state(scope).tmp_context(id);
+    }
+    reaction_context_or(scope, || CURRENT.with(|current| current.borrow().clone()))
 }
 
 fn op_pending_event_begin(
