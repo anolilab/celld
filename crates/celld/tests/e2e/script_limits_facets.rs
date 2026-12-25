@@ -187,32 +187,42 @@ async fn a_cpu_stop_in_the_code_of_another_object_leaves_no_open_transaction() {
 }
 
 /// The concurrency blocks that neighbours hold are theirs: a CPU stop of
-/// another object does not end them.
+/// another object does not end them, nor the events that wait behind them.
 #[tokio::test]
 async fn a_cpu_stop_does_not_end_the_blocks_of_neighbours() {
     let server = start().await;
-    let neighbours: Vec<_> = (0..10)
-        .map(|n| {
-            let url = server.url(&format!("/do/n{n}/bcwslow?ms=2000&cpu=1"));
-            tokio::spawn(async move {
-                let response = super::harness::client()
-                    .get(url)
-                    .send()
-                    .await
-                    .expect("request");
-                (
-                    response.status().as_u16(),
-                    response.text().await.unwrap_or_default(),
-                )
-            })
+    let request = |path: String| {
+        let url = server.url(&path);
+        tokio::spawn(async move {
+            let response = super::harness::client()
+                .get(url)
+                .send()
+                .await
+                .expect("request");
+            (
+                response.status().as_u16(),
+                response.text().await.unwrap_or_default(),
+            )
         })
+    };
+    let blocks: Vec<_> = (0..10)
+        .map(|n| request(format!("/do/n{n}/bcwslow?ms=2000&cpu=1")))
         .collect();
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Each of these waits for its object's block to end.
+    let waiting: Vec<_> = (0..10)
+        .map(|n| request(format!("/do/n{n}/mem?cpu=1")))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let (status, _) = ask(&server, "/do/a/over?mode=cpu&cpu=1").await;
     assert!(status >= 500);
-    for (n, neighbour) in neighbours.into_iter().enumerate() {
-        let (status, body) = neighbour.await.expect("a neighbour's request");
-        assert_eq!((status, body.as_str()), (200, "block ok"), "neighbour {n}");
+    for (n, block) in blocks.into_iter().enumerate() {
+        let (status, body) = block.await.expect("a block");
+        assert_eq!((status, body.as_str()), (200, "block ok"), "block {n}");
+    }
+    for (n, wait) in waiting.into_iter().enumerate() {
+        let (status, body) = wait.await.expect("an event behind a block");
+        assert_eq!(status, 200, "event {n} behind a block: {body}");
     }
 }
 

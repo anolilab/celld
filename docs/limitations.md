@@ -230,8 +230,18 @@ and its value.
   An object is not placed apart from the ones it shares an isolate with because
   it overran before.
 - A script that is ended for its CPU limit inside a Durable Object, or a facet,
-  has the object's open transaction rolled back and its instance discarded. The
-  isolate and the other objects in it go on.
+  has the object's open transaction rolled back and its instance discarded, and
+  so has any other transaction that no asynchronous callback is waiting in, such
+  as one of another object whose code the stopped event was running. The
+  isolate and the other objects in it go on, and so do the concurrency blocks
+  and transactions that neighbours hold. An object whose script is stopped while
+  it is being constructed has no instance to discard, so it restarts.
+- The caller of a script that was stopped is told which limit it was: "Worker
+  exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
+  objects of an isolate that was reset for its heap, "Durable Object's isolate
+  exceeded its memory limit and was reset". A Durable Object that overruns the
+  heap limit is not catchable by the script, as in Workers; a caller that
+  reaches it through a stub sees it as an `Error`.
 - The heap limit is raised by about one more limit while the script is ended. A
   single heap allocation larger than that room is not covered: V8 refuses it
   itself, and the node process stops.
