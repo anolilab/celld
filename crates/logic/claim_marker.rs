@@ -143,6 +143,22 @@ pub fn finished(nonce: &str, applied: bool, read_after: &MarkerRead) -> Confirm 
     }
 }
 
+/// Whether every live lease of the fleet writes the claim marker at a first
+/// claim, judged at the instant of the sample. No live lease at all is `false`: a
+/// node that has not seen the fleet does not know who is in it, and the checks
+/// that the marker replaces are always safe to make.
+///
+/// A claim by a node that writes no marker leaves nothing under `ltx/` until its
+/// first LTX, so while one lives, a cell must still be looked for there before it
+/// is claimed as new.
+pub fn fleet_writes_markers(peers: &[crate::CapacityPeer], now_ms: u64) -> bool {
+    let mut live = peers
+        .iter()
+        .filter(|peer| peer.expires_ms > now_ms)
+        .peekable();
+    live.peek().is_some() && live.all(|peer| peer.claim_marker)
+}
+
 /// The fields of the record that a claim writes over a record with `marks`.
 /// `proven` is set when this claim read the marker with the record's nonce or
 /// wrote it. `marked` is written only from a record that says so, or from
@@ -230,6 +246,58 @@ mod tests {
             finished("n", false, &MarkerRead::Absent),
             Confirm::Unsettled,
             "a rejection that left nothing behind is not a loss"
+        );
+    }
+
+    fn peer(node: &str, expires_ms: u64, claim_marker: bool) -> crate::CapacityPeer {
+        crate::CapacityPeer {
+            node: node.into(),
+            addr: format!("{node}:8081"),
+            expires_ms,
+            peer_protocol: 1,
+            sampled_ms: 0,
+            owned_cells: None,
+            placement_weight: None,
+            bucket_format: None,
+            resident_cells: 0,
+            host_websockets: 0,
+            rss_bytes: 0,
+            in_use_bytes: None,
+            pressured: false,
+            memory_headroom: None,
+            restoring: 0,
+            paced_handoff: true,
+            rebalance_paused: false,
+            draining: false,
+            ingress_only: false,
+            claim_marker,
+            generation: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_marker_is_relied_on_only_while_every_live_lease_writes_it() {
+        let now = 1_000;
+        assert!(
+            !fleet_writes_markers(&[], now),
+            "a node that has not seen the fleet knows nothing"
+        );
+        assert!(fleet_writes_markers(&[peer("a", 2_000, true)], now));
+        assert!(fleet_writes_markers(
+            &[peer("a", 2_000, true), peer("b", 3_000, true)],
+            now
+        ));
+        assert!(
+            !fleet_writes_markers(&[peer("a", 2_000, true), peer("old", 2_000, false)], now),
+            "one live lease of a build that writes none"
+        );
+        assert!(
+            fleet_writes_markers(&[peer("a", 2_000, true), peer("gone", 900, false)], now),
+            "an expired lease is not live"
+        );
+        assert!(
+            !fleet_writes_markers(&[peer("gone", 900, true)], now),
+            "no live lease at all"
         );
     }
 

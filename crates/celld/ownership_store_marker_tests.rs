@@ -1015,6 +1015,137 @@ async fn a_rejection_that_leaves_no_marker_is_neither_proof_nor_loss() {
     assert!(rig.marker_nonce().await.is_some());
 }
 
+// ---- an id drawn here moments ago ----
+
+/// The scope of an id that `newUniqueId` drew here, as a test: the id is noted as
+/// fresh now.
+fn fresh_scope(byte: u8) -> String {
+    let id = [byte; 32];
+    crate::fresh_ids::note(id, crate::asyncrt::mono_ms());
+    format!("Agent:{}", crate::engine_api::durable_object_id_hex(&id))
+}
+
+/// While every live lease writes the marker, the first claim of such an id reads
+/// no record and lists no prefix: two writes, the record and the marker, and no
+/// read. Without the gate it sends the requests of any first claim.
+#[tokio::test]
+async fn the_first_claim_of_an_id_drawn_here_moments_ago_sends_two_writes_and_no_read() {
+    let rig = rig();
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    let scope = fresh_scope(0x41);
+    bucket.set_marker_fleet(crate::ownership_store::now_ms(), true);
+    rig.reset();
+    assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+    assert_eq!(rig.counting.requests.load(SeqCst), 0, "no read, no listing");
+    let outcome = bucket.cas_owner(&scope, CasGuard::Absent, 1).await.unwrap();
+    assert!(matches!(outcome, CasOutcome::Applied));
+    assert_eq!(
+        rig.keys(),
+        [
+            format!("cells/{scope}/own.json"),
+            format!("cells/{scope}/ltx/claim.json")
+        ]
+    );
+    assert_eq!(rig.counting.puts.load(SeqCst), 2);
+    assert_eq!(rig.counting.lists.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_id_is_read_and_listed_as_before_when_the_fleet_is_not_known_to_write_markers() {
+    let now = crate::ownership_store::now_ms();
+    // (what the sample said, when) as the claim path sees it.
+    for (label, set) in [
+        ("no sample yet", None),
+        ("an older lease is live", Some((now, false))),
+        ("a sample that is too old", Some((now - 25_000, true))),
+    ] {
+        let rig = rig();
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        if let Some((view_ms, open)) = set {
+            bucket.set_marker_fleet(view_ms, open);
+        }
+        let scope = fresh_scope(0x42);
+        rig.reset();
+        assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+        assert_eq!(
+            rig.keys(),
+            [
+                format!("cells/{scope}/own.json"),
+                format!("cells/{scope}/ltx")
+            ],
+            "{label}: the read and the listing"
+        );
+    }
+}
+
+/// An id that was not drawn here, a name, and an id that was already taken are
+/// read and listed.
+#[tokio::test]
+async fn only_an_id_drawn_here_and_not_yet_claimed_skips_the_reads() {
+    let rig = rig();
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    bucket.set_marker_fleet(crate::ownership_store::now_ms(), true);
+
+    let elsewhere = format!(
+        "Agent:{}",
+        crate::engine_api::durable_object_id_hex(&[0x43; 32])
+    );
+    rig.reset();
+    assert!(node
+        .read_owner_for_claim(&elsewhere)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(rig.counting.requests.load(SeqCst), 2, "not drawn here");
+
+    let scope = fresh_scope(0x44);
+    rig.reset();
+    assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+    assert_eq!(rig.counting.requests.load(SeqCst), 0);
+    assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+    assert_eq!(
+        rig.counting.requests.load(SeqCst),
+        2,
+        "taken once: the second read goes the ordinary way"
+    );
+
+    rig.reset();
+    assert!(node
+        .read_owner_for_claim("Agent:named")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(rig.counting.requests.load(SeqCst), 2, "a name");
+}
+
+/// A claim made elsewhere in those seconds: the create-only write loses, and the
+/// read that follows finds the record.
+#[tokio::test]
+async fn a_create_that_loses_to_another_claim_reads_the_record_next() {
+    let rig = rig();
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    bucket.set_marker_fleet(crate::ownership_store::now_ms(), true);
+    let scope = fresh_scope(0x45);
+    assert!(node.read_owner_for_claim(&scope).await.unwrap().is_none());
+    rig.put(
+        &format!("cells/{scope}/own.json"),
+        r#"{"node":"node-b","epoch":1,"claim":"n1"}"#,
+    )
+    .await;
+    let outcome = bucket.cas_owner(&scope, CasGuard::Absent, 1).await.unwrap();
+    assert!(matches!(outcome, CasOutcome::Rejected));
+    assert!(rig
+        .text(&format!("cells/{scope}/ltx/claim.json"))
+        .await
+        .is_none());
+    let record = node.read_owner_for_claim(&scope).await.unwrap().unwrap();
+    assert_eq!(record.node.as_deref(), Some(THEIRS));
+}
+
 // ---- the records kept for the claim that follows a read ----
 
 #[test]

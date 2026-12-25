@@ -1782,6 +1782,63 @@ async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
     );
 }
 
+/// A minted id, in a fleet where every live lease writes the claim marker, costs two
+/// writes at the bucket and no read: the record and the marker, and neither a read
+/// of the record nor a listing of its prefix. The ids are random (no tag), as in
+/// production.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_minted_id_costs_two_writes_and_no_read_once_the_fleet_sample_shows_the_marker() {
+    let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", "off")];
+    let Some(fleet) = Fleet::start_counted("do-ids", 2, env).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        // The shared sample is taken every few seconds; until it shows the marker on
+        // every live lease, a claim reads and lists. Agents are made until one skips.
+        wait_until(
+            "the fleet sample to show the marker on every lease",
+            Duration::from_secs(120),
+            || async {
+                spawn_agents(&fleet, 1).await;
+                let mut skipped = 0;
+                for node in &fleet.nodes {
+                    let state = node.state(&fleet.client).await;
+                    skipped += state["storage_counters"]["claim_marker"]["skipped_reads"]
+                        .as_u64()
+                        .unwrap_or(0);
+                }
+                (skipped > 0).then_some(())
+            },
+        )
+        .await;
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        let n = 20;
+        let before = proxy.take();
+        assert_eq!(spawn_agents(&fleet, n).await.len(), n);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let load = support::diff(&proxy.take(), &before).expect("diff");
+        for ((kind, shape, part), count) in &load {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        let records = requests_on(&load, "PUT", "/own.json") as usize;
+        let markers = requests_on(&load, "PUT", "/claim.json") as usize;
+        assert_eq!(
+            requests_on(&load, "GET", "/own.json"),
+            0,
+            "no read of a record"
+        );
+        assert_eq!(
+            requests_on(&load, "LIST", "cells/"),
+            0,
+            "no listing of a prefix"
+        );
+        assert!(records >= n, "a record for each agent: {records}");
+        assert_eq!(markers, records, "a marker for each record");
+        fleet
+    })
+    .await;
+}
+
 const READ: &[(&str, &str)] = &[
     ("CELLD_LAZY_BIRTH", "read"),
     ("CELLD_TEST_TAGGED_IDS", "1"),

@@ -9161,6 +9161,7 @@ mod seal_absent_log_tests {
             rebalance_paused: false,
             draining,
             ingress_only: false,
+            claim_marker: true,
             generation: generation.into(),
         }
     }

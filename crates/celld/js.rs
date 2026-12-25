@@ -10793,6 +10793,10 @@ fn op_do_id(
         .finalize()
         .into_bytes();
     id[16..].copy_from_slice(&digest[..16]);
+    // The id as the Worker sees it, which is what its first claim is asked for.
+    if operation == "unique" {
+        crate::fresh_ids::note(id, crate::asyncrt::mono_ms());
+    }
     rv.set(
         v8::String::new(scope, &durable_object_id_hex(&id))
             .unwrap()

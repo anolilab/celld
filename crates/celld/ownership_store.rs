@@ -169,6 +169,10 @@ pub(crate) struct SeenRecords {
 /// The most records kept.
 const SEEN_RECORDS_CAP: usize = 4_096;
 
+/// How old the fleet sample may be for a claim to rely on it. The sample is taken
+/// every few seconds, so a sample older than this means the tick failed.
+pub(crate) const MARKER_FLEET_MAX_AGE_MS: u64 = 20_000;
+
 /// The most claims remembered as confirmed; past it the map starts again.
 const CONFIRMED_CLAIMS_CAP: usize = 4_096;
 
@@ -483,6 +487,7 @@ impl NodeLeaseWire {
             rebalance_paused: self.load.rebalance_paused.unwrap_or(false),
             draining: self.load.draining.unwrap_or(false),
             ingress_only: self.load.ingress_only.unwrap_or(false),
+            claim_marker: self.claim_marker,
             generation: self.generation,
         }
     }
@@ -959,6 +964,10 @@ pub struct BucketOwnership {
     confirmed_claims: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The cells whose backfill failed and was logged, so each is logged once.
     backfill_failed: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The latest shared fleet sample's verdict on the claim marker: the instant
+    /// the sample was taken (wall milliseconds) and whether every live lease in it
+    /// writes the marker. See [`Self::skips_reads_of_fresh_id`].
+    marker_fleet: std::sync::Mutex<(u64, bool)>,
     /// Whether the leases of an ensemble carry the capability, and when that was
     /// read, for which members: at most every [`MARKS_GATE_MS`]. Liveness is not
     /// cached; see `ensemble_live`.
@@ -1253,6 +1262,7 @@ impl BucketOwnership {
             seen_records: SeenRecords::default(),
             confirmed_claims: std::sync::Mutex::default(),
             backfill_failed: std::sync::Mutex::default(),
+            marker_fleet: std::sync::Mutex::new((0, false)),
             marks_gate: marks_gate.clone(),
             marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
@@ -1568,6 +1578,53 @@ impl BucketOwnership {
             );
         }
         false
+    }
+
+    /// The fleet sample's verdict: at `view_ms`, every live lease writes the marker
+    /// (`open`). A sample that could not be read is `open = false`. The answer is
+    /// the verdict that was in force before.
+    pub fn set_marker_fleet(&self, view_ms: u64, open: bool) -> bool {
+        std::mem::replace(&mut *self.marker_fleet.lock().unwrap(), (view_ms, open)).1
+    }
+
+    /// Whether the latest sample is at most [`MARKER_FLEET_MAX_AGE_MS`] old and
+    /// shows the marker on every live lease.
+    fn marker_fleet_open(&self, now_ms: u64) -> bool {
+        let (view_ms, open) = *self.marker_fleet.lock().unwrap();
+        open && now_ms.saturating_sub(view_ms) <= MARKER_FLEET_MAX_AGE_MS
+    }
+
+    /// Whether the claim of this cell skips the read of its record and the listing
+    /// of its `ltx/` prefix: an id that `newUniqueId` drew in this process less than
+    /// five seconds ago, claimed for the first time, while every live lease writes
+    /// the marker. The id has 128 random bits, so no record can be there but one
+    /// that a claim made in those seconds wrote, and that claim left a marker that
+    /// ours loses against; the create-only write of the record takes the place of
+    /// the read. The id is taken, so a create that was rejected goes the ordinary
+    /// way.
+    ///
+    /// One case is accepted: an older node joins the fleet, claims the id and loses
+    /// its record, all within one sample. Without a recent sample, or with an older
+    /// lease live, the claim reads and lists as it always did. A tagged id has its
+    /// own rules.
+    pub(crate) fn skips_reads_of_fresh_id(&self, cell: &str) -> bool {
+        if crate::session::id_tag_of_scope(cell).is_some() {
+            return false;
+        }
+        let Some(id) = cell
+            .rsplit_once(':')
+            .and_then(|(_, id)| crate::engine_api::decode_durable_object_id(id))
+        else {
+            return false;
+        };
+        if !self.marker_fleet_open(now_ms()) {
+            return false;
+        }
+        let skipped = crate::fresh_ids::take(&id, crate::asyncrt::mono_ms());
+        if skipped {
+            crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Skipped);
+        }
+        skipped
     }
 
     /// The session's chunk is the trace of the claim of this record, so the claim

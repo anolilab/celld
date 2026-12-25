@@ -268,6 +268,10 @@ pub struct CapacityPeer {
     pub draining: bool,
     /// This node hosts no cells (`max_resident = 0`), so it can adopt none.
     pub ingress_only: bool,
+    /// This node writes the claim marker at a first claim (`claim_marker` in its
+    /// lease). The fleet may skip the checks that only the marker's absence made
+    /// necessary while every live lease says so.
+    pub claim_marker: bool,
     /// The process generation that published this lease. A restarted node
     /// keeps its name and publishes a new one.
     pub generation: String,
