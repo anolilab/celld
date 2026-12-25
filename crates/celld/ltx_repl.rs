@@ -2551,9 +2551,25 @@ impl LtxRepl {
         txid: u64,
         newest: Option<(u64, u64)>,
     ) -> bool {
+        matches!(
+            self.epoch_coverage(cell, epoch, txid, newest).await,
+            Ok(true)
+        )
+    }
+
+    /// [`Self::epoch_covers`] with the bucket's error kept apart from a definite
+    /// "not covered": a caller that remembers an answer remembers only
+    /// `Ok(false)`, and a caller that gates a deletion treats `Err` as not covered.
+    async fn epoch_coverage(
+        &self,
+        cell: &str,
+        epoch: u64,
+        txid: u64,
+        newest: Option<(u64, u64)>,
+    ) -> celld_ltx::Result<bool> {
         let client = self.client_for(cell, epoch);
         let newest = newest.map(|(min, max)| (TXID(min), TXID(max)));
-        matches!(client.covers_txid(TXID(txid), newest).await, Ok(true))
+        client.covers_txid(TXID(txid), newest).await
     }
 
     /// Whether the bucket holds the position this closed cell's per-cell
@@ -4398,6 +4414,11 @@ impl LtxRepl {
         use futures_util::StreamExt as _;
         use futures_util::TryStreamExt as _;
         self.forget_deleted_tails(cell);
+        let below = format!("{cell}/");
+        self.prune_uncovered
+            .lock()
+            .unwrap()
+            .retain(|(stream, _)| stream != cell && !stream.starts_with(&below));
         let base = ObjPath::from(format!("{}cells/{cell}", self.prefix));
         let locations: Vec<_> = self
             .store
@@ -5020,10 +5041,26 @@ impl LtxRepl {
             // contiguous chain, and a missing object between them is not
             // detected. The newer epoch having taken over is what makes the
             // older live image unneeded.
-            if !self.epoch_covers(cell, local.epoch, low, None).await
-                || !self.epoch_covers(cell, local.epoch, high, None).await
-            {
+            // Only a definite "not covered" is remembered. A bucket error says
+            // nothing about the epoch: it is skipped now and asked about again
+            // at the next prune, and is never taken as covered.
+            let mut covered = true;
+            let mut uncovered = false;
+            for txid in [low, high] {
+                match self.epoch_coverage(cell, local.epoch, txid, None).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        uncovered = true;
+                        break;
+                    }
+                    Err(_) => covered = false,
+                }
+            }
+            if uncovered {
                 self.prune_uncovered.lock().unwrap().insert(key);
+                continue;
+            }
+            if !covered {
                 continue;
             }
             if self.remove_if_unheld(cell, local.epoch).await {
