@@ -2714,10 +2714,10 @@ async fn wake(
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
         // An unreferenced signal listener cannot make progress and must not
-        // hide a hung call. This check precedes the answered branch because
+        // hide a hung call, but a pending abort timer will settle one. This check precedes the answered branch because
         // the enclosing handler can keep the call alive through waitUntil
         // after its response.
-        if !entry.has_refed_ops() && entry.has_pending_events() {
+        if !entry.has_refed_ops() && !entry.has_timer() && entry.has_pending_events() {
             return Wake::PendingEventIdle;
         }
         let Some(left) = entry.remaining(budget) else {

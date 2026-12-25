@@ -1,6 +1,17 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 const HOUR = 60 * 60 * 1000;
+
+// An entrypoint the Worker calls in its own isolate, which waits for an
+// `AbortSignal.timeout` and nothing else.
+export class Timed extends WorkerEntrypoint {
+  async wait() {
+    await new Promise((resolve) => {
+      AbortSignal.timeout(100).addEventListener("abort", resolve);
+    });
+    return "aborted";
+  }
+}
 
 // `pin` answers at once and leaves a referenced interval behind it, the way an
 // event that never awaits its own timer does. Each tick is stored, so a
@@ -238,6 +249,43 @@ export class Pinned extends DurableObject {
     if (url.pathname === "/wu-value") {
       return new Response(String((await this.ctx.storage.get("wu")) ?? "none"));
     }
+    // Answers at once and leaves an `AbortSignal.timeout` behind it. Nothing
+    // waits on that timer, so it must not keep the answered event alive.
+    if (url.pathname === "/abort-timeout") {
+      AbortSignal.timeout(HOUR);
+      return new Response("armed");
+    }
+    // A handler that waits on an `AbortSignal.timeout` and nothing else still
+    // sees it fire.
+    if (url.pathname === "/abort-timeout-fires") {
+      await new Promise((resolve) => {
+        AbortSignal.timeout(100).addEventListener("abort", resolve);
+      });
+      return new Response("aborted");
+    }
+    // The delay converts as `setTimeout`'s does, to a signed 32-bit integer, so
+    // one that does not fit fires at once instead of in weeks.
+    if (url.pathname === "/abort-timeout-big") {
+      const outcomes = [];
+      for (const ms of [2 ** 31, Infinity]) {
+        outcomes.push(
+          await new Promise((resolve) => {
+            AbortSignal.timeout(ms).addEventListener("abort", () => resolve("aborted"));
+          }),
+        );
+      }
+      return new Response(outcomes.join(","));
+    }
+    // A listener that throws must not stop the signal from aborting, and its
+    // error must be reported, not dropped.
+    if (url.pathname === "/abort-timeout-throws") {
+      const signal = AbortSignal.timeout(50);
+      signal.addEventListener("abort", () => {
+        throw new Error("abort listener failed");
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return new Response(String(signal.aborted));
+    }
     if (url.pathname === "/nap") {
       await new Promise((resolve) => setTimeout(resolve, 200));
       return new Response("napped");
@@ -265,6 +313,14 @@ export default {
         return new Response("ready");
       case "/version":
         return new Response("v1");
+      case "/entry-abort-timeout":
+        return new Response(await ctx.exports.Timed.wait());
+      // The same call, with the answer sent first and the call kept alive.
+      case "/entry-abort-timeout-wait-until": {
+        const call = ctx.exports.Timed.wait();
+        ctx.waitUntil(call);
+        return new Response(await call);
+      }
       case "/pin":
         ctx.waitUntil(new Promise((resolve) => setTimeout(resolve, HOUR)));
         return new Response("pinned");
@@ -416,6 +472,22 @@ export default {
       case "/do-handoff-outcome":
         return env.PIN.get(env.PIN.idFromName("stale")).fetch(
           new Request(`http://do/${url.pathname.slice("/do-".length)}`),
+        );
+      case "/do-abort-timeout":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout"),
+        );
+      case "/do-abort-timeout-big":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout-big"),
+        );
+      case "/do-abort-timeout-fires":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout-fires"),
+        );
+      case "/do-abort-timeout-throws":
+        return env.PIN.get(env.PIN.idFromName("abort-timeout")).fetch(
+          new Request("http://do/abort-timeout-throws"),
         );
       case "/do-ticks":
         return env.PIN.get(env.PIN.idFromName("a")).fetch(

@@ -3519,6 +3519,10 @@ pub struct InFlight {
     /// The subset of `unrefed_ops` whose holder subscribes again in a later
     /// event, so ending this one drops them where it rejects the rest.
     retained_ops: std::collections::HashSet<u64>,
+    /// The subset of `unrefed_ops` that are timers: a call this event waits on
+    /// is not hung while one is pending, and an event that waits on nothing
+    /// else sleeps until its deadline.
+    timer_ops: std::collections::HashSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3830,6 +3834,12 @@ impl InFlight {
     /// Done when the response is sent and no referenced work remains.
     pub fn finished(&self) -> bool {
         self.retired() && !self.has_refed_ops()
+    }
+
+    /// Whether a timer of this event is pending. It cannot keep the event
+    /// alive, but a call waiting on what it settles is not hung.
+    pub(crate) fn has_timer(&self) -> bool {
+        !self.timer_ops.is_empty()
     }
 
     /// Whether an operation can keep this event alive.
@@ -4161,6 +4171,7 @@ impl InFlight {
         self.unrefed_ops.clear();
         self.runtime_state
             .hand_back_rehomed_timer_ops(self.retained_ops.drain());
+        self.timer_ops.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4315,14 +4326,14 @@ impl InFlight {
             if lifetime == asyncrt::OpLifetime::IoContext {
                 self.io_context_ops.insert(id);
             }
-            if matches!(
-                lifetime,
-                asyncrt::OpLifetime::Unrefed | asyncrt::OpLifetime::UnrefedSettled
-            ) {
+            if lifetime.is_unrefed() {
                 self.unrefed_ops.insert(id);
             }
-            if lifetime == asyncrt::OpLifetime::Unrefed {
+            if lifetime.dropped_with_event() {
                 self.retained_ops.insert(id);
+            }
+            if lifetime == asyncrt::OpLifetime::UnrefedTimer {
+                self.timer_ops.insert(id);
             }
             ops.push((id, future));
         }
@@ -5095,14 +5106,14 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         if lifetime == asyncrt::OpLifetime::IoContext {
             entry.io_context_ops.insert(id);
         }
-        if matches!(
-            lifetime,
-            asyncrt::OpLifetime::Unrefed | asyncrt::OpLifetime::UnrefedSettled
-        ) {
+        if lifetime.is_unrefed() {
             entry.unrefed_ops.insert(id);
         }
-        if lifetime == asyncrt::OpLifetime::Unrefed {
+        if lifetime.dropped_with_event() {
             entry.retained_ops.insert(id);
+        }
+        if lifetime == asyncrt::OpLifetime::UnrefedTimer {
+            entry.timer_ops.insert(id);
         }
         ops.push((id, future));
     }
@@ -5261,6 +5272,7 @@ fn begin<'s>(
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5362,6 +5374,7 @@ fn begin_entrypoint_rpc(
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5435,6 +5448,7 @@ fn begin_tail(
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5854,6 +5868,7 @@ fn start_cell_event<'s>(
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
                 retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5915,6 +5930,7 @@ fn start_cell_event<'s>(
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
                     retained_ops: std::collections::HashSet::new(),
+                    timer_ops: std::collections::HashSet::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -6282,6 +6298,7 @@ fn deliver(
         .lock()
         .unwrap()
         .remove(&op);
+    entry.timer_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();

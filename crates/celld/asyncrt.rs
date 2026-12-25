@@ -495,6 +495,30 @@ pub enum OpLifetime {
     /// Unreferenced like `Unrefed`, but its holder cannot subscribe again (a
     /// write whose stream queues behind it), so ending its event rejects it.
     UnrefedSettled,
+    /// A timer that cannot keep its event alive, and is dropped with it. A
+    /// timer of a Durable Object does not die with its event: the object keeps
+    /// it and runs it at its deadline. A call the event waits on is not hung
+    /// while one is pending, because it can still settle it.
+    UnrefedTimer,
+}
+
+impl OpLifetime {
+    /// Whether an op of this lifetime can keep its event alive.
+    pub(crate) fn keeps_event_alive(self) -> bool {
+        !self.is_unrefed()
+    }
+
+    /// Whether an op of this lifetime runs only while its event does, without
+    /// keeping it alive.
+    pub(crate) fn is_unrefed(self) -> bool {
+        matches!(self, Self::Unrefed | Self::UnrefedSettled | Self::UnrefedTimer)
+    }
+
+    /// Whether ending the event drops an op of this lifetime, where it rejects
+    /// the others: whoever holds its promise subscribes again in a later event.
+    pub(crate) fn dropped_with_event(self) -> bool {
+        matches!(self, Self::Unrefed | Self::UnrefedTimer)
+    }
 }
 
 /// One enqueued operation, waiting for a driver to take it.
@@ -587,16 +611,20 @@ pub(crate) fn enqueue_unrefed_settled<T: Into<OpOut>>(
     enqueue_with_lifetime(future, OpLifetime::UnrefedSettled)
 }
 
+/// Register an unreferenced timer: it runs while its event does, cannot keep
+/// it alive, and is dropped with it.
+pub(crate) fn enqueue_unrefed_timer<T: Into<OpOut>>(
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue_with_lifetime(future, OpLifetime::UnrefedTimer)
+}
+
 /// Whether an op this turn enqueued for `owner` (or for the running event)
 /// can keep its event alive.
 pub(crate) fn spawns_keep_alive(owner: Option<u64>) -> bool {
     SPAWNS.with(|spawns| {
         spawns.borrow().iter().any(|spawn| {
-            spawn.owner.is_none_or(|own| Some(own) == owner)
-                && !matches!(
-                    spawn.lifetime,
-                    OpLifetime::Unrefed | OpLifetime::UnrefedSettled
-                )
+            spawn.owner.is_none_or(|own| Some(own) == owner) && spawn.lifetime.keeps_event_alive()
         })
     })
 }
