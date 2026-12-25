@@ -1994,7 +1994,8 @@ pub fn set_aside_rows_total() -> u64 {
 /// is built from the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SetAside {
-    pub seq: u64,
+    /// The log sequence of a row of a follower's log; none for a row of a bundle.
+    pub seq: Option<u64>,
     pub cell_epoch: u64,
     pub txid: u64,
     pub len: usize,
@@ -2006,11 +2007,21 @@ impl SetAside {
     fn of(entry: &Entry) -> Self {
         let preview: String = entry.cell.chars().take(64).collect();
         Self {
-            seq: entry.seq,
+            seq: Some(entry.seq),
             cell_epoch: entry.cell_epoch,
             txid: entry.txid,
             len: entry.bytes.len(),
             name_preview: format!("{preview:?}"),
+        }
+    }
+
+    fn of_bundle_row(row: &celld_ltx::bundle::BundleRow) -> Self {
+        Self {
+            seq: None,
+            cell_epoch: row.cell_epoch,
+            txid: row.txid,
+            len: row.len as usize,
+            name_preview: format!("{:?}", row.cell.chars().take(64).collect::<String>()),
         }
     }
 }
@@ -2021,7 +2032,7 @@ fn note_set_aside(source: &str, row: &SetAside) {
     let total = SET_ASIDE_ROWS.fetch_add(1, Ordering::Relaxed) + 1;
     error!(
         source,
-        seq = row.seq,
+        seq = ?row.seq,
         cell_epoch = row.cell_epoch,
         txid = row.txid,
         len = row.len,
@@ -2073,6 +2084,23 @@ fn decode_entry_from(buf: &mut &[u8], source: RowSource) -> anyhow::Result<Entry
 #[cfg(test)]
 fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
     decode_entry_from(buf, RowSource::Incoming)
+}
+
+/// Split the rows of a bundle read for `source` into those that name a cell and
+/// those set aside, as [`split_set_aside`] does for a follower's rows. A bundle
+/// is bucket data, so its rows are held to the same check where they become a
+/// key.
+pub(crate) fn split_bundle_rows(
+    rows: Vec<celld_ltx::bundle::BundleRow>,
+    source: &str,
+) -> (Vec<celld_ltx::bundle::BundleRow>, Vec<SetAside>) {
+    let (usable, aside): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| valid_log_cell(&row.cell));
+    let aside: Vec<SetAside> = aside.iter().map(SetAside::of_bundle_row).collect();
+    for row in &aside {
+        note_set_aside(source, row);
+    }
+    (usable, aside)
 }
 
 /// Split `rows` into those that name a cell (or are marks) and those set
@@ -6851,25 +6879,6 @@ impl NodeLogManager {
                      recovery record written"
                 );
             }
-            // Those rows are acknowledged writes that this recovery cannot
-            // apply. The seal goes ahead with every other row, but it is not
-            // a clean one: a permanent record beside the log record lists
-            // what was left out, as the loss record does for a lost witness.
-            // It is written only once the pass is past the checks that can
-            // refuse to seal, so a pass that refuses leaves no record of a
-            // seal that did not happen.
-            if !left_out.is_empty() {
-                error!(
-                    dead,
-                    epoch = record.epoch,
-                    rows = left_out.len(),
-                    "recovery will seal this log without {} row(s) that name no cell; \
-                     they are listed in its set-aside record",
-                    left_out.len()
-                );
-                write_set_aside_record(&self.bucket, dead, record.epoch, &self.node, &left_out)
-                    .await?;
-            }
             // The dead leader's un-drained bundles are bucket-durable
             // coverage that recovery folds into the per-cell prefixes —
             // one GET per bundle, sliced locally, the same idempotent
@@ -6979,6 +6988,8 @@ impl NodeLogManager {
                                 .with_context(|| format!("decode the marks of bundle {key}"));
                         }
                     }
+                    let (rows, aside) = split_bundle_rows(rows, &key);
+                    left_out.extend(aside.into_iter().map(|row| (format!("bundle {key}"), row)));
                     for row in rows {
                         let payload = celld_ltx::bundle::slice(&bytes, &row)
                             .with_context(|| format!("read a row from recovery bundle {key}"))?;
@@ -7041,6 +7052,24 @@ impl NodeLogManager {
                     )
                     .await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
+            }
+            // Those rows are acknowledged writes that this recovery cannot
+            // apply. The seal goes ahead with every other row, but it is not
+            // a clean one: a permanent record beside the log record lists
+            // what was left out, as the loss record does for a lost witness.
+            // It is written once every row has been gathered, rows of the
+            // bundles too, and before the session is sealed.
+            if !left_out.is_empty() {
+                error!(
+                    dead,
+                    epoch = record.epoch,
+                    rows = left_out.len(),
+                    "recovery will seal this log without {} row(s) that name no cell; \
+                     they are listed in its set-aside record",
+                    left_out.len()
+                );
+                write_set_aside_record(&self.bucket, dead, record.epoch, &self.node, &left_out)
+                    .await?;
             }
             // The dead session's header and chunks are sealed after the gather
             // and before its log record is marked sealed.
@@ -7956,6 +7985,9 @@ impl NodeLogManager {
                 },
                 Fetched::Indexed(rows) => (rows, None),
             };
+            // A row that names no cell is set aside; no cell is listed or
+            // keyed by its name.
+            let (rows, _) = split_bundle_rows(rows, &key);
             bundles.push((key, rows, bytes));
         }
 
@@ -8302,6 +8334,14 @@ impl NodeLogManager {
             }
             let mut paired = Vec::with_capacity(rows.len());
             for row in &rows {
+                // A row that names no cell has no per-cell layout to cover it,
+                // and no key is built from its name: the bundle that carries
+                // it stays.
+                if !valid_log_cell(&row.cell) {
+                    note_set_aside(&key, &SetAside::of_bundle_row(row));
+                    paired.push((row.txid, 0));
+                    break;
+                }
                 let cache_key = (row.cell.clone(), row.cell_epoch);
                 // A cached watermark answers only the rows it reaches; a
                 // higher row asks again, because only that question may read
@@ -10174,7 +10214,7 @@ mod boot_addr_recovery_tests {
     #[test]
     fn a_member_tail_with_one_bad_row_is_a_witness_and_its_other_rows_are_gathered() {
         let bad = |seq: u64| Entry {
-            cell: "../evil".into(),
+            cell: "../x".into(),
             ..entry(seq)
         };
         let transport = Script::new()
@@ -10200,7 +10240,7 @@ mod boot_addr_recovery_tests {
         );
         assert_eq!(left_out.len(), 1);
         assert_eq!(left_out[0].0, "m");
-        assert_eq!(left_out[0].1.seq, 2);
+        assert_eq!(left_out[0].1.seq, Some(2));
     }
 
     /// The record lands beside the log record, and neither a scan for a
@@ -10210,7 +10250,7 @@ mod boot_addr_recovery_tests {
         run_store(async {
             let (_dir, bucket) = store();
             let (_, aside) = split_set_aside(vec![Entry {
-                cell: "../evil".into(),
+                cell: "../x".into(),
                 ..entry(2)
             }]);
             write_set_aside_record(
@@ -10869,7 +10909,7 @@ mod fragment_gc_tests {
             txid: seq,
             bytes: vec![seq as u8],
         };
-        vec![row(1, "C:one"), row(2, "../evil"), row(3, "C:three")]
+        vec![row(1, "C:one"), row(2, "../x"), row(3, "C:three")]
     }
 
     fn follower_state(end: u64) -> FollowerState {
@@ -11189,7 +11229,7 @@ mod log_wire_cell_tests {
 
     /// Three acknowledged rows, the middle one under a name that is no cell.
     fn three_rows() -> Vec<Entry> {
-        vec![row(11, "C:one"), row(12, "../evil"), row(13, "C:three")]
+        vec![row(11, "C:one"), row(12, "../x"), row(13, "C:three")]
     }
 
     fn seqs(rows: &[Entry]) -> Vec<u64> {
@@ -11227,8 +11267,8 @@ mod log_wire_cell_tests {
         let (usable, aside) = split_set_aside(batch.entries);
         assert_eq!(seqs(&usable), [11, 13]);
         assert_eq!(aside.len(), 1);
-        assert_eq!(aside[0].seq, 12);
-        assert!(aside[0].name_preview.contains("evil"), "{aside:?}");
+        assert_eq!(aside[0].seq, Some(12));
+        assert!(aside[0].name_preview.contains("../x"), "{aside:?}");
     }
 
     /// A tail reply that carries one bad row is not refused: it still covers
@@ -11251,7 +11291,10 @@ mod log_wire_cell_tests {
         assert!(tail_covers_sealed_range(10, 13, &tail.entries));
         let (usable, aside) = split_set_aside(tail.entries);
         assert_eq!(seqs(&usable), [11, 13]);
-        assert_eq!(aside.iter().map(|row| row.seq).collect::<Vec<_>>(), [12]);
+        assert_eq!(
+            aside.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [Some(12)]
+        );
     }
 
     /// The set-aside record names each row and the member that returned it,
@@ -11270,6 +11313,39 @@ mod log_wire_cell_tests {
         assert_eq!(record["rows"][0]["seq"], 12);
         assert_eq!(record["rows"][0]["len"], 1);
         assert!(!record.to_string().contains("\"bytes\""), "{record}");
+    }
+
+    /// The rows of a bundle are bucket data: the one under a name that is no
+    /// cell is set aside, and the rows around it are kept.
+    #[test]
+    fn a_bundle_row_that_names_no_cell_is_set_aside_alone() {
+        let row = |cell: &str, txid: u64| celld_ltx::bundle::BundleRow {
+            cell: cell.to_string(),
+            cell_epoch: 1,
+            txid,
+            offset: 0,
+            len: 4,
+        };
+        let before = set_aside_rows_total();
+        let (usable, aside) = split_bundle_rows(
+            vec![row("C:one", 1), row("../x", 2), row("C:three", 3)],
+            "log/dead/gen1/bundle/e1-00000001.ltxb",
+        );
+        assert_eq!(
+            usable.iter().map(|row| row.txid).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(aside.len(), 1);
+        assert_eq!((aside[0].seq, aside[0].txid), (None, 2));
+        assert!(set_aside_rows_total() > before);
+        let record = set_aside_record(
+            "dead/gen1",
+            1,
+            0,
+            "node-b",
+            &[("bundle log/x".to_string(), aside[0].clone())],
+        );
+        assert!(record["rows"][0]["seq"].is_null(), "{record}");
     }
 
     /// A mark is never a set-aside row: its name is a hold, not a path.
@@ -11297,7 +11373,7 @@ mod log_wire_cell_tests {
             "".to_string(),
             ".".to_string(),
             "..".to_string(),
-            "../evil".to_string(),
+            "../x".to_string(),
             "a/b".to_string(),
             "a\\b".to_string(),
             "Class:\0".to_string(),
@@ -11306,7 +11382,7 @@ mod log_wire_cell_tests {
             format!("/facets/{hex}"),
             "Class:instance/facets/short".to_string(),
             format!("Class:instance/facets/{}g", &hex[..31]),
-            format!("Class:instance/facets/{hex}/evil"),
+            format!("Class:instance/facets/{hex}/extra"),
             format!("Class:instance/facets/{hex}/facets/"),
             "Class:instance/facets/".to_string(),
             format!("../x/facets/{hex}"),
