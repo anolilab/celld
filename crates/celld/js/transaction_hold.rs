@@ -138,10 +138,7 @@ impl Drop for HeldPlace {
 /// ask again.
 pub(super) fn resume(cell: &str, caller: Caller, held: &mut Option<HeldPlace>) -> Resumes {
     with_hold(cell, |hold| {
-        let place = held
-            .as_ref()
-            .filter(|held| held.cell == cell)
-            .map(|held| held.place);
+        let place = held.as_ref().map(|held| held.place);
         match hold.core.resume(caller, place) {
             Resume::Now => match place.and_then(|place| hold.resets.remove(&place)) {
                 Some(reason) => Resumes::Failed(reason),

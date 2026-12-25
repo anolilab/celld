@@ -23,6 +23,10 @@ fn clock() -> u128 {
         .as_millis()
 }
 
+async fn sleep_until(at: u128) {
+    tokio::time::sleep(Duration::from_millis(at.saturating_sub(clock()) as u64)).await;
+}
+
 async fn start() -> Server {
     Server::start("transaction-resume", &[]).await
 }
@@ -53,11 +57,15 @@ async fn parked(server: &Server, count: u64) {
 }
 
 /// What a late writer answered beside `holder`, how that ended, and the rows.
+/// The writer's operation finishes 1.5 s before the holder ends.
 async fn beside(late: &str, holder: &str) -> ((u16, Value), String, Value) {
     let server = start().await;
-    let late = send(&server, late);
+    let from = clock() + 2500;
+    let late = send(&server, &format!("{late}&at={from}"));
     parked(&server, 1).await;
-    let ended = server.get_text(holder).await;
+    let ended = server
+        .get_text(&format!("{holder}&at={}", from + 1500))
+        .await;
     let (status, said) = answer("the late writer", late).await;
     let said = serde_json::from_str(&said).unwrap_or(Value::String(said));
     ((status, said), ended, server.get_json("/rows").await)
@@ -69,19 +77,19 @@ fn waited() -> (u16, Value) {
 
 #[tokio::test]
 async fn a_write_after_a_timer_survives_the_rollback_of_another_event() {
-    let result = beside("/late", "/hold").await;
+    let result = beside("/late?via=timer", "/hold?end=rollback").await;
     assert_eq!(result, (waited(), "rolled back".into(), json!(["late"])));
 }
 
 #[tokio::test]
 async fn a_write_after_a_call_survives_the_rollback_of_another_event() {
-    let result = beside("/late?via=call", "/hold").await;
+    let result = beside("/late?via=call", "/hold?end=rollback").await;
     assert_eq!(result, (waited(), "rolled back".into(), json!(["late"])));
 }
 
 #[tokio::test]
 async fn a_put_survives_the_rollback_of_another_event() {
-    let result = beside("/late?write=kv", "/hold").await;
+    let result = beside("/late?write=kv", "/hold?end=rollback").await;
     assert_eq!(result, (waited(), "rolled back".into(), json!(["kv"])));
 }
 
@@ -99,7 +107,7 @@ async fn a_synchronous_transaction_starts_after_the_transaction_of_another_event
 /// event is the one that resumes here.
 #[tokio::test]
 async fn a_stub_that_another_object_calls_waits_too() {
-    let result = beside("/late?via=stub", "/hold").await;
+    let result = beside("/late?via=stub", "/hold?end=rollback").await;
     assert_eq!(result, (waited(), "rolled back".into(), json!(["late"])));
 }
 
@@ -130,7 +138,7 @@ async fn events_resume_once_and_in_the_order_their_operations_finished() {
         parked(&server, index as u64 + 1).await;
     }
     assert_eq!(
-        server.get_text(&format!("/hold?at={}", from + 2000)).await,
+        server.get_text(&format!("/hold?at={}", from + 2600)).await,
         "rolled back"
     );
     for event in late {
@@ -156,10 +164,7 @@ async fn a_client_that_leaves_ends_a_waiting_event_at_once() {
     parked(&server, 2).await;
     let holder = send(&server, &format!("/hold?at={}", from + 3000));
     // Both operations have finished by then, and both events wait.
-    tokio::time::sleep(Duration::from_millis(
-        (from + 1200).saturating_sub(clock()) as u64
-    ))
-    .await;
+    sleep_until(from + 1200).await;
     gone.abort();
     assert_eq!(answer("the holder", holder).await.1, "rolled back");
     assert_eq!(
@@ -218,10 +223,7 @@ async fn a_timer_the_host_armed_for_the_event_of_a_transaction_waits() {
     let server = start().await;
     let from = clock() + 3500;
     leave_a_timer(&server, from).await;
-    tokio::time::sleep(Duration::from_millis(
-        (from - 700).saturating_sub(clock()) as u64
-    ))
-    .await;
+    sleep_until(from - 700).await;
     assert_eq!(
         server
             .get_text(&format!("/hold-later?at={}", from + 1500))
@@ -241,10 +243,7 @@ async fn a_timer_that_waited_outlives_its_event() {
     let gone = send(&server, &format!("/timer?at={from}"));
     parked(&server, 1).await;
     let holder = send(&server, &format!("/hold?at={}", from + 2500));
-    tokio::time::sleep(Duration::from_millis(
-        (from + 800).saturating_sub(clock()) as u64
-    ))
-    .await;
+    sleep_until(from + 800).await;
     gone.abort();
     assert_eq!(answer("the holder", holder).await.1, "rolled back");
     the_timer_ran_outside(&server).await;
@@ -253,10 +252,7 @@ async fn a_timer_that_waited_outlives_its_event() {
     let from = clock();
     let ended = send(&server, &format!("/timer?at={}", from + 2500));
     parked(&server, 1).await;
-    tokio::time::sleep(Duration::from_millis(
-        (from + 1500).saturating_sub(clock()) as u64
-    ))
-    .await;
+    sleep_until(from + 1500).await;
     assert_eq!(
         server
             .get_text(&format!("/hold-on?at={}", from + 5000))
@@ -335,7 +331,7 @@ async fn an_event_resumes_when_the_transaction_ends_and_not_the_block_around_it(
 /// its root.
 #[tokio::test]
 async fn a_transaction_of_a_facet_does_not_hold_back_its_root() {
-    let result = beside("/late", "/part").await;
+    let result = beside("/late?via=timer", "/part?").await;
     assert_eq!(
         result,
         (
@@ -351,7 +347,7 @@ async fn a_transaction_of_a_facet_does_not_hold_back_its_root() {
 #[tokio::test]
 async fn a_transaction_that_waits_for_a_waiting_event_ends_at_its_limit() {
     let server = start().await;
-    let provider = send(&server, "/provider");
+    let provider = send(&server, &format!("/provider?at={}", clock() + 2500));
     parked(&server, 1).await;
     let started = Instant::now();
     let holder = send(&server, "/awaits-provider");

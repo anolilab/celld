@@ -125,7 +125,7 @@ export class Cell extends DurableObject {
         if (write === "sync") storage.transactionSync(() => this.insert(label));
         else if (write === "kv") await storage.put("late", 1);
         else if (via !== "stub") this.insert(label);
-        return Response.json({ inside, waited: Date.now() - started >= 1000 });
+        return Response.json({ inside, waited: Date.now() - started - ms >= 500 });
       }
       // Leaves a timer behind: the event waits for nothing, until it is ended.
       case "/timer":
@@ -192,7 +192,7 @@ export class Cell extends DurableObject {
       }
       // Holds a transaction open in a facet, which has a database of its own.
       case "/part":
-        return new Response(await (await this.part().fetch("http://part/?ms=1500")).text());
+        return new Response(await (await this.part().fetch(`http://part/?ms=${wait(1500)}`)).text());
       // Inside a plain block, two transactions are queued. The second waits for
       // an operation that its event started before, and that finishes while the
       // first is open.
@@ -223,7 +223,7 @@ export class Cell extends DurableObject {
         }
       case "/provider":
         this.parked++;
-        await pause(500);
+        await pause(ms);
         this.provide();
         return new Response("provided");
       case "/alarm":

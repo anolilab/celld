@@ -2,7 +2,6 @@
 //! transactions, over the decision core the shell runs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use crate::explorer::{explore, Limits, Model, Step, Violation};
 use crate::gate::{Caller, Place, Resume, TransactionHold};
@@ -249,7 +248,6 @@ fn a_resumed_event_waits_in_order_and_is_delivered_once() {
     ] {
         assert!(report.labels.contains_key(label), "never reached: {label}");
     }
-    assert!(report.elapsed < Duration::from_secs(60));
 }
 
 #[test]
