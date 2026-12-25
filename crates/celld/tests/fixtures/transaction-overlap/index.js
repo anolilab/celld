@@ -691,6 +691,27 @@ export class Stale extends DurableObject {
 // What the old callbacks of the `Reset` object did, where its reset cannot clear it.
 const resetLog = [];
 
+// A callback of the `Reset` object that another object calls. It starts a
+// transaction that nothing ends and does not wait for it, so the call is over
+// while the transaction is open, and the event that called drives its limit.
+class Opener extends RpcTarget {
+  constructor(ctx) {
+    super();
+    this.ctx = ctx;
+  }
+
+  async run() {
+    this.ctx.storage
+      .transaction(async (t) => {
+        await t.put("opened", 1);
+        await new Promise(() => {});
+      })
+      .catch((error) => resetLog.push(`opened rejected: ${error.message}`));
+    await sleep(100);
+    return "opened";
+  }
+}
+
 // Objects that reset while a transaction is open on their connection: a
 // transaction past its limit, a holder retired at its budget, a block that
 // failed after it started one, and a `process.exit` inside one. What the object
@@ -757,6 +778,10 @@ export class Reset extends DurableObject {
           })
           .catch(() => {});
         return new Response("started");
+      case "/reset/callback": {
+        const far = this.env.FAR.get(this.env.FAR.idFromName("far"));
+        return new Response(await far.invoke(new Opener(this.ctx)));
+      }
       case "/reset/exit":
         await this.ctx.storage.transaction(async (t) => {
           await t.put("exit", 1);

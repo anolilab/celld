@@ -2984,6 +2984,25 @@ class Container {
     return Promise.reject(new Error("interceptOutboundTcp() is not implemented in celld"));
   }
 }
+// The cell of each state that the harness made for an instance. `_scope` is a
+// property that application code can write, so it cannot say for which cell a
+// reset may act.
+const __stateCells = new WeakMap();
+// Rolls back whatever transaction is open on the connection of the state's cell.
+// The event that drives a reset can be another cell's, whose stub call the reset
+// cell answered, so the host is told that this one call acts for the cell. The
+// op is called directly with plain values, because no application code may run
+// while that holds.
+const __rollBackCell = (state) => {
+  const cell = __weakGet(__stateCells, state);
+  if (cell === undefined) throw new Error("this object has no storage to end");
+  __cell_delegate(cell, true);
+  try {
+    __storage_transaction_control(cell, "rollback", false, "");
+  } finally {
+    __cell_delegate(cell, false);
+  }
+};
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
@@ -3409,7 +3428,7 @@ class DurableObjectState {
           outermost.rollbackPerformed)
         return;
       try {
-        outermost.rollback();
+        __rollBackCell(this);
       } finally {
         // Whether or not it worked, no layer commits after the reset.
         for (const layer of layers) layer.rolledBack = true;
@@ -3519,6 +3538,7 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
+    __weakSet(__stateCells, state, scope);
     state._constructing = true;
     try {
       inst = new cls(state, __cell.env);

@@ -820,6 +820,16 @@ async fn a_failed_block_with_a_transaction_in_it_leaves_nothing_to_its_replaceme
     assert_the_replacement_is_clean(&server, &["inner", "n1"]).await;
 }
 
+/// Another object calls back into the object, and that callback leaves a
+/// transaction open past the 30 s limit. The event that drives the reset is not
+/// the object's own, and the transaction is rolled back all the same.
+#[tokio::test]
+async fn a_transaction_a_callback_left_open_leaves_nothing_to_its_replacement() {
+    let server = start_reset("120").await;
+    assert_eq!(server.get_text("/reset/callback").await, "opened");
+    assert_the_replacement_is_clean(&server, &["opened"]).await;
+}
+
 /// `process.exit` inside a transaction ends the object, and the transaction with
 /// it.
 #[tokio::test]
