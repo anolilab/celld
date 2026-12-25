@@ -10,6 +10,7 @@ class Writer extends RpcTarget {
   }
 
   async run(ms, label) {
+    this.cell.parked++;
     await pause(ms);
     const inside = this.cell.open;
     this.cell.insert(label);
@@ -108,7 +109,8 @@ export class Cell extends DurableObject {
           call: () => this.far().fetch(`http://far/?ms=${ms}`),
           stub: () => this.far().invoke(new Writer(this), ms, label),
         }[param("via", "timer")]();
-        this.parked++;
+        // The stub counts itself, once its method runs in this object.
+        if (param("via") !== "stub") this.parked++;
         let inside;
         try {
           inside = await resumed;
