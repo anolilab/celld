@@ -596,7 +596,38 @@ pub fn until_next_window(period_s: u64) -> Duration {
 
 /// Polls `probe` until it returns `Some`, and panics after `timeout`. For
 /// outcomes that happen on their own time; never assert after a fixed sleep.
-pub async fn wait_until<T, F, Fut>(what: &str, timeout: Duration, mut probe: F) -> T
+pub async fn wait_until<T, F, Fut>(what: &str, timeout: Duration, probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    poll_until(timeout, probe)
+        .await
+        .unwrap_or_else(|| panic!("timed out waiting for {what}"))
+}
+
+/// [`wait_until`] for a wait in a fleet, whose timeout first prints the last
+/// lines of the log of every node. `node_home` is the directory of one node of
+/// the fleet, `<fleet home>/node-<index>`.
+pub async fn wait_until_in_fleet<T, F, Fut>(
+    what: &str,
+    timeout: Duration,
+    node_home: &Path,
+    probe: F,
+) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let Some(value) = poll_until(timeout, probe).await else {
+        print_fleet_logs(node_home);
+        panic!("timed out waiting for {what}");
+    };
+    value
+}
+
+/// The first `Some` that `probe` returns, or `None` after `timeout`.
+async fn poll_until<T, F, Fut>(timeout: Duration, mut probe: F) -> Option<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
@@ -611,9 +642,184 @@ where
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     };
-    tokio::time::timeout(timeout, poll)
+    tokio::time::timeout(timeout, poll).await.ok()
+}
+
+/// How many fleets of real nodes may run at once in this test process when
+/// `CELLD_TEST_FLEETS` does not say.
+///
+/// A fleet is three debug-build nodes over one bucket, and the tests that start
+/// one run beside the whole suite. With one fleet on every test thread the
+/// nodes outnumber the cores about three to one, and then what the fleet tests
+/// wait for stops happening on time: a node lease takes seconds to renew, a
+/// peer fences itself, a recovering node cannot reach its witnesses, and the
+/// store itself answers 503 to a node that boots. So the number of fleets is
+/// kept one below the cores, and at least two: half the cores held the fleet
+/// tests of a 4-core runner back by about eight minutes.
+fn default_fleets() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |cores| cores.get().saturating_sub(1))
+        .max(2)
+}
+
+/// Held for as long as a test has a fleet of nodes running.
+pub struct FleetPermit(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
+
+/// Waits until this process runs fewer fleets than it may, and returns the
+/// right to run one. Hold it in a variable declared before the nodes, so that
+/// the nodes are gone when it is released. A test takes one at a time: waiting
+/// for a second while holding the first could block two such tests for good.
+pub async fn fleet_permit() -> FleetPermit {
+    static FLEETS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let fleets = FLEETS.get_or_init(|| {
+        let allowed = std::env::var("CELLD_TEST_FLEETS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|allowed| *allowed > 0)
+            .unwrap_or_else(default_fleets);
+        Arc::new(tokio::sync::Semaphore::new(allowed))
+    });
+    FleetPermit(
+        Arc::clone(fleets)
+            .acquire_owned()
+            .await
+            .expect("the fleet semaphore is never closed"),
+    )
+}
+
+/// The ports that [`free_port`] hands out: below the range that the system
+/// gives to outgoing connections (32768 and up on Linux, 49152 on macOS).
+const PORT_BLOCK: std::ops::Range<u16> = 20_000..30_000;
+
+/// A port on loopback that nothing listens on and that no other caller in this
+/// process was given, for a node that is started with the port on its command
+/// line and binds it a moment later.
+///
+/// A port found by binding port 0 and closing the socket again is free for the
+/// next caller too, and for any outgoing connection of the many tests that run
+/// at once, so a fleet could start with a port that another test's node or
+/// client had taken by then: `Address already in use`, and a node that never
+/// became ready.
+pub fn free_port() -> u16 {
+    static NEXT: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+    let width = usize::from(PORT_BLOCK.end - PORT_BLOCK.start);
+    // Each test process starts at a place of its own in the block, so two runs
+    // of the suite at once do not meet at the start of it.
+    let next = NEXT.get_or_init(|| AtomicUsize::new(std::process::id() as usize * 37 % width));
+    loop {
+        let offset = next.fetch_add(1, Ordering::Relaxed) % width;
+        let port = PORT_BLOCK.start + u16::try_from(offset).expect("the block fits in a port");
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// How many times [`delete_all`] lists and deletes.
+const CLEANUP_PASSES: usize = 8;
+
+/// How long [`delete_all`] waits between two passes, for a busy store.
+const CLEANUP_PAUSE: Duration = Duration::from_secs(2);
+
+/// The keys of every object in `store`.
+async fn list_keys(store: &celld::bucket::Bucket) -> anyhow::Result<Vec<String>> {
+    Ok(store
+        .list("")
+        .await?
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect())
+}
+
+/// Deletes every object of `store` and returns the keys that a last listing
+/// still shows. A store deletes a bounded number of keys in one request and
+/// answers some of them with an error when it is busy, and an answer that is
+/// an error does not say that the delete did not happen, so it lists again and
+/// goes on until the listing is empty.
+pub async fn delete_all(store: &celld::bucket::Bucket) -> Vec<String> {
+    for pass in 1..=CLEANUP_PASSES {
+        match list_keys(store).await {
+            Ok(keys) if keys.is_empty() => return keys,
+            Ok(keys) => {
+                let deleted: std::collections::BTreeSet<String> =
+                    store.delete_many(&keys).await.into_iter().collect();
+                if let Some(left) = keys.iter().find(|key| !deleted.contains(*key)) {
+                    // The batch reports no reason, so ask for one key alone.
+                    let reason = store.delete(left).await.err();
+                    eprintln!(
+                        "cleanup pass {pass}: {} of {} objects not confirmed deleted;                          deleting {left} alone: {reason:?}",
+                        keys.len() - deleted.len(),
+                        keys.len()
+                    );
+                }
+            }
+            Err(error) => eprintln!("cleanup pass {pass}: listing failed: {error:#}"),
+        }
+        tokio::time::sleep(CLEANUP_PAUSE).await;
+    }
+    list_keys(store)
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .unwrap_or_else(|error| panic!("list what the cleanup left: {error:#}"))
+}
+
+/// How many lines of each node's log a failed readiness wait prints.
+const READY_LOG_LINES: usize = 60;
+
+/// Waits until the fleet node at `public` answers its health and readiness
+/// paths, and panics after `limit`.
+///
+/// `home` is the node's directory, `<fleet home>/node-<index>`, whose
+/// `celld.log` is the node's output. A node that is not ready is usually
+/// waiting on another one, so the failure prints the last lines of every
+/// node's log in the fleet, not only this one's.
+pub async fn wait_fleet_node_ready(
+    client: &reqwest::Client,
+    public: &str,
+    home: &Path,
+    limit: Duration,
+) {
+    wait_until_in_fleet(
+        &format!("the node at {public} to be ready"),
+        limit,
+        home,
+        || async {
+            for path in ["/.well-known/celld/health", "/__ready"] {
+                let response = client.get(format!("{public}{path}")).send().await;
+                if !response.is_ok_and(|response| response.status().is_success()) {
+                    return None;
+                }
+            }
+            Some(())
+        },
+    )
+    .await;
+}
+
+/// The last lines of the log of every node beside `home`, which is one of them.
+pub fn print_fleet_logs(home: &Path) {
+    let Some(fleet) = home.parent() else {
+        return;
+    };
+    let mut logs: Vec<PathBuf> = fs::read_dir(fleet)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path().join("celld.log")))
+        .filter(|log| log.is_file())
+        .collect();
+    logs.sort();
+    for log in logs {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(READY_LOG_LINES)..];
+        eprintln!(
+            "---- last {} of {} lines of {} ----\n{}\n---- end of {} ----",
+            tail.len(),
+            lines.len(),
+            log.display(),
+            tail.join("\n"),
+            log.display()
+        );
+    }
 }
 
 /// Kills the supervisor's process group and each node's own group.

@@ -317,6 +317,55 @@ fn an_epoch_found_uncovered_is_not_asked_about_again() {
     });
 }
 
+/// A bucket error is not an answer: the epoch is asked about again once the
+/// bucket answers, and it is not remembered as uncovered until restart.
+#[test]
+fn an_epoch_the_bucket_could_not_be_asked_about_is_asked_again() {
+    run(async {
+        let rig = rig();
+        plant_live(&rig, CELL, 1, 2, 2).await;
+
+        rig.store.down.store(true, Ordering::SeqCst);
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 0);
+        assert!(present(&rig, CELL, 1), "an error never counts as covered");
+        assert!(
+            rig.ltx.prune_uncovered.lock().unwrap().is_empty(),
+            "an error is not a definite not-covered"
+        );
+
+        rig.store.down.store(false, Ordering::SeqCst);
+        assert_eq!(rig.ltx.prune_superseded_epochs(CELL, 2).await, 1);
+        assert!(!present(&rig, CELL, 1), "the bucket covers it now");
+    });
+}
+
+/// What a prune remembered of a deleted stream, and of the streams below it, goes
+/// with them; a stream whose name only begins the same does not.
+#[test]
+fn deleting_a_stream_forgets_the_epochs_a_prune_found_uncovered() {
+    run(async {
+        let rig = rig();
+        let below = format!("{CELL}/facet");
+        let sibling = format!("{CELL}x");
+        {
+            let mut memo = rig.ltx.prune_uncovered.lock().unwrap();
+            for name in [CELL, below.as_str(), sibling.as_str(), "other"] {
+                memo.insert((name.to_owned(), 1));
+            }
+        }
+        rig.ltx.delete_streams(CELL).await.expect("delete");
+        let left: Vec<_> = rig
+            .ltx
+            .prune_uncovered
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(left, vec![sibling, "other".to_owned()]);
+    });
+}
+
 #[test]
 fn an_epoch_that_gained_a_preserved_copy_after_the_listing_survives() {
     run(async {
@@ -342,5 +391,75 @@ fn a_clean_reload_prune_tolerates_a_directory_already_gone() {
         std::fs::create_dir_all(&dir).ok();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(rig.ltx.prune_stale_live(&keep).expect("prune again"), 0);
+    });
+}
+
+/// A preserve retires a cell's restore in the core, but the restore still runs
+/// here. A clean reload's prune listed the live databases while it ran, so the
+/// file the restore then wrote stayed live behind the clean-reload marker, and
+/// the replacement resumed that epoch as its exact base. The prune now waits
+/// for the activations in flight, and refuses new ones.
+#[test]
+fn a_clean_reload_prune_waits_out_the_restores_in_flight() {
+    run(async {
+        let rig = rig();
+        let path = first_lifetime(&rig).await;
+        synced(&rig).await;
+        write(&path, "INSERT INTO t VALUES (2);");
+        synced(&rig).await;
+        rig.ltx
+            .evict(CELL, 1, Retained::Base, None)
+            .await
+            .expect("eviction");
+
+        // The restore of epoch 2 stalls on its first read, as on a slow
+        // bucket, while the reload runs its prune.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *rig.store.get_gate.lock().unwrap() = Some(gate.clone());
+        let restoring = rig.ltx.activate(ActivationOptions {
+            took_over: true,
+            ..options(2, false, false)
+        });
+        let reloading = async {
+            while rig.store.gated_gets.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            // Epoch 1 is the cell's preserved copy, which the prune keeps.
+            let keep = std::collections::BTreeSet::from([(CELL.to_string(), 1)]);
+            let pruning = rig.ltx.prune_for_reload(&keep);
+            let release = async {
+                // Give the prune the chance to list before the restore ends.
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                gate.add_permits(1_000);
+            };
+            futures_util::future::join(pruning, release).await.0
+        };
+        let (restored, pruned) = futures_util::future::join(restoring, reloading).await;
+        restored.expect("the restore in flight completes");
+        pruned.expect("the prune");
+
+        let live: Vec<_> = rig
+            .ltx
+            .local_cells()
+            .into_iter()
+            .filter(|cell| cell.live)
+            .map(|cell| (cell.id, cell.epoch))
+            .collect();
+        assert!(
+            live.is_empty(),
+            "a live database outside the resident set outlives the prune: {live:?}"
+        );
+        // A restore that starts after the prune is refused, so no later write
+        // can recreate a file the prune already passed.
+        let late = rig
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(3, false, false)
+            })
+            .await;
+        assert!(late.is_err(), "the closed gate refuses an activation");
     });
 }

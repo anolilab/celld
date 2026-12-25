@@ -458,6 +458,10 @@ pub(crate) mod testing {
         pub whole_gets: AtomicUsize,
         pub lists: AtomicUsize,
         pub puts: AtomicUsize,
+        /// Requests for an object's metadata alone.
+        pub heads: AtomicUsize,
+        /// Such a request never answers, as when the bucket stalls it.
+        pub hanging_heads: AtomicBool,
         /// Every key a request named, whatever the request: a write, a read, a
         /// listing's prefix or a delete.
         pub touched: Arc<std::sync::Mutex<Vec<String>>>,
@@ -466,6 +470,12 @@ pub(crate) mod testing {
         /// Segment writes wait for a permit, when set. A permit is consumed by
         /// the write that takes it.
         pub segment_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Reads wait for a permit, when set, as on a bucket that answers
+        /// slowly. A permit is consumed by the read that takes it.
+        pub get_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Reads that reached `get_gate` and are waiting there or were let
+        /// through.
+        pub gated_gets: AtomicUsize,
         /// Refuse the next conditional write of a head, as a lost race does.
         pub refuse_head_update: AtomicBool,
         /// Apply the next conditional write of a head and then refuse it, as a
@@ -641,8 +651,19 @@ pub(crate) mod testing {
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
             self.begin()?;
+            if options.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+                if self.hanging_heads.load(Ordering::SeqCst) {
+                    return std::future::pending().await;
+                }
+            }
             self.touch(location.as_ref());
             self.note_born(location.as_ref());
+            let gate = self.get_gate.lock().unwrap().clone();
+            if let Some(gate) = gate.filter(|_| !options.head) {
+                self.gated_gets.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("the gate stays open").forget();
+            }
             let swap = {
                 let mut pending = self.swap_on_first_get.lock().unwrap();
                 match pending.as_ref() {

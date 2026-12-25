@@ -754,6 +754,9 @@ struct ShedCut {
     bytes: u64,
     /// The residency the cut was taken at.
     cells: usize,
+    /// Of those, cells still on their way in (`unweighed_cells`): counted as
+    /// occupied, but holding no memory in `bytes` yet.
+    unweighed: usize,
 }
 
 /// All authoritative coordination state for the first vertical slice.
@@ -4028,10 +4031,16 @@ impl State {
                 );
             }
             Err(_) => {
+                // The re-arm keeps the fired alarm for at-least-once, but the
+                // database may hold the newer state staged behind it, and a
+                // wake entry covers the cell only if it covers that state
+                // too. Until the retry or a later observation settles it,
+                // eviction must not take a cell nothing in the bucket wakes.
+                let staged_uncovered = observed.as_ref().is_some_and(|(_, staged)| !staged);
                 cell.alarm = Some(AlarmState::Armed {
                     at_ms,
                     generation,
-                    covered,
+                    covered: covered && !staged_uncovered,
                 });
                 self.cells.insert(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
@@ -5432,6 +5441,16 @@ impl State {
             }
             Err(_) => {
                 cell.restore_failed = true;
+                // The wake of an overdue alarm that failed here left the timer
+                // it pushed (100 ms out) armed: back off as a failed start does.
+                // An alarm that is not due is left alone.
+                if matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms, .. })
+                        if at_ms <= i64::try_from(self.now_ms).unwrap_or(i64::MAX)
+                ) {
+                    self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
+                }
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
                 resume_failed = cell.resume_demand;
@@ -5487,41 +5506,8 @@ impl State {
                 // as it does after a failed restore.
                 let swapping = cell.swapping;
                 // The restore armed the cell's alarm timer just before this
-                // start failed. A covered alarm stays discoverable through
-                // its wake entry, so drop the in-process arming: otherwise
-                // the overdue timer reactivates the cell, the start fails
-                // again, and the cell loops through restores without any
-                // traffic. An uncovered alarm has no entry for the scan to
-                // find, so dropping it would leave it undelivered; re-arm it
-                // one backoff out instead. The bumped generation retires the
-                // restore's immediate timer.
-                if let Some(AlarmState::Armed { at_ms, covered, .. }) = cell.alarm {
-                    cell.alarm = None;
-                    if !covered {
-                        let generation = self.next_timer_generation;
-                        self.next_timer_generation = self
-                            .next_timer_generation
-                            .checked_add(1)
-                            .expect("timer generation exhausted");
-                        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
-                        let due_mono_ms = now_mono_ms.saturating_add(
-                            u64::try_from(at_ms).unwrap_or(0).saturating_sub(now_ms),
-                        );
-                        cell.alarm = Some(AlarmState::Armed {
-                            at_ms,
-                            generation,
-                            covered,
-                        });
-                        effects.push(Effect::ScheduleTimer {
-                            timer: Timer::CellAlarm {
-                                cell: id.clone(),
-                                generation,
-                            },
-                            at_mono_ms: due_mono_ms
-                                .max(now_mono_ms.saturating_add(FAILED_START_ALARM_REARM_MS)),
-                        });
-                    }
-                }
+                // start failed.
+                self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 cell.restore_failed |= swapping;
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
@@ -5533,6 +5519,49 @@ impl State {
             self.settle_local_resume(&id);
         }
         self.pump_capacity(effects);
+    }
+
+    /// A wake of the cell for its alarm failed, in the restore or in the start
+    /// that followed it. A covered alarm stays discoverable through its wake
+    /// entry, so drop the in-process arming: otherwise the overdue timer
+    /// reactivates the cell, the wake fails again, and the cell loops through
+    /// restores without any traffic. An uncovered alarm has no entry for the
+    /// scan to find, so dropping it would leave it undelivered; re-arm it one
+    /// backoff out instead. The bumped generation retires the immediate timer
+    /// the wake left.
+    fn back_off_alarm_after_failed_wake(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(AlarmState::Armed { at_ms, covered, .. }) = cell.alarm else {
+            return;
+        };
+        cell.alarm = None;
+        if covered {
+            return;
+        }
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+        let due_mono_ms =
+            now_mono_ms.saturating_add(u64::try_from(at_ms).unwrap_or(0).saturating_sub(now_ms));
+        cell.alarm = Some(AlarmState::Armed {
+            at_ms,
+            generation,
+            covered,
+        });
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::CellAlarm {
+                cell: id.to_string(),
+                generation,
+            },
+            at_mono_ms: due_mono_ms.max(now_mono_ms.saturating_add(FAILED_START_ALARM_REARM_MS)),
+        });
     }
 
     /// Fail the callers waiting on a runtime start without retiring the start.
@@ -7017,7 +7046,19 @@ impl State {
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
             let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
-            if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
+            // A cell on its way in at the cut whose memory has landed since
+            // hides what the cut gave back: one cell left, one arrived, and
+            // the sample reads flat. Judged on that, the stop held the latch
+            // with no cut left to measure, and nothing changed again. Such a
+            // cut says nothing about yield, so take a fresh one. Admission is
+            // closed while latched, so this re-cuts only as often as cells
+            // already in flight land.
+            let landed_since = self.unweighed_cells() < cut.unweighed;
+            if cut_landed
+                && !rose
+                && !landed_since
+                && !self.shedding_can_reach_resume_line(cut, sample_bytes)
+            {
                 return;
             }
         }
@@ -7029,8 +7070,27 @@ impl State {
             metric,
             bytes: sample_bytes,
             cells: load.resident_cells,
+            unweighed: self.unweighed_cells(),
         });
         self.shed_toward_floor(effects);
+    }
+
+    /// Cells that count as occupied but are still on their way in:
+    /// acquiring, restoring or starting, before their database and heap are
+    /// open, so a memory sample holds nothing of theirs yet.
+    fn unweighed_cells(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Acquiring { dormant: false, .. }
+                        | Phase::ReconcilingAcquire { dormant: false, .. }
+                        | Phase::Restoring { .. }
+                        | Phase::Starting { .. }
+                )
+            })
+            .count()
     }
 
     /// Is there a heap this walk down can still take back whole?
@@ -8024,6 +8084,8 @@ fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
 #[cfg(test)]
 mod absent_log_tests;
 #[cfg(test)]
+mod alarm_coverage_model;
+#[cfg(test)]
 mod alarm_tests;
 #[cfg(test)]
 mod dead_owner_tests;
@@ -8075,6 +8137,8 @@ mod session_leave_tests;
 mod session_take_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod shed_recut_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
