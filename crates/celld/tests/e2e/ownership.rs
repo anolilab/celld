@@ -36,7 +36,7 @@ async fn lost_record_beside_ltx_is_refused_not_reclaimed() {
             let store = store(project);
             let ltx: i64 = store
                 .query_row(
-                    "SELECT count(*) FROM objects WHERE key LIKE '%cells/%/ltx/%'",
+                    "SELECT count(*) FROM objects WHERE key LIKE '%cells/%/ltx/e%'",
                     [],
                     |row| row.get(0),
                 )

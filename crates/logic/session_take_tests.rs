@@ -313,7 +313,7 @@ mod compare_with_on_tests {
 }
 
 /// P3 with the claim marker: a cell that holds only the marker is refused as a
-/// cell with LTX is, and the reason names the trace that was found.
+/// cell with LTX is, with the same line.
 #[test]
 fn a_birth_form_record_is_refused_over_a_cell_with_only_a_claim_marker() {
     use crate::claim_marker::Listing;
@@ -324,12 +324,12 @@ fn a_birth_form_record_is_refused_over_a_cell_with_only_a_claim_marker() {
     );
     assert_eq!(
         prod::birth_guard_listed(replace.clone(), true, Listing::MarkerOnly),
-        prod::Take::Refuse("a birth-form record over a cell that has a claim marker")
+        prod::Take::Refuse("a birth-form record over a claimed cell")
     );
     assert_eq!(
         prod::birth_guard_listed(replace.clone(), true, Listing::Ltx),
         prod::birth_guard(replace.clone(), true, true),
-        "LTX keeps the line that the guarantees document"
+        "the same line for LTX, the one that docs/guarantees.md quotes"
     );
     assert_eq!(
         prod::birth_guard_listed(replace.clone(), false, Listing::MarkerOnly),

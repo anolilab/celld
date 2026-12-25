@@ -853,22 +853,33 @@ pub(crate) fn unsupported_node_imports<'a>(
 /// Materialize an imported builtin from its external source before its small
 /// ES module wrapper links. The old wrapper concatenated the full setup text,
 /// which turned a shared static source back into one owned string per isolate.
-fn install_lazy_module(scope: &mut v8::PinScope, spec: &str) -> Option<&'static LazyModule> {
+///
+/// `Ok(None)` is a specifier that is not a lazy module. A lazy module whose
+/// source fails to run is an error: the import would otherwise bind a stub
+/// over a backing object that does not exist.
+fn install_lazy_module(
+    scope: &mut v8::PinScope,
+    spec: &str,
+) -> Result<Option<&'static LazyModule>> {
     if matches!(eager_module_global(spec), Some("__fs" | "__fsPromises")) {
         actor_runtime_state(scope)
             .tmp_tokens
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let module = LAZY_MODULES
+    let Some(module) = LAZY_MODULES
         .iter()
-        .find(|module| module.specs.contains(&spec))?;
+        .find(|module| module.specs.contains(&spec))
+    else {
+        return Ok(None);
+    };
     if internal_value(scope, module.global).is_some() {
-        return Some(module);
+        return Ok(Some(module));
     }
     let code = v8_strings::source(scope, module.source);
     let arguments = internal_arguments(scope);
-    super::bootstrap::run_internal_script(scope, None, code, &arguments).ok()?;
-    Some(module)
+    super::bootstrap::run_internal_script(scope, None, code, &arguments)
+        .with_context(|| format!("the built-in module {spec} failed to load"))?;
+    Ok(Some(module))
 }
 
 fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String {
@@ -934,7 +945,7 @@ fn internals_import() -> String {
 /// Compile one stub module per external specifier into the isolate's module
 /// registry. Run before
 /// instantiating a real bundle; `resolve_external` then serves them.
-pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
+pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
     let registry = modreg(scope);
     registry.modules.lock().unwrap().clear();
     registry.trusted.lock().unwrap().clear();
@@ -952,7 +963,7 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
         }
     }
     for (spec, names) in &imports {
-        install_lazy_module(scope, spec);
+        install_lazy_module(scope, spec)?;
         // `import * as x` binds the whole namespace, so the stub's exports
         // must be the module's full surface — probed from the backing
         // object, like dynamic import() — not just the scanned names.
@@ -981,6 +992,7 @@ pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
         mods = modreg(scope).modules.lock().unwrap().len(),
         "registered import stubs + text modules"
     );
+    Ok(())
 }
 
 /// Compile `source` and insert it into the isolate's module registry under
@@ -1242,8 +1254,13 @@ fn builtin_source(scope: &mut v8::PinScope, spec: &str) -> Option<String> {
     if spec == PYTHON_HOST_SPECIFIER {
         return Some("__celld.__pythonHost".into());
     }
-    if let Some(module) = install_lazy_module(scope, spec) {
-        return Some(format!("__celld.{}", module.global));
+    match install_lazy_module(scope, spec) {
+        Ok(Some(module)) => return Some(format!("__celld.{}", module.global)),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(spec, error = %format!("{error:#}"), "a built-in module failed to load");
+            return None;
+        }
     }
     if let Some(global) = eager_module_global(spec) {
         return Some(format!("__celld.{global}"));
@@ -1729,5 +1746,44 @@ mod import_scan_tests {
             ),
             "{stub}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lazy_module_load_tests {
+    use super::LAZY_MODULES;
+    use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
+    use std::sync::Arc;
+
+    /// A Worker that imports any one lazy built-in starts. None may fail to
+    /// load, because a built-in that fails now fails its Worker's start.
+    #[test]
+    fn every_lazy_built_in_loads() {
+        crate::runtime::init_v8();
+        crate::asyncrt::install_test_host_runtime();
+        std::thread::spawn(|| {
+            // Node resolves `test` only as `node:test`.
+            for spec in LAZY_MODULES
+                .iter()
+                .flat_map(|m| m.specs)
+                .filter(|spec| **spec != "test")
+            {
+                let src = format!(
+                    "import * as built_in from \"{spec}\";\n\
+                     export default {{ fetch() {{ return new Response(String(typeof built_in)); }} }};\n"
+                );
+                let config = WorkerConfig::new(WorkerConfigOptions {
+                    src,
+                    script_name: "lazy-built-in".to_string(),
+                    compat: Compat::default(),
+                    ..Default::default()
+                });
+                if let Err(error) = Worker::load_config(Arc::new(config)) {
+                    panic!("the built-in {spec} failed to load: {error:#}");
+                }
+            }
+        })
+        .join()
+        .expect("engine thread");
     }
 }

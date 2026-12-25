@@ -113,8 +113,9 @@ pub fn decide(view: &View) -> Take {
 /// The guard that a birth-form record gets beside the reader rules (P3). A
 /// birth-form record that no grant covers was written by the session without a
 /// read, so it can hide a cell that a node of the fleet already claimed: when the
-/// rules would replace it by a first-form record and the cell has LTX under its
-/// prefix, the record was created over a lost one and is refused instead.
+/// rules would replace it by a first-form record and the cell has a claim marker
+/// or LTX under its prefix, the record was created over a lost one and is refused
+/// instead.
 pub fn birth_guard(take: Take, birth: bool, ltx_exists: bool) -> Take {
     birth_guard_listed(
         take,
@@ -129,16 +130,12 @@ pub fn birth_guard(take: Take, birth: bool, ltx_exists: bool) -> Take {
 
 /// [`birth_guard`] with the three answers of the listing: the claim marker is a
 /// trace of a claim as LTX is, so a cell that holds only the marker is refused
-/// the same way, with a reason that says which trace it found.
+/// the same way.
 pub fn birth_guard_listed(take: Take, birth: bool, listing: Listing) -> Take {
     match take {
-        Take::FirstOverRecord { .. } if birth => match listing {
-            Listing::Empty => take,
-            Listing::MarkerOnly => {
-                Take::Refuse("a birth-form record over a cell that has a claim marker")
-            }
-            Listing::Ltx => Take::Refuse("a birth-form record over a cell that has LTX"),
-        },
+        Take::FirstOverRecord { .. } if birth && listing.claimed() => {
+            Take::Refuse("a birth-form record over a claimed cell")
+        }
         other => other,
     }
 }

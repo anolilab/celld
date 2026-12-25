@@ -146,6 +146,11 @@ struct SeenRecord {
     epoch: u64,
     marks: Marks,
     confirmed: bool,
+    /// The session's chunk is the trace of this record's claim: a first-form
+    /// record whose nonce is the taken entry, or a granted birth-form record.
+    proven: bool,
+    /// A birth-form record: the session wrote it without reading first.
+    birth: bool,
     /// When the claim path read it, in monotonic milliseconds.
     read_ms: u64,
 }
@@ -154,10 +159,18 @@ struct SeenRecord {
 /// write by the record's etag, as the first-form plan does. A write whose read
 /// is not here reads the record again.
 #[derive(Default)]
-pub(crate) struct SeenRecords(std::sync::Mutex<std::collections::HashMap<String, SeenRecord>>);
+pub(crate) struct SeenRecords {
+    records: std::sync::Mutex<std::collections::HashMap<String, SeenRecord>>,
+    /// The etag of a record whose claim the session's chunk proves, noted by the
+    /// judgement of the record and taken by the read that follows it.
+    proofs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
 
 /// The most records kept.
 const SEEN_RECORDS_CAP: usize = 4_096;
+
+/// The most claims remembered as confirmed; past it the map starts again.
+const CONFIRMED_CLAIMS_CAP: usize = 4_096;
 
 /// How long a record is kept for the claim that follows its read. A claim over a
 /// record waits at most for the recovery of the node log of the record's owner.
@@ -167,8 +180,18 @@ const SEEN_RECORDS_CAP: usize = 4_096;
 const SEEN_RECORDS_KEEP_MS: u64 = 120_000;
 
 impl SeenRecords {
-    fn set(&self, cell: &str, seen: SeenRecord) {
-        let mut map = self.0.lock().unwrap();
+    fn note_proof(&self, cell: &str, etag: &str) {
+        let mut proofs = self.proofs.lock().unwrap();
+        if proofs.len() >= SEEN_RECORDS_CAP {
+            proofs.clear();
+        }
+        proofs.insert(cell.to_string(), etag.to_string());
+    }
+
+    fn set(&self, cell: &str, mut seen: SeenRecord) {
+        let proven = self.proofs.lock().unwrap().remove(cell);
+        seen.proven = proven.as_deref() == Some(seen.etag.as_str());
+        let mut map = self.records.lock().unwrap();
         if map.len() >= SEEN_RECORDS_CAP && !map.contains_key(cell) {
             map.retain(|_, kept| seen.read_ms.saturating_sub(kept.read_ms) < SEEN_RECORDS_KEEP_MS);
             // Reads of more cells than the cap inside one keep time: the claims of
@@ -182,7 +205,7 @@ impl SeenRecords {
 
     /// The read of the record with this etag, used once.
     fn take(&self, cell: &str, etag: &str) -> Option<SeenRecord> {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.records.lock().unwrap();
         match map.get(cell) {
             Some(seen) if seen.etag == etag => map.remove(cell),
             _ => None,
@@ -350,6 +373,12 @@ pub(crate) struct NodeLeaseWire {
     /// process with `CELLD_LAZY_BIRTH=off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<LeaseSessionWire>,
+    /// This node writes the claim marker at a first claim, and compares it at a
+    /// claim over a record that carries one. A lease without it belongs to a node
+    /// that leaves no marker; the fleet may rely on a marker only while every live
+    /// lease advertises this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) claim_marker: bool,
 }
 
 // A separate, versioned key keeps advisory samples out of the node-lease
@@ -484,6 +513,8 @@ struct NodeLeaseWireRaw {
     load: NodeLoadWire,
     #[serde(default)]
     session: Option<LeaseSessionWire>,
+    #[serde(default)]
+    claim_marker: bool,
 }
 
 impl From<NodeLeaseWireRaw> for NodeLeaseWire {
@@ -504,6 +535,7 @@ impl From<NodeLeaseWireRaw> for NodeLeaseWire {
             log: raw.log,
             load: raw.load,
             session: raw.session,
+            claim_marker: raw.claim_marker,
         }
     }
 }
@@ -921,6 +953,12 @@ pub struct BucketOwnership {
     /// The record the claim path last read of each cell, which its replacement
     /// carries the two fields of the claim marker from.
     seen_records: SeenRecords,
+    /// The claim marker's nonce of each cell that this process confirmed, so that
+    /// the wake of a cell whose record still says `claim` does not read the marker
+    /// again. A marker never changes, so a hit is safe; a miss costs one read.
+    confirmed_claims: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The cells whose backfill failed and was logged, so each is logged once.
+    backfill_failed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Whether the leases of an ensemble carry the capability, and when that was
     /// read, for which members: at most every [`MARKS_GATE_MS`]. Liveness is not
     /// cached; see `ensemble_live`.
@@ -1213,6 +1251,8 @@ impl BucketOwnership {
             k5: crate::session_reader::K5Plans::default(),
             expected: crate::session_reader::Expected::default(),
             seen_records: SeenRecords::default(),
+            confirmed_claims: std::sync::Mutex::default(),
+            backfill_failed: std::sync::Mutex::default(),
             marks_gate: marks_gate.clone(),
             marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
@@ -1361,42 +1401,179 @@ impl BucketOwnership {
         Ok(Listing::classify(names.iter().map(String::as_str)))
     }
 
+    fn marker_key(cell: &str) -> String {
+        format!("cells/{cell}/ltx/{}", claim_marker::MARKER_NAME)
+    }
+
+    /// The create-only write of the marker. `true`: it applied.
+    async fn write_marker(&self, cell: &str, nonce: &str, epoch: u64) -> anyhow::Result<bool> {
+        let body = serde_json::to_vec(&MarkerWire {
+            v: 1,
+            nonce,
+            node: &self.node,
+            epoch,
+        })?;
+        Ok(self
+            .bucket
+            .put_cas(&Self::marker_key(cell), body, None)
+            .await?
+            .is_some())
+    }
+
+    fn remember_claim(&self, cell: &str, nonce: &str) {
+        let mut confirmed = self.confirmed_claims.lock().unwrap();
+        if confirmed.len() >= CONFIRMED_CLAIMS_CAP {
+            confirmed.clear();
+        }
+        confirmed.insert(cell.to_string(), nonce.to_string());
+    }
+
+    fn claim_confirmed(&self, cell: &str, nonce: &str) -> bool {
+        self.confirmed_claims
+            .lock()
+            .unwrap()
+            .get(cell)
+            .is_some_and(|confirmed| confirmed == nonce)
+    }
+
     /// Compare the marker with the nonce of a record's claim. An absent marker is
     /// written with that nonce, create-only: the claimer of the record stopped
     /// between its two writes. A failed read or write is an error; the claim is
-    /// then settled by a read, and the check runs again.
+    /// then settled by a read, and the check runs again. A claim that this
+    /// process confirmed before is not read again.
     pub(crate) async fn confirm_marker(
         &self,
         cell: &str,
         nonce: &str,
         epoch: u64,
     ) -> anyhow::Result<MarkerCheck> {
-        let key = format!("cells/{cell}/ltx/{}", claim_marker::MARKER_NAME);
-        let read = self.read_marker(&key).await?;
+        if self.claim_confirmed(cell, nonce) {
+            return Ok(MarkerCheck::Proven);
+        }
+        crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Read);
+        let read = self.read_marker(&Self::marker_key(cell)).await?;
         let proven = match claim_marker::confirm(nonce, &read) {
             claim_marker::Confirm::Proven => true,
             claim_marker::Confirm::Refuse => false,
+            // `confirm` reads a marker that is there or is not; only the write that
+            // follows can be unsettled, and it is handled there.
+            claim_marker::Confirm::Unsettled => unreachable!("confirm never says so"),
             claim_marker::Confirm::Finish => {
-                let body = serde_json::to_vec(&MarkerWire {
-                    v: 1,
-                    nonce,
-                    node: &self.node,
-                    epoch,
-                })?;
-                let applied = self.bucket.put_cas(&key, body, None).await?.is_some();
+                let applied = self.write_marker(cell, nonce, epoch).await?;
                 let after = if applied {
                     claim_marker::MarkerRead::Absent
                 } else {
-                    self.read_marker(&key).await?
+                    self.read_marker(&Self::marker_key(cell)).await?
                 };
-                claim_marker::finished(nonce, applied, &after) == claim_marker::Confirm::Proven
+                let finished = claim_marker::finished(nonce, applied, &after);
+                if finished == claim_marker::Confirm::Unsettled {
+                    anyhow::bail!(
+                        "the write of the claim marker of {cell} was rejected and it is absent"
+                    );
+                }
+                let proven = finished == claim_marker::Confirm::Proven;
+                if proven && applied {
+                    crate::storage_counters::marker_event(
+                        crate::storage_counters::MarkerEvent::Finished,
+                    );
+                }
+                proven
             }
         };
+        if proven {
+            self.remember_claim(cell, nonce);
+        }
         Ok(if proven {
             MarkerCheck::Proven
         } else {
             MarkerCheck::Refused
         })
+    }
+
+    /// The marker of a first claim, written right after its record. The marker
+    /// holds the nonce, or the claim is refused: another claim wrote it.
+    async fn write_claim_marker(
+        &self,
+        cell: &str,
+        nonce: &str,
+        epoch: u64,
+    ) -> anyhow::Result<MarkerCheck> {
+        let applied = self.write_marker(cell, nonce, epoch).await?;
+        let after = if applied {
+            claim_marker::MarkerRead::Absent
+        } else {
+            self.read_marker(&Self::marker_key(cell)).await?
+        };
+        match claim_marker::finished(nonce, applied, &after) {
+            claim_marker::Confirm::Proven => {}
+            claim_marker::Confirm::Unsettled => {
+                anyhow::bail!(
+                    "the write of the claim marker of {cell} was rejected and it is absent"
+                )
+            }
+            _ => return Ok(MarkerCheck::Refused),
+        }
+        if applied {
+            crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Written);
+        }
+        self.remember_claim(cell, nonce);
+        Ok(MarkerCheck::Proven)
+    }
+
+    /// The marker for a record that names neither field, which an older binary
+    /// wrote. What is there already is fine: any marker is a trace of a claim. A
+    /// rejected write is not "it exists" until a read shows an object.
+    async fn backfill_marker(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let applied = self
+            .write_marker(cell, &crate::session_reader::new_nonce(), epoch)
+            .await?;
+        if applied {
+            crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Backfilled);
+        } else if self.read_marker(&Self::marker_key(cell)).await?
+            == claim_marker::MarkerRead::Absent
+        {
+            anyhow::bail!(
+                "the backfill of the claim marker of {cell} was rejected and it is absent"
+            );
+        }
+        Ok(())
+    }
+
+    /// The backfill of a claim over an existing, working cell, which must not stop
+    /// the cell: a failure, or one that outlasts the bound of a step, goes on
+    /// without `marked`, and the next claim tries again. Logged once for each cell.
+    async fn backfill_or_go_on(&self, cell: &str, epoch: u64) -> bool {
+        let done = crate::asyncrt::timeout(
+            crate::session_reader::taker_step_wait(),
+            self.backfill_marker(cell, epoch),
+        )
+        .await;
+        let error = match done {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => "it did not finish in time".to_owned(),
+        };
+        crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::BackfillFailed);
+        let first = {
+            let mut failed = self.backfill_failed.lock().unwrap();
+            if failed.len() >= CONFIRMED_CLAIMS_CAP {
+                failed.clear();
+            }
+            failed.insert(cell.to_owned())
+        };
+        if first {
+            eprintln!(
+                "celld could not write the claim marker of {cell}: {error}; the cell goes on \
+                 without it and the next claim tries again"
+            );
+        }
+        false
+    }
+
+    /// The session's chunk is the trace of the claim of this record, so the claim
+    /// over it needs no marker.
+    pub(crate) fn note_proof(&self, cell: &str, etag: &str) {
+        self.seen_records.note_proof(cell, etag);
     }
 
     async fn read_marker(&self, key: &str) -> anyhow::Result<claim_marker::MarkerRead> {
@@ -1424,6 +1601,8 @@ impl BucketOwnership {
                 epoch: record.epoch,
                 marks: form.marks(),
                 confirmed,
+                proven: false,
+                birth: form.birth,
                 read_ms: crate::asyncrt::mono_ms(),
             },
         );
@@ -1437,6 +1616,7 @@ impl BucketOwnership {
              refusing the cell for {} s. See the ownership record repair in docs/guarantees.md.",
             LOST_RECORD_RECHECK_MS / 1_000
         );
+        crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Refused);
         self.hold_lost_record(cell, crate::asyncrt::mono_ms());
     }
 
@@ -2633,15 +2813,26 @@ impl BucketOwnership {
         {
             return Ok(CasOutcome::Rejected);
         }
-        // A claim over a record carries the two fields of the claim marker, and
-        // compares the record's claim with the marker first. A first claim writes
-        // neither field: this build does not write the marker.
+        // A first claim carries a nonce, and writes the marker with it right after
+        // its record, unless the session's chunk is the trace of the claim: a
+        // first-form record (its nonce goes in the taken table) and a granted
+        // birth-form record. A claim over a record carries the two fields as the
+        // rules of `claim_marker` say, after comparing the record's claim with the
+        // marker.
+        let birth = matches!(guard, CasGuard::Absent)
+            && epoch == 1
+            && session.is_some_and(|session| session.is_birth_scope(cell));
         let marks = match &guard {
-            CasGuard::Absent => Marks::default(),
-            CasGuard::Match(etag) => match self.marks_of_replaced(cell, etag).await? {
-                Some(marks) => marks,
-                None => return Ok(CasOutcome::Rejected),
+            CasGuard::Absent => Marks {
+                claim: (plan.is_none() && !birth).then(crate::session_reader::new_nonce),
+                marked: false,
             },
+            CasGuard::Match(etag) => {
+                match self.marks_of_replaced(cell, etag, plan.is_some()).await? {
+                    Some(marks) => marks,
+                    None => return Ok(CasOutcome::Rejected),
+                }
+            }
         };
         let body = serde_json::to_vec(&OwnerWire {
             node: &self.node,
@@ -2650,9 +2841,7 @@ impl BucketOwnership {
             nonce: plan.as_ref().map(|plan| plan.nonce.as_str()),
             over: plan.as_ref().map_or(&[], |plan| plan.over.as_slice()),
             leave: None,
-            birth: matches!(guard, CasGuard::Absent)
-                && epoch == 1
-                && session.is_some_and(|session| session.is_birth_scope(cell)),
+            birth,
             claim: marks.claim.as_deref(),
             marked: marks.marked,
         })?;
@@ -2717,6 +2906,23 @@ impl BucketOwnership {
                         "the first record of {cell} was marked by another nonce"
                     );
                 }
+                // The marker of a first claim, after its record and before the cell
+                // acts. Bounded, and an error when it does not finish: the cell does
+                // not act, and the read that settles the claim finishes the marker.
+                if let Some(nonce) = marks.claim.as_deref() {
+                    let written = crate::asyncrt::timeout(
+                        crate::session_reader::taker_step_wait(),
+                        self.write_claim_marker(cell, nonce, epoch),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("the claim marker of {cell} did not finish in time")
+                    })??;
+                    if written == MarkerCheck::Refused {
+                        self.refuse_marker(cell);
+                        anyhow::bail!("the claim marker of {cell} holds another claim");
+                    }
+                }
                 // A create-only write is the cell's first claim, at epoch one:
                 // the record exists, and LTX can follow. Queueing the
                 // registration now lets the cell's first LTX write find its
@@ -2750,7 +2956,12 @@ impl BucketOwnership {
     /// hold makes the read that settles it refuse too. The record is read again
     /// when the claim path did not leave its read here, and the claim is lost
     /// when that read finds another record (`None`).
-    async fn marks_of_replaced(&self, cell: &str, etag: &str) -> anyhow::Result<Option<Marks>> {
+    async fn marks_of_replaced(
+        &self,
+        cell: &str,
+        etag: &str,
+        first_form: bool,
+    ) -> anyhow::Result<Option<Marks>> {
         let seen = match self.seen_records.take(cell, etag) {
             Some(seen) => seen,
             None => match self.resolve_owner_form(cell, RecordReader::Claim).await? {
@@ -2759,6 +2970,8 @@ impl BucketOwnership {
                     epoch: record.epoch,
                     marks: form.marks(),
                     confirmed: false,
+                    proven: false,
+                    birth: form.birth,
                     read_ms: crate::asyncrt::mono_ms(),
                 },
                 _ => return Ok(None),
@@ -2769,6 +2982,33 @@ impl BucketOwnership {
         }
         match claim_marker::need(&seen.marks) {
             claim_marker::Need::Nothing => Ok(Some(claim_marker::promoted(&seen.marks, false))),
+            // A record that names neither field. The session's chunk may be the
+            // trace of its claim; otherwise an older binary wrote it, and this
+            // claim writes the marker, once for the cell.
+            claim_marker::Need::Backfill => {
+                // An ungranted birth-form record is not a claim that an older
+                // binary made: it can hide one that was lost, and a marker written
+                // before the record is replaced would refuse the cell for ever
+                // beside a record that nothing replaces. The claim over it is a
+                // first claim. A first-form claim leaves the taken entry as its
+                // trace; any other writes its record first, with a nonce, and the
+                // marker after it.
+                if seen.birth && !seen.proven {
+                    return Ok(Some(if first_form {
+                        Marks::default()
+                    } else {
+                        Marks {
+                            claim: Some(crate::session_reader::new_nonce()),
+                            marked: false,
+                        }
+                    }));
+                }
+                let marked = seen.proven || self.backfill_or_go_on(cell, seen.epoch).await;
+                Ok(Some(Marks {
+                    claim: None,
+                    marked,
+                }))
+            }
             claim_marker::Need::Marker(nonce) => {
                 match self.confirm_marker(cell, &nonce, seen.epoch).await? {
                     MarkerCheck::Proven => Ok(Some(claim_marker::promoted(&seen.marks, true))),
@@ -2816,6 +3056,7 @@ impl BucketOwnership {
             // value. See the field's doc on `NodeLeaseWire`.
             generation: record.generation.clone(),
             load: self.process_load(),
+            claim_marker: true,
             // The CORE's lease writes carry the folded log through
             // UNCHANGED: the full object lives in own_log, written only by
             // the log tier's own core-mediated updates.
