@@ -3609,6 +3609,26 @@ __celld.__endPlaceWaits = (context, byDriver) => {
     }
   }
 };
+// Ends the calls of an event that wait for their place and have not started: a
+// client that has been told the event failed may retry it. The calls the event
+// made are its own; those it only drives for another event end with it only
+// when it is retired, which no driver survives.
+__celld.__endPlaceWaits = (context, byDriver) => {
+  for (const waits of [...__cellWaits.values()]) {
+    for (const wait of [...waits]) {
+      if (wait.reaction !== context && !(byDriver && wait.owner === context))
+        continue;
+      // A client that goes does not end what initialises the object: it would
+      // leave the object half built, to be built again over the data the block
+      // that is running is changing. Only the retirement of the event does.
+      if (wait.initial && !byDriver) continue;
+      waits.delete(wait);
+      wait.end?.(new Error(
+        "the event ended while its call waited for its place",
+      ));
+    }
+  }
+};
 __celld.__retireInputGateContext = (context) => {
   __celld.__endPlaceWaits(context, true);
   const blocks = __mapEntries(__cellBlocks);

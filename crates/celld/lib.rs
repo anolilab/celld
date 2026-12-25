@@ -111,6 +111,8 @@ pub mod startup;
 pub mod storage;
 pub(crate) mod storage_counters;
 pub mod tail_consumers;
+#[cfg(target_os = "linux")]
+pub mod tcp_unsent;
 pub mod telemetry;
 pub mod tls_roots;
 pub mod wake;
