@@ -1235,40 +1235,42 @@ impl RuntimeManager {
             keep.len() == cells.len(),
             "clean reload resident inventory contains duplicates"
         );
-        // A restore the preserve retired can still be running. Close the
-        // activation gate before the closes: it waits for every activation in
-        // flight to write its last page and refuses any later one, so none
-        // starts while the resident set is stopped, and the prune below lists
-        // every database an activation opened instead of leaving it live
-        // behind the marker.
-        replication.close_activations_for_reload().await;
-        let mut closes = futures_util::stream::iter(cells.iter().cloned())
-            .map(|cell| {
-                let runtime = self.clone();
-                let replication = replication.clone();
-                async move {
-                    // A normal stop releases the replica before returning.
-                    // Keep it registered until the final capture proves the
-                    // stopped database position present in the bucket.
-                    runtime.swap_out_cell(&cell.id, cell.epoch).await?;
-                    // A clone in flight finishes before its facets close, and
-                    // its streams are listed after it.
-                    runtime.facets.stopping(&cell.id, cell.epoch);
-                    runtime.facets.settled(&cell.id).await;
-                    for facet in runtime.facets.stopping(&cell.id, cell.epoch) {
-                        replication.close_for_reload(&facet, cell.epoch).await?;
-                        runtime.facets.stopped(&cell.id, cell.epoch, &facet);
-                    }
-                    replication.close_for_reload(&cell.id, cell.epoch).await?;
-                    runtime.facets.forget(&cell.id, cell.epoch);
-                    anyhow::Ok(())
+        // A restore the preserve retired can still be running. The gate closes
+        // before the closes: it waits for every activation in flight to write
+        // its last page and refuses any later one, so none starts while the
+        // resident set is stopped, and the prune lists every database an
+        // activation opened instead of leaving it live behind the marker.
+        let pruned = replication
+            .prepare_for_reload(&keep, || async {
+                let mut closes = futures_util::stream::iter(cells.iter().cloned())
+                    .map(|cell| {
+                        let runtime = self.clone();
+                        let replication = replication.clone();
+                        async move {
+                            // A normal stop releases the replica before returning.
+                            // Keep it registered until the final capture proves the
+                            // stopped database position present in the bucket.
+                            runtime.swap_out_cell(&cell.id, cell.epoch).await?;
+                            // A clone in flight finishes before its facets close, and
+                            // its streams are listed after it.
+                            runtime.facets.stopping(&cell.id, cell.epoch);
+                            runtime.facets.settled(&cell.id).await;
+                            for facet in runtime.facets.stopping(&cell.id, cell.epoch) {
+                                replication.close_for_reload(&facet, cell.epoch).await?;
+                                runtime.facets.stopped(&cell.id, cell.epoch, &facet);
+                            }
+                            replication.close_for_reload(&cell.id, cell.epoch).await?;
+                            runtime.facets.forget(&cell.id, cell.epoch);
+                            anyhow::Ok(())
+                        }
+                    })
+                    .buffer_unordered(128);
+                while let Some(result) = closes.next().await {
+                    result?;
                 }
+                Ok(())
             })
-            .buffer_unordered(128);
-        while let Some(result) = closes.next().await {
-            result?;
-        }
-        let pruned = replication.prune_for_reload(&keep).await?;
+            .await?;
         Ok(pruned)
     }
 
