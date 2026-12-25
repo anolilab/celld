@@ -296,7 +296,9 @@ fn import_clause_names(clause: &str) -> (Vec<String>, String) {
                 if let Some(word) = identifier(rest) {
                     if word.text == "as" && !word.escaped {
                         rest = word.after;
-                        if let Some(local) = identifier(skip_trivia(rest)) {
+                        // The local binding never reaches the stub: whatever
+                        // it is made of, it only has to be skipped.
+                        if let Some(local) = local_identifier(skip_trivia(rest)) {
                             rest = local.after;
                         }
                     }
@@ -313,16 +315,21 @@ fn import_clause_names(clause: &str) -> (Vec<String>, String) {
     (names, outside)
 }
 
-/// The first `{` in `clause` outside a comment.
+/// The first `{` in `clause` outside a comment and outside a name: a default
+/// binding or a namespace alias can hold one in an escape (`\u{20BB7}`).
 fn open_brace(clause: &str) -> Option<usize> {
     let mut rest = clause;
     loop {
         let trimmed = skip_trivia(rest);
         let at = clause.len() - trimmed.len();
-        match trimmed.chars().next()? {
-            '{' => return Some(at),
-            c => rest = &trimmed[c.len_utf8()..],
+        let c = trimmed.chars().next()?;
+        if c == '{' {
+            return Some(at);
         }
+        rest = match local_identifier(trimmed) {
+            Some(name) => name.after,
+            None => &trimmed[c.len_utf8()..],
+        };
     }
 }
 
@@ -359,10 +366,41 @@ struct Identifier<'a> {
 ///
 /// A `\uXXXX` or `\u{X...}` escape is decoded, as bundlers write every
 /// non-ASCII name that way (`Gr\u00F6\u00DFe`). A decoded character must be a
-/// real identifier character, so an escape cannot name a quote, a space, a
-/// control character or a lone surrogate, nor start a name with a digit or a
-/// combining mark; such a name is not an identifier.
+/// real identifier character (ID_Start, then ID_Continue, which is what the
+/// language says and so what a JavaScript parser accepts), so an escape cannot
+/// name a quote, a space, a control character or a lone surrogate, nor start a
+/// name with a digit or a combining mark; such a name is not an identifier.
 fn identifier(text: &str) -> Option<Identifier<'_>> {
+    read_identifier(text, true)
+}
+
+/// A name that is only skipped, because it never reaches the stub (a local
+/// binding): an escape in it must be well formed, and what it decodes to is not
+/// checked.
+fn local_identifier(text: &str) -> Option<Identifier<'_>> {
+    read_identifier(text, false)
+}
+
+/// Whether `c` is an ID_Start character, which the identifier grammar admits
+/// at the start of a name. `unicode_ident` offers only the XID properties,
+/// which leave out a few characters the grammar accepts (U+037A, U+309B, ...).
+fn is_id_start(c: char) -> bool {
+    static ID_START: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{ID_Start}$").unwrap());
+    c.is_ascii_alphabetic() || (!c.is_ascii() && ID_START.is_match(c.encode_utf8(&mut [0; 4])))
+}
+
+/// Whether `c` is an ID_Continue character, which the identifier grammar admits
+/// after the first one.
+fn is_id_continue(c: char) -> bool {
+    static ID_CONTINUE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{ID_Continue}$").unwrap());
+    c.is_ascii_alphanumeric()
+        || c == '_'
+        || (!c.is_ascii() && ID_CONTINUE.is_match(c.encode_utf8(&mut [0; 4])))
+}
+
+fn read_identifier(text: &str, strict: bool) -> Option<Identifier<'_>> {
     let raw_char = |c: char| {
         c == '$' || c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace())
     };
@@ -376,16 +414,22 @@ fn identifier(text: &str) -> Option<Identifier<'_>> {
                 return None;
             }
             escaped = true;
-            let decoded = char::from_u32(unicode_escape(&mut chars)?)?;
-            let valid = if name.is_empty() {
-                decoded == '$' || decoded == '_' || unicode_ident::is_xid_start(decoded)
+            let code = unicode_escape(&mut chars)?;
+            if strict {
+                let decoded = char::from_u32(code)?;
+                let valid = if name.is_empty() {
+                    decoded == '$' || decoded == '_' || is_id_start(decoded)
+                } else {
+                    decoded == '$'
+                        || decoded == '\u{200c}'
+                        || decoded == '\u{200d}'
+                        || is_id_continue(decoded)
+                };
+                valid.then_some(decoded)
             } else {
-                decoded == '$'
-                    || decoded == '\u{200c}'
-                    || decoded == '\u{200d}'
-                    || unicode_ident::is_xid_continue(decoded)
-            };
-            valid.then_some(decoded)
+                // Not a name anyone reads: any code point stands in.
+                Some(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER))
+            }
         } else if raw_char(c) && !(name.is_empty() && c.is_ascii_digit()) {
             Some(c)
         } else {
@@ -1590,6 +1634,56 @@ mod import_scan_tests {
             let src = format!("import {{ a, {bad}, c }} from \"node:buffer\";");
             assert_eq!(scanned(&src, "node:buffer"), names(&["a"]), "{bad}");
         }
+    }
+
+    /// The `{` of a `\u{...}` escape in a default binding is part of the name,
+    /// not the start of the import list: the names after the binding are still
+    /// the list's.
+    #[test]
+    fn an_escaped_default_binding_does_not_start_the_import_list() {
+        let src = r#"import \u{20BB7}, { join, "a b" as x } from "node:path";"#;
+        assert_eq!(
+            scanned(src, "node:path"),
+            names(&["default", "join", "a b"])
+        );
+        // The same with the escape written with four digits, and with a name
+        // that goes on after it.
+        let src = r#"import Gr\u00F6\u00DFe, { join } from "node:path";"#;
+        assert_eq!(scanned(src, "node:path"), names(&["default", "join"]));
+        let src = r#"import \u{20BB7}bc, { join } from "node:path";"#;
+        assert_eq!(scanned(src, "node:path"), names(&["default", "join"]));
+    }
+
+    /// The same default binding in front of a namespace import: the namespace is
+    /// still taken whole, so the stub gives it every member.
+    #[test]
+    fn an_escaped_default_binding_does_not_hide_the_namespace_after_it() {
+        let src = r#"import \u{20BB7}, * as ns from "node:path";"#;
+        assert_eq!(scanned(src, "node:path"), names(&["default", "*"]));
+        let src = r#"import \u{20BB7}, * as \u{20BB7}ns from "node:path";"#;
+        assert_eq!(scanned(src, "node:path"), names(&["default", "*"]));
+    }
+
+    /// A name is valid as the language says it is: ID_Start and ID_Continue,
+    /// which admit characters that XID_Start and XID_Continue leave out, and
+    /// that a JavaScript parser accepts in a name written with an escape.
+    #[test]
+    fn an_escaped_name_may_hold_any_id_start_or_id_continue_character() {
+        // U+037A and U+FF9E start a name; U+309B and U+FE70 continue one.
+        let src = r#"import { \u037Aab, \uFF9Ex, c\u309B, d\uFE70e } from "node:buffer";"#;
+        assert_eq!(
+            scanned(src, "node:buffer"),
+            names(&["\u{37a}ab", "\u{ff9e}x", "c\u{309b}", "d\u{fe70}e"])
+        );
+    }
+
+    /// A local alias never reaches the stub, so what it is made of is not
+    /// checked: an escape in it, valid or not as a character, does not hide the
+    /// names around it.
+    #[test]
+    fn an_escaped_local_alias_is_not_checked_and_does_not_hide_the_names() {
+        let src = r#"import { a as b\u{10FFFF}c, d, e as \u0301f, g } from "node:buffer";"#;
+        assert_eq!(scanned(src, "node:buffer"), names(&["a", "d", "e", "g"]));
     }
 
     #[test]
