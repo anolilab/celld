@@ -91,12 +91,6 @@ impl Drop for ThreadSlot {
     }
 }
 
-fn throw_range_error(scope: &mut v8::PinScope, text: &str) {
-    let message = v8::String::new(scope, text).unwrap();
-    let exception = v8::Exception::range_error(scope, message);
-    scope.throw_exception(exception);
-}
-
 #[derive(serde::Deserialize)]
 struct SelectorConfig {
     selector: String,

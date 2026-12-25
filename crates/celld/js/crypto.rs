@@ -1811,13 +1811,10 @@ pub(super) fn op_node_pbkdf2(
     let iterations = args.get(3).uint32_value(scope).unwrap_or(0).max(1);
     let keylen = args.get(4).uint32_value(scope).unwrap_or(0) as usize;
     if keylen > MAX_KDF_OUTPUT {
-        let message = v8::String::new(
+        throw_range_error(
             scope,
             &format!("PBKDF2 output of {keylen} bytes exceeds the limit of {MAX_KDF_OUTPUT}"),
-        )
-        .unwrap();
-        let exception = v8::Exception::range_error(scope, message);
-        scope.throw_exception(exception);
+        );
         return;
     }
     let out = dispatch_digest!(
