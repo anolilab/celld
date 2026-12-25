@@ -18,6 +18,8 @@ pub(crate) struct Shell {
     pub failing_restores: BTreeSet<CellId>,
     /// Cells whose same-epoch resume fails while every other restore works.
     pub failing_resumes: BTreeSet<CellId>,
+    /// Runtime starts of these cells fail, as when the application will not load.
+    pub failing_starts: BTreeSet<CellId>,
     next_request: RequestId,
     /// The monotonic and wall clock, in milliseconds, advanced per event.
     pub now: u64,
@@ -37,6 +39,7 @@ impl Shell {
             owners: BTreeMap::new(),
             failing_restores: BTreeSet::new(),
             failing_resumes: BTreeSet::new(),
+            failing_starts: BTreeSet::new(),
             next_request: 1,
             now: 1_000_000,
         }
@@ -62,6 +65,7 @@ impl Shell {
             owners: BTreeMap::new(),
             failing_restores: BTreeSet::new(),
             failing_resumes: BTreeSet::new(),
+            failing_starts: BTreeSet::new(),
             next_request: 1,
             now: 1_000_000,
         };
@@ -209,12 +213,16 @@ impl Shell {
                         })
                     },
                 },
-                Effect::StartRuntime { op, .. } => Event::RuntimeStarted {
+                Effect::StartRuntime { op, cell, .. } => Event::RuntimeStarted {
                     now_mono_ms: self.now,
                     op,
                     isolate: None,
                     generation: 0,
-                    result: Ok(()),
+                    result: if self.failing_starts.contains(&cell) {
+                        Err(Failure::Definite)
+                    } else {
+                        Ok(())
+                    },
                 },
                 Effect::Publish { op, .. } => Event::Published { op, result: Ok(()) },
                 _ => unreachable!("only answerable effects are selected"),

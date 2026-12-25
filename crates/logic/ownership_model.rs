@@ -82,6 +82,13 @@
 //! - A forwarded request is not delivered: a request that routes to another
 //!   node ends there.
 //! - Alarms, websockets and the capacity lookup are not driven.
+//! - A runtime start fails only as a budgeted fault of the first starts of the
+//!   run, which fall on a fresh or restored file and never on a swap. The file
+//!   is marked as one that did not open, and the stop that follows removes it
+//!   in one step. The invariants are that no process parks the cell with its
+//!   database open, and that nothing uploads a file that did not open. A start
+//!   that fails after rows were written at its epoch, and a file left by a
+//!   crashed predecessor, are not explored.
 //! - A preserved restart runs through the core's lease start and its local
 //!   resume, but the predecessor's quiesce is one step, taken only when every
 //!   row its log holds is already in the bucket.
@@ -169,6 +176,11 @@ pub(crate) enum ShellMutant {
     /// A node of an older binary does not refuse a missing record next to the
     /// marker, which real older code does: its listing finds the key.
     LegacyIgnoresMarker,
+    /// The stop of a failed start proves the file that did not open, as a
+    /// cleanup does, instead of removing it.
+    FailedStartUploads,
+    /// The stop of a failed start leaves its database open.
+    FailedStartLeavesOpen,
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +196,10 @@ pub(crate) struct ModelConfig {
     pub drains: u8,
     pub preserved: u8,
     pub flushes: u8,
+    /// How many runtime starts fail, the first ones of the run: the file will
+    /// not open. A failed start stops the runtime and removes the file without
+    /// a capture.
+    pub start_failures: u8,
     /// Nodes may renew their leases, and a renewal that finds its lease
     /// fenced ends the process.
     pub renew: bool,
@@ -211,6 +227,7 @@ impl ModelConfig {
             drains: 0,
             preserved: 0,
             flushes: 0,
+            start_failures: 0,
             renew: false,
             token: TokenKind::PerWrite,
             durability: Durability::Mixed,
@@ -398,6 +415,13 @@ struct Local {
     epoch: Epoch,
     rows: BTreeSet<WriteId>,
     unproven: BTreeSet<WriteId>,
+    /// A restore or a resume opened the database, and no stop has closed it.
+    /// Nothing but a stop closes it, and a cell that is not running holds none
+    /// open.
+    open: bool,
+    /// The runtime failed to start on this file, which is how a damaged file
+    /// shows itself: nothing may certify it, so an upload of it is a defect.
+    unopened: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -457,6 +481,7 @@ struct Budget {
     drains: u8,
     preserved: u8,
     flushes: u8,
+    start_failures: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1017,15 +1042,64 @@ impl Ownership {
                     answered: false,
                 });
             }
-            Effect::StartRuntime { op, .. } => queue.push(Event::RuntimeStarted {
-                now_mono_ms: 0,
-                op,
-                isolate: None,
-                generation: 0,
-                result: Ok(()),
-            }),
+            Effect::StartRuntime { op, .. } => {
+                let fails = world.budget.start_failures > 0;
+                if fails {
+                    world.budget.start_failures -= 1;
+                    labels.push("start_failed");
+                    if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                        local.unopened = true;
+                    }
+                }
+                queue.push(Event::RuntimeStarted {
+                    now_mono_ms: 0,
+                    op,
+                    isolate: None,
+                    generation: 0,
+                    result: if fails {
+                        Err(Failure::Definite)
+                    } else {
+                        Ok(())
+                    },
+                });
+            }
             Effect::Publish { op, .. } => queue.push(Event::Published { op, result: Ok(()) }),
-            Effect::StopRuntime { op, .. } => queue.push(Event::RuntimeStopped { op }),
+            Effect::StopRuntime {
+                op, epoch, cause, ..
+            } => {
+                if self.cfg.mutant == ShellMutant::FailedStartLeavesOpen
+                    && matches!(cause, StopCause::StartFailed { .. })
+                {
+                    // The database stays open: the stop reports without
+                    // closing it, and the file is not removed.
+                    if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                        local.open = true;
+                    }
+                    queue.push(Event::RuntimeStopped { op });
+                    return;
+                }
+                match cause {
+                    // A stop that proves the database durable before it closes it.
+                    StopCause::Cleanup | StopCause::StartFailed { after_swap: true } => {
+                        self.upload_local(world, node, epoch);
+                    }
+                    // The application never ran at this epoch: the file is
+                    // removed, and nothing is captured from it.
+                    StopCause::StartFailed { after_swap: false } => {
+                        if self.cfg.mutant == ShellMutant::FailedStartUploads {
+                            self.upload_local(world, node, epoch);
+                        }
+                        if let Some(proc) = world.procs[node].as_mut() {
+                            proc.local = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                    local.open = false;
+                }
+                queue.push(Event::RuntimeStopped { op });
+            }
             Effect::EnsureDurable { op, epoch, .. } => {
                 // An eviction's proof: everything committed is in the bucket.
                 if self.cfg.mutant != ShellMutant::ReleaseWithoutFlush {
@@ -1109,6 +1183,12 @@ impl Ownership {
         }
         let rows: Vec<_> = local.rows.iter().copied().collect();
         local.unproven.clear();
+        if local.unopened {
+            world.ghost.violations.push(Violation::new(
+                "uploaded_unopened_database",
+                format!("node {node} uploaded epoch {epoch} from a database that did not open"),
+            ));
+        }
         for row in rows {
             Self::put_bucket(world, epoch, row, author);
         }
@@ -1265,6 +1345,9 @@ impl Ownership {
                 let proc = world.procs[node].as_mut().expect("proc");
                 if spec.resume.is_some() {
                     labels.push("resumed");
+                    if let Some(local) = proc.local.as_mut() {
+                        local.open = true;
+                    }
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
                         op,
@@ -1278,6 +1361,8 @@ impl Ownership {
                         epoch: spec.epoch,
                         rows: BTreeSet::new(),
                         unproven: BTreeSet::new(),
+                        open: true,
+                        unopened: false,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1322,6 +1407,8 @@ impl Ownership {
                         epoch: spec.epoch,
                         rows,
                         unproven: BTreeSet::new(),
+                        open: true,
+                        unopened: false,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1852,6 +1939,7 @@ impl Model for Ownership {
                 drains: self.cfg.drains,
                 preserved: self.cfg.preserved,
                 flushes: self.cfg.flushes,
+                start_failures: self.cfg.start_failures,
             },
             ghost: Ghost::default(),
         };
@@ -2072,6 +2160,7 @@ impl Model for Ownership {
                 next.pred_log_sealed = sealed;
                 next.local = old.local.map(|mut local| {
                     local.unproven.clear();
+                    local.open = false;
                     local
                 });
                 if let (Some(epoch), Some(_)) = (epoch, next.local.as_ref()) {
@@ -2194,6 +2283,19 @@ impl Model for Ownership {
 
     fn check(&self, world: &World) -> Vec<Violation> {
         let mut found = world.ghost.violations.clone();
+        for (node, proc) in world.procs.iter().enumerate() {
+            let Some(proc) = proc else { continue };
+            let parked = matches!(
+                proc.state.phase(CELL),
+                Some(Phase::Dormant { .. } | Phase::Inactive)
+            );
+            if parked && proc.local.as_ref().is_some_and(|local| local.open) {
+                found.push(Violation::new(
+                    "open_database_in_parked_cell",
+                    format!("node {node} parked the cell with its database still open"),
+                ));
+            }
+        }
         // A record that this build wrote names a claim or says that proof exists. The
         // mutant that writes no marker at all is judged by what it allows instead.
         if self.cfg.mutant != ShellMutant::NoMarker

@@ -1506,13 +1506,18 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
-        if deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline) {
+        // A proof that cannot succeed is given up at once, not at the deadline.
+        let refused = error
+            .downcast_ref::<crate::replication::ProofRefused>()
+            .is_some();
+        if deadline_mono_ms.is_some_and(|deadline| refused || crate::asyncrt::mono_ms() >= deadline)
+        {
             tracing::warn!(
                 event,
                 %cell,
                 epoch,
                 %error,
-                "the host did not release the cell before the deadline; restarting it in place"
+                "the host did not release the cell before the deadline; giving up on the stop"
             );
             return CompletedEffect::plain(Event::RuntimeStopFailed { op });
         }
@@ -4328,6 +4333,9 @@ impl Actor {
                         self.eviction_abandons.insert(op, signal.clone());
                         signal
                     });
+                    let deadline_mono_ms = bounded.then(|| {
+                        crate::asyncrt::mono_ms().saturating_add(self.operation_deadline_ms)
+                    });
                     let stop_mode = match cause {
                         StopCause::Evict { rebalance } => crate::runtime::StopMode::Evict {
                             retained: match (rebalance, self.resume_dormant_local) {
@@ -4338,6 +4346,12 @@ impl Actor {
                             abandon,
                         },
                         StopCause::Cleanup => crate::runtime::StopMode::Rebase,
+                        StopCause::StartFailed { after_swap } => {
+                            crate::runtime::StopMode::FailedStart {
+                                prove: after_swap,
+                                deadline_mono_ms,
+                            }
+                        }
                         StopCause::Fence => crate::runtime::StopMode::CloseInPlace,
                         StopCause::Reset => crate::runtime::StopMode::Discard,
                         StopCause::Swap => unreachable!("generation swaps return above"),
@@ -4354,9 +4368,6 @@ impl Actor {
                         // which uses `asyncrt::blocking`, this work is off the core but
                         // not isolated from other runtime work.
                         let released = cell.clone();
-                        let deadline_mono_ms = bounded.then(|| {
-                            crate::asyncrt::mono_ms().saturating_add(self.operation_deadline_ms)
-                        });
                         out.spawn_detached(report_stopped_when_released(
                             op,
                             cell,
@@ -4825,3 +4836,7 @@ mod lost_record_claim_tests;
 #[cfg(test)]
 #[path = "actor/ingress_handoff_tests.rs"]
 mod ingress_handoff_tests;
+
+#[cfg(test)]
+#[path = "actor/stop_retry_tests.rs"]
+mod stop_retry_tests;

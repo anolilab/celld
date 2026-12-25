@@ -353,12 +353,27 @@ pub struct FetchRequest<'a> {
     pub request_id: Option<RequestId>,
 }
 
-static DO_CALL_CANCELS: OnceLock<
-    std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>>,
-> = OnceLock::new();
-fn do_call_cancels(
-) -> &'static std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>> {
+/// The calls that an `AbortSignal` can cancel, by the id the harness holds for
+/// each, with the isolate that made the call. An id names a call to the isolate
+/// that made it and to no other: the process-wide prefix of the ids says
+/// nothing about who may cancel.
+type DoCallCancels = std::sync::Mutex<HashMap<RequestId, (u64, tokio::sync::oneshot::Sender<()>)>>;
+static DO_CALL_CANCELS: OnceLock<DoCallCancels> = OnceLock::new();
+fn do_call_cancels() -> &'static DoCallCancels {
     DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Make `request_id` cancellable by the calling isolate.
+fn register_do_call_cancel(
+    scope: &mut v8::PinScope,
+    request_id: RequestId,
+    cancel: tokio::sync::oneshot::Sender<()>,
+) {
+    let owner = isolate_owner(scope);
+    do_call_cancels()
+        .lock()
+        .unwrap()
+        .insert(request_id, (owner, cancel));
 }
 
 enum RpcSignalState {
@@ -430,17 +445,43 @@ impl Drop for DoCallCancelGuard {
         let Some(request) = self.0.take() else {
             return;
         };
-        if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&request) {
+        if let Some((_, cancel)) = do_call_cancels().lock().unwrap().remove(&request) {
             let _ = cancel.send(());
         }
     }
 }
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
-static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
-fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
+/// The armed timers by id, with the isolate that armed each: an id is a number
+/// the caller writes, and cancels the timer of the isolate that made it only.
+type TimerCancels = std::sync::Mutex<HashMap<u64, (u64, tokio::sync::oneshot::Sender<()>)>>;
+static TIMER_CANCELS: OnceLock<TimerCancels> = OnceLock::new();
+fn timer_cancels() -> &'static TimerCancels {
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Arm the timer `timer_id` for the calling isolate. An id another isolate has
+/// armed is in use, and is left as it is.
+fn arm_timer(
+    scope: &mut v8::PinScope,
+    timer_id: u64,
+    cancel: tokio::sync::oneshot::Sender<()>,
+) -> bool {
+    let owner = isolate_owner(scope);
+    let mut timers = timer_cancels().lock().unwrap();
+    if timers
+        .get(&timer_id)
+        .is_some_and(|(armed_by, _)| *armed_by != owner)
+    {
+        return false;
+    }
+    timers.insert(timer_id, (owner, cancel));
+    true
+}
+
+/// The calling isolate, as the owner of what it registers under an id.
+fn isolate_owner(scope: &mut v8::PinScope) -> u64 {
+    scope.get_slot::<LoaderOwner>().map_or(0, |owner| owner.id)
 }
 
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
@@ -1836,6 +1877,9 @@ pub struct WorkerConfig {
     /// isolate built from it carries the value as a slot, so its host calls
     /// resolve against the deployment graph it was built with.
     pub generation: crate::generation::GenerationId,
+    /// Whose HTMLRewriter thread allowance this configuration's isolates use,
+    /// when it is not their own script's: a loaded Worker takes its parent's.
+    thread_principal: Option<html_rewriter::ThreadPrincipal>,
     /// The external (`node:*`/`cloudflare:*`) imports of `src`.
     ///
     /// The scan walks the whole bundle, which an esbuild artifact makes
@@ -1973,6 +2017,7 @@ impl WorkerConfig {
             crons: Vec::new(),
             containers: Vec::new(),
             generation: 0,
+            thread_principal: None,
             main_imports,
             module_imports,
         }
@@ -2012,6 +2057,13 @@ impl WorkerConfig {
     /// Whether cells of `class` supervise a container.
     pub fn container_class(&self, class: &str) -> bool {
         self.containers.iter().any(|spec| spec.class_name == class)
+    }
+
+    /// Count this Worker's HTMLRewriter threads against `principal`, the
+    /// allowance of the script that loaded it.
+    fn with_thread_principal(mut self, principal: html_rewriter::ThreadPrincipal) -> Self {
+        self.thread_principal = Some(principal);
+        self
     }
 
     /// Stamp this Worker with the application generation it serves.
@@ -2819,7 +2871,17 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    let Ok(function) = internal_function(scope, "__retireInputGateContext") else {
+    call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
+}
+
+/// Refuse the calls of an event that wait for their place and have not
+/// started. The event goes on, and so does anything it holds.
+fn end_place_waits_js_context(scope: &mut v8::PinScope, context_id: u64) {
+    call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
+}
+
+fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) {
+    let Ok(function) = internal_function(scope, name) else {
         return;
     };
     let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
@@ -4005,6 +4067,15 @@ impl InFlight {
         self.background.is_some()
     }
 
+    /// Is a call of this event still waiting for its place in a cell's line?
+    /// Nothing but that call holds the event once it has answered, and the
+    /// budget of its `waitUntil` work bounds it too.
+    pub(crate) fn has_keep_alive(&self) -> bool {
+        // An event whose operations were rejected has ended its waiting calls
+        // with them; the operation itself is dropped a turn later.
+        self.context.keep_alive.load(Ordering::Acquire) > 0 && self.context.ended().is_none()
+    }
+
     /// The most `waitUntil` work may run after the reply is released, for
     /// the event it is bounded for. `None` for an event bounded elsewhere or
     /// not at all.
@@ -4034,7 +4105,7 @@ impl InFlight {
     /// yet answered, or one the output gate still holds. A slow gate is not
     /// the work's time.
     pub fn background_left(&mut self, background: Duration, handler: Duration) -> Option<Duration> {
-        if !self.answered() || self.background.is_none() {
+        if !self.answered() || (self.background.is_none() && !self.has_keep_alive()) {
             return None;
         }
         let limit = self.background_limit(background, handler)?;
@@ -6302,6 +6373,12 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     entry.ring_when_background_settles(tc);
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
+    } else if entry.background.is_none() && entry.has_keep_alive() {
+        // The client is gone, and a call of the event that has not started must
+        // not run later, for a client that retries would write twice. A call
+        // given to `waitUntil` is work the event was asked to finish, and a gate
+        // the event holds is its own to finish.
+        end_place_waits_js_context(tc, entry.context.continuation_id().unwrap_or_default());
     }
     drop(guard);
     // The reason is set here, inside the turn: the write delta it carries
@@ -6547,6 +6624,9 @@ impl Worker {
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
         isolate.set_slot(crate::generation::GenerationTag(config.generation));
+        isolate.set_slot(config.thread_principal.clone().unwrap_or_else(|| {
+            html_rewriter::ThreadPrincipal::new(script_name, config.generation)
+        }));
         // Retains the config so `/bundle` can project it later. Nothing is
         // walked or copied here: a worker that never reads its own bundle pays
         // only this `Arc` clone.
@@ -6892,6 +6972,27 @@ impl Worker {
         locker
             .get_slot::<Arc<HeapLimitState>>()
             .map(|state| state.external_nudges.load(Ordering::Relaxed))
+    }
+
+    /// Run a snippet in this isolate with the internals bound as `__celld`
+    /// and the host ops as parameters, the position of code that holds them.
+    /// Answers what it returned, or the exception it threw, as text.
+    #[cfg(test)]
+    pub(crate) fn eval_internal_for_test(&mut self, body: &str) -> String {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        match run_internal_snippet(tc, body) {
+            Some(value) => value.to_rust_string_lossy(tc),
+            None => tc
+                .exception()
+                .map(|error| error.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "the snippet did not compile".to_string()),
+        }
     }
 
     /// Collect objects left by cell adoption after an isolate becomes full.
@@ -7520,6 +7621,7 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__op_keep_alive" => op_keep_alive,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -7637,6 +7739,14 @@ fn op_queue_dispatch(
     let envelope = args.get(2).to_rust_string_lossy(scope);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Queue);
     let cell = gate.cell_scope().map(str::to_string).unwrap_or_default();
+    // A batch is handed to its consumer from the cell of the queue it leaves, so
+    // the running cell must be that queue's.
+    if cell != crate::engine_api::queue_cell_scope(&queue) {
+        return loader_throw(
+            scope,
+            "Queue dispatch names a queue other than the running cell's",
+        );
+    }
     let request = match crate::queue_policy::dispatch_request(
         current_generation(scope),
         cell,
@@ -7702,6 +7812,14 @@ fn current_generation(scope: &mut v8::PinScope) -> crate::generation::Generation
         .unwrap_or(0)
 }
 
+/// The entrypoint name and props a service route carries, as the declared-route
+/// check reads them. A route with no entrypoint carries no props.
+fn entrypoint_route(entrypoint: &Option<crate::WorkerFetchEntrypoint>) -> (Option<&str>, &[u8]) {
+    entrypoint.as_ref().map_or((None, &[]), |entrypoint| {
+        (Some(entrypoint.name.as_str()), entrypoint.props.as_slice())
+    })
+}
+
 fn op_svc_rpc(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -7713,6 +7831,10 @@ fn op_svc_rpc(
     }
     let script = args.get(0).to_rust_string_lossy(scope);
     let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let props = view_bytes(args.get(4)).unwrap_or_default();
+    if !scoping::may_call_service(scope, &script, Some(&entrypoint), &props) {
+        return;
+    }
     let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(path) => path,
         Err(error) => return loader_throw(scope, &format!("service RPC path is invalid: {error}")),
@@ -7726,7 +7848,6 @@ fn op_svc_rpc(
             args: view_bytes(call_args).unwrap_or_default(),
         }
     };
-    let props = view_bytes(args.get(4)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let request = SvcRpcReq {
@@ -7789,6 +7910,10 @@ fn op_svc_call_impl(
             name: entrypoint_arg.to_rust_string_lossy(scope),
             props,
         });
+    let (name, props) = entrypoint_route(&entrypoint);
+    if !scoping::may_call_service(scope, &script, name, props) {
+        return;
+    }
     let body = if stream_arg.is_number() {
         RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
     } else {
@@ -7830,10 +7955,7 @@ fn op_svc_call_impl(
     let (request_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
+        register_do_call_cancel(scope, request_id, cancel_sender);
         (
             Some(request_id),
             Some(cancel_receiver),
@@ -7986,6 +8108,23 @@ fn take_loader_owner(owner: &LoaderOwner) -> Vec<tokio::sync::watch::Receiver<Lo
         .collect()
 }
 
+/// The load state of the loaded Worker `id`, if this isolate loaded it. An id is
+/// a number the harness holds for the Worker it loaded, but a script can write
+/// down any number, so the host answers only for the entries this isolate's own
+/// loads made: another isolate's id behaves like an unknown one.
+fn own_loaded_worker(
+    scope: &mut v8::PinScope,
+    id: u64,
+) -> Option<tokio::sync::watch::Receiver<LoaderState>> {
+    let owner = scope.get_slot::<LoaderOwner>()?.clone();
+    loader_registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|entry| entry.owner == owner)
+        .map(|entry| entry.state.clone())
+}
+
 // Bound live Dynamic Workers so a runaway loader cannot exhaust isolates.
 // Keep admission policy inside the registry: a caller-selected bound would let
 // different entry points disagree about how much process capacity remains.
@@ -8026,6 +8165,12 @@ fn admit_loaded_worker(
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
     let message = v8::String::new(scope, message).unwrap();
     let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
+}
+
+fn throw_range_error(scope: &mut v8::PinScope, message: &str) {
+    let message = v8::String::new(scope, message).unwrap();
+    let exception = v8::Exception::range_error(scope, message);
     scope.throw_exception(exception);
 }
 
@@ -8219,9 +8364,16 @@ fn op_loader_load(
             let Some(props) = view_bytes(props_value) else {
                 return loader_throw(scope, "worker loader: env capability props are not bytes");
             };
+            // The route table is the harness's, but the script it names crosses
+            // from application code: only a service the loading Worker may call
+            // can be handed on to the loaded one.
+            let route_script = script_value.to_rust_string_lossy(scope);
+            if !scoping::may_call_service(scope, &route_script, entrypoint.as_deref(), &props) {
+                return;
+            }
             total_size = total_size.saturating_add(props.len());
             routes.push(LoaderEnvRoute {
-                script: script_value.to_rust_string_lossy(scope),
+                script: route_script,
                 entrypoint,
                 props,
             });
@@ -8280,6 +8432,10 @@ fn op_loader_load(
                 )
             }
         };
+        let (name, props) = entrypoint_route(&entrypoint);
+        if !scoping::may_call_service(scope, &route.script, name, props) {
+            return;
+        }
         EgressPolicy::Broker(OutboundBroker {
             generation,
             script: route.script,
@@ -8289,6 +8445,10 @@ fn op_loader_load(
     let owner = scope
         .get_slot::<LoaderOwner>()
         .expect("Worker isolate has a Loader owner")
+        .clone();
+    let thread_principal = scope
+        .get_slot::<html_rewriter::ThreadPrincipal>()
+        .expect("Worker isolate has a thread principal")
         .clone();
     // Honor the WorkerCode's declared compatibility (workerd worker_compat
     // reads snake_case keys); Code Mode workers keep RPC on regardless.
@@ -8320,6 +8480,7 @@ fn op_loader_load(
         .into_dynamic_worker()
         .with_main_module_name(main.to_string())
         .with_generation(generation)
+        .with_thread_principal(thread_principal)
         .with_egress(egress)
         .with_resource_limits(limits)
         .with_tail_reporting(tail_reporting)
@@ -8409,10 +8570,7 @@ fn op_loader_fetch(
     let (cancel_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
+        register_do_call_cancel(scope, request_id, cancel_sender);
         (
             Some(request_id),
             Some(cancel_receiver),
@@ -8434,11 +8592,9 @@ fn op_loader_fetch(
         },
         None => RequestBodyGuard::of(&body),
     };
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
+    let Some(loaded) = own_loaded_worker(scope, id) else {
+        return loader_throw(scope, "worker loader: unknown worker");
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let stream_service = http_stream_service();
     let ws_owner = websocket::ws_caller(scope).owner;
@@ -8449,8 +8605,7 @@ fn op_loader_fetch(
         // caller's writes are proven makes every effect of the loaded worker
         // trail that proof, as a service-binding call already does.
         await_egress_gate(gate).await?;
-        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded_worker_slot(state).await?;
+        let slot = loaded_worker_slot(loaded).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
             queued_at: Instant::now(),
@@ -8542,17 +8697,14 @@ fn op_loader_rpc(
     // value is an unbounded per-call allocation in the host. The harness checks
     // nothing here: it runs in the calling worker's isolate beside the
     // application's code, so only this op can bound the value.
-    let loaded = loader_registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|entry| entry.state.clone());
+    let Some(loaded) = own_loaded_worker(scope, id) else {
+        return loader_throw(scope, "worker loader: unknown worker");
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let async_id = asyncrt::enqueue(async move {
         // The same rule as `op_loader_fetch`: the call carries cell state.
         await_egress_gate(gate).await?;
-        let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
-        let slot = loaded_worker_slot(state).await?;
+        let slot = loaded_worker_slot(loaded).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Rpc {
             entrypoint,
@@ -8712,17 +8864,14 @@ enum FacetHost {
 
 impl FacetHost {
     /// Resolved in the op, while the root's turn names its slot.
-    fn of(loader: u64) -> Result<Self, String> {
+    fn of(scope: &mut v8::PinScope, loader: u64) -> Result<Self, String> {
         if loader == OWN_SCRIPT_LOADER {
             return crate::pool::current_slot()
                 .map(Self::Own)
                 .ok_or_else(|| "facet: no isolate runs this turn".to_string());
         }
-        loader_registry()
-            .lock()
-            .unwrap()
-            .get(&loader)
-            .map(|entry| Self::Loaded(entry.state.clone()))
+        own_loaded_worker(scope, loader)
+            .map(Self::Loaded)
             .ok_or_else(|| "worker loader: unknown worker".to_string())
     }
 
@@ -9034,11 +9183,14 @@ fn op_facet_rpc(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = match FacetHost::of(scope, loader) {
+        Ok(host) => host,
+        Err(error) => return loader_throw(scope, &error),
+    };
     let trace = current_trace_context(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
-            host?,
+            host,
             FacetStart {
                 class_name,
                 parent_scope,
@@ -9137,13 +9289,16 @@ fn op_facet_fetch(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    let host = FacetHost::of(loader);
+    let host = match FacetHost::of(scope, loader) {
+        Ok(host) => host,
+        Err(error) => return loader_throw(scope, &error),
+    };
     let trace = current_trace_context(scope);
     let ws_owner = websocket::ws_caller(scope).owner;
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
-            host?,
+            host,
             FacetStart {
                 class_name,
                 parent_scope,
@@ -9209,7 +9364,10 @@ fn op_facet_abort(
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
-    let host = FacetHost::of(loader);
+    let host = match FacetHost::of(scope, loader) {
+        Ok(host) => host,
+        Err(error) => return loader_throw(scope, &error),
+    };
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
     // parent without storage has no record to drop and no facet below.
@@ -9222,7 +9380,6 @@ fn op_facet_abort(
             (parent.root_scope, parent.epoch, path)
         });
     let async_id = asyncrt::enqueue(async move {
-        let host = host?;
         let recorded = host.is_loaded_worker();
         let slot = host.slot().await?;
         const ABORTED: &str = "the Durable Object facet was aborted";
@@ -9445,7 +9602,20 @@ fn op_loader_drop(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(entry) = loader_registry().lock().unwrap().remove(&id) {
+    let Some(owner) = scope.get_slot::<LoaderOwner>().cloned() else {
+        return;
+    };
+    // Only an entry this isolate's own loads made: another isolate's id would
+    // free a Worker it does not hold.
+    let removed = {
+        let mut registry = loader_registry().lock().unwrap();
+        if registry.get(&id).is_some_and(|entry| entry.owner == owner) {
+            registry.remove(&id)
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = removed {
         // This op runs while the parent isolate is entered. The load state can
         // own the loaded isolate, and V8 forbids dropping one isolate while a
         // different isolate is entered on the same thread. Hand the final
@@ -9528,10 +9698,7 @@ fn op_do_call_impl(
     // can still disappear and drop this op before routing completes.
     let request_id = next_do_request_id();
     let (cancel_sender, cancel) = tokio::sync::oneshot::channel();
-    do_call_cancels()
-        .lock()
-        .unwrap()
-        .insert(request_id, cancel_sender);
+    register_do_call_cancel(scope, request_id, cancel_sender);
     let mut cancel_guard = DoCallCancelGuard::new(request_id);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);
     let request = DoCallReq {
@@ -9578,8 +9745,15 @@ fn op_do_call_cancel(
     let Some(request_id) = parse_request_id(&request_id) else {
         return;
     };
-    if let Some(cancel) = do_call_cancels().lock().unwrap().remove(&request_id) {
-        let _ = cancel.send(());
+    let owner = isolate_owner(scope);
+    let mut cancels = do_call_cancels().lock().unwrap();
+    if cancels
+        .get(&request_id)
+        .is_some_and(|(made_by, _)| *made_by == owner)
+    {
+        if let Some((_, cancel)) = cancels.remove(&request_id) {
+            let _ = cancel.send(());
+        }
     }
 }
 
@@ -9866,10 +10040,7 @@ fn op_fetch(
         let (request_id, cancel, cancel_guard) = if cancellable {
             let request_id = next_do_request_id();
             let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-            do_call_cancels()
-                .lock()
-                .unwrap()
-                .insert(request_id, cancel_sender);
+            register_do_call_cancel(scope, request_id, cancel_sender);
             (
                 Some(request_id),
                 Some(cancel_receiver),
@@ -9970,10 +10141,7 @@ fn op_fetch(
     let (request_id, cancel, cancel_guard) = if cancellable {
         let request_id = next_do_request_id();
         let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel();
-        do_call_cancels()
-            .lock()
-            .unwrap()
-            .insert(request_id, cancel_sender);
+        register_do_call_cancel(scope, request_id, cancel_sender);
         (
             Some(request_id),
             Some(cancel_receiver),
@@ -10132,6 +10300,9 @@ fn op_asset_fetch(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let script = args.get(0).to_rust_string_lossy(scope);
+    if !scoping::may_read_assets_of(scope, &script) {
+        return;
+    }
     let method = args.get(1).to_rust_string_lossy(scope);
     let url = args.get(2).to_rust_string_lossy(scope);
     let headers: Vec<(String, String)> =
@@ -10366,7 +10537,9 @@ fn op_timer(
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    if !arm_timer(scope, timer_id, cancel_tx) {
+        return loader_throw(scope, "timer id is in use");
+    }
     let id = asyncrt::enqueue(async move {
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
@@ -10377,6 +10550,78 @@ fn op_timer(
     });
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// One call waiting for its place, counted on the event whose code made it.
+/// That event is the one its budget bounds, whichever event's driver polls the
+/// operation.
+struct KeepAlive {
+    timer_id: u64,
+    context: Arc<IoContext>,
+}
+impl KeepAlive {
+    fn new(timer_id: u64, context: &Arc<IoContext>) -> Self {
+        context.keep_alive.fetch_add(1, Ordering::AcqRel);
+        Self {
+            timer_id,
+            context: context.clone(),
+        }
+    }
+}
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.context.keep_alive.fetch_sub(1, Ordering::AcqRel);
+        timer_cancels().lock().unwrap().remove(&self.timer_id);
+    }
+}
+
+/// `__op_keep_alive(id)`: an operation that keeps its event alive, even after
+/// its handler answered, until `__timer_cancel(id)` ends it. A call that waits
+/// for its place in a queue holds its event with it, as `waitUntil` would.
+fn op_keep_alive(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    // The wait counts as a queued claim on the cell's gate, which is what keeps
+    // an answered event whole while its call waits for its place.
+    let Some((context, owner_context)) = current_reaction_io_context(scope).zip(
+        operation_continuation_id(scope).and_then(|id| actor_runtime_state(scope).io_context(id)),
+    ) else {
+        let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+        rv.set(promise);
+        return;
+    };
+    // A call made in another event's turn keeps its own event whole as an
+    // origin claim does for a block, or the event retires with the call queued.
+    let origin = if Arc::ptr_eq(&context, &owner_context) {
+        None
+    } else {
+        let Some(claim) = context.claim_cross_entry_gate() else {
+            let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
+            rv.set(promise);
+            return;
+        };
+        Some(claim)
+    };
+    let queued = Queued::new(cell, owner_context.continuation_id());
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    if !arm_timer(scope, timer_id, cancel_tx) {
+        return loader_throw(scope, "timer id is in use");
+    }
+    // Counted for as long as the future lives, however it ends: an event cut
+    // at its budget drops the future without ever polling it to the end.
+    let counted = KeepAlive::new(timer_id, &context);
+    let id = asyncrt::enqueue_io_context(async move {
+        let _queued = queued;
+        let _origin = origin;
+        let _counted = counted;
+        let _ = cancel_rx.await;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.
@@ -10416,6 +10661,53 @@ fn return_gate_acquisition(
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
+/// Queued until taken or refused, either way once: the guard counts the
+/// event out when the future ends, however it ends.
+pub(crate) struct Queued {
+    cell: String,
+    owner: Option<u64>,
+}
+impl Queued {
+    pub(crate) fn new(cell: String, owner: Option<u64>) -> Self {
+        if let Some(owner) = owner {
+            *cell_gates()
+                .lock()
+                .unwrap()
+                .entry(cell.clone())
+                .or_default()
+                .queued
+                .entry(owner)
+                .or_default() += 1;
+            GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { cell, owner }
+    }
+}
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner else {
+            return;
+        };
+        let mut gates = cell_gates().lock().unwrap();
+        let remove = if let Some(gate) = gates.get_mut(&self.cell) {
+            if let Some(count) = gate.queued.get_mut(&owner) {
+                *count -= 1;
+                if *count == 0 {
+                    gate.queued.remove(&owner);
+                }
+            }
+            gate.is_unused()
+        } else {
+            false
+        };
+        if remove {
+            gates.remove(&self.cell);
+        }
+        drop(gates);
+        GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `__gate_acquire(scope)` — take the cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
@@ -10447,52 +10739,6 @@ fn op_gate_acquire(
     // The harness installs the driver before acquisition. A missing driver
     // is rejected above instead of transferring a stale block to its origin.
     let owner = owner_context.continuation_id();
-    // Queued until taken or refused, either way once: the guard counts the
-    // event out when the future ends, however it ends.
-    struct Queued {
-        cell: String,
-        owner: Option<u64>,
-    }
-    impl Queued {
-        fn new(cell: String, owner: Option<u64>) -> Self {
-            if let Some(owner) = owner {
-                *cell_gates()
-                    .lock()
-                    .unwrap()
-                    .entry(cell.clone())
-                    .or_default()
-                    .queued
-                    .entry(owner)
-                    .or_default() += 1;
-                GATE_ENGAGEMENTS.fetch_add(1, Ordering::Relaxed);
-            }
-            Self { cell, owner }
-        }
-    }
-    impl Drop for Queued {
-        fn drop(&mut self) {
-            let Some(owner) = self.owner else {
-                return;
-            };
-            let mut gates = cell_gates().lock().unwrap();
-            let remove = if let Some(gate) = gates.get_mut(&self.cell) {
-                if let Some(count) = gate.queued.get_mut(&owner) {
-                    *count -= 1;
-                    if *count == 0 {
-                        gate.queued.remove(&owner);
-                    }
-                }
-                gate.is_unused()
-            } else {
-                false
-            };
-            if remove {
-                gates.remove(&self.cell);
-            }
-            drop(gates);
-            GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
     let mut origin = if Arc::ptr_eq(&context, &owner_context) {
         None
     } else {
@@ -10652,8 +10898,15 @@ fn op_timer_cancel(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    if let Some(cancel) = timer_cancels().lock().unwrap().remove(&timer_id) {
-        let _ = cancel.send(());
+    let owner = isolate_owner(scope);
+    let mut timers = timer_cancels().lock().unwrap();
+    if timers
+        .get(&timer_id)
+        .is_some_and(|(armed_by, _)| *armed_by == owner)
+    {
+        if let Some((_, cancel)) = timers.remove(&timer_id) {
+            let _ = cancel.send(());
+        }
     }
 }
 
@@ -11653,6 +11906,10 @@ pub struct IoContext {
     /// A Dynamic Worker's tail delivery is registered as this event's
     /// `waitUntil` work.
     carries_tail_delivery: AtomicBool,
+    /// Calls of this event waiting for their place in a cell's line. Each is
+    /// counted while its keep-alive operation lives, so the event is bounded
+    /// like one with `waitUntil` work once it has answered.
+    keep_alive: AtomicUsize,
     /// The id the bell is registered under in `ActorRuntimeState`, once it is.
     background_bell_id: OnceLock<u64>,
     /// Why this event ended with its operations rejected, once it has. See
@@ -11895,6 +12152,7 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
             carries_tail_delivery: AtomicBool::new(false),
+            keep_alive: AtomicUsize::new(0),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
@@ -11939,6 +12197,7 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
             carries_tail_delivery: AtomicBool::new(false),
+            keep_alive: AtomicUsize::new(0),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
@@ -13159,6 +13418,8 @@ pub mod bootstrap;
 pub mod modules;
 #[cfg(test)]
 mod ratelimit_tests;
+#[cfg(test)]
+mod rewriter_thread_tests;
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,

@@ -3,6 +3,72 @@
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
 // JavaScript program and belongs in a .js file, like the rest of src/js/.
+// The tables below, which hold routes, stubs, gates and host ids, are read and
+// written only through these captured primitives. Application code runs in
+// this realm and can replace the methods of the collection prototypes; a call
+// through a prototype would pass the table itself to that code. The host
+// checks each route it receives as well (see `scoping.rs`).
+const __primReflectApply = Reflect.apply;
+const __primWeakMapGet = WeakMap.prototype.get;
+const __primWeakMapHas = WeakMap.prototype.has;
+const __primWeakMapSet = WeakMap.prototype.set;
+const __weakGet = (map, key) => __primReflectApply(__primWeakMapGet, map, [key]);
+const __weakHas = (map, key) => __primReflectApply(__primWeakMapHas, map, [key]);
+const __weakSet = (map, key, value) =>
+  __primReflectApply(__primWeakMapSet, map, [key, value]);
+// The same for the Map, Set and WeakSet tables that hold host ids, stubs and
+// gates. A snapshot of a table is taken through `forEach`, which hands each
+// entry to a callback without the iterator protocol, and is read by index.
+const __primMapGet = Map.prototype.get;
+const __primMapSet = Map.prototype.set;
+const __primMapHas = Map.prototype.has;
+const __primMapDelete = Map.prototype.delete;
+const __primMapForEach = Map.prototype.forEach;
+const __primMapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const __primSetAdd = Set.prototype.add;
+const __primSetHas = Set.prototype.has;
+const __primSetDelete = Set.prototype.delete;
+const __primSetForEach = Set.prototype.forEach;
+const __primSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const __primWeakSetAdd = WeakSet.prototype.add;
+const __primWeakSetHas = WeakSet.prototype.has;
+const __mapGet = (map, key) => __primReflectApply(__primMapGet, map, [key]);
+const __mapSet = (map, key, value) => {
+  __primReflectApply(__primMapSet, map, [key, value]);
+  return map;
+};
+const __mapHas = (map, key) => __primReflectApply(__primMapHas, map, [key]);
+const __mapDelete = (map, key) => __primReflectApply(__primMapDelete, map, [key]);
+const __mapSize = (map) => __primReflectApply(__primMapSize, map, []);
+const __mapEntries = (map) => {
+  const out = [];
+  __primReflectApply(__primMapForEach, map, [(value, key) => {
+    out[out.length] = [key, value];
+  }]);
+  return out;
+};
+const __mapValues = (map) => {
+  const out = [];
+  __primReflectApply(__primMapForEach, map, [(value) => { out[out.length] = value; }]);
+  return out;
+};
+const __setAdd = (set, value) => {
+  __primReflectApply(__primSetAdd, set, [value]);
+  return set;
+};
+const __setHas = (set, value) => __primReflectApply(__primSetHas, set, [value]);
+const __setDelete = (set, value) => __primReflectApply(__primSetDelete, set, [value]);
+const __setSize = (set) => __primReflectApply(__primSetSize, set, []);
+const __setValues = (set) => {
+  const out = [];
+  __primReflectApply(__primSetForEach, set, [(value) => { out[out.length] = value; }]);
+  return out;
+};
+const __wsetAdd = (set, value) => {
+  __primReflectApply(__primWeakSetAdd, set, [value]);
+  return set;
+};
+const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -796,7 +862,13 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     // The server answered without upgrading. That is an ordinary response,
     // not a connection error, and it is returned unchanged.
     __sockets.delete(id);
-    const response = new Response(new Uint8Array(raw.body), {
+    // A body the host did not keep is not an empty one: reading it fails.
+    const body = raw.bodyError
+      ? new ReadableStream({
+        start: (controller) => controller.error(new TypeError(raw.bodyError)),
+      })
+      : new Uint8Array(raw.body);
+    const response = new Response(body, {
       status: raw.status,
       headers: raw.headers,
     });
@@ -1289,16 +1361,16 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
 const __clearTimer = (id) => {
-  const armed = __timers.get(id);
+  const armed = __mapGet(__timers, id);
   if (armed === undefined) return;
-  __timers.delete(id);
+  __mapDelete(__timers, id);
   __timer_cancel(armed);
 };
 globalThis.setTimeout = (cb, ms, ...a) => {
   const id = __timer_alloc();
-  __timers.set(id, id);
+  __mapSet(__timers, id, id);
   __op_timer(id, ms | 0).then(() => {
-    if (!__timers.delete(id)) return;
+    if (!__mapDelete(__timers, id)) return;
     cb(...a);
   });
   return id;
@@ -1307,13 +1379,13 @@ globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
   const delay = ms | 0;
   const arm = (armed) => {
-    __timers.set(id, armed);
+    __mapSet(__timers, id, armed);
     __op_timer(armed, delay).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
       // is on identity and not on the op alone.
-      if (__timers.get(id) !== armed) return;
+      if (__mapGet(__timers, id) !== armed) return;
       // Arm the next round before the callback runs. A `clearInterval`
       // inside the callback must end the interval, and arming after the
       // callback would undo it.
@@ -1432,6 +1504,8 @@ class SqlCursor {
   }
   [Symbol.iterator]() { return this; }
 }
+const __storageClosed = () =>
+  new Error("the Durable Object was reset; this event's storage is closed");
 class SqlStorage {
   // The state is what the abort guard in `exec` reads; a storage built
   // without one would bypass the guard silently.
@@ -1451,11 +1525,8 @@ class SqlStorage {
     this._storage._assertTransactionActive("sql.exec");
     // A callback that outlived its block runs on an object that was reset,
     // whose replacement uses the same connection: a statement from it
-    // would land in the replacement's state. The KV surface drops such
-    // writes silently; SQL refuses aloud, since a cursor can carry reads.
-    if (this._state._aborted) {
-      throw new Error("the Durable Object was reset; this event's storage is closed");
-    }
+    // would land in the replacement's state.
+    if (this._state._aborted) throw __storageClosed();
     const jsonBinds = [];
     const byteBinds = [];
     for (let index = 0; index < binds.length; index++) {
@@ -1612,7 +1683,7 @@ class DurableObjectStorage {
     this._transactionControl = transactionControl;
     if (!transactionRoot) {
       this._transactionSerial = 0;
-      this._transactionTail = Promise.resolve();
+      this._heldTail = undefined;
       this._transactionOwner = "";
       this._activeTransaction = null;
       this._activeSyncTransaction = null;
@@ -1630,6 +1701,10 @@ class DurableObjectStorage {
     return status;
   }
   _assertTransactionActive(operation) {
+    // Every operation passes here first, so nothing of a reset object reaches
+    // the connection its replacement uses, or the writes queued under its scope.
+    // `sync` says so in its own words.
+    if (operation !== "sync" && this._state?._aborted) throw __storageClosed();
     const status = this._transactionStatus();
     // workerd's wording, which applications match on.
     if (status === "committed")
@@ -1643,7 +1718,7 @@ class DurableObjectStorage {
     // An admitted put can resume after its boundary flushed and ended the
     // transaction. Its promise completes without flushing a later scope.
     if (this._transactionStatus()) return false;
-    if (this._state && this._state._aborted) return false;
+    if (this._state && this._state._aborted) throw __storageClosed();
     __storage_flush_pending_puts(this._scope);
     return true;
   }
@@ -1841,13 +1916,14 @@ class DurableObjectStorage {
       // workerd hands the callback nothing: the root's own methods write
       // inside the transaction, and a throw rolls it back.
       const value = f();
+      if (root._state?._aborted) throw __storageClosed();
       if (!control.rolledBack) {
         this._transactionCommit(savepoint);
         control.committed = true;
       }
       return value;
     } catch (error) {
-      if (!control.rolledBack) {
+      if (!control.rolledBack && !root._state?._aborted) {
         try {
           this._transactionRollback(savepoint);
           control.rolledBack = true;
@@ -1892,6 +1968,10 @@ class DurableObjectStorage {
       // savepoint, so ending this layer first would make SQLite release the
       // child's savepoint and let its continuation run against a false owner.
       await this._drainNestedTransactions(control);
+      // A reset object has ended its storage, rolled this transaction back and
+      // handed the connection on: neither a commit nor a rollback of this layer
+      // may touch it, and the savepoint names are the replacement's too.
+      if (root._state?._aborted) throw __storageClosed();
       if (!control.rolledBack) {
         this._transactionCommit(savepoint);
         control.committed = true;
@@ -1901,7 +1981,7 @@ class DurableObjectStorage {
       return value;
     } catch (error) {
       await this._drainNestedTransactions(control);
-      if (!control.rollbackPerformed) {
+      if (!control.rollbackPerformed && !root._state?._aborted) {
         // The flag records a rollback that happened, not one that was
         // attempted: a rollback that fails leaves the savepoint open, and a
         // later transaction on the same connection would commit its writes.
@@ -1958,8 +2038,11 @@ class DurableObjectStorage {
     }
     const root = this._transactionRoot;
     const owner = String(__io_context_id());
-    if (owner !== "" && root._transactionOwner === owner &&
-        root._activeTransaction !== null)
+    // The open transaction takes a call of its own event, and one a stub the
+    // transaction minted makes: either is part of it.
+    if (root._activeTransaction !== null &&
+        ((owner !== "" && root._transactionOwner === owner) ||
+          __carriesSection(root._scope)))
       return root._activeTransaction.transaction(f);
     // Workerd runs the callback under blockConcurrencyWhile: the input gate
     // shuts, so no other event starts in the object while the transaction is
@@ -1970,18 +2053,24 @@ class DurableObjectStorage {
     // rolls back and rejects, and must not reset the object the way a failed
     // critical section does.
     //
-    // The tail orders transactions one event starts concurrently, which the
-    // gate does not separate. Its slot is taken here, in call order: taken
-    // inside the block it would be taken in the order the gate woke the
-    // callers, which is not theirs to keep. It is released inside the block,
-    // when the callback has settled, and not when the block has: a second
-    // transaction the same event starts while the first runs rides the
-    // outer hold as a nested block, and the outer block waits for nested
-    // ones before it releases, so a slot held until the block's end would
-    // wait on itself.
-    const previous = root._transactionTail;
-    let release;
-    root._transactionTail = new Promise((resolve) => { release = resolve; });
+    // Every transaction and block that does not nest takes its place in one
+    // line, in call order, in `_blockConcurrencyWhile`, and runs when the places
+    // ahead of it are done. That keeps them in order, puts the call on the
+    // readiness gate at once, and keeps its event alive while it waits.
+    //
+    // The caller that holds the gate by a block of its own does not queue:
+    // callers waiting for the gate cannot start until it opens, and the block
+    // may wait on this very transaction. It nests under its own hold, after the
+    // transactions it nested before.
+    const state = root._state;
+    const nests = state._nests();
+    let release = () => {};
+    let previous = null;
+    if (nests) {
+      previous = root._heldTail;
+      const slot = new Promise((resolve) => { release = resolve; });
+      root._heldTail = slot;
+    }
     let control = null;
     let started = false;
     let abandoned = null;
@@ -1989,28 +2078,29 @@ class DurableObjectStorage {
       started = true;
       let ownsTransaction = false;
       try {
-        await previous;
-        // The block ended while this waited for its slot, or the object was
+        if (previous) await previous;
+        // The block ended while this waited for the gate, or the object was
         // reset under it by an enclosing block that failed: the caller has
         // its rejection and the gate is open again, so starting the
         // transaction now would run it beside whatever the object serves.
         if (abandoned !== null) return { error: abandoned };
         if (root._state._aborted) {
-          return { error: new Error("the Durable Object was reset before the transaction started") };
+          return { error: new Error(RESET_BEFORE_START) };
         }
         // A callback can compose a helper which reaches the root
         // `ctx.storage` handle instead of the transaction view. The input
         // gate excludes other events, but an event which entered before the
-        // gate closed can still be waiting for this slot. Keep the owner with
+        // gate closed can still be waiting for its place. Keep the owner with
         // the open transaction so only the callback's event takes the
-        // savepoint path; another event still waits on the tail.
-        root._transactionOwner = owner;
-        ownsTransaction = true;
+        // savepoint path; another event still waits in line.
         // The start is a host op that can fail like any other statement, and
         // a failure there is the transaction's to report, not the block's:
-        // a throw that escaped here would reset the object.
+        // a throw that escaped here would reset the object. A start that fails
+        // has opened nothing and leaves the open transaction's owner alone.
         try {
           const savepoint = this._transactionStart();
+          root._transactionOwner = owner;
+          ownsTransaction = true;
           control = this._newTransactionControl(savepoint);
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
@@ -2026,7 +2116,8 @@ class DurableObjectStorage {
     };
     let outcome;
     try {
-      outcome = await root._state.blockConcurrencyWhile(guarded);
+      outcome = await __with_input_gate_context(
+        () => state._blockConcurrencyWhile(guarded, nests));
     } catch (error) {
       // The block itself failed: its limit ended the callback while it still
       // ran, or the block ahead of it failed and this one never started. A
@@ -2043,7 +2134,8 @@ class DurableObjectStorage {
       // before the callback started holds nothing, so its slot is released
       // here or nothing ever would.
       abandoned = error;
-      if (control && !control.rolledBack && !control.committed) {
+      if (control && !control.rolledBack && !control.committed &&
+          !state._aborted) {
         try {
           if (control.pending.size === 0) control.rollback();
           control.rolledBack = true;
@@ -2109,6 +2201,17 @@ const __durableObjectRoutingError = (error) => {
 // `IoContext::makeReentryCallback`, and without it a callback the
 // block itself sent out could never come back.
 const __cellBlocks = new Map();
+// The record of the event that holds a block, if there is one.
+const __holderRecord = (block) =>
+  block === undefined ? undefined : __mapGet(block.events, block.holder);
+// The calls of a cell that wait for their place in its line and have taken no
+// gate yet, so no block record names them: scope -> their waits. The
+// retirement of an event ends the waits of its calls.
+const __cellWaits = new Map();
+const RETIRED_INITIALISATION =
+  "the event ended before the block that initialises the object ran";
+const RESET_BEFORE_START =
+  "the Durable Object was reset before the transaction started";
 const __blockEnter = (scope, event, owner) => {
   let settleReady;
   let rejectReady;
@@ -2125,23 +2228,23 @@ const __blockEnter = (scope, event, owner) => {
     settleReady,
     rejectReady,
   };
-  const block = __cellBlocks.get(scope);
+  const block = __mapGet(__cellBlocks, scope);
   if (block !== undefined) {
-    block.events.set(event, record);
+    __mapSet(block.events, event, record);
     return { block, record };
   }
   const fresh = {
     holder: null,
     events: new Map([[event, record]]),
   };
-  __cellBlocks.set(scope, fresh);
+  __mapSet(__cellBlocks, scope, fresh);
   return { block: fresh, record };
 };
 const __blockLeave = (scope, block, event) => {
-  if (!block.events.delete(event)) return;
+  if (!__mapDelete(block.events, event)) return;
   if (block.holder === event) block.holder = null;
-  if (block.events.size === 0 && __cellBlocks.get(scope) === block)
-    __cellBlocks.delete(scope);
+  if (__mapSize(block.events) === 0 && __mapGet(__cellBlocks, scope) === block)
+    __mapDelete(__cellBlocks, scope);
 };
 const __durableClassMeta = new WeakMap();
 let __nextFacetOwner = 1;
@@ -2151,7 +2254,7 @@ let __nextFacetOwner = 1;
 // and encodes its value before it creates the class.
 const __makeDurableObjectClass = (loadPromise, name, propsSc) => {
   const value = {};
-  __durableClassMeta.set(value, {
+  __weakSet(__durableClassMeta, value, {
     loadPromise,
     name: name === null || name === undefined ? "default" : String(name),
     propsSc,
@@ -2175,7 +2278,7 @@ const __makeLoopbackDurableObjectClass = (name) => {
     return __makeDurableObjectClass(
       loadPromise, name, __rpcOut(props === undefined ? {} : props, false));
   };
-  __durableClassMeta.set(specialize, {
+  __weakSet(__durableClassMeta, specialize, {
     loadPromise, name, propsSc: __rpcOut({}, false),
   });
   return specialize;
@@ -2217,7 +2320,7 @@ class DurableObjectFacets {
     const start = () => record.started ??= Promise.resolve(barrier)
       .then(getStartupOptions)
       .then(async (options) => {
-        const meta = __durableClassMeta.get(options?.class);
+        const meta = __weakGet(__durableClassMeta, options?.class);
         if (meta === undefined)
           throw new TypeError(
             "FacetStartupOptions.class must be a DurableObjectClass.");
@@ -2881,6 +2984,25 @@ class Container {
     return Promise.reject(new Error("interceptOutboundTcp() is not implemented in celld"));
   }
 }
+// The cell of each state that the harness made for an instance. `_scope` is a
+// property that application code can write, so it cannot say for which cell a
+// reset may act.
+const __stateCells = new WeakMap();
+// Rolls back whatever transaction is open on the connection of the state's cell.
+// The event that drives a reset can be another cell's, whose stub call the reset
+// cell answered, so the host is told that this one call acts for the cell. The
+// op is called directly with plain values, because no application code may run
+// while that holds.
+const __rollBackCell = (state) => {
+  const cell = __weakGet(__stateCells, state);
+  if (cell === undefined) throw new Error("this object has no storage to end");
+  __cell_delegate(cell, true);
+  try {
+    __storage_transaction_control(cell, "rollback", false, "");
+  } finally {
+    __cell_delegate(cell, false);
+  }
+};
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
@@ -2910,16 +3032,34 @@ class DurableObjectState {
   blockConcurrencyWhile(f) {
     // The native context binds the gate and its operations to one driver.
     // Its async continuations keep that driver even inside a foreign turn.
-    return __with_input_gate_context(() => this._blockConcurrencyWhile(f));
+    const nests = this._nests();
+    return __with_input_gate_context(() => this._blockConcurrencyWhile(f, nests));
   }
-  _blockConcurrencyWhile(f) {
+  // The one rule for nesting. A call nests under the block that holds the gate
+  // when it belongs to that block: it comes from the event whose caller opened
+  // it, or from a stub the block minted, which carries the block's token. The
+  // origin is the event whose code makes the call, whichever turn runs it:
+  // another event's turn can resume it. The driver of a turn is not that. Every
+  // other call takes its place in the line. It is read where the call is made,
+  // outside the wrapper that binds the gate, and a caller whose own origin
+  // cannot be read has ended, which the nested path refuses.
+  _nests() {
+    if (this._blockDepth === 0) return false;
+    const block = __mapGet(__cellBlocks, this._scope);
+    return __holderRecord(block) === undefined ||
+      String(__io_context_id()) === "" || __belongsToBlock(this._scope);
+  }
+  // A block nests under an open one only when its caller is the event that holds
+  // the gate. Every other block and transaction takes its place in one line, in
+  // call order, and takes the gate when the places ahead of it are done.
+  _blockConcurrencyWhile(f, nests = false) {
     if (typeof f !== "function")
       throw new TypeError("blockConcurrencyWhile() requires a function");
     if (this._blockDepth >= 64)
       throw new Error(
         "blockConcurrencyWhile() calls are nested too deeply.",
       );
-    if (this._blockDepth > 0) {
+    if (this._blockDepth > 0 && nests) {
       // A stale reaction can run while an unrelated live block makes this
       // actor's depth nonzero. It cannot ride that hold when either half of
       // its retained [origin, driver] pair has already retired.
@@ -2941,6 +3081,117 @@ class DurableObjectState {
       (this._nestedBlocks ||= []).push(nested.then(() => null, __describeFailure));
       return nested;
     }
+    const place = this._takePlace();
+    // A block taken in the constructor is to initialise the object.
+    place.initial = this._constructing === true;
+    if (place.previous === null) return this._holdGate(f, place, null);
+    // Places are ahead. The call is on the readiness gate now, so a constructor's
+    // event is held back from the call, and not from when its turn comes.
+    let settleReady;
+    let rejectReady;
+    const ready = new Promise((resolve, reject) => {
+      settleReady = resolve;
+      rejectReady = reject;
+    });
+    this._gate = Promise.all([this._gate, ready]).then(() => undefined);
+    this._gate.catch(() => {});
+    // What the end of the call's event finds, while the call waits.
+    const wait = {
+      owner: String(__io_context_id(true)),
+      reaction: String(__io_context_id()),
+      initial: place.initial,
+      ended: false,
+      end: undefined,
+      record: undefined,
+    };
+    const waits = __mapGet(__cellWaits, this._scope) ?? new Set();
+    __setAdd(waits, wait);
+    __mapSet(__cellWaits, this._scope, waits);
+    const leave = () => {
+      __setDelete(waits, wait);
+      if (__setSize(waits) === 0 && __mapGet(__cellWaits, this._scope) === waits)
+        __mapDelete(__cellWaits, this._scope);
+    };
+    const queued = this._waitForPlace(place.previous, wait).then(
+      () => {
+        leave();
+        return this._holdGate(f, place, wait);
+      },
+      (error) => {
+        leave();
+        // An ended event gives its place up where it stands: the places behind
+        // it go on in their order, so it is released when the one ahead is.
+        if (wait.ended) place.previous.then(place.release);
+        else place.release();
+        throw error;
+      },
+    );
+    queued.then(settleReady, (error) =>
+      this._settleEnded(
+        place.initial,
+        wait.ended || wait.record?.retired || wait.record?.refused,
+        error, settleReady, rejectReady));
+    return queued;
+  }
+  // The next place in line. `previous` is the place to wait for, or null when
+  // nothing is ahead, and the gate can be taken in this very call.
+  _takePlace() {
+    const previous = (this._lineLength ?? 0) > 0 ? this._lineTail : null;
+    let done;
+    this._lineTail = new Promise((resolve) => { done = resolve; });
+    this._lineLength = (this._lineLength ?? 0) + 1;
+    let released = false;
+    return {
+      previous,
+      release: () => {
+        if (released) return;
+        released = true;
+        this._lineLength--;
+        done();
+      },
+    };
+  }
+  // Waits for the place ahead. The wait holds its event open, as an operation
+  // does, so an event that answers while its call waits is not retired and
+  // loses nothing, until the budget of its `waitUntil` work ends it. It fails
+  // if the object resets or the event ends first, and `wait.ended` says the
+  // event is the reason.
+  async _waitForPlace(previous, wait) {
+    const id = __timer_alloc();
+    wait.cancelAlive = () => __timer_cancel(id);
+    const alive = __op_keep_alive(id, this._scope).then(
+      () => {
+        // Ended from outside this event's turn: an abort terminates the
+        // execution that rejects the waiters, so their rejection can never run,
+        // and the operation is how this wait finds out it is over.
+        if (this._aborted) throw new Error(RESET_BEFORE_START);
+        return new Promise(() => {});
+      },
+      (error) => {
+        wait.ended = true;
+        throw error;
+      },
+    );
+    alive.catch(() => {});
+    const turn = this._untilSlotOrReset(previous);
+    turn.catch(() => {});
+    const ended = new Promise((_, reject) => {
+      wait.end = (error) => {
+        wait.ended = true;
+        reject(error);
+      };
+    });
+    ended.catch(() => {});
+    try {
+      await Promise.race([turn, alive, ended]);
+    } finally {
+      __timer_cancel(id);
+    }
+  }
+  // Takes the gate for the place `place` holds, and releases the place with it.
+  // `wait` is the call's wait when it queued, and then the call is on the
+  // readiness gate already.
+  _holdGate(f, place, wait) {
     // The host owns the gate (celld_logic::gate::InputGate). It replaces a
     // promise chain that could only order blocks against each other; the
     // gate sits at the delivery points, so nothing else is delivered to this
@@ -2961,21 +3212,44 @@ class DurableObjectState {
     // queue behind the first. Calling this inside the async body instead
     // costs one microtask, and an event delivered in that window walks
     // straight into the critical section.
-    const [eventText, owner, acquired] = __gate_acquire(this._scope);
-    // An empty owner is an immediate refusal. Return its already-rejected
-    // promise before recording the block, because no driver exists to settle
-    // native work or to repair a readiness gate installed for stale work.
-    if (owner === "") return acquired;
-    const event = Number(eventText);
-    const { block, record } = __blockEnter(this._scope, event, owner);
+    let eventText, owner, acquired, event, block, record;
+    try {
+      [eventText, owner, acquired] = __gate_acquire(this._scope);
+      // An empty owner is an immediate refusal. Return its already-rejected
+      // promise before recording the block, because no driver exists to settle
+      // native work or to repair a readiness gate installed for stale work.
+      if (owner === "") {
+        place.release();
+        // The refusal is the end of the call's event.
+        if (wait !== null) wait.ended = true;
+        return acquired;
+      }
+      event = Number(eventText);
+      ({ block, record } = __blockEnter(this._scope, event, owner));
+    } catch (error) {
+      place.release();
+      throw error;
+    }
+    // The block's end cannot always run its `finally`: the retirement of its
+    // event releases the place for it.
+    record.place = place;
+    if (wait !== null) wait.record = record;
     const next = (async () => {
       try {
-        await acquired;
+        try {
+          await acquired;
+        } catch (error) {
+          // A refusal that no reset explains is the end of the event.
+          if (!this._aborted) record.refused = true;
+          throw error;
+        }
         // A shutdown can retire the promise reaction while another event
         // owns this queued acquisition. The owner still has to consume its
         // ticket, but the retired callback must not run.
         if (record.retired) {
           __gate_release(this._scope, event, owner, null);
+          // The block that initialises the object did not run.
+          if (place.initial) throw new Error(RETIRED_INITIALISATION);
           return;
         }
         block.holder = event;
@@ -3009,6 +3283,9 @@ class DurableObjectState {
         // Also on a rejected `acquired`: the block ahead failed, this one
         // never ran, and the cell must not stay shut on its behalf.
         __blockLeave(this._scope, block, event);
+        // After the gate is released, so whoever waits for this place takes
+        // the gate in the same turn, before any event is delivered.
+        place.release();
       }
     })();
     // `_ready()` awaits this. The host gate stops *other* events, but a
@@ -3016,13 +3293,40 @@ class DurableObjectState {
     // being delivered, so nothing external can hold that event back -- the
     // promise does. Concurrent blocks within one event go through
     // `_blockDepth` above and never reach here.
-    this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
-    // `_ready()` observes the original promise. This extra handler prevents
-    // a constructor-time rejection from becoming unhandled before an event
-    // reaches `_ready()`.
-    this._gate.catch(() => {});
-    next.then(record.settleReady, record.rejectReady);
+    if (wait === null) {
+      this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
+      // `_ready()` observes the original promise. This extra handler prevents
+      // a constructor-time rejection from becoming unhandled before an event
+      // reaches `_ready()`.
+      this._gate.catch(() => {});
+    }
+    next.then(record.settleReady, (error) =>
+      this._settleEnded(
+        place.initial, record.retired || record.refused,
+        error, record.settleReady, record.rejectReady));
     return next;
+  }
+  // The readiness gate of a call that failed. An ended event leaves the object
+  // as it was, and what it waited for is not a failure the next event is to find
+  // on the gate; a reset does fail it, since the next event is sent to a fresh
+  // object. A block taken in the constructor was to initialise the object: it
+  // did not run, so the object is discarded for the next event to build anew,
+  // and whoever waits for it fails with it.
+  _settleEnded(initial, ended, error, settle, reject) {
+    if (!ended) return reject(error);
+    if (!initial) return settle();
+    this._discard();
+    return reject(error);
+  }
+  // Drops this object for the next event to build anew, as a reset does, when
+  // nothing has failed that an application could answer for.
+  _discard() {
+    if (this._aborted) return;
+    this._endStorage();
+    this._rejectResetWaiters();
+    const instance = __cell.instances[this._scope];
+    if (instance && instance.__celldState === this)
+      delete __cell.instances[this._scope];
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
@@ -3063,10 +3367,36 @@ class DurableObjectState {
       },
     );
   }
+  // Resolves when `slot` does, and rejects when the object is reset first.
+  _untilSlotOrReset(slot) {
+    if (this._aborted) {
+      return Promise.reject(new Error(RESET_BEFORE_START));
+    }
+    return new Promise((resolve, reject) => {
+      const waiters = this._resetWaiters ??= new Set();
+      const fail = () => reject(new Error(RESET_BEFORE_START));
+      waiters.add(fail);
+      slot.then(() => {
+        waiters.delete(fail);
+        resolve();
+      });
+    });
+  }
+  _rejectResetWaiters() {
+    const waits = __mapGet(__cellWaits, this._scope);
+    if (waits !== undefined) {
+      const held = __setValues(waits);
+      for (let i = 0; i < held.length; i++) held[i].cancelAlive?.();
+    }
+    const waiters = this._resetWaiters;
+    if (waiters === undefined) return;
+    this._resetWaiters = undefined;
+    for (const fail of waiters) fail();
+  }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
-    this._aborted = true;
-    __storage_cancel_pending_puts(this._scope);
+    this._endStorage(error);
+    this._rejectResetWaiters();
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3077,10 +3407,41 @@ class DurableObjectState {
     if (__currentActorScope() !== this._scope)
       __actorBreak(this._scope, error);
   }
-  abort(reason) {
-    if (this._aborted) return;
+  // Ends what this object holds on the connection its replacement will use: it
+  // is marked aborted, the puts queued under its scope are dropped, and the
+  // outermost open transaction is rolled back, with every layer under it marked
+  // done so none commits or rolls back again. Every path that resets or drops
+  // the object calls this, and before the gate is released or the instance is
+  // dropped, so that no other event sees the open transaction. A rollback that
+  // fails is logged: the reset goes on, since it is what ends the object.
+  _endStorage(cause) {
     this._aborted = true;
     __storage_cancel_pending_puts(this._scope);
+    try {
+      const root = this.storage._transactionRoot;
+      let control = (root._activeTransaction ?? root._activeSyncTransaction)
+        ?._transactionControl;
+      const layers = [];
+      for (; control; control = control.parent) layers.push(control);
+      const outermost = layers.at(-1);
+      if (outermost === undefined || outermost.committed ||
+          outermost.rollbackPerformed)
+        return;
+      try {
+        __rollBackCell(this);
+      } finally {
+        // Whether or not it worked, no layer commits after the reset.
+        for (const layer of layers) layer.rolledBack = true;
+      }
+      for (const layer of layers) layer.rollbackPerformed = true;
+    } catch (rollbackError) {
+      this.storage._abortAfterFailedRollback(rollbackError, cause);
+    }
+  }
+  abort(reason) {
+    if (this._aborted) return;
+    this._endStorage(reason);
+    this._rejectResetWaiters();
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3177,7 +3538,13 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    inst = new cls(state, __cell.env);
+    __weakSet(__stateCells, state, scope);
+    state._constructing = true;
+    try {
+      inst = new cls(state, __cell.env);
+    } finally {
+      state._constructing = false;
+    }
     Object.defineProperty(inst, "__celldState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
     // DurableObject` unless the js_rpc compat flag is on. Decided
@@ -3228,7 +3595,7 @@ const __abortSignal = (signal, reason) => {
   signal.dispatchEvent(new Event("abort"));
 };
 const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
-  const signal = __incomingRequestSignals.get(String(requestId));
+  const signal = __mapGet(__incomingRequestSignals, String(requestId));
   if (signal && !signal.aborted) {
     __abortSignal(signal, new Error("The client has disconnected"));
     return true;
@@ -3236,56 +3603,113 @@ const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
   return false;
 };
 __celld.__registerIncomingRequest = (requestId, request) => {
-  __incomingRequestSignals.set(String(requestId), request.signal);
+  __mapSet(__incomingRequestSignals, String(requestId), request.signal);
 };
 __celld.__finishIncomingRequest = (requestId) => {
-  __incomingRequestSignals.delete(String(requestId));
+  __mapDelete(__incomingRequestSignals, String(requestId));
+};
+// Ends the calls of an event that wait for their place and have not started: a
+// client that has been told the event failed may retry it. The calls the event
+// made are its own; those it only drives for another event end with it only
+// when it is retired, which no driver survives.
+__celld.__endPlaceWaits = (context, byDriver) => {
+  const all = __mapValues(__cellWaits);
+  for (let at = 0; at < all.length; at++) {
+    const waits = all[at];
+    const held = __setValues(waits);
+    for (let i = 0; i < held.length; i++) {
+      const wait = held[i];
+      if (wait.reaction !== context && !(byDriver && wait.owner === context))
+        continue;
+      // A client that goes does not end what initialises the object: it would
+      // leave the object half built, to be built again over the data the block
+      // that is running is changing. Only the retirement of the event does.
+      if (wait.initial && !byDriver) continue;
+      __setDelete(waits, wait);
+      wait.end?.(new Error(
+        "the event ended while its call waited for its place",
+      ));
+    }
+  }
 };
 __celld.__retireInputGateContext = (context) => {
-  for (const [scope, block] of __cellBlocks) {
-    const retired = [...block.events].filter(([, record]) =>
-      record.owner === context || record.reaction === context
-    );
+  __celld.__endPlaceWaits(context, true);
+  const blocks = __mapEntries(__cellBlocks);
+  for (let at = 0; at < blocks.length; at++) {
+    const scope = blocks[at][0];
+    const block = blocks[at][1];
+    const records = __mapEntries(block.events);
+    const retired = [];
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i][1];
+      if (record.owner === context || record.reaction === context)
+        retired[retired.length] = records[i];
+    }
     if (retired.length === 0) continue;
-    const holder = retired.find(([event]) => block.holder === event);
+    let holder;
+    for (let i = 0; i < retired.length; i++) {
+      if (block.holder === retired[i][0]) {
+        holder = retired[i];
+        break;
+      }
+    }
     if (holder === undefined) {
       // A queued callback has not changed the actor. Remove only that
       // callback, and let an unrelated holder continue with the same state.
-      for (const [event, record] of retired) {
+      for (let i = 0; i < retired.length; i++) {
+        const event = retired[i][0];
+        const record = retired[i][1];
         record.retired = true;
-        record.settleReady();
-        block.events.delete(event);
+        if (record.place?.initial) {
+          // The block that initialises the object did not run: the next event
+          // builds it anew, and whoever waits for it fails.
+          __cell.instances[scope]?.__celldState?._discard();
+          record.rejectReady(new Error(RETIRED_INITIALISATION));
+        } else {
+          record.settleReady();
+        }
+        // Its own `finally` waits for the gate to settle the acquisition,
+        // which an event ended without a turn does not do.
+        record.place?.release();
+        __mapDelete(block.events, event);
         if (record.actorEvent !== undefined)
           __endActorEvent(record.actorEvent);
       }
-      if (block.events.size === 0 && __cellBlocks.get(scope) === block)
-        __cellBlocks.delete(scope);
+      if (__mapSize(block.events) === 0 && __mapGet(__cellBlocks, scope) === block)
+        __mapDelete(__cellBlocks, scope);
       continue;
     }
     // A running callback changed this actor and cannot reach its own
     // `finally`. Reset the actor, and release the host gate when the context
     // that started the callback differs from the turn that owns its work.
-    const [holderEvent, holderRecord] = holder;
+    const holderEvent = holder[0];
+    const holderRecord = holder[1];
+    // The open transaction is rolled back before the gate is released, so the
+    // next event, which the release lets in, does not see it.
+    const instance = __cell.instances[scope];
+    if (instance !== undefined) instance.__celldState._endStorage();
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._aborted = true;
-    __storage_cancel_pending_puts(scope);
+    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
-    for (const record of block.events.values()) {
-      record.retired = true;
-      record.settleReady();
-      if (record.actorEvent !== undefined)
-        __endActorEvent(record.actorEvent);
+    const all = __mapValues(block.events);
+    for (let i = 0; i < all.length; i++) {
+      all[i].retired = true;
+      all[i].settleReady();
+      // The holder cannot reach its own `finally`, so the places behind it
+      // would wait for ever on the object that is reset here.
+      all[i].place?.release();
+      if (all[i].actorEvent !== undefined)
+        __endActorEvent(all[i].actorEvent);
     }
     // The old actor cannot run any block `finally`. A later event creates an
     // instance whose ready promise contains none of this actor's work.
-    if (__cellBlocks.get(scope) === block) __cellBlocks.delete(scope);
+    if (__mapGet(__cellBlocks, scope) === block) __mapDelete(__cellBlocks, scope);
   }
   __endActorEventsForContext(context);
 };
@@ -3675,7 +4099,7 @@ __celld.__makeLoader = () => {
           (typeof v !== "object" && typeof v !== "function")) return v;
       const cached = seen.get(v);
       if (cached !== undefined) return cached;
-      const route = __outboundMeta.get(v);
+      const route = __weakGet(__outboundMeta, v);
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
         seen.set(v, marker);
@@ -3693,7 +4117,7 @@ __celld.__makeLoader = () => {
           `${JSON.stringify(__loaderServiceMarker)}.`,
           "DataCloneError");
       if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-          __stubMeta.has(v) || __doStubMeta.has(v))
+          __weakHas(__stubMeta, v) || __weakHas(__doStubMeta, v))
         throw new DOMException(
           "Worker Loader env supports only Service Binding capabilities.",
           "DataCloneError");
@@ -3763,7 +4187,7 @@ __celld.__makeLoader = () => {
       } else if (c.globalOutbound === null) {
         outbound = null;
       } else {
-        const meta = __outboundMeta.get(c.globalOutbound);
+        const meta = __weakGet(__outboundMeta, c.globalOutbound);
         if (meta === undefined)
           throw new TypeError("globalOutbound must be a Fetcher or null.");
         // JSON carries only the host-minted route. Props use V8 structured
@@ -3784,7 +4208,7 @@ __celld.__makeLoader = () => {
       if (!Array.isArray(c.tails))
         throw new TypeError("tails must be an array of Fetchers.");
       tails = c.tails.map((tail) => {
-        if (!__outboundMeta.has(tail))
+        if (!__weakHas(__outboundMeta, tail))
           throw new TypeError("tails must be an array of Fetchers.");
         return tail;
       });
@@ -3993,7 +4417,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __outboundMeta.set(binding, { script, entrypoint, propsSc });
+  __weakSet(__outboundMeta, binding, { script, entrypoint, propsSc });
   return binding;
 };
 
@@ -4074,7 +4498,7 @@ const __rpcProject = (value) => {
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-        __stubMeta.has(v) || __svcMeta.has(v) || __doStubMeta.has(v) ||
+        __weakHas(__stubMeta, v) || __weakHas(__svcMeta, v) || __weakHas(__doStubMeta, v) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
         v instanceof Response || v instanceof ReadableStream ||
         v instanceof WritableStream || v instanceof AbortSignal ||
@@ -4151,6 +4575,44 @@ const __ctxRun = (id, fn) => {
     __als_set(prior);
   }
 };
+// The critical section whose stub is running. A call of the stub carries the
+// token of the section that minted it, as workerd's makeReentryCallback does,
+// and what it starts nests under that section, whichever event runs it. The
+// frame keeps the token across the awaits of the call.
+const __sectionKey = Symbol("celld.section");
+const __sectionNow = () => {
+  const frame = __als_get();
+  return frame == null ? undefined : __mapGet(frame, __sectionKey);
+};
+const __withSection = (section, fn) => {
+  const prior = __als_get();
+  const frame = new Map();
+  if (prior != null) {
+    const held = __mapEntries(prior);
+    for (let i = 0; i < held.length; i++) __mapSet(frame, held[i][0], held[i][1]);
+  }
+  __mapSet(frame, __sectionKey, section);
+  __als_set(frame);
+  try {
+    return fn();
+  } finally {
+    __als_set(prior);
+  }
+};
+// Does the code running now belong to the block that holds the gate of
+// `scope`? It does when it runs for the event whose caller opened the block, or
+// under the token of a stub the block minted.
+const __carriesSection = (scope) => {
+  const block = __mapGet(__cellBlocks, scope);
+  return block !== undefined && block.holder !== null &&
+    __sectionNow() === block.holder;
+};
+const __belongsToBlock = (scope) => {
+  const block = __mapGet(__cellBlocks, scope);
+  const holder = __holderRecord(block);
+  return holder !== undefined &&
+    (holder.reaction === String(__io_context_id()) || __carriesSection(scope));
+};
 const __ctxError = (kind) => new Error(
   "Cannot perform I/O on behalf of a different request. I/O " +
   "objects (such as streams, request/response bodies, and others) " +
@@ -4164,7 +4626,7 @@ const __ctxError = (kind) => new Error(
 // the context holds are disposed (their disposal callbacks fire).
 // State is allocated only when a context first holds a stub handle
 // or aborts, so plain-data dispatch pays nothing; call paths gate
-// every abort lookup on `__abortedCtxs.size` (one field read).
+// every abort lookup on `__mapSize(__abortedCtxs)` (one field read).
 // Aborted ids stay recorded: a stub rooted in a dead context must
 // keep rejecting with the reason.
 const __abortedCtxs = new Map();
@@ -4183,47 +4645,49 @@ const __ctxStubs = new Map();
 // must reject its pending callers directly.
 const __ctxPendingOps = new Map();
 const __opTrack = (ctx, reject) => {
-  let set = __ctxPendingOps.get(ctx);
-  if (set === undefined) __ctxPendingOps.set(ctx, set = new Set());
-  set.add(reject);
+  let set = __mapGet(__ctxPendingOps, ctx);
+  if (set === undefined) __mapSet(__ctxPendingOps, ctx, set = new Set());
+  __setAdd(set, reject);
   return () => {
-    set.delete(reject);
-    if (set.size === 0) __ctxPendingOps.delete(ctx);
+    __setDelete(set, reject);
+    if (__setSize(set) === 0) __mapDelete(__ctxPendingOps, ctx);
   };
 };
 const __ctxRegister = (meta) => {
   if (meta.ctx === undefined) return;
-  let set = __ctxStubs.get(meta.ctx);
-  if (set === undefined) __ctxStubs.set(meta.ctx, set = new Set());
-  set.add(meta);
+  let set = __mapGet(__ctxStubs, meta.ctx);
+  if (set === undefined) __mapSet(__ctxStubs, meta.ctx, set = new Set());
+  __setAdd(set, meta);
 };
 const __ctxUnregister = (meta) => {
-  const set = __ctxStubs.get(meta.ctx);
+  const set = __mapGet(__ctxStubs, meta.ctx);
   if (set === undefined) return;
-  set.delete(meta);
-  if (set.size === 0) __ctxStubs.delete(meta.ctx);
+  __setDelete(set, meta);
+  if (__setSize(set) === 0) __mapDelete(__ctxStubs, meta.ctx);
 };
 // Tear down a context: dispose every handle it still holds, so a
 // dup() leaked into it reaches the sender's disposal callback.
 const __ctxEnd = (id) => {
-  const set = __ctxStubs.get(id);
+  const set = __mapGet(__ctxStubs, id);
   if (set === undefined) return;
-  __ctxStubs.delete(id);
-  for (const meta of set) __disposeStub(meta);
+  __mapDelete(__ctxStubs, id);
+  const metas = __setValues(set);
+  for (let i = 0; i < metas.length; i++) __disposeStub(metas[i]);
 };
 const __ctxAbort = (id, reason) => {
-  if (id === undefined || __abortedCtxs.has(id)) return;
+  if (id === undefined || __mapHas(__abortedCtxs, id)) return;
   const stored = reason === undefined
     ? new Error("The execution context has been aborted.")
     : reason;
-  __abortedCtxs.set(id, stored);
+  __mapSet(__abortedCtxs, id, stored);
   __ctxEnd(id);
-  const pending = __ctxPendingOps.get(id);
+  const pending = __mapGet(__ctxPendingOps, id);
   if (pending === undefined) return;
-  __ctxPendingOps.delete(id);
+  __mapDelete(__ctxPendingOps, id);
   const live =
     stored instanceof __ActorAbort ? stored.reason : stored;
-  for (const reject of pending) reject(live);
+  const rejects = __setValues(pending);
+  for (let i = 0; i < rejects.length; i++) rejects[i](live);
 };
 // The entrypoint ctx.abort. Instances are cached across calls, so
 // the construction-time ctx cannot pin a request id (Workerd
@@ -4244,7 +4708,7 @@ const __ctxAbortCurrent =
 const __stubEntries = new Map();
 // How many stubs and disposers the isolate holds. Only a node started with
 // `CELLD_TEST_PROBES` in its environment, which a Worker cannot set, shows it.
-if (__test_probes()) globalThis.__celld_stub_entries = () => __stubEntries.size;
+if (__test_probes()) globalThis.__celld_stub_entries = () => __mapSize(__stubEntries);
 const __stubMeta = new WeakMap();
 // Keep the Durable Object brand outside the user-visible object. Reading a
 // string property here would invoke an inherited getter before validation can
@@ -4262,9 +4726,9 @@ const __newEntry = (target) => {
   const scope = __currentActorScope() || undefined;
   const entry = {
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
-    section: __cellBlocks.get(scope)?.holder ?? null,
+    section: __belongsToBlock(scope) ? __mapGet(__cellBlocks, scope).holder : null,
   };
-  __stubEntries.set(entry.id, entry);
+  __mapSet(__stubEntries, entry.id, entry);
   return entry;
 };
 // Actors broken in JS: scope -> reason. Workerd's DO ctx.abort
@@ -4278,11 +4742,12 @@ const __newEntry = (target) => {
 // keep the uncatchable terminate_execution path.
 const __brokenActors = new Map();
 const __actorBreak = (scope, reason) => {
-  if (__brokenActors.has(scope)) return;
-  __brokenActors.set(scope, reason);
-  for (const entry of __stubEntries.values())
-    if (entry.scope === scope)
-      __ctxAbort(entry.ctx, new __ActorAbort(reason));
+  if (__mapHas(__brokenActors, scope)) return;
+  __mapSet(__brokenActors, scope, reason);
+  const entries = __mapValues(__stubEntries);
+  for (let i = 0; i < entries.length; i++)
+    if (entries[i].scope === scope)
+      __ctxAbort(entries[i].ctx, new __ActorAbort(reason));
 };
 // Everything this isolate holds for one cell scope that belongs to the
 // cell's residency rather than to the isolate, so a fresh instance
@@ -4292,23 +4757,33 @@ const __actorBreak = (scope, reason) => {
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
   __cell.instances[scope]?.ctx?.facets?._release();
+  // Calls that wait for their place on this residency's object are refused:
+  // nothing will run them.
+  const released = __cell.instances[scope]?.__celldState;
+  if (released !== undefined) {
+    released._endStorage();
+    released._rejectResetWaiters();
+  }
+  __mapDelete(__cellWaits, scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
-  __brokenActors.delete(scope);
+  __mapDelete(__brokenActors, scope);
   // An abandoned block can never run `__blockLeave`. A normal eviction
   // cannot abandon a block because its event keeps the cell in flight. A
   // stop that waits for nobody can, so the release drops every block record
   // together with the other state for this residency.
-  __cellBlocks.delete(scope);
+  __mapDelete(__cellBlocks, scope);
   // An entry holds `target`, which can be an object the released
   // instance owns. Dropping it ends that reachability; `released` is
   // what an already-revived handle reads, since it holds its entry
   // directly and never looks in this map again.
-  for (const entry of __stubEntries.values()) {
+  const entries = __mapValues(__stubEntries);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (entry.scope !== scope) continue;
     entry.released = true;
-    __stubEntries.delete(entry.id);
+    __mapDelete(__stubEntries, entry.id);
     // Break in-flight ops as an abort would, but not through
     // `__actorBreak`: that records the scope broken for the life of the
     // isolate, which is the state this function drops.
@@ -4324,7 +4799,7 @@ const __disposeStub = (meta) => {
   __ctxUnregister(meta);
   const entry = meta.entry;
   if (--entry.refs > 0) return;
-  __stubEntries.delete(entry.id);
+  __mapDelete(__stubEntries, entry.id);
   const disposer = entry.target?.[Symbol.dispose];
   if (typeof disposer === "function")
     Promise.resolve().then(() => disposer.call(entry.target));
@@ -4356,7 +4831,7 @@ const __stubResolve = (target, prop) => {
   const value = target[prop];
   // Keep celld's own stubs and pipeline nodes unwrapped because the wrapper
   // would lose their metadata.
-  return typeof value === "function" && !__stubMeta.has(value) &&
+  return typeof value === "function" && !__weakHas(__stubMeta, value) &&
       !(value instanceof __cf.RpcPromise) &&
       !(value instanceof __cf.RpcProperty)
     ? __rpcBindMethod(value, target) : value;
@@ -4427,7 +4902,7 @@ const __writableBridge = (writer) => {
 const __liftStream = (v) => {
   const readable = v instanceof ReadableStream;
   const key = readable ? "__celld$rs" : "__celld$ws";
-  const meta = __rpcStreamMeta.get(v);
+  const meta = __weakGet(__rpcStreamMeta, v);
   if (meta !== undefined && !meta.disposed && !v.locked) {
     // Re-serializing a received, untouched stream forwards the
     // original handle: the reference moves (like a stub) and
@@ -4489,11 +4964,11 @@ const __rpcSignalSubscribe = (receiver) => {
   return true;
 };
 const __liftSignal = (signal) => {
-  let meta = __rpcSignalMeta.get(signal);
+  let meta = __weakGet(__rpcSignalMeta, signal);
   if (meta === undefined) {
     const id = __rpc_signal_new();
     meta = { id };
-    __rpcSignalMeta.set(signal, meta);
+    __weakSet(__rpcSignalMeta, signal, meta);
     __rpcSignalSourceFinalizer.register(signal, id);
     if (signal.aborted) {
       __rpc_signal_abort(id, __rpcSignalReasonOut(signal.reason));
@@ -4509,21 +4984,25 @@ const __liftSignal = (signal) => {
   return marker;
 };
 const __rpcSignalRefresh = () => {
-  for (const [id, receivers] of __rpcSignalReceivers) {
+  const tracked = __mapEntries(__rpcSignalReceivers);
+  for (let at = 0; at < tracked.length; at++) {
+    const id = tracked[at][0];
+    const receivers = __setValues(tracked[at][1]);
     const state = __rpc_signal_poll(id);
     const live = new Set();
-    for (const receiver of receivers) {
+    for (let i = 0; i < receivers.length; i++) {
+      const receiver = receivers[i];
       const signal = receiver.signal.deref();
       if (signal === undefined) continue;
       if (state instanceof Uint8Array)
         __abortSignal(signal, __rpcSignalReasonIn(state));
       else if (state !== null && __rpcSignalSubscribe(receiver))
-        live.add(receiver);
+        __setAdd(live, receiver);
     }
-    if (live.size === 0 || state === null || state instanceof Uint8Array)
-      __rpcSignalReceivers.delete(id);
+    if (__setSize(live) === 0 || state === null || state instanceof Uint8Array)
+      __mapDelete(__rpcSignalReceivers, id);
     else
-      __rpcSignalReceivers.set(id, live);
+      __mapSet(__rpcSignalReceivers, id, live);
   }
 };
 // Replace stub-able values with wire markers. Runs only after a
@@ -4551,7 +5030,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
-    const meta = __stubMeta.get(v);
+    const meta = __weakGet(__stubMeta, v);
     if (meta) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -4567,7 +5046,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       seen.set(v, marker);
       return marker;
     }
-    const svc = __svcMeta.get(v);
+    const svc = __weakGet(__svcMeta, v);
     if (svc !== undefined) {
       if (!allowCapabilities) return v;
       // A loopback service stub (ctx.exports): name + props cross
@@ -4598,7 +5077,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       seen.set(v, marker);
       return marker;
     }
-    const doId = __doStubMeta.get(v);
+    const doId = __weakGet(__doStubMeta, v);
     if (doId !== undefined) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -4736,7 +5215,7 @@ const __foreignStreamOp = () => Promise.reject(new Error(
   "RPC streams cannot cross isolate boundaries yet."));
 const __reviveStream = (marker, id, readable) => {
   const entry = marker.t === __stubIsolate
-    ? __stubEntries.get(id) : undefined;
+    ? __mapGet(__stubEntries, id) : undefined;
   if (entry === undefined)
     return readable
       ? new ReadableStream({ pull: __foreignStreamOp })
@@ -4772,25 +5251,25 @@ const __reviveStream = (marker, id, readable) => {
         abort: () =>
           __stubOp(meta, ["abort"], []).catch(() => {}).finally(release),
       });
-  __rpcStreamMeta.set(stream, meta);
+  __weakSet(__rpcStreamMeta, stream, meta);
   __rpcStreamFinalizer.register(stream, meta);
   return stream;
 };
 const __reviveSignal = (marker, id) => {
   const controller = new AbortController();
   const signal = controller.signal;
-  __rpcSignalMeta.set(signal, { id });
+  __weakSet(__rpcSignalMeta, signal, { id });
   if (marker.a) {
     controller.abort(__rpcSignalReasonIn(marker.r));
     return controller.signal;
   }
-  let receivers = __rpcSignalReceivers.get(id);
+  let receivers = __mapGet(__rpcSignalReceivers, id);
   if (receivers === undefined) {
     receivers = new Set();
-    __rpcSignalReceivers.set(id, receivers);
+    __mapSet(__rpcSignalReceivers, id, receivers);
   }
   const receiver = { id, signal: new WeakRef(signal), subscription: null };
-  receivers.add(receiver);
+  __setAdd(receivers, receiver);
   __rpcSignalSubscribe(receiver);
   return signal;
 };
@@ -4806,11 +5285,11 @@ const __stubRevive = (value) => {
     const stubId = v["__celld$stub"];
     if (stubId !== undefined) {
       const entry = v.t === __stubIsolate
-        ? __stubEntries.get(stubId) : undefined;
+        ? __mapGet(__stubEntries, stubId) : undefined;
       const stub = entry === undefined
         ? __foreignStub()
         : __makeStub(entry, v.c);
-      const meta = __stubMeta.get(stub);
+      const meta = __weakGet(__stubMeta, stub);
       if (meta) handles.push(meta);
       return stub;
     }
@@ -4852,7 +5331,7 @@ const __stubRevive = (value) => {
     if (proto !== Object.prototype && proto !== null) return v;
     for (const key of Object.keys(v)) {
       if (key === "__celld$disp") {
-        const entry = __stubEntries.get(v[key]);
+        const entry = __mapGet(__stubEntries, v[key]);
         if (entry) disposers.push(entry);
         delete v[key];
         continue;
@@ -4889,7 +5368,7 @@ const __entrypointResolve = (inst, prop) => {
       prop in Object.prototype)
     throw __rpcNoSuchMethod(prop);
   const value = inst[prop];
-  return typeof value === "function" && !__stubMeta.has(value) &&
+  return typeof value === "function" && !__weakHas(__stubMeta, value) &&
       !(value instanceof __cf.RpcPromise) &&
       !(value instanceof __cf.RpcProperty)
     ? __rpcBindMethod(value, inst) : value;
@@ -4911,7 +5390,7 @@ const __walkable = (v) =>
 const __rpcWalk = async (root, path, args, entrypointRoot) => {
   let value = root;
   for (let i = 0; i < path.length; i++) {
-    const meta = __stubMeta.get(value);
+    const meta = __weakGet(__stubMeta, value);
     if (meta) {
       if (meta.disposed) throw __stubDisposedError();
       const rest = path.slice(i);
@@ -4960,8 +5439,8 @@ const __stubOp = (meta, path, args) => {
   // A stub rooted in an aborted context is broken: reject with the
   // abort reason, before and after the dispatch (the target may
   // abort its own context mid-call). Gated on one field read.
-  if (__abortedCtxs.size !== 0) {
-    const aborted = __abortedCtxs.get(entry.ctx);
+  if (__mapSize(__abortedCtxs) !== 0) {
+    const aborted = __mapGet(__abortedCtxs, entry.ctx);
     if (aborted !== undefined)
       return Promise.reject(__postAbortError(aborted));
   }
@@ -4980,11 +5459,13 @@ const __stubOp = (meta, path, args) => {
     // section re-enters it; everything else queues, and a section
     // that failed refuses what queued.
     const cell = entry.scope;
+    let section = null;
     if (cell !== undefined) {
-      const block = __cellBlocks.get(cell);
+      const block = __mapGet(__cellBlocks, cell);
       if (block !== undefined && (entry.section === null ||
           entry.section !== block.holder))
         await __gate_wait(cell);
+      else if (block !== undefined) section = entry.section;
     }
     // The target runs inside the caller's event, and its code acts on the
     // cell that minted it. The host is told so for the length of the call:
@@ -4993,7 +5474,7 @@ const __stubOp = (meta, path, args) => {
     if (delegated !== undefined) __cell_delegate(delegated, true);
     let reply;
     try {
-      reply = await __ctxRun(entry.ctx,
+      const run = () => __ctxRun(entry.ctx,
         () => __rpcRun(async () => {
           const decoded =
             argsSc === null ? null : __rpcDesArgs(argsSc);
@@ -5006,11 +5487,12 @@ const __stubOp = (meta, path, args) => {
                 __disposeStub(handle);
           }
         }, true));
+      reply = await (section === null ? run() : __withSection(section, run));
     } finally {
       if (delegated !== undefined) __cell_delegate(delegated, false);
     }
-    if (__abortedCtxs.size !== 0) {
-      const aborted = __abortedCtxs.get(entry.ctx);
+    if (__mapSize(__abortedCtxs) !== 0) {
+      const aborted = __mapGet(__abortedCtxs, entry.ctx);
       if (aborted !== undefined)
         throw aborted instanceof __ActorAbort
           ? aborted.reason : aborted;
@@ -5034,7 +5516,7 @@ const __stubOp = (meta, path, args) => {
 // Durable Object stubs and Proxies participate.
 const __walkLocal = (parent, path, args) => {
   for (let i = 0; i < path.length; i++) {
-    const meta = __stubMeta.get(parent);
+    const meta = __weakGet(__stubMeta, parent);
     if (meta) return __stubOp(meta, path.slice(i), args);
     const prop = path[i];
     const member = parent == null ? undefined : parent[prop];
@@ -5052,7 +5534,7 @@ const __walkLocal = (parent, path, args) => {
     return Reflect.apply(member, parent, args);
   }
   if (args === null) return parent;
-  const meta = __stubMeta.get(parent);
+  const meta = __weakGet(__stubMeta, parent);
   if (meta) return __stubOp(meta, [], args);
   if (typeof parent !== "function")
     throw new TypeError("The RPC value is not callable.");
@@ -5155,7 +5637,7 @@ const __makeStub = (entry, callable) => {
     apply: (_b, _this, args) => __makeNode(
       __valueSession(__stubOp(meta, [], args)), [], __ctxNow()),
   });
-  __stubMeta.set(stub, meta);
+  __weakSet(__stubMeta, stub, meta);
   return stub;
 };
 // A loopback service stub for one of this worker's own
@@ -5198,8 +5680,8 @@ const __entrypointStub = (name, props) => {
     apply: (_b, _this, args) =>
       __entrypointStub(name, args[0]?.props),
   });
-  __svcMeta.set(stub, { name, props });
-  __outboundMeta.set(stub, {
+  __weakSet(__svcMeta, stub, { name, props });
+  __weakSet(__outboundMeta, stub, {
     script: __cell.script,
     entrypoint: name,
     props,
@@ -5232,14 +5714,14 @@ const __storedLift = (value) => {
     // side tables and brands before touching any property -- a
     // stub or pipeline proxy answers every property read with a
     // fresh RpcProperty node.
-    if (__stubMeta.has(v) || v instanceof __cf.RpcTarget)
+    if (__weakHas(__stubMeta, v) || v instanceof __cf.RpcTarget)
       throw new DOMException(
         "Durable Object storage can only store stubs with " +
         "durable identity: service stubs from ctx.exports and " +
         "Durable Object stubs. This value is a transient RPC " +
         "handle that would not survive a restart.",
         "DataCloneError");
-    const svc = __svcMeta.get(v);
+    const svc = __weakGet(__svcMeta, v);
     if (svc !== undefined) {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
@@ -5255,7 +5737,7 @@ const __storedLift = (value) => {
         '". This type does not support serialization.',
         "DataCloneError");
     if (typeof v === "function") return v; // leave to the clone
-    const doId = __doStubMeta.get(v);
+    const doId = __weakGet(__doStubMeta, v);
     if (doId !== undefined) {
       lifted = true;
       const marker = { "__celld$do": doId._className,
@@ -5339,7 +5821,7 @@ const __ctxExports = () => __ctxExportsCache ??= (() => {
   // Loader 0 is the script's own isolate: a facet of such a class runs
   // beside the object that holds it.
   for (const name of Object.keys(__cell.doExports)) {
-    if (__runtimeClasses.has(name)) continue;
+    if (__setHas(__runtimeClasses, name)) continue;
     out[name] = Object.hasOwn(__cell.namespaceKeys, name)
       ? __cell.makeNamespace(name)
       : __makeLoopbackDurableObjectClass(name);
@@ -5406,7 +5888,7 @@ const __rpcDesArgs = (bytes) => {
 const __noDispose = () => {};
 const __noDisposeProperty = { configurable: true, value: __noDispose };
 const __markPlainDisposable = (value) => {
-  if (value !== null && typeof value === "object" && !__stubMeta.has(value)) {
+  if (value !== null && typeof value === "object" && !__weakHas(__stubMeta, value)) {
     const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === Array.prototype ||
         proto === null) {
@@ -5423,13 +5905,13 @@ const __rpcDes = (bytes) => {
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
-        !__stubMeta.has(value)) {
+        !__weakHas(__stubMeta, value)) {
       Object.defineProperty(value, Symbol.dispose, {
         configurable: true,
         value: () => {
           for (const handle of handles) __disposeStub(handle);
           for (const entry of disposers) {
-            __stubEntries.delete(entry.id);
+            __mapDelete(__stubEntries, entry.id);
             Promise.resolve().then(() => entry.target());
           }
         },
@@ -5647,7 +6129,7 @@ class DurableObjectNamespace {
         )),
       );
     }});
-    __doStubMeta.set(stub, id);
+    __weakSet(__doStubMeta, stub, id);
     return stub;
   }
 }
@@ -5726,7 +6208,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
   // cancellation after the handler has returned.
   const requestController = new AbortController();
   if (requestId !== null)
-    __incomingRequestSignals.set(
+    __mapSet(__incomingRequestSignals, 
       String(requestId), requestController.signal);
   const actorEvent = __beginActorEvent(scope);
   try {
@@ -5741,7 +6223,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
           requestController.signal,
           true,
         );
-        if (operatorIngress === true) __operatorRequests.add(incoming);
+        if (operatorIngress === true) __wsetAdd(__operatorRequests, incoming);
         return inst.fetch(incoming);
       });
     })();
@@ -5778,13 +6260,13 @@ const __dispatchTo = __celld.__dispatchTo = async (
     return response;
   } finally {
     if (requestId !== null)
-      __incomingRequestSignals.delete(String(requestId));
+      __mapDelete(__incomingRequestSignals, String(requestId));
     __endActorEvent(actorEvent);
   }
 };
 const __rpcTargetMethod = async (scope, method) => {
-  const allowed = __runtimeRpcMethods.get(scope.split(":")[0]);
-  if (allowed !== undefined && !allowed.has(method))
+  const allowed = __mapGet(__runtimeRpcMethods, scope.split(":")[0]);
+  if (allowed !== undefined && !__setHas(allowed, method))
     throw new TypeError(method + " is not a function");
   const inst = await _readyInstance(scope);
   if (!inst.__celldState._rpcOk)
@@ -5820,8 +6302,8 @@ __celld.__dispatchRpc = async (scope, method, args) => {
         return await __rpcRun(async () => {
           // A broken actor (JS-flavored ctx.abort) rejects every
           // later call with the reason. One gated field read.
-          if (__brokenActors.size !== 0) {
-            const broken = __brokenActors.get(scope);
+          if (__mapSize(__brokenActors) !== 0) {
+            const broken = __mapGet(__brokenActors, scope);
             if (broken !== undefined) throw broken;
           }
           const [inst, fn] = await __rpcTargetMethod(scope, method);
@@ -6140,7 +6622,7 @@ const __pendingEventError = () => new Error(
 // resume JavaScript. Reject the entrypoint call itself, so its caller can
 // catch the cancellation and continue the enclosing event.
 __celld.__cancelPendingEvents = (ids) => {
-  for (const id of ids) __pendingEvents.get(id)?.(__pendingEventError());
+  for (const id of ids) __mapGet(__pendingEvents, id)?.(__pendingEventError());
 };
 // One entrypoint op (a call, or a property GET when argsSc is
 // null), inside a fresh request context -- the callee owns stubs
@@ -6154,7 +6636,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   const pendingId = __nextPendingEventId++;
   let cancel;
   const cancellation = new Promise((_, reject) => { cancel = reject; });
-  __pendingEvents.set(pendingId, cancel);
+  __mapSet(__pendingEvents, pendingId, cancel);
   __pending_event_begin(pendingId);
   const running = (async () => {
   const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
@@ -6201,8 +6683,8 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
     if (reply[0] !== 1 && drain !== null) await drain;
     // ctx.abort() during the call supersedes its result; the raw
     // reason rejects the caller (same isolate -- identity holds).
-    if (__abortedCtxs.size !== 0) {
-      const reason = __abortedCtxs.get(id);
+    if (__mapSize(__abortedCtxs) !== 0) {
+      const reason = __mapGet(__abortedCtxs, id);
       if (reason !== undefined) throw reason;
     }
     // A reply that exports no stubs (tag 0xff plain, tag 0 error)
@@ -6218,7 +6700,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   }
   })();
   return Promise.race([running, cancellation]).finally(() => {
-    __pendingEvents.delete(pendingId);
+    __mapDelete(__pendingEvents, pendingId);
     __pending_event_end(pendingId);
   });
   });
@@ -6567,8 +7049,8 @@ class __RuntimeCellBase {
 const __runtimeClass = (name, cls, rpcMethods) => {
   __cell.classes[name] = cls;
   __cell.doExports[name] = true;
-  __runtimeClasses.add(name);
-  if (rpcMethods !== undefined) __runtimeRpcMethods.set(name, new Set(rpcMethods));
+  __setAdd(__runtimeClasses, name);
+  if (rpcMethods !== undefined) __mapSet(__runtimeRpcMethods, name, new Set(rpcMethods));
 };
 // ---- KV ------------------------------------------------------------------
 // The namespace cell and the binding's client are `services/kv.js`, which the
@@ -6582,7 +7064,7 @@ const {
   DurableObject: __RuntimeCellBase,
   limits: () => __cell.kvLimits,
   // Set by the host for the signed operator route alone; see `__operatorRequests`.
-  operator: (request) => __operatorRequests.has(request),
+  operator: (request) => __wsetHas(__operatorRequests, request),
   // One op for the whole large-value path, following `__d1_run`.
   blob: async (_cell, request, value) => {
     const reply = await __kv_blob(JSON.stringify(request), value);
@@ -8046,7 +8528,7 @@ class __QueueCell {
     // The operator's route and the host's own settlement. A Worker holding a
     // stub reaches `fetch` too, and these branches purge, pause, redrive and
     // settle the queue.
-    if (!__operatorRequests.has(request)) {
+    if (!__wsetHas(__operatorRequests, request)) {
       return new Response("this request is for the operator, through `celld queue`", {
         status: 403,
       });
@@ -8256,7 +8738,7 @@ class __D1DatabaseCell {
     // Set by the host for the signed operator route alone. The branches that
     // change the schema history or read every row of the database are the
     // operator's, and a Worker holding a stub reaches this method too.
-    const operator = __operatorRequests.has(request);
+    const operator = __wsetHas(__operatorRequests, request);
     let body;
     try {
       body = await request.json();
@@ -10327,7 +10809,7 @@ const __cf = __celld.__cf = {
 // reads keep identity (`mod.foo === mod.foo`).
 const __stubCache = new Map();
 const __nodeStubFor = __celld.__nodeStubFor = (path) => {
-  let stub = __stubCache.get(path);
+  let stub = __mapGet(__stubCache, path);
   if (stub) return stub;
   stub = new Proxy(function () {}, {
     get: (_t, p) => {
@@ -10345,7 +10827,7 @@ const __nodeStubFor = __celld.__nodeStubFor = (path) => {
     apply() { throw new Error(path + " is not implemented in celld"); },
     construct() { throw new Error(path + " is not implemented in celld"); },
   });
-  __stubCache.set(path, stub);
+  __mapSet(__stubCache, path, stub);
   return stub;
 };
 __celld.__nodeStub = __nodeStubFor("node builtin");

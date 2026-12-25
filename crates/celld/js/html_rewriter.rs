@@ -22,13 +22,146 @@ use lol_html::Selector;
 use lol_html::Settings;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// The parser threads one script may have running at once in one generation,
+/// the Workers it loaded through a Worker Loader included. A rewriter owns an
+/// OS thread for as long as it lives, so a script that opens them in a loop
+/// would otherwise take the process's threads. Half of the node's limit: one
+/// script cannot take more, and ordinary traffic (a hundred concurrent
+/// transforms of a slow handler) stays well inside it.
+pub(super) const MAX_THREADS_PER_SCRIPT: usize = 256;
+
+/// The parser threads the whole node may have running at once, across scripts.
+pub(super) const MAX_THREADS_PER_PROCESS: usize = 512;
+
+/// Whose allowance a rewriter's thread counts against: a script in one
+/// generation. A Worker loaded through a Worker Loader carries its parent's,
+/// so loading more Workers does not earn more threads.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ThreadPrincipal {
+    script: Arc<str>,
+    generation: crate::generation::GenerationId,
+}
+
+impl ThreadPrincipal {
+    pub(crate) fn new(script: &str, generation: crate::generation::GenerationId) -> Self {
+        Self {
+            script: Arc::from(script),
+            generation,
+        }
+    }
+}
+
+/// The threads counted against each script, and against the node. Counters of
+/// scripts that no isolate or thread refers to any more are dropped.
+struct ThreadBudget {
+    process_max: usize,
+    script_max: usize,
+    process: std::sync::atomic::AtomicUsize,
+    scripts: Mutex<HashMap<ThreadPrincipal, std::sync::Weak<std::sync::atomic::AtomicUsize>>>,
+}
+
+impl ThreadBudget {
+    fn new(process_max: usize, script_max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            process_max,
+            script_max,
+            process: Default::default(),
+            scripts: Default::default(),
+        })
+    }
+
+    /// The node's budget.
+    fn node() -> &'static Arc<Self> {
+        static NODE: OnceLock<Arc<ThreadBudget>> = OnceLock::new();
+        NODE.get_or_init(|| ThreadBudget::new(MAX_THREADS_PER_PROCESS, MAX_THREADS_PER_SCRIPT))
+    }
+
+    /// The counter of `principal`, shared by every isolate of that script.
+    fn counter(&self, principal: &ThreadPrincipal) -> Arc<std::sync::atomic::AtomicUsize> {
+        let mut scripts = self.scripts.lock().unwrap();
+        if let Some(counter) = scripts.get(principal).and_then(std::sync::Weak::upgrade) {
+            return counter;
+        }
+        scripts.retain(|_, counter| counter.strong_count() > 0);
+        let counter = Arc::<std::sync::atomic::AtomicUsize>::default();
+        scripts.insert(principal.clone(), Arc::downgrade(&counter));
+        counter
+    }
+
+    /// Count a thread against `script` and the node, or say which limit
+    /// refuses it. The refusal is final for this call: a request does not wait
+    /// for a slot, because the thread it would wait for can belong to a
+    /// handler waiting on this one.
+    fn take(
+        self: &Arc<Self>,
+        script: &Arc<std::sync::atomic::AtomicUsize>,
+        isolate: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<ThreadSlot, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.process.fetch_add(1, SeqCst) >= self.process_max {
+            self.process.fetch_sub(1, SeqCst);
+            return Err(format!(
+                "Too many HTMLRewriters are running on this node (limit {}); \
+                 finish or cancel the transforms no longer in use.",
+                self.process_max
+            ));
+        }
+        if script.fetch_add(1, SeqCst) >= self.script_max {
+            script.fetch_sub(1, SeqCst);
+            self.process.fetch_sub(1, SeqCst);
+            return Err(format!(
+                "Too many HTMLRewriters in this script (limit {}); \
+                 finish or cancel the transforms no longer in use.",
+                self.script_max
+            ));
+        }
+        isolate.fetch_add(1, SeqCst);
+        Ok(ThreadSlot {
+            budget: self.clone(),
+            script: script.clone(),
+            isolate: isolate.clone(),
+        })
+    }
+}
+
+/// The parser threads of one isolate, an isolate slot. Retiring the isolate
+/// frees the rewriters it still holds, which ends their threads: a rewriter
+/// belongs to a request, but a request that never retires would otherwise keep
+/// its thread, and its share of the limits, for good.
+#[derive(Default)]
+struct IsolateThreads(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for IsolateThreads {
+    fn drop(&mut self) {
+        registry()
+            .lock()
+            .unwrap()
+            .retain(|_, rewriter| !Arc::ptr_eq(&rewriter.isolate, &self.0));
+    }
+}
+
+/// One parser thread, counted against its script, its isolate and the node
+/// until the thread ends and drops it.
+struct ThreadSlot {
+    budget: Arc<ThreadBudget>,
+    script: Arc<std::sync::atomic::AtomicUsize>,
+    isolate: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.isolate.fetch_sub(1, SeqCst);
+        self.script.fetch_sub(1, SeqCst);
+        self.budget.process.fetch_sub(1, SeqCst);
+    }
+}
 
 #[derive(serde::Deserialize)]
 struct SelectorConfig {
@@ -71,6 +204,10 @@ struct Rewriter {
     cmd_resp_rx: Arc<Mutex<mpsc::Receiver<String>>>,
     event_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     output: Arc<Mutex<VecDeque<u8>>>,
+    /// The thread counter of the isolate that made it, which names the isolate.
+    /// The registry is process-wide, so every op answers only the isolate that
+    /// made the rewriter: another isolate's id behaves like a missing one.
+    isolate: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
@@ -78,9 +215,38 @@ fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
     REWRITERS.get_or_init(Default::default)
 }
 
+/// A random id no request can guess. The harness carries ids as JavaScript
+/// Numbers, which are exact only below 2^53; a wider id would come back as a
+/// different integer and orphan the rewriter.
 fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("secure random generation");
+        let id = u64::from_le_bytes(bytes) & MAX_SAFE_INTEGER;
+        if id != 0 && !registry().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// Whether `id` names a rewriter the calling isolate created. Another
+/// isolate's id answers as a missing one, so a probe learns nothing and takes
+/// nothing. Requests of one isolate share its rewriters: a stateless request
+/// carries no token of its own, so the request that drives the isolate when an
+/// op runs need not be the one that made the rewriter.
+fn owned(id: u64, scope: &mut v8::PinScope) -> bool {
+    let Some(isolate) = scope
+        .get_slot::<IsolateThreads>()
+        .map(|slot| slot.0.clone())
+    else {
+        return false;
+    };
+    registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .is_some_and(|rewriter| Arc::ptr_eq(&rewriter.isolate, &isolate))
 }
 
 /// The channel ends every handler closure shares. Events go out, and
@@ -525,6 +691,9 @@ pub(super) fn op_hr_create(
         }
     }
 
+    let Some(owner) = reaction_or_current_context(scope) else {
+        return loader_throw(scope, "HTMLRewriter is gone");
+    };
     let (input_tx, input_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (cmd_resp_tx, cmd_resp_rx) = mpsc::channel();
@@ -536,17 +705,45 @@ pub(super) fn op_hr_create(
         cmd_resp_tx: Mutex::new(cmd_resp_tx),
     });
     let output_ = output.clone();
+    let isolate = scope
+        .get_slot_mut::<IsolateThreads>()
+        .map(|slot| slot.0.clone());
+    let isolate = isolate.unwrap_or_else(|| {
+        let slot = IsolateThreads::default();
+        let counter = slot.0.clone();
+        scope.set_slot(slot);
+        counter
+    });
+    let budget = ThreadBudget::node();
+    let principal = scope
+        .get_slot::<ThreadPrincipal>()
+        .expect("Worker isolate has a thread principal")
+        .clone();
+    let slot = match budget.take(&budget.counter(&principal), &isolate) {
+        Ok(slot) => slot,
+        Err(refusal) => return throw_range_error(scope, &refusal),
+    };
     // A dedicated OS thread, not a task: the closure parks on a
     // synchronous channel while JS services a handler, which would
-    // wedge an async worker.
-    std::thread::spawn(move || {
-        run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
-    });
+    // wedge an async worker. A thread that cannot start is an error to throw:
+    // the build aborts on panic.
+    let spawned = std::thread::Builder::new()
+        .name("htmlrewriter".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
+        });
+    if let Err(error) = spawned {
+        return throw_range_error(
+            scope,
+            &format!("HTMLRewriter could not start its parser thread: {error}"),
+        );
+    }
 
     let id = next_id();
     // Account the rewriter to the request, the way a Worker socket is:
     // request retirement frees an abandoned transform's parser thread.
-    current_context().rewriters.lock().unwrap().push(id);
+    owner.rewriters.lock().unwrap().push(id);
     registry().lock().unwrap().insert(
         id,
         Rewriter {
@@ -555,6 +752,7 @@ pub(super) fn op_hr_create(
             cmd_resp_rx: Arc::new(Mutex::new(cmd_resp_rx)),
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             output,
+            isolate,
         },
     );
     rv.set(v8::Number::new(scope, id as f64).into());
@@ -569,6 +767,9 @@ pub(super) fn op_hr_write(
     let Some(bytes) = view_bytes(args.get(1)) else {
         return;
     };
+    if !owned(id, scope) {
+        return;
+    }
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::Chunk(bytes.to_vec()));
     }
@@ -580,6 +781,9 @@ pub(super) fn op_hr_end(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if !owned(id, scope) {
+        return;
+    }
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::End);
     }
@@ -599,6 +803,9 @@ pub(super) fn op_hr_cmd(
     let expects_reply = serde_json::from_str::<serde_json::Value>(&cmd)
         .map(|value| value["op"] != "done" && value["op"] != "abort")
         .unwrap_or(true);
+    if !owned(id, scope) {
+        return loader_throw(scope, "HTMLRewriter is gone");
+    }
     // Take what the wait needs, then drop the registry guard: the reply
     // wait must not block another isolate's rewriter ops.
     let receiver = {
@@ -633,11 +840,15 @@ pub(super) fn op_hr_event(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let receiver = registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|rewriter| rewriter.event_rx.clone());
+    let receiver = if owned(id, scope) {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|rewriter| rewriter.event_rx.clone())
+    } else {
+        None
+    };
     let async_id = asyncrt::enqueue(async move {
         let Some(receiver) = receiver else {
             return Err("HTMLRewriter is gone".to_string());
@@ -657,6 +868,10 @@ pub(super) fn op_hr_take(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if !owned(id, scope) {
+        webcrypto_return_bytes(scope, rv, &[]);
+        return;
+    }
     let bytes = registry()
         .lock()
         .unwrap()
@@ -681,7 +896,224 @@ pub(super) fn op_hr_free(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    // A request frees only its own rewriters: freeing another's would end its
+    // parser thread mid-transform.
+    if !owned(id, scope) {
+        return;
+    }
     // Dropping the senders unblocks the thread: a parked closure's
     // `recv` fails and the input loop's `recv` fails, so it exits.
     free(id);
+}
+
+/// Whether the registry still holds the rewriter `id`.
+#[cfg(test)]
+pub(super) fn is_registered(id: u64) -> bool {
+    registry().lock().unwrap().contains_key(&id)
+}
+
+/// How many parser threads `principal` has running.
+#[cfg(test)]
+pub(super) fn script_threads(principal: &ThreadPrincipal) -> usize {
+    ThreadBudget::node()
+        .counter(principal)
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn principal(script: &str) -> ThreadPrincipal {
+        ThreadPrincipal::new(script, 1)
+    }
+
+    fn take(budget: &Arc<ThreadBudget>, script: &str) -> Result<ThreadSlot, String> {
+        budget.take(&budget.counter(&principal(script)), &Arc::default())
+    }
+
+    #[test]
+    fn one_script_cannot_take_more_than_half_of_the_node() {
+        const { assert!(MAX_THREADS_PER_SCRIPT * 2 <= MAX_THREADS_PER_PROCESS) };
+    }
+
+    #[test]
+    fn a_script_is_held_to_its_own_allowance_and_others_keep_theirs() {
+        let budget = ThreadBudget::new(10, 3);
+        let held: Vec<_> = (0..3).map(|_| take(&budget, "a").unwrap()).collect();
+        let refusal = take(&budget, "a").err().expect("a fourth thread");
+        assert!(refusal.contains("in this script (limit 3)"), "{refusal}");
+        let other: Vec<_> = (0..3).map(|_| take(&budget, "b").unwrap()).collect();
+        assert_eq!(budget.process.load(SeqCst), 6);
+        drop(held);
+        assert!(take(&budget, "a").is_ok(), "a freed thread is given back");
+        drop(other);
+    }
+
+    #[test]
+    fn a_generation_has_an_allowance_of_its_own() {
+        let budget = ThreadBudget::new(10, 1);
+        let old = budget.counter(&ThreadPrincipal::new("a", 1));
+        let new = budget.counter(&ThreadPrincipal::new("a", 2));
+        let _first = budget.take(&old, &Arc::default()).unwrap();
+        assert!(budget.take(&old, &Arc::default()).is_err());
+        assert!(budget.take(&new, &Arc::default()).is_ok());
+    }
+
+    #[test]
+    fn the_node_limit_holds_across_scripts_and_a_refusal_counts_nothing() {
+        let budget = ThreadBudget::new(4, 3);
+        let _a: Vec<_> = (0..3).map(|_| take(&budget, "a").unwrap()).collect();
+        let _b = take(&budget, "b").unwrap();
+        let refusal = take(&budget, "c").err().expect("past the node limit");
+        assert!(refusal.contains("on this node (limit 4)"), "{refusal}");
+        assert_eq!(budget.process.load(SeqCst), 4);
+        assert_eq!(budget.counter(&principal("c")).load(SeqCst), 0);
+        // A script refused by its own allowance leaves the node count alone.
+        let before = budget.process.load(SeqCst);
+        assert!(take(&budget, "a").is_err());
+        assert_eq!(budget.process.load(SeqCst), before);
+    }
+
+    #[test]
+    fn isolates_of_one_script_share_its_counter() {
+        let budget = ThreadBudget::new(10, 2);
+        let (one, two) = (
+            budget.counter(&principal("a")),
+            budget.counter(&principal("a")),
+        );
+        assert!(Arc::ptr_eq(&one, &two));
+        let _x = budget.take(&one, &Arc::default()).unwrap();
+        let _y = budget.take(&two, &Arc::default()).unwrap();
+        assert!(budget.take(&one, &Arc::default()).is_err());
+    }
+
+    #[test]
+    fn the_counter_of_a_script_nothing_refers_to_is_dropped() {
+        let budget = ThreadBudget::new(10, 2);
+        drop(budget.counter(&principal("gone")));
+        let slot = take(&budget, "kept").unwrap();
+        // Creating another counter prunes the dead one.
+        drop(budget.counter(&principal("new")));
+        let scripts = budget.scripts.lock().unwrap();
+        assert!(!scripts.contains_key(&principal("gone")));
+        assert!(scripts.contains_key(&principal("kept")));
+        drop(scripts);
+        drop(slot);
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::js::{Compat, CurrentGuard, IoContext, Worker, WorkerConfig, WorkerConfigOptions};
+
+    fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+        crate::runtime::init_v8();
+        crate::asyncrt::install_test_host_runtime();
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    fn load() -> Worker {
+        let config = WorkerConfig::new(WorkerConfigOptions {
+            src: "export default { fetch() { return new Response('ok'); } };".to_string(),
+            script_name: "rewriters".to_string(),
+            compat: Compat::default(),
+            ..Default::default()
+        });
+        Worker::load_config(Arc::new(config)).expect("load worker")
+    }
+
+    #[test]
+    fn ids_are_distinct_unpredictable_and_exact_as_numbers() {
+        let ids: Vec<u64> = (0..1024).map(|_| next_id()).collect();
+        let distinct: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "ids collided");
+        assert!(
+            ids.windows(2)
+                .all(|pair| pair[1] != pair[0].wrapping_add(1)),
+            "ids count up"
+        );
+        assert!(ids.iter().all(|id| *id != 0 && *id < 1 << 53));
+    }
+
+    #[test]
+    fn another_isolate_cannot_drive_read_or_free_a_rewriter() {
+        on_engine_thread(|| {
+            let (mut worker, mut other) = (load(), load());
+            let owner = IoContext::new();
+            let id = {
+                let _request = CurrentGuard::enter(owner.clone());
+                worker
+                    .eval_internal_for_test(r#"return __celld.__hr_create('{"selectors":[]}');"#)
+                    .parse::<u64>()
+                    .expect("a rewriter id")
+            };
+            // The other isolate has rewriters of its own, so it is one that
+            // could name an id if the ids were guessable.
+            other.eval_internal_for_test(r#"__celld.__hr_create('{"selectors":[]}'); return '';"#);
+            let probe = format!(
+                r#"
+                const out = [];
+                const attempt = (name, run) => {{
+                  try {{ run(); out.push(name + ": answered"); }}
+                  catch (error) {{ out.push(name + ": " + String(error.message ?? error)); }}
+                }};
+                attempt("cmd", () => __celld.__hr_cmd({id}, '{{"op":"x"}}'));
+                attempt("take", () => {{
+                  if (__celld.__hr_take({id}).byteLength !== 0) throw new Error("took bytes");
+                }});
+                __celld.__hr_write({id}, new TextEncoder().encode("<p>"));
+                __celld.__hr_end({id});
+                __celld.__hr_free({id});
+                return out.join("\n");
+                "#
+            );
+            let out = {
+                let _request = CurrentGuard::enter(IoContext::new());
+                other.eval_internal_for_test(&probe)
+            };
+            assert!(out.contains("cmd: HTMLRewriter is gone"), "{out}");
+            assert!(out.contains("take: answered"), "{out}");
+            assert!(
+                registry().lock().unwrap().contains_key(&id),
+                "another isolate freed the rewriter"
+            );
+            let _request = CurrentGuard::enter(owner);
+            worker.eval_internal_for_test(&format!("__celld.__hr_free({id}); return '';"));
+            assert!(
+                !registry().lock().unwrap().contains_key(&id),
+                "the owner could not free its own rewriter"
+            );
+        });
+    }
+
+    /// A stateless request carries no token of its own, so the request that
+    /// happens to drive the isolate is not the one that made a rewriter. The
+    /// rewriter belongs to the isolate, and any request of it may drive it.
+    #[test]
+    fn a_rewriter_is_driven_by_whichever_request_runs_in_its_isolate() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            let id = {
+                let _request = CurrentGuard::enter(IoContext::new());
+                worker
+                    .eval_internal_for_test(r#"return __celld.__hr_create('{"selectors":[]}');"#)
+                    .parse::<u64>()
+                    .expect("a rewriter id")
+            };
+            let out = {
+                let _driver = CurrentGuard::enter(IoContext::new());
+                worker.eval_internal_for_test(&format!(
+                    r#"
+                    try {{ __celld.__hr_take({id}); return "answered"; }}
+                    catch (error) {{ return String(error.message ?? error); }}"#
+                ))
+            };
+            assert_eq!(out, "answered");
+            let _driver = CurrentGuard::enter(IoContext::new());
+            worker.eval_internal_for_test(&format!("__celld.__hr_free({id}); return '';"));
+        });
+    }
 }

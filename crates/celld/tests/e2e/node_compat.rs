@@ -279,3 +279,19 @@ async fn a_request_that_loads_fs_mid_flight_gets_no_tmp_until_the_next_request()
     assert!(next.sees);
     assert_eq!(next.listed, ["late"]);
 }
+
+/// A built-in global that loads on its first use can be read first by a script
+/// that has used up its stack, where V8 cannot run its script. The read throws in
+/// that script; the node goes on, and a later read finds the global.
+#[tokio::test]
+async fn a_lazy_global_that_cannot_load_throws_and_loads_later() {
+    let server = Server::start("lazy-globals", &[]).await;
+    for name in ["Buffer", "setImmediate", "URLPattern"] {
+        let result: serde_json::Value = server.get_json(&format!("/{name}")).await;
+        assert_eq!(
+            result,
+            serde_json::json!({ "failedAsErrors": true, "later": "function" }),
+            "{name}"
+        );
+    }
+}
