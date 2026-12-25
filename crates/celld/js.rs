@@ -3982,6 +3982,13 @@ impl InFlight {
         self.background.is_some()
     }
 
+    /// Is a call of this event still waiting for its place in a cell's line?
+    /// Nothing but that call holds the event once it has answered, and the
+    /// budget of its `waitUntil` work bounds it too.
+    pub(crate) fn has_keep_alive(&self) -> bool {
+        self.context.keep_alive.load(Ordering::Acquire) > 0
+    }
+
     /// The most `waitUntil` work may run after the reply is released, for
     /// the event it is bounded for. `None` for an event bounded elsewhere or
     /// not at all.
@@ -4006,7 +4013,7 @@ impl InFlight {
     /// yet answered, or one the output gate still holds. A slow gate is not
     /// the work's time.
     pub fn background_left(&mut self, background: Duration, handler: Duration) -> Option<Duration> {
-        if !self.answered() || self.background.is_none() {
+        if !self.answered() || (self.background.is_none() && !self.has_keep_alive()) {
             return None;
         }
         let limit = self.background_limit(background, handler)?;
@@ -10329,6 +10336,27 @@ fn op_timer(
     rv.set(p);
 }
 
+/// One call of an event waiting for its place, counted on the event.
+struct KeepAlive {
+    timer_id: u64,
+    context: Arc<IoContext>,
+}
+impl KeepAlive {
+    fn new(timer_id: u64, context: &Arc<IoContext>) -> Self {
+        context.keep_alive.fetch_add(1, Ordering::AcqRel);
+        Self {
+            timer_id,
+            context: context.clone(),
+        }
+    }
+}
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.context.keep_alive.fetch_sub(1, Ordering::AcqRel);
+        timer_cancels().lock().unwrap().remove(&self.timer_id);
+    }
+}
+
 /// `__op_keep_alive(id)`: an operation that keeps its event alive, even after
 /// its handler answered, until `__timer_cancel(id)` ends it. A call that waits
 /// for its place in a queue holds its event with it, as `waitUntil` would.
@@ -10363,11 +10391,14 @@ fn op_keep_alive(
     let queued = Queued::new(cell, owner_context.continuation_id());
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    // Counted for as long as the future lives, however it ends: an event cut
+    // at its budget drops the future without ever polling it to the end.
+    let counted = KeepAlive::new(timer_id, &owner_context);
     let id = asyncrt::enqueue_io_context(async move {
         let _queued = queued;
         let _origin = origin;
+        let _counted = counted;
         let _ = cancel_rx.await;
-        timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));
@@ -11645,6 +11676,10 @@ pub struct IoContext {
     /// A Dynamic Worker's tail delivery is registered as this event's
     /// `waitUntil` work.
     carries_tail_delivery: AtomicBool,
+    /// Calls of this event waiting for their place in a cell's line. Each is
+    /// counted while its keep-alive operation lives, so the event is bounded
+    /// like one with `waitUntil` work once it has answered.
+    keep_alive: AtomicUsize,
     /// The id the bell is registered under in `ActorRuntimeState`, once it is.
     background_bell_id: OnceLock<u64>,
     /// Why this event ended with its operations rejected, once it has. See
@@ -11886,6 +11921,7 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
             carries_tail_delivery: AtomicBool::new(false),
+            keep_alive: AtomicUsize::new(0),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),
@@ -11929,6 +11965,7 @@ impl IoContext {
             handed_wake: tokio::sync::Notify::new(),
             background_wake: Arc::new(tokio::sync::Notify::new()),
             carries_tail_delivery: AtomicBool::new(false),
+            keep_alive: AtomicUsize::new(0),
             background_bell_id: OnceLock::new(),
             ended: OnceLock::new(),
             pending_events: Mutex::new(HashSet::new()),

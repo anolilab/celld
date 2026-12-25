@@ -311,8 +311,9 @@ async fn wait_for_parked(server: &Server, count: u64) {
 /// Three events queue behind a block that holds the gate for 3 s: `b`, then `a`
 /// which answers at once and has no `waitUntil` clock but the queued call it
 /// holds (or `waitUntil` work), then `c`. The budget is 2 s from `a`'s answer,
-/// so `a` ends while it is queued. Its place is given up: `b` and `c` still run
-/// in order once the block ends, and `a`'s callback never runs.
+/// so `a` ends while it is queued. Its call is refused then, and its place is
+/// given up: `b` and `c` still run in order once the block ends, and `a`'s
+/// callback never runs.
 async fn assert_a_queued_event_ends_at_its_budget(mode: &str) {
     let server = start_line().await;
     let parked = [
@@ -331,8 +332,17 @@ async fn assert_a_queued_event_ends_at_its_budget(mode: &str) {
     .await;
     assert_eq!(
         line_log(&server).await,
-        ["hold start", "hold end", "b ran", "b ok", "c ran", "c ok"],
-        "{mode}: the retired event's callback must not run, the others in order"
+        [
+            "hold start",
+            "a rejected",
+            "hold end",
+            "b ran",
+            "b ok",
+            "c ran",
+            "c ok"
+        ],
+        "{mode}: the ended event's call is refused at its budget, while the block \
+         still holds the gate, and its callback never runs; the others run in order"
     );
     // The object still serves, and its readiness gate was not left rejected.
     let after = tokio::time::timeout(

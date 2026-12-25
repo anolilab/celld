@@ -2116,6 +2116,10 @@ const __durableObjectRoutingError = (error) => {
 // `IoContext::makeReentryCallback`, and without it a callback the
 // block itself sent out could never come back.
 const __cellBlocks = new Map();
+// The calls of a cell that wait for their place in its line and have taken no
+// gate yet, so no block record names them: scope -> their waits. The
+// retirement of an event ends the waits of its calls.
+const __cellWaits = new Map();
 const __blockEnter = (scope, event, owner) => {
   let settleReady;
   let rejectReady;
@@ -2964,7 +2968,7 @@ class DurableObjectState {
       return nested;
     }
     const place = this._takePlace();
-    if (place.previous === null) return this._holdGate(f, place, false);
+    if (place.previous === null) return this._holdGate(f, place, null);
     // Places are ahead. The call is on the readiness gate now, so a constructor's
     // event is held back from the call, and not from when its turn comes.
     let settleReady;
@@ -2975,14 +2979,44 @@ class DurableObjectState {
     });
     this._gate = Promise.all([this._gate, ready]).then(() => undefined);
     this._gate.catch(() => {});
-    const queued = this._waitForPlace(place.previous).then(
-      () => this._holdGate(f, place, true),
+    // What the end of the call's event finds, while the call waits.
+    const wait = {
+      owner: String(__io_context_id(true)),
+      reaction: String(__io_context_id()),
+      ended: false,
+      end: undefined,
+      record: undefined,
+    };
+    const waits = __cellWaits.get(this._scope) ?? new Set();
+    waits.add(wait);
+    __cellWaits.set(this._scope, waits);
+    const leave = () => {
+      waits.delete(wait);
+      if (waits.size === 0 && __cellWaits.get(this._scope) === waits)
+        __cellWaits.delete(this._scope);
+    };
+    const queued = this._waitForPlace(place.previous, wait).then(
+      () => {
+        leave();
+        return this._holdGate(f, place, wait);
+      },
       (error) => {
-        place.release();
+        leave();
+        // An ended event gives its place up where it stands: the places behind
+        // it go on in their order, so it is released when the one ahead is.
+        if (wait.ended) place.previous.then(place.release);
+        else place.release();
         throw error;
       },
     );
-    queued.then(settleReady, rejectReady);
+    // An ended event leaves the object as it was, and what it queued for is not
+    // a failure the next event is to find on the readiness gate. A reset does
+    // fail it: the next event is sent to a fresh object.
+    queued.then(settleReady, (error) =>
+      wait.ended || wait.record?.retired || String(error?.message).includes(
+        "ended before it could acquire an input gate")
+        ? settleReady()
+        : rejectReady(error));
     return queued;
   }
   // The next place in line. `previous` is the place to wait for, or null when
@@ -3005,22 +3039,38 @@ class DurableObjectState {
   }
   // Waits for the place ahead. The wait holds its event open, as an operation
   // does, so an event that answers while its call waits is not retired and
-  // loses nothing; and it fails if the object resets or the event ends first.
-  async _waitForPlace(previous) {
+  // loses nothing, until the budget of its `waitUntil` work ends it. It fails
+  // if the object resets or the event ends first, and `wait.ended` says the
+  // event is the reason.
+  async _waitForPlace(previous, wait) {
     const id = __timer_alloc();
-    const alive = __op_keep_alive(id, this._scope).then(() => new Promise(() => {}));
+    const alive = __op_keep_alive(id, this._scope).then(
+      () => new Promise(() => {}),
+      (error) => {
+        wait.ended = true;
+        throw error;
+      },
+    );
     alive.catch(() => {});
     const turn = this._untilSlotOrReset(previous);
     turn.catch(() => {});
+    const ended = new Promise((resolve, reject) => {
+      wait.end = (error) => {
+        wait.ended = true;
+        reject(error);
+      };
+    });
+    ended.catch(() => {});
     try {
-      await Promise.race([turn, alive]);
+      await Promise.race([turn, alive, ended]);
     } finally {
       __timer_cancel(id);
     }
   }
   // Takes the gate for the place `place` holds, and releases the place with it.
-  // `gated` says the call is on the readiness gate already.
-  _holdGate(f, place, gated) {
+  // `wait` is the call's wait when it queued, and then the call is on the
+  // readiness gate already.
+  _holdGate(f, place, wait) {
     // The host owns the gate (celld_logic::gate::InputGate). It replaces a
     // promise chain that could only order blocks against each other; the
     // gate sits at the delivery points, so nothing else is delivered to this
@@ -3041,16 +3091,28 @@ class DurableObjectState {
     // queue behind the first. Calling this inside the async body instead
     // costs one microtask, and an event delivered in that window walks
     // straight into the critical section.
-    const [eventText, owner, acquired] = __gate_acquire(this._scope);
-    // An empty owner is an immediate refusal. Return its already-rejected
-    // promise before recording the block, because no driver exists to settle
-    // native work or to repair a readiness gate installed for stale work.
-    if (owner === "") {
+    let eventText, owner, acquired, event, block, record;
+    try {
+      [eventText, owner, acquired] = __gate_acquire(this._scope);
+      // An empty owner is an immediate refusal. Return its already-rejected
+      // promise before recording the block, because no driver exists to settle
+      // native work or to repair a readiness gate installed for stale work.
+      if (owner === "") {
+        place.release();
+        // The refusal is the end of the call's event.
+        if (wait !== null) wait.ended = true;
+        return acquired;
+      }
+      event = Number(eventText);
+      ({ block, record } = __blockEnter(this._scope, event, owner));
+    } catch (error) {
       place.release();
-      return acquired;
+      throw error;
     }
-    const event = Number(eventText);
-    const { block, record } = __blockEnter(this._scope, event, owner);
+    // The block's end cannot always run its `finally`: the retirement of its
+    // event releases the place for it.
+    record.place = place;
+    if (wait !== null) wait.record = record;
     const next = (async () => {
       try {
         await acquired;
@@ -3102,7 +3164,7 @@ class DurableObjectState {
     // being delivered, so nothing external can hold that event back -- the
     // promise does. Concurrent blocks within one event go through
     // `_blockDepth` above and never reach here.
-    if (!gated) {
+    if (wait === null) {
       this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
       // `_ready()` observes the original promise. This extra handler prevents
       // a constructor-time rejection from becoming unhandled before an event
@@ -3360,6 +3422,15 @@ __celld.__finishIncomingRequest = (requestId) => {
   __incomingRequestSignals.delete(String(requestId));
 };
 __celld.__retireInputGateContext = (context) => {
+  for (const waits of [...__cellWaits.values()]) {
+    for (const wait of [...waits]) {
+      if (wait.owner !== context && wait.reaction !== context) continue;
+      waits.delete(wait);
+      wait.end?.(new Error(
+        "the event ended while its call waited for its place",
+      ));
+    }
+  }
   for (const [scope, block] of __cellBlocks) {
     const retired = [...block.events].filter(([, record]) =>
       record.owner === context || record.reaction === context
@@ -3401,6 +3472,9 @@ __celld.__retireInputGateContext = (context) => {
     for (const record of block.events.values()) {
       record.retired = true;
       record.settleReady();
+      // The holder cannot reach its own `finally`, so the places behind it
+      // would wait for ever on the object that is reset here.
+      record.place?.release();
       if (record.actorEvent !== undefined)
         __endActorEvent(record.actorEvent);
     }
@@ -4413,6 +4487,10 @@ const __actorBreak = (scope, reason) => {
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
   __cell.instances[scope]?.ctx?.facets?._release();
+  // Calls that wait for their place on this residency's object are refused:
+  // nothing will run them.
+  __cell.instances[scope]?.__celldState?._rejectResetWaiters();
+  __cellWaits.delete(scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
