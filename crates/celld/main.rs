@@ -3950,6 +3950,17 @@ fn main() -> anyhow::Result<()> {
     builder.build()?.block_on(async_main(telemetry_config))
 }
 
+/// Build the first generation on a blocking thread, as a reload builds one.
+///
+/// Built inside the large `async_main` future, the isolate would start with
+/// most of V8's stack allowance already used.
+async fn build_first_generation(
+    graph: DeploymentGraph,
+    options: GenerationOptions,
+) -> anyhow::Result<Generation> {
+    tokio::task::spawn_blocking(move || Generation::build(FIRST_GENERATION, graph, options)).await?
+}
+
 async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
     let action = action_from_process()?;
     let host_runtime = tokio::runtime::Handle::current();
@@ -4335,14 +4346,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let replication = Some(replication);
             // The same two calls a reload makes: there is no boot-only way from
             // a deployment to a serving generation.
-            let generation = Generation::build(
-                FIRST_GENERATION,
+            let generation = build_first_generation(
                 graph,
                 GenerationOptions {
                     node: node.clone(),
                     region: settings.region.clone(),
                 },
-            )?;
+            )
+            .await?;
             let runtime = RuntimeManager::start(
                 generation,
                 RuntimeOptions {
@@ -4534,8 +4545,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // A local script is a one-script deployment with no pointer behind
             // it, built through the same function as a bucket deployment.
             let script_name = options.script_name.clone();
-            let generation = Generation::build(
-                FIRST_GENERATION,
+            let generation = build_first_generation(
                 DeploymentGraph::single(fleet::LoadedDeployment {
                     options,
                     script_name,
@@ -4572,7 +4582,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     node: node.clone(),
                     region: settings.region.clone(),
                 },
-            )?;
+            )
+            .await?;
             (
                 Some(RuntimeManager::start(
                     generation,

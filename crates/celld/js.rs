@@ -7011,7 +7011,7 @@ impl Worker {
                 Some(m) => m,
                 None => return Err(anyhow!("compile: {}", exc!(scope))),
             };
-            register_stubs(scope, &config); // cloudflare:*/node:* + text modules
+            register_stubs(scope, &config)?; // cloudflare:*/node:* + text modules
             register_wasm_modules(scope, &config.modules);
             register_loader_modules(scope, &config, module);
             module
