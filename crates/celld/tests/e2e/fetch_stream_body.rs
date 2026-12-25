@@ -340,3 +340,177 @@ async fn a_one_time_body_is_not_sent_again_after_a_redirect() {
     let result: Value = server.get_json(&redirect("/redir303", "stream")).await;
     assert_eq!(result["value"]["text"], "final:GET:", "{result}");
 }
+
+#[tokio::test]
+async fn an_event_woken_by_another_event_sends_its_streamed_body() {
+    let origin = Origin::start().await;
+    let server = Arc::new(Server::start("fetch-stream-body", &[]).await);
+    let path = format!("/do/wait?{}", query(&[("origin", &origin.url("/echo"))]));
+    let waiting = tokio::spawn({
+        let server = server.clone();
+        async move { server.get_json::<Value>(&path).await }
+    });
+    wait_until("the wake", Duration::from_secs(10), || {
+        let server = server.clone();
+        async move {
+            let answer: Value = server.get_json("/do/wake").await;
+            (answer["woke"] == true).then_some(())
+        }
+    })
+    .await;
+    let result = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the woken event's upload hangs")
+        .unwrap();
+    assert_eq!(result["value"], "got:one-two", "{result}");
+}
+
+#[tokio::test]
+async fn a_large_incoming_body_is_passed_on_with_its_content_length() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-stream-body", &[]).await;
+    let size = 5 * 1024 * 1024;
+    let response = reqwest::Client::new()
+        .post(server.url(&format!(
+            "/proxy?{}",
+            query(&[("origin", &origin.url("/echo"))])
+        )))
+        .body(vec![b'q'; size])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let request = origin.seen.at("/echo").remove(0);
+    assert_eq!(request.body.len(), size);
+    assert_eq!(
+        request.headers.get("content-length").map(String::as_str),
+        Some("5242880"),
+        "{:?}",
+        request.headers
+    );
+}
+
+/// An origin that answers each request at its head, keeps the connection open
+/// and counts the connections and the bytes.
+async fn eager_origin() -> (u16, Arc<Mutex<(i64, Vec<u8>)>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = Arc::new(Mutex::new((0, Vec::new())));
+    let shared = state.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let state = shared.clone();
+            state.lock().unwrap().0 += 1;
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let mut answered = false;
+                while let Ok(read @ 1..) = socket.read(&mut buffer).await {
+                    state.lock().unwrap().1.extend_from_slice(&buffer[..read]);
+                    if !answered {
+                        answered = true;
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await;
+                    }
+                }
+                state.lock().unwrap().0 -= 1;
+            });
+        }
+    });
+    (port, state)
+}
+
+#[tokio::test]
+async fn an_upload_goes_on_after_the_worker_returns() {
+    let (port, state) = eager_origin().await;
+    let server = Server::start("fetch-stream-body", &[]).await;
+    let origin = format!("http://127.0.0.1:{port}/");
+    let path = format!(
+        "/early-return?{}",
+        query(&[("origin", &origin), ("ms", "500")])
+    );
+    assert_eq!(server.get_text(&path).await, "returned");
+    wait_until("the end of the upload", Duration::from_secs(10), || {
+        let state = state.clone();
+        async move {
+            let seen = String::from_utf8_lossy(&state.lock().unwrap().1).into_owned();
+            seen.ends_with("5\r\n-last\r\n0\r\n\r\n").then_some(())
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_upload_that_outlives_its_event_leaves_no_connection() {
+    let (port, state) = eager_origin().await;
+    let server = Server::start("fetch-stream-body", &[("CELLD_BACKGROUND_BUDGET_S", "2")]).await;
+    let origin = format!("http://127.0.0.1:{port}/");
+    let path = format!(
+        "/early-return?{}",
+        query(&[("origin", &origin), ("ms", "3600000")])
+    );
+    for _ in 0..10 {
+        assert_eq!(server.get_text(&path).await, "returned");
+    }
+    wait_until("the uploads to end", Duration::from_secs(30), || {
+        let state = state.clone();
+        async move { (state.lock().unwrap().0 <= 1).then_some(()) }
+    })
+    .await;
+}
+
+/// The cases of the conformance fixture `fetch-stream-body`, which workerd
+/// answers the same: what a body that stopped, failed or was refused does to its
+/// fetch and its producer.
+#[tokio::test]
+async fn an_upload_that_stops_does_what_workerds_does() {
+    let server = Server::start("conformance/fetch-stream-body", &[]).await;
+    let get = |path: &'static str| {
+        let server = &server;
+        async move { server.get_json::<Value>(path).await }
+    };
+    let disturbed = "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.";
+    for path in ["/partly-read", "/partly-read-fixed"] {
+        let result = get(path).await;
+        assert_eq!(result["type"], true, "{path}: {result}");
+        assert_eq!(result["message"], disturbed, "{path}: {result}");
+    }
+
+    let result = get("/failing-fixed-length").await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["type"], false, "{result}");
+    assert_eq!(result["message"], "Network connection lost.", "{result}");
+
+    // The body is the pump's for good, so it stays locked.
+    let result = get("/locked-after-success").await;
+    assert_eq!(result["result"]["ok"], true, "{result}");
+    assert_eq!(result["locked"], true, "{result}");
+
+    // A producer that never ends is not read on past its length.
+    let result = get("/endless-producer").await;
+    assert_eq!(result["result"]["value"]["body"], "0123", "{result}");
+    assert_eq!(result["result"]["value"]["contentLength"], "4", "{result}");
+    assert_eq!(result["fewPulls"], true, "{result}");
+
+    // An abort tells the producer nothing; a peer that answered early, that the
+    // connection is lost.
+    let result = get("/abort-mid-upload").await;
+    assert_eq!(result["result"]["message"], "stop", "{result}");
+    assert_eq!(result["cancels"], 1, "{result}");
+    assert_eq!(result["reason"], "undefined", "{result}");
+    assert_eq!(result["locked"], true, "{result}");
+    // celld also cancels a producer that is parked, with nothing to write to the
+    // peer; workerd leaves it be (an allow-list entry of the conformance run).
+    for path in ["/early-answer", "/early-answer-stalled"] {
+        let result = get(path).await;
+        assert_eq!(result["result"]["value"], "early", "{path}: {result}");
+        assert_eq!(result["cancels"], 1, "{path}: {result}");
+        assert_eq!(
+            result["reason"],
+            serde_json::json!({ "name": "Error", "message": "Network connection lost." }),
+            "{path}: {result}"
+        );
+        assert_eq!(result["locked"], true, "{path}: {result}");
+    }
+}

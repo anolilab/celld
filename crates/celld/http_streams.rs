@@ -1553,6 +1553,26 @@ impl HttpStreamService {
         );
     }
 
+    /// End an upload whose request is over while its body is still open: nothing
+    /// feeds it any more, and a transferred source never expires. The body fails
+    /// instead of ending, so the peer does not take the part it has for the whole.
+    pub(crate) fn abandon_upload(&self, stream_id: u64) {
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.response_writers.contains_key(&stream_id) {
+                Self::remove_locked(
+                    &mut state,
+                    stream_id,
+                    HttpStreamTerminationReason::Expired,
+                    &mut drain,
+                );
+            }
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_suppressing();
+    }
+
     pub(crate) fn cancel_source(&self, stream_id: u64) {
         let mut drain = HttpStreamDrain::default();
         {

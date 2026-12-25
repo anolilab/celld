@@ -22,6 +22,46 @@
       "path": "/short-length"
     },
     {
+      "name": "partly-read",
+      "method": "GET",
+      "path": "/partly-read"
+    },
+    {
+      "name": "partly-read-fixed",
+      "method": "GET",
+      "path": "/partly-read-fixed"
+    },
+    {
+      "name": "failing-fixed-length",
+      "method": "GET",
+      "path": "/failing-fixed-length"
+    },
+    {
+      "name": "locked-after-success",
+      "method": "GET",
+      "path": "/locked-after-success"
+    },
+    {
+      "name": "endless-producer",
+      "method": "GET",
+      "path": "/endless-producer"
+    },
+    {
+      "name": "abort-mid-upload",
+      "method": "GET",
+      "path": "/abort-mid-upload"
+    },
+    {
+      "name": "early-answer",
+      "method": "GET",
+      "path": "/early-answer"
+    },
+    {
+      "name": "early-answer-stalled",
+      "method": "GET",
+      "path": "/early-answer-stalled"
+    },
+    {
       "name": "long-length",
       "method": "GET",
       "path": "/long-length"

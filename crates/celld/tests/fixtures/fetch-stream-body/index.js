@@ -1,3 +1,5 @@
+import { DurableObject } from "cloudflare:workers";
+
 // Outbound fetch with streamed request bodies. Every route reports what the
 // Worker saw as JSON; what the origin saw is the test's to read.
 
@@ -16,8 +18,34 @@ const settle = (promise) =>
     (error) => failure(error),
   );
 
-export default {
+// Two events of one object: `/do/wait` parks on a promise that `/do/wake`
+// resolves, and then sends a streamed body.
+export class Waiter extends DurableObject {
   async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/do/wake") {
+      if (this.wake === undefined) return Response.json({ woke: false });
+      this.wake();
+      this.wake = undefined;
+      return Response.json({ woke: true });
+    }
+    await new Promise((resolve) => { this.wake = resolve; });
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes("one-"));
+        controller.enqueue(bytes("two"));
+        controller.close();
+      },
+    });
+    return Response.json(await settle(
+      fetch(url.searchParams.get("origin"), { method: "POST", body })
+        .then((r) => r.text()),
+    ));
+  }
+}
+
+export default {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const q = url.searchParams;
     if (url.pathname === "/__ready") return new Response("ready");
@@ -174,6 +202,33 @@ export default {
           })),
       );
       return Response.json(result);
+    }
+
+    if (url.pathname.startsWith("/do/"))
+      return env.WAITER.get(env.WAITER.idFromName("one")).fetch(request);
+
+    // An incoming body passed on with the request that carried it.
+    if (url.pathname === "/proxy")
+      return fetch(new Request(q.get("origin"), request));
+
+    // The origin answers at once and the Worker returns while its producer
+    // still has `ms` to go.
+    if (url.pathname === "/early-return") {
+      let sent = false;
+      const body = new ReadableStream({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(bytes("first"));
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, Number(q.get("ms"))));
+          controller.enqueue(bytes("-last"));
+          controller.close();
+        },
+      });
+      await (await fetch(q.get("origin"), { method: "POST", body })).text();
+      return new Response("returned");
     }
 
     return new Response("not found", { status: 404 });

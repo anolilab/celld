@@ -5,6 +5,12 @@
       "request": "failing-after-chunk",
       "field": "body",
       "reason": "A body stream that fails right after it gave a chunk: workerd sends nothing of it, because the error reaches its sender before the queued chunk is read; celld has read the chunk by then and sends it, and ends the body at the failure. Which side of the race the chunk falls on is timing in workerd, so celld does not copy it."
+    },
+    {
+      "fixture": "fetch-stream-body",
+      "request": "early-answer-stalled",
+      "field": "body",
+      "reason": "The peer answered before the body was sent and the producer is parked in a read, so nothing is written to the peer. celld notices that the peer is gone, and cancels the producer with a lost connection, to free what it holds. workerd leaves the producer parked and never cancels it. The result of the fetch and the lock on the body are the same."
     }
   ]
 }

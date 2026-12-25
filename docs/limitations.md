@@ -203,6 +203,10 @@ and its value.
   the start of the request, so a producer that is slow past it fails the fetch.
   Before, the body was read to its end first and the limit ran only from the
   send.
+  An upload that is still sending when the handler returns goes on as
+  `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S`; when that ends, the
+  body fails instead of ending, so the peer does not take the part it has for the
+  whole.
 
 ## Object storage credentials
 

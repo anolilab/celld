@@ -318,12 +318,24 @@ class CelldHttpBodyStream extends ReadableStream {
     const [left, right] = JSON.parse(
       __http_stream_tee(__hostStreamId(this)),
     );
-    return [
-      new CelldHttpBodyStream(left),
-      new CelldHttpBodyStream(right),
-    ];
+    return [left, right].map((id) => {
+      const branch = new CelldHttpBodyStream(id);
+      branch._expectedLength = this._expectedLength;
+      return branch;
+    });
   }
 }
+// The body stream of a message that states its length, so that a body passed on
+// is framed by that length. `headers` is a name/value list or its JSON.
+const __statedLengthStream = (streamId, headers) => {
+  const stream = new CelldHttpBodyStream(streamId);
+  const list = typeof headers === "string" ? JSON.parse(headers) : headers;
+  const stated = (list ?? []).find(
+    ([name]) => name.toLowerCase() === "content-length");
+  if (stated !== undefined && /^[0-9]+$/.test(stated[1]))
+    stream._expectedLength = Number(stated[1]);
+  return stream;
+};
 // Body streams expose the standard constructor to consumers. In particular,
 // the Python Workers SDK validates JS body types by constructor.name.
 // Keep the internal prototypes and their specialized read/tee behavior.
@@ -720,6 +732,12 @@ const __subrequestBody = async (req, absent = false, upload = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
+  // A body that was read in part is not the body that was meant: workerd
+  // refuses it, and the length its message stated no longer holds.
+  if (req.body._disturbed)
+    throw new TypeError(
+      "This ReadableStream is disturbed (has already been read from), and " +
+      "cannot be used as a body.");
   const streamId = __hostStreamId(req.body);
   if (streamId !== undefined) {
     // Adopt the host source first: the op transfers only streams this request
@@ -729,12 +747,13 @@ const __subrequestBody = async (req, absent = false, upload = false) => {
     // of racing the receiver, and expose the transfer through the standard Body
     // flag.
     __request_stream_own(streamId);
+    const expectedLength = __streamExpectedLength(req.body);
     req.bodyUsed = true;
     req.body.getReader();
     return {
       body: new Uint8Array(),
       streamId,
-      expectedLength: __streamExpectedLength(req.body),
+      expectedLength,
       oneTime: true,
       // A refused dispatch leaves this source unread; cancel it, or its
       // upstream connection waits for the sweeper.
@@ -787,7 +806,7 @@ const __streamingUpload = (req) => {
   let reading = false;
   let gone = false;
   // Why the upload ended badly, for the fetch that was waiting on it.
-  const upload = { __proto__: null, failure: undefined };
+  const upload = { __proto__: null, failure: undefined, done: undefined };
   // Cancel the producer without waiting on it. The stream's cancel algorithm
   // is application code: a `cancel()` that returns a promise which never
   // settles must not keep a refused or aborted upload pending, so the caller
@@ -796,12 +815,18 @@ const __streamingUpload = (req) => {
   // however many paths reach here, and the reader stays locked, as workerd
   // leaves a body that was cancelled: a later `getReader()` on it is a
   // TypeError, not a fresh reader.
+  //
+  // The producer is told what workerd tells it: nothing when the caller aborted
+  // the fetch, and a lost connection when the peer went away, answered early,
+  // or the request could not be sent.
   let producerCancelled = false;
   const cancelProducer = () => {
     if (producerCancelled) return;
     producerCancelled = true;
     try {
-      const cancelled = reader.cancel(new Error("The client has disconnected"));
+      const cancelled = reader.cancel(
+        req._signalForSubrequests?.aborted
+          ? undefined : new Error("Network connection lost."));
       (async () => { try { await cancelled; } catch { /* observed */ } })();
     } catch { /* the stream refused; nothing is left to cancel */ }
   };
@@ -812,14 +837,23 @@ const __streamingUpload = (req) => {
     gone = true;
     if (reading) cancelProducer();
   })();
+  // The body stays locked to the pump once it has been sent, as workerd's does.
   const endBody = async (error) => {
     try { await __response_stream_close(streamId, error ?? ""); } catch { /* gone */ }
-    // A cancelled producer stays locked, so a refused upload whose parked read
-    // resumes `{done}` settles into here without unlocking the application's
-    // body. Only a producer that was never cancelled is released.
-    try { if (!producerCancelled) reader.releaseLock(); } catch { /* released */ }
   };
-  (async () => {
+  // The body ended where it stood. Short of a length it stated, the connection
+  // is lost; a producer that failed with no length to keep ends cleanly.
+  const endShort = async () => {
+    if (expectedLength !== undefined && sentBytes < expectedLength) {
+      // The connection is cut short of the length it announced, which is what
+      // workerd reports.
+      upload.failure = new Error("Network connection lost.");
+      await endBody("the request body ended before its advertised length");
+    } else {
+      await endBody();
+    }
+  };
+  upload.done = (async () => {
     try {
       for (;;) {
         // The watch is one-shot: a receiver that went away while the pump was
@@ -833,14 +867,7 @@ const __streamingUpload = (req) => {
           reading = false;
           if (gone) { cancelProducer(); return; }
           if (read.done) {
-            if (expectedLength !== undefined && sentBytes < expectedLength) {
-              // The connection is cut short of the length it announced, which
-              // is what workerd reports.
-              upload.failure = new Error("Network connection lost.");
-              await endBody("the request body ended before its advertised length");
-            } else {
-              await endBody();
-            }
+            await endShort();
             return;
           }
           value = read.value;
@@ -849,7 +876,7 @@ const __streamingUpload = (req) => {
           // what it had and finishes the request without an error.
           reading = false;
           if (gone) { cancelProducer(); return; }
-          await endBody();
+          await endShort();
           return;
         }
         const bytes = __uploadChunk(value);
@@ -860,13 +887,16 @@ const __streamingUpload = (req) => {
           let piece = bytes.subarray(offset, offset + 64 * 1024);
           if (expectedLength !== undefined) {
             const remaining = expectedLength - sentBytes;
-            if (remaining <= 0) break;
+            // The body is whole: reading on would spin on a producer that never
+            // ends, so end it here, as workerd does.
+            if (remaining <= 0) { cancelProducer(); await endBody(); return; }
             if (piece.byteLength > remaining) piece = piece.subarray(0, remaining);
           }
           try {
             await __request_stream_write(streamId, piece);
           } catch {
             cancelProducer();
+            await endBody("the request body could not be sent");
             return;
           }
           sentBytes += piece.byteLength;
@@ -1012,12 +1042,17 @@ globalThis.fetch = async (input, init) => {
     }
     throw error;
   }
+  // The origin answered; what is left of the upload goes on after the handler
+  // returns, as a `waitUntil`.
+  if (upload !== undefined) __registerWaitUntil(upload.done);
   const r = JSON.parse(raw);
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
   const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId)
+    ? req.method === "HEAD"
+      ? new CelldHttpBodyStream(r.streamId)
+      : __statedLengthStream(r.streamId, r.headers)
     : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
@@ -6975,7 +7010,7 @@ __celld.__makeIncomingRequest = (
   url, method, body, headersJson, streamId,
 ) => __makeRequest(
   url, method,
-  streamId === undefined ? body : new CelldHttpBodyStream(streamId),
+  streamId === undefined ? body : __statedLengthStream(streamId, headersJson),
   headersJson, undefined, true);
 // Requests the host authenticated as the fleet operator's. The host says so
 // as a typed argument of the dispatch, never as a header or a property of the
@@ -6987,7 +7022,8 @@ const __dispatchTo = __celld.__dispatchTo = async (
 ) => {
   // A routed body that must not be collected crosses as a host stream id; the
   // handler here reads it in parts. A held body arrives as its bytes.
-  if (bodyStreamId !== null) body = new CelldHttpBodyStream(bodyStreamId);
+  if (bodyStreamId !== null)
+    body = __statedLengthStream(bodyStreamId, headersJson);
   // Request already allocates a default controller for an absent signal.
   // Retain that same allocation so a streamed response can report reader
   // cancellation after the handler has returned.

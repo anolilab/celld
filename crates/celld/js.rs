@@ -11179,10 +11179,13 @@ fn op_request_stream_create(
         return;
     };
     service.bind_owner(stream_id, isolate_owner(scope));
-    // The context the subrequest ops transfer from.
-    let context = current_context();
-    context.own_body_stream(stream_id);
-    service.bind_request(stream_id, context.owner_id());
+    // The subrequest ops transfer from the context of the turn. The writes are
+    // checked against the request whose code runs, which is not the one driving
+    // this turn when another event resolved what it waited for.
+    current_context().own_body_stream(stream_id);
+    let owner = body_owner_context(scope).unwrap_or_else(current_context);
+    owner.note_upload(service.clone(), stream_id);
+    service.bind_request(stream_id, owner.owner_id());
     rv.set(v8::Number::new(scope, stream_id as f64).into());
 }
 
@@ -11205,7 +11208,8 @@ fn op_request_stream_own(
         return;
     }
     context.own_body_stream(stream_id);
-    http_stream_service().bind_request(stream_id, context.owner_id());
+    let owner = body_owner_context(scope).unwrap_or_else(current_context);
+    http_stream_service().bind_request(stream_id, owner.owner_id());
 }
 
 /// `__request_stream_write(streamId, chunk)`; append one chunk to a stream
@@ -12880,6 +12884,9 @@ pub struct IoContext {
     /// Tees of unowned sources this request made; their copies become orphans
     /// when it ends.
     unowned_tees: Mutex<Vec<UnownedTee>>,
+    /// The upload streams this request's code feeds. Their JavaScript pump
+    /// ends with the request, so an upload still open then is ended here.
+    uploads: Mutex<Vec<(Arc<HttpStreamService>, u64)>>,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -13166,6 +13173,7 @@ impl IoContext {
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
             unowned_tees: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -13211,6 +13219,7 @@ impl IoContext {
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
             unowned_tees: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -13537,6 +13546,10 @@ impl IoContext {
         drop(replaced);
     }
 
+    fn note_upload(&self, service: Arc<HttpStreamService>, stream_id: u64) {
+        self.uploads.lock().unwrap().push((service, stream_id));
+    }
+
     fn owns_body_stream(&self, stream_id: u64) -> bool {
         self.body_streams.lock().unwrap().contains_key(&stream_id)
     }
@@ -13614,6 +13627,9 @@ impl Drop for IoContext {
         ws_retire_handoff_readers(handed_off);
         for (budget, ids) in self.unowned_tees.get_mut().unwrap().drain(..) {
             budget.orphan(ids);
+        }
+        for (service, stream_id) in self.uploads.get_mut().unwrap().drain(..) {
+            service.abandon_upload(stream_id);
         }
         let mut claims = self
             .body_streams
