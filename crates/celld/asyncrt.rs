@@ -534,6 +534,18 @@ pub fn spawn_count() -> usize {
     SPAWNS.with(|spawns| spawns.borrow().len())
 }
 
+/// The ids of the operations added since `from`.
+pub(crate) fn spawn_ids(from: usize) -> Vec<u64> {
+    SPAWNS.with(|spawns| {
+        spawns
+            .borrow()
+            .iter()
+            .skip(from)
+            .map(|spawn| spawn.id)
+            .collect()
+    })
+}
+
 /// Name the event that enqueued every operation added since `from`.
 ///
 /// An operation belongs to its continuation's driver (its origin unless a

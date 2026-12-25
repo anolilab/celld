@@ -1254,6 +1254,9 @@ fn release_cell_gate(cell: &str, event: celld_logic::gate::EventId, outcome: Res
     // `IoContext::drop`, which also locks the gate map. Keep that work outside
     // the map's lock.
     drop(origin);
+    // The gate outlives every transaction under it, so one that ended without
+    // its own commit or rollback has ended here.
+    transaction_hold::ended(cell);
     wake_gate_waiters(cell, outcome);
 }
 
@@ -1280,6 +1283,7 @@ fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, celld_logic:
         // from its eventual context destructor.
         drop(origin);
         if abandoned {
+            transaction_hold::ended(cell);
             wake_gate_waiters(cell, Err(ABANDONED_INPUT_GATE.to_string()));
         }
     }
@@ -1301,7 +1305,21 @@ fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, celld_logic:
 /// counter (`asyncrt::NEXT_ID`) and an id names exactly one resolver. But that
 /// makes an id-allocation bug into cross-isolate handle confusion, where this
 /// makes it a miss.
-type PromiseMap = HashMap<u64, v8::Global<v8::PromiseResolver>>;
+type PromiseMap = HashMap<u64, PendingOp>;
+
+struct PendingOp {
+    resolver: v8::Global<v8::PromiseResolver>,
+    /// Whose code waits on the op, when it is not that of the event whose
+    /// driver polls it.
+    caller: Option<Box<OpCaller>>,
+}
+
+/// The code that resumes when an op finishes.
+struct OpCaller {
+    /// The cell that the code acts on.
+    cell: String,
+    caller: celld_logic::gate::Caller,
+}
 
 /// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
 /// as [`promises`]: the turn that observes a cancellation need not be on the
@@ -1313,17 +1331,87 @@ fn cancelled_requests() -> &'static Mutex<HashSet<RequestId>> {
 }
 
 fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseResolver>) {
-    actor_runtime_state(scope)
+    actor_runtime_state(scope).promises.lock().unwrap().insert(
+        id,
+        PendingOp {
+            resolver: r,
+            caller: None,
+        },
+    );
+}
+
+/// Name the code that waits on op `id`. The first name stands: a native
+/// callback can enqueue under a nested call, which has named its own.
+fn name_op_caller(scope: &mut v8::PinScope, id: u64, caller: OpCaller) {
+    if let Some(op) = actor_runtime_state(scope)
         .promises
         .lock()
         .unwrap()
-        .insert(id, r);
+        .get_mut(&id)
+    {
+        op.caller.get_or_insert_with(|| Box::new(caller));
+    }
+}
+
+/// Name the callers of the ops added since `from` whose code is not the plain
+/// code of the event that drives them: a block that another event's turn runs,
+/// and a call of a stub that another cell minted.
+fn name_foreign_op_callers(scope: &mut v8::PinScope, from: usize) {
+    let Some(event) = reaction_continuation_id(scope) else {
+        return;
+    };
+    let driven_elsewhere = operation_continuation_id(scope) != Some(event);
+    let Some(context) = actor_runtime_state(scope).io_context(event) else {
+        return;
+    };
+    let call = if context.delegated_cells.lock().unwrap().is_empty() {
+        None
+    } else {
+        stub_call(scope)
+    };
+    let (cell, block) = match call {
+        Some((cell, block)) => (Some(cell), block),
+        None if driven_elsewhere => (
+            current_cell_event(&context).map(|frame| frame.storage),
+            None,
+        ),
+        None => return,
+    };
+    let Some(cell) = cell else {
+        return;
+    };
+    for id in asyncrt::spawn_ids(from) {
+        name_op_caller(
+            scope,
+            id,
+            OpCaller {
+                cell: cell.clone(),
+                caller: celld_logic::gate::Caller { event, block },
+            },
+        );
+    }
+}
+
+/// The stub call that the running code is part of: the cell that minted the
+/// stub, and the block that did, if one was open. `harness.js` keeps both in
+/// the async frame of the call.
+fn stub_call(scope: &mut v8::PinScope) -> Option<(String, Option<celld_logic::gate::EventId>)> {
+    let frame = v8::Local::<v8::Map>::try_from(cped_frame(scope)).ok()?;
+    let key = v8_strings::key(scope, &v8_strings::STUB_CALL);
+    let call = v8::Local::<v8::Array>::try_from(frame.get(scope, key.into())?).ok()?;
+    let cell = call.get_index(scope, 0)?.to_rust_string_lossy(scope);
+    let block = call
+        .get_index(scope, 1)
+        .filter(|block| block.is_number())
+        .and_then(|block| block.number_value(scope))
+        .map(|block| block as celld_logic::gate::EventId);
+    Some((cell, block))
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
     let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
-        Some(g) => g,
+        Some(op) => op.resolver,
         None => return,
     };
     let r = v8::Local::new(tc, g);
@@ -3538,6 +3626,9 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
+    /// The finished ops that wait for another event's transaction to end, and
+    /// their places in that line.
+    held_ops: HashMap<u64, transaction_hold::HeldPlace>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -4164,6 +4255,36 @@ impl InFlight {
         gate_engagement(self.scope.as_deref(), &self.context) == GateEngagement::Holds
     }
 
+    /// Whether `op` may resume its event, or has to wait for the transaction
+    /// that another event holds open on the cell it resumes.
+    fn op_resumes(&mut self, op: u64) -> transaction_hold::Resumes {
+        use transaction_hold::Resumes;
+        if !transaction_hold::any() {
+            return Resumes::Now;
+        }
+        let promises = self.runtime_state.promises.lock().unwrap();
+        let named = promises.get(&op).and_then(|op| op.caller.as_deref());
+        let (cell, caller) = match named {
+            Some(named) => (named.cell.as_str(), named.caller),
+            None => {
+                let (Some(cell), Some(event)) =
+                    (self.scope.as_deref(), self.context.continuation_id())
+                else {
+                    return Resumes::Now;
+                };
+                (cell, celld_logic::gate::Caller { event, block: None })
+            }
+        };
+        let mut place = self.held_ops.remove(&op);
+        let resumes = transaction_hold::resume(cell, caller, &mut place);
+        // Kept also when the op may resume: its place is given up after the
+        // turn that delivers it, so the next one resumes behind it.
+        if let Some(place) = place {
+            self.held_ops.insert(op, place);
+        }
+        resumes
+    }
+
     /// Whether a client can still disconnect from this request. A request
     /// with no id is internal and has no client to hang up.
     pub fn cancellable(&self) -> bool {
@@ -4192,6 +4313,7 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.held_ops.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4217,6 +4339,7 @@ impl InFlight {
     /// handles are silent, so the ones nobody awaits cost nothing.
     fn reject_ops(&mut self, tc: &mut v8::PinScope, message: &str) {
         self.context.end(message);
+        self.held_ops.clear();
         let handed = self.context.close_handed_ops();
         let ids: Vec<u64> = self
             .ops
@@ -4914,6 +5037,26 @@ impl Worker {
         retire_input_gate_js_context(cs, context_id);
     }
 
+    /// One op finished: resume the event, unless another event holds a
+    /// transaction open on the cell that the op resumes. The events of a cell
+    /// share one connection, so what this one wrote would be part of that
+    /// transaction, and would end with its rollback after it was answered.
+    pub(crate) fn turn_resume(
+        &mut self,
+        entry: &mut InFlight,
+        op: u64,
+        res: Result<asyncrt::OpOut, String>,
+    ) -> Resumed {
+        let res = match entry.op_resumes(op) {
+            transaction_hold::Resumes::Now => res,
+            transaction_hold::Resumes::Failed(reason) => Err(reason),
+            transaction_hold::Resumes::Later(woken) => return Resumed::Waits(op, woken, res),
+        };
+        let started = self.turn_deliver(entry, op, res);
+        entry.held_ops.remove(&op);
+        Resumed::Ran(started)
+    }
+
     /// Run a later turn: resolve one of this request's ops, drain the
     /// microtasks that follow, and answer if the handler settled.
     pub fn turn_deliver(
@@ -4949,6 +5092,19 @@ impl Worker {
         restore_io_context(tc, previous_io_context);
         ops
     }
+}
+
+/// What became of a finished op.
+pub(crate) enum Resumed {
+    /// The event resumed, and started these ops.
+    Ran(Vec<Op>),
+    /// Another event holds a transaction open. The op is to be offered again
+    /// once the receiver resolves.
+    Waits(
+        u64,
+        tokio::sync::oneshot::Receiver<()>,
+        Result<asyncrt::OpOut, String>,
+    ),
 }
 
 /// Close a turn, whatever the turn did.
@@ -5239,6 +5395,7 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                held_ops: HashMap::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5339,6 +5496,7 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                held_ops: HashMap::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5411,6 +5569,7 @@ fn begin_tail(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                held_ops: HashMap::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5829,6 +5988,7 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                held_ops: HashMap::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5889,6 +6049,7 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    held_ops: HashMap::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -7304,6 +7465,7 @@ macro_rules! ops {
                         if let Some(owner) = operation_continuation_id(scope) {
                             asyncrt::attribute_spawns(before, owner);
                         }
+                        name_foreign_op_callers(scope, before);
                     }
                 }
                 functions.push(v8::Function::new(scope, attributed).unwrap());
@@ -7629,6 +7791,9 @@ ops! { OP_NAMES, install_op_functions,
         "__gate_acquire" => op_gate_acquire,
         "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
+        "__transaction_hold" => op_transaction_hold,
+        "__transaction_limit" => op_transaction_limit,
+        "__transaction_reset" => op_transaction_reset,
         "__timer_cancel" => op_timer_cancel,
         "__crypto_operation" => crypto::op_crypto_operation,
         "$$randomValues" => crypto::op_webcrypto_random,
@@ -10844,6 +11009,14 @@ fn op_gate_wait(
         }
     });
     rv.set(promise_for(scope, id));
+    // What waits here goes on in `cell`, so it is held back like an event that
+    // resumes there if another event opens a transaction before it does.
+    let caller = celld_logic::gate::Caller {
+        event: 0,
+        block: None,
+    };
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    name_op_caller(scope, id, OpCaller { cell, caller });
 }
 
 /// `__gate_release(scope, event, owner)` — the block is over. The next
@@ -10881,6 +11054,61 @@ fn op_gate_release(
         return;
     }
     release_cell_gate(&cell, event, outcome);
+}
+
+/// `__transaction_hold(scope, block, event)`: the block `block` of `event`
+/// opened a transaction. An event of the cell that resumes waits until
+/// `__storage_transaction_control` ends it.
+fn op_transaction_hold(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let block = args
+        .get(1)
+        .number_value(scope)
+        .map(|block| block as celld_logic::gate::EventId);
+    let Ok(event) = args.get(2).to_rust_string_lossy(scope).parse::<u64>() else {
+        return;
+    };
+    transaction_hold::opened(&cell, celld_logic::gate::Caller { event, block });
+}
+
+/// `__transaction_limit(scope)`: the block of the cell reached its limit.
+/// Answers how many finished operations of other events wait for its
+/// transaction, which is what tells a transaction that waits for one of them
+/// from one that is slow.
+fn op_transaction_limit(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(waiting) = transaction_hold::waiting(&cell) else {
+        return;
+    };
+    tracing::warn!(
+        event = "transaction_limit",
+        %cell,
+        waiting,
+        "a transaction reached its limit; the object is reset"
+    );
+    rv.set_uint32(waiting as u32);
+}
+
+/// `__transaction_reset(scope, reason)`: the object is reset, and what waits
+/// for its transaction to end resumes with `reason`.
+fn op_transaction_reset(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if transaction_hold::any() {
+        let cell = args.get(0).to_rust_string_lossy(scope);
+        let reason = args.get(1).to_rust_string_lossy(scope);
+        transaction_hold::reset(&cell, &reason);
+    }
 }
 
 fn op_timer_alloc(
@@ -11348,6 +11576,7 @@ mod ai_ops;
 mod array_buffer_budget;
 pub(crate) mod r2_ops;
 mod storage_ops;
+mod transaction_hold;
 mod vfs;
 use storage_ops::{actor_runtime_state, throw_storage_error};
 use vfs::RequestVfs;

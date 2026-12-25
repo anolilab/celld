@@ -2101,6 +2101,11 @@ class DurableObjectStorage {
           const savepoint = this._transactionStart();
           root._transactionOwner = owner;
           ownsTransaction = true;
+          // No other event of the object resumes until it ends.
+          const block = __mapGet(__cellBlocks, this._scope);
+          const holder = __holderRecord(block);
+          if (holder !== undefined)
+            __transaction_hold(this._scope, block.holder, holder.reaction);
           control = this._newTransactionControl(savepoint);
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
@@ -3345,9 +3350,14 @@ class DurableObjectState {
       30_000,
     ).then(() => {
       if (!settled) {
+        const held = __transaction_limit(this._scope) ?? 0;
         throw new Error(
           "A call to blockConcurrencyWhile() in a Durable Object waited for " +
-          "too long. The call was canceled and the Durable Object was reset.",
+          "too long. The call was canceled and the Durable Object was reset." +
+          (held === 0 ? "" :
+            " Its transaction held back " + held + " finished operation(s) of " +
+            "other events of the object; a transaction that waits for one of " +
+            "those events cannot end."),
         );
       }
     });
@@ -3417,6 +3427,10 @@ class DurableObjectState {
   _endStorage(cause) {
     this._aborted = true;
     __storage_cancel_pending_puts(this._scope);
+    __transaction_reset(this._scope,
+      "the Durable Object was reset while this event waited for the " +
+      "transaction of another event to end" +
+      (cause === undefined ? "" : ": " + __describeFailure(cause)));
     try {
       const root = this.storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
@@ -4579,19 +4593,24 @@ const __ctxRun = (id, fn) => {
 // token of the section that minted it, as workerd's makeReentryCallback does,
 // and what it starts nests under that section, whichever event runs it. The
 // frame keeps the token across the awaits of the call.
-const __sectionKey = Symbol("celld.section");
+//
+// The frame names the cell that minted the stub as well: `[cell, section]`,
+// which the host reads by this key (`stub_call`). An operation that the call
+// starts goes on in that cell, whichever cell's event drives it.
+const __stubCallKey = "celld.stubCall";
 const __sectionNow = () => {
   const frame = __als_get();
-  return frame == null ? undefined : __mapGet(frame, __sectionKey);
+  return frame == null ? undefined : __mapGet(frame, __stubCallKey)?.[1];
 };
-const __withSection = (section, fn) => {
+const __withStubCall = (cell, section, fn) => {
   const prior = __als_get();
   const frame = new Map();
   if (prior != null) {
     const held = __mapEntries(prior);
     for (let i = 0; i < held.length; i++) __mapSet(frame, held[i][0], held[i][1]);
   }
-  __mapSet(frame, __sectionKey, section);
+  // A call inside a call that carries a token keeps it.
+  __mapSet(frame, __stubCallKey, [cell, section ?? __sectionNow() ?? null]);
   __als_set(frame);
   try {
     return fn();
@@ -5487,7 +5506,8 @@ const __stubOp = (meta, path, args) => {
                 __disposeStub(handle);
           }
         }, true));
-      reply = await (section === null ? run() : __withSection(section, run));
+      reply = await (cell === undefined
+        ? run() : __withStubCall(cell, section, run));
     } finally {
       if (delegated !== undefined) __cell_delegate(delegated, false);
     }

@@ -2306,6 +2306,22 @@ fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
     }
 }
 
+/// The ops that a resumed event started. An op that waits for another event's
+/// transaction goes back among the ops in flight, so the budget and the
+/// cancellation of its event still end the wait.
+fn started_by(ops: &mut Ops, resumed: js::Resumed) -> Vec<js::Op> {
+    match resumed {
+        js::Resumed::Ran(started) => started,
+        js::Resumed::Waits(op, woken, result) => {
+            ops.push(Box::pin(async move {
+                let _ = woken.await;
+                (op, result)
+            }));
+            Vec::new()
+        }
+    }
+}
+
 /// Cancel native futures and remove their JavaScript resolvers together.
 ///
 /// A failed handler can still own a gated reply, but none of its handler ops
@@ -2436,8 +2452,10 @@ async fn drive_worker(
             let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget, retire).await;
             let started = match wake {
                 Wake::Op(op, result) => {
-                    slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
-                        .await
+                    let resumed = slot
+                        .turn(|worker| worker.turn_resume(&mut entry, op, result))
+                        .await;
+                    started_by(&mut ops, resumed)
                 }
                 Wake::GatedReply(completion) => {
                     entry.finish_gated_reply(completion);
@@ -3831,11 +3849,13 @@ async fn drive_cell_inner(
             let wake = wake_with_cross_entry_gate(&mut ops, &mut entry, budget, retire).await;
             let (started, moves) = match wake {
                 Wake::Op(op, result) => {
-                    slot.turn(|worker| {
-                        let started = worker.turn_deliver(&mut entry, op, result);
-                        (started, worker.take_alarm_moves())
-                    })
-                    .await
+                    let (resumed, moves) = slot
+                        .turn(|worker| {
+                            let resumed = worker.turn_resume(&mut entry, op, result);
+                            (resumed, worker.take_alarm_moves())
+                        })
+                        .await;
+                    (started_by(&mut ops, resumed), moves)
                 }
                 Wake::GatedReply(completion) => {
                     entry.finish_gated_reply(completion);

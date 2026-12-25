@@ -1342,6 +1342,11 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     })
 }
 
+/// Whether a transaction is open on the connection of `scope`.
+pub(crate) fn transaction_open(scope: &str) -> bool {
+    with_mut(scope, |connection| !connection.is_autocommit()).unwrap_or(false)
+}
+
 /// Return the epoch installed with the active cell database.
 pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))

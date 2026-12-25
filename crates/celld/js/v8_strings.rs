@@ -42,6 +42,8 @@ v8_static_strings!(
     // script, and the only `__`-prefixed global a test build has.
     INTERNALS = "__celld",
     ENV = "env",
+    // The stub call in an async frame of the harness.
+    STUB_CALL = "celld.stubCall",
     // `op_url_parse` writes all nine on every `new URL(...)`.
     URL_PROTOCOL = "protocol",
     URL_USERNAME = "username",

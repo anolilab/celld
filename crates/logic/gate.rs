@@ -48,6 +48,18 @@
 //!
 //! This is the decision half. The shell owns the delivery points and asks
 //! [`is_open`](InputGate::is_open) at each one; it never decides who runs.
+//!
+//! # An event that resumes
+//!
+//! `is_open` is asked for an event that begins. An event that is already
+//! inside the cell and resumes, from a timer, a call or a stream, asks
+//! [`TransactionHold::resume`], which holds it back while another event's
+//! transaction is open. The events of a cell share one database connection, so
+//! what it wrote would belong to that transaction and end with its rollback.
+//! A block that opened no transaction does not hold back an event that
+//! resumes, which workerd's gate does.
+
+use std::collections::VecDeque;
 
 /// An event delivered to a cell: a request turn, an alarm, a subrequest
 /// response, a stream wakeup. The shell assigns the ids and only needs them
@@ -144,9 +156,132 @@ impl InputGate {
     }
 }
 
+/// Who runs a piece of a cell's code.
+///
+/// Code belongs to a block when it runs for the event whose caller opened the
+/// block, or in a call of a stub that the block minted, whichever event makes
+/// that call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The event whose code it is.
+    pub event: u64,
+    /// The block that the call's stub belongs to, or the block itself.
+    pub block: Option<EventId>,
+}
+
+impl Caller {
+    fn belongs_to(&self, holder: &Caller) -> bool {
+        self.event == holder.event || (self.block.is_some() && self.block == holder.block)
+    }
+}
+
+/// The place of a finished operation that waits for a transaction to end.
+pub type Place = u64;
+
+/// Whether the event an operation belongs to may resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resume {
+    Now,
+    /// It keeps this place until it resumes or its event is gone.
+    Wait(Place),
+}
+
+/// The transaction that is open on a cell, and the finished operations of
+/// other events behind it, in the order in which they finished.
+///
+/// One operation resumes at a time: the shell delivers it, gives its place up
+/// with [`leave`](Self::leave) and wakes the next. An operation that finishes
+/// while places are still taken goes behind them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransactionHold {
+    holder: Option<Caller>,
+    waiting: VecDeque<(Place, Caller)>,
+    next: Place,
+}
+
+impl TransactionHold {
+    /// `holder` opened a transaction. Answers the places that belong to it and
+    /// are to be woken: the transaction can wait for them.
+    #[must_use]
+    pub fn open(&mut self, holder: Caller) -> Vec<Place> {
+        self.holder = Some(holder);
+        self.waiting
+            .iter()
+            .filter(|(_, caller)| caller.belongs_to(&holder))
+            .map(|(place, _)| *place)
+            .collect()
+    }
+
+    /// The transaction ended. Answers the place to wake.
+    #[must_use]
+    pub fn end(&mut self) -> Option<Place> {
+        self.holder = None;
+        self.first()
+    }
+
+    /// An operation of `caller` finished, or the one at `place` was woken.
+    #[must_use]
+    pub fn resume(&mut self, caller: Caller, place: Option<Place>) -> Resume {
+        let free = match &self.holder {
+            Some(holder) => caller.belongs_to(holder),
+            None => self.waiting.is_empty() || (place.is_some() && self.first() == place),
+        };
+        if free {
+            return Resume::Now;
+        }
+        Resume::Wait(place.unwrap_or_else(|| {
+            let place = self.next;
+            self.next += 1;
+            self.waiting.push_back((place, caller));
+            place
+        }))
+    }
+
+    /// The operation at `place` resumed, or its event is gone. Answers the
+    /// place to wake.
+    #[must_use]
+    pub fn leave(&mut self, place: Place) -> Option<Place> {
+        let first = self.first() == Some(place);
+        self.waiting.retain(|(waiting, _)| *waiting != place);
+        (first && self.holder.is_none())
+            .then(|| self.first())
+            .flatten()
+    }
+
+    fn first(&self) -> Option<Place> {
+        self.waiting.front().map(|(place, _)| *place)
+    }
+
+    /// The places that are taken, in order.
+    pub fn places(&self) -> impl ExactSizeIterator<Item = Place> + '_ {
+        self.waiting.iter().map(|(place, _)| *place)
+    }
+
+    /// Whether a transaction is open.
+    pub fn is_open(&self) -> bool {
+        self.holder.is_some()
+    }
+
+    /// Nothing is open and nothing waits, so the shell can forget this.
+    pub fn is_idle(&self) -> bool {
+        self.holder.is_none() && self.waiting.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::InputGate;
+    use super::{Caller, InputGate, Resume, TransactionHold};
+
+    #[test]
+    fn a_call_of_a_stub_the_block_minted_belongs_to_its_transaction() {
+        let block = |event, block| Caller { event, block };
+        let mut hold = TransactionHold::default();
+        assert!(hold.open(block(1, Some(7))).is_empty());
+        assert_eq!(hold.resume(block(2, Some(7)), None), Resume::Now);
+        assert_eq!(hold.resume(block(1, None), None), Resume::Now);
+        assert_eq!(hold.resume(block(2, Some(6)), None), Resume::Wait(0));
+        assert_eq!(hold.resume(block(3, None), None), Resume::Wait(1));
+    }
 
     #[test]
     fn a_hold_refuses_every_other_event_until_released() {
