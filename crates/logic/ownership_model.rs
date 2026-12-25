@@ -1,4 +1,11 @@
-//! The ownership protocol of today's design, explored exhaustively.
+//! The ownership protocol with the claim marker, explored exhaustively.
+//!
+//! This model describes the target protocol: a first claim writes the record,
+//! then the marker `cells/<cell>/ltx/claim.json` with the same nonce, and the
+//! cell acts only after the marker. The shipped code implements the reader side
+//! of it (the checks, the three answers of the listing, the two record fields);
+//! the writer that originates `claim` and backfills the marker follows, and the
+//! model is what that work is checked against.
 //!
 //! Each node is the real decision core: a [`State`] fed through [`on_event`]
 //! with no change to what it decides. This module models only the effects the
@@ -6,7 +13,11 @@
 //!
 //! - `cells/<cell>/own.json`, created only when absent and replaced only on a
 //!   token, with a token that is either new for every write or a hash of the
-//!   body (the two kinds the bucket contract allows);
+//!   body (the two kinds the bucket contract allows). The record carries the two
+//!   fields of the marker: `claim`, the nonce of a first claim whose marker it
+//!   does not confirm yet, and `marked`, which says that permanent proof exists;
+//! - the marker `claim.json`, created only when absent, never changed and never
+//!   deleted;
 //! - the node-lease record of each node, with its log state;
 //! - the per-cell epoch prefixes that hold the rows a cell wrote;
 //! - one node-log session per process, whose rows stand for the writes that a
@@ -15,9 +26,17 @@
 //! A conditional write is two steps: it lands in the store at some moment, and
 //! its answer reaches the writer at some later moment, or never. A write whose
 //! answer was an error stays in flight and can still land, after its writer
-//! crashed, after its cell moved on, or after its epoch was taken. A node that
-//! is paused is a node whose steps are not chosen; every other step may run
-//! while it waits.
+//! crashed, after its cell moved on, or after its epoch was taken. This holds
+//! for the record and for the marker, which are separate writes. A node that is
+//! paused is a node whose steps are not chosen; every other step may run while
+//! it waits.
+//!
+//! The decisions about the marker are the ones of `claim_marker`, which the
+//! shell uses: what a record needs before a claim over it, and what the marker
+//! said. The model adds the order of the writes, the checks' places (the read
+//! that settles a claim, and the claim over another node's record), the
+//! backfill of a marker for a record that names neither field, and the hold that
+//! a refusal sets.
 //!
 //! # Invariants
 //!
@@ -27,9 +46,22 @@
 //! | `epoch_prefix_two_writers` | one epoch prefix holds rows of two writers |
 //! | `stale_ack` | a write is acknowledged at an epoch below the record's |
 //! | `lost_ack` | a restore misses a write acknowledged at a lower epoch |
-//! | `new_over_data` | a first claim applies over rows its claimer could see |
-//! | `stalled_create_over_lost_record` | a first claim lands over a cell whose record was created and then lost, because its claimer read the record as absent either before the record existed (a stalled claim) or after the loss while the bucket held no rows yet (the documented caveat). The one window of today's design the model finds |
+//! | `new_over_data` | a first claim activates over rows its claimer could see |
+//! | `stalled_create_over_lost_record` | a first claim activates over a cell that an earlier claim activated: its claimer read the record as absent before the record existed (a stalled claim) or after the loss while nothing marked the cell. Judged when the cell becomes active, not when its record lands: a late record that the marker refuses never activates |
+//! | `refused_without_loss` | a claim is refused, by the marker or by a record that is absent next to a trace, although no record was lost. It catches the wrong order of the two writes |
+//! | `marked_without_proof` | a record says that permanent proof exists and the marker does not |
+//! | `record_without_trace` | a record that this build wrote names neither field |
 //! | `core_panic` | the decision core refused an event it was sent |
+//!
+//! A record that names neither field, which only a node of an older binary
+//! writes, is as exposed as it was: after the loss of such a record the two
+//! invariants about a first claim are not judged, because the design promises
+//! nothing against a claim that stalled across it. A later read still finds the
+//! rows, and refuses. The next claim by a node of this build backfills its marker. The same
+//! holds for a first claim that a node of an older binary activates, which does
+//! not know the marker: its stalled create-only write lands over a lost record
+//! and nothing stops it. Both are the exposure of a fleet that still runs an older
+//! binary, and they end when the last such node does.
 //!
 //! # What the model leaves out
 //!
@@ -58,7 +90,21 @@
 //!   session is sealed.
 //! - A write that the store applies twice is outside the model, as it is
 //!   outside the protocol.
+//! - A read of the record, the read of the marker with the write that finishes
+//!   it, and the backfill are each one step. Only the claim's own two writes
+//!   are steps with a landing and an answer of their own. A finishing write that
+//!   errs is not modelled.
+//! - A refusal's hold of ten seconds lasts for the life of the process: the
+//!   model has no clock for it, and nothing a later read could see differently
+//!   is reachable inside it.
+//! - A record or a marker lost together with the other, a marker lost alone, a
+//!   lifecycle rule and a partial copy are outside it: `losses` loses the record
+//!   only, the case the marker is for.
+//! - The session chunk, the birth-form record and the guard that reads it have
+//!   their own model (`lazy_birth_model`), which does not carry the marker.
+//!   Those claims write no marker, and are not driven here.
 
+use crate::claim_marker::{self as marker, Confirm, MarkerRead, Marks, Need};
 use crate::explorer::{Model, Step, Violation};
 use crate::*;
 use std::collections::BTreeMap;
@@ -100,6 +146,29 @@ pub(crate) enum ShellMutant {
     SealedLogStillProves,
     /// An eviction releases the record without making its rows durable.
     ReleaseWithoutFlush,
+    /// The marker is written before the record.
+    MarkerFirst,
+    /// The record and the marker are sent together, and the claim waits for both.
+    MarkerWithRecord,
+    /// The cell activates once its record applied, before the marker did.
+    ActivateBeforeMarker,
+    /// A claim over another node's record does not read the marker, and writes
+    /// `marked: true`.
+    SkipCheckAtTakeover,
+    /// The read that settles a claim, over a record that names the reader,
+    /// does not read the marker.
+    SkipCheckAtSettle,
+    /// A release writes `marked: true` whatever the record said.
+    ReleasePromotes,
+    /// A claim writes neither the marker nor its nonce: the protocol without it.
+    NoMarker,
+    /// The marker is looked for and not compared.
+    MarkerNotCompared,
+    /// A claim over a record that names neither field does not write the marker.
+    SkipBackfill,
+    /// A node of an older binary does not refuse a missing record next to the
+    /// marker, which real older code does: its listing finds the key.
+    LegacyIgnoresMarker,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +190,10 @@ pub(crate) struct ModelConfig {
     pub token: TokenKind,
     pub durability: Durability,
     pub mutant: ShellMutant,
+    /// A node of an older binary: it writes no marker and no field, and drops
+    /// the fields of a record it replaces. A preserved restart replaces it by
+    /// this build.
+    pub legacy: Option<usize>,
 }
 
 impl ModelConfig {
@@ -142,16 +215,28 @@ impl ModelConfig {
             token: TokenKind::PerWrite,
             durability: Durability::Mixed,
             mutant: ShellMutant::None,
+            legacy: None,
         }
     }
 }
 
 type Node = usize;
 type WriteId = u8;
+type Nonce = u16;
 
-/// The one invariant that today's design is known to break: a first claim
-/// that read the record as absent, stalls, and lands after the record was
-/// created and lost.
+fn nonce_text(nonce: Nonce) -> String {
+    format!("n{nonce}")
+}
+
+fn marks_of(record: &Record) -> Marks {
+    Marks {
+        claim: record.claim.map(nonce_text),
+        marked: record.marked,
+    }
+}
+
+/// A first claim that activates over a cell that an earlier claim activated.
+/// The design holds it, and the model's results are checked against that.
 pub(crate) const STALLED_CREATE: &str = "stalled_create_over_lost_record";
 
 const CELL: &str = "c";
@@ -180,6 +265,16 @@ struct Record {
     node: Option<Node>,
     epoch: Epoch,
     token: u16,
+    /// The nonce of a first claim whose marker the record does not confirm.
+    claim: Option<Nonce>,
+    /// Permanent proof of the claim exists.
+    marked: bool,
+    /// Not a field of the record: the first claim that wrote it landed over a
+    /// cell that an earlier claim had activated (the record was lost, or the
+    /// claim stalled across it).
+    gap: bool,
+    /// Not a field either: a node of an older binary wrote it.
+    legacy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +303,8 @@ struct Session {
 #[derive(Clone, Debug)]
 struct Store {
     owner: Option<Record>,
+    /// `cells/<cell>/ltx/claim.json`: the nonce it holds.
+    marker: Option<Nonce>,
     next_token: u16,
     leases: Vec<Lease>,
     /// The rows under each epoch prefix, with the writer of each prefix.
@@ -217,17 +314,54 @@ struct Store {
     sessions: BTreeMap<(Node, u8), Session>,
 }
 
+/// The write of a record that claims the cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClaimWrite {
+    guard: CasGuard,
+    epoch: Epoch,
+    takeover: bool,
+    /// What the body carries.
+    claim: Option<Nonce>,
+    marked: bool,
+    legacy: bool,
+}
+
+/// How a first claim sequences its two writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// A write that has no marker step of its own.
+    Alone,
+    /// The record first, the marker after it, and the cell acts after both.
+    RecordFirst,
+    /// The marker first (a mutant).
+    MarkerFirst,
+    /// Both together (a mutant), and the claim waits for both.
+    Together,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WriteKind {
     Claim {
-        guard: CasGuard,
-        epoch: Epoch,
-        takeover: bool,
+        write: ClaimWrite,
+        flow: Flow,
+    },
+    /// The create-only write of the marker. In a marker-first claim it carries
+    /// the record write that follows it.
+    Marker {
+        nonce: Nonce,
+        flow: Flow,
+        then: Option<ClaimWrite>,
     },
     Release {
         epoch: Epoch,
+        /// A node of an older binary writes neither field.
+        legacy: bool,
     },
 }
+
+/// A conditional write in flight, by node, generation, operation and part:
+/// the record or release is part 0, the marker part 1.
+type Wid = (Node, u8, OpId, u8);
 
 /// A conditional write in flight.
 #[derive(Clone, Debug)]
@@ -236,15 +370,27 @@ struct Wr {
     generation: u8,
     lineage: u8,
     op: OpId,
+    part: u8,
     kind: WriteKind,
-    /// Set when the store applied or rejected it.
+    /// Set when the store applied or rejected it. A marker that holds another
+    /// nonce reads as rejected.
     landed: Option<CasOutcome>,
+    /// The record this write landed is over a gap.
+    gap: bool,
     /// The writer has been given an answer, so only a landing is left.
     answered: bool,
-    /// The store held rows of the cell when the writer asked for the claim.
-    /// The shell refuses a first claim over rows, so a first claim that lands
-    /// over rows with this unset was stalled across the rows' creation.
-    saw_rows: bool,
+}
+
+/// One answer of a claim whose two writes were sent together.
+#[derive(Clone, Debug)]
+enum Join {
+    Waiting {
+        part: u8,
+        outcome: CasOutcome,
+        gap: bool,
+    },
+    /// The claim was answered with an error: the other answer is dropped.
+    Abandoned,
 }
 
 #[derive(Clone, Debug)]
@@ -262,9 +408,31 @@ struct Req {
     wrote_epoch: Epoch,
 }
 
+/// What this process read of the record it last read, as the claim that follows
+/// needs it: the record's token, its two fields, and whether the read already
+/// confirmed the marker.
+#[derive(Clone, Debug)]
+struct Seen {
+    token: u16,
+    marks: Marks,
+    confirmed: bool,
+}
+
 #[derive(Clone, Debug)]
 struct Proc {
     state: State,
+    /// A node of an older binary.
+    legacy: bool,
+    /// This process refused the cell, and holds the refusal.
+    held: bool,
+    seen: Option<Seen>,
+    /// The store held rows of the cell when the first claim was asked for.
+    claim_saw_rows: bool,
+    /// The record of the first claim landed over a cell that an earlier claim
+    /// had activated: the record was lost, or this claim stalled across it.
+    claim_over_gap: bool,
+    /// The marker was there when the first claim was asked for.
+    claim_saw_marker: bool,
     generation: u8,
     lineage: u8,
     /// Effects whose answer the schedule chooses the moment of.
@@ -300,6 +468,16 @@ struct Ghost {
     acked: BTreeMap<WriteId, Epoch>,
     /// A record loss happened while data was only in a node log.
     caveat: bool,
+    /// The records lost so far.
+    lost: u8,
+    /// The record lost named neither field and no marker stood beside it: a
+    /// claim by an older binary, which the design leaves as exposed as it was.
+    exposed: bool,
+    next_nonce: Nonce,
+    /// The writer that activated each epoch, by the claim that applied.
+    activated: BTreeMap<Epoch, Writer>,
+    /// The writers that activated the cell as a new one, with the epoch.
+    fresh: BTreeMap<Writer, Epoch>,
     panic: Option<String>,
     violations: Vec<Violation>,
 }
@@ -313,6 +491,7 @@ pub(crate) struct World {
     /// continue the count while its node is down.
     last: Vec<(u8, u8)>,
     writes: Vec<Wr>,
+    joins: BTreeMap<(Node, u8, OpId), Join>,
     budget: Budget,
     ghost: Ghost,
 }
@@ -323,12 +502,12 @@ pub(crate) enum Action {
     /// Prove a write durable by the fleet, by the bucket, or fail the proof.
     Prove(Node, OpId, Option<ProofSource>),
     /// Let a conditional write reach the store.
-    Land(Node, u8, OpId),
+    Land(Wid),
     /// Tell the writer the outcome of a write that landed.
-    AnswerReal(Node, u8, OpId),
+    AnswerReal(Wid),
     /// Tell the writer that the write failed in a way that does not say whether
     /// it applied. The write stays in flight if it has not landed.
-    AnswerAmbiguous(Node, u8, OpId),
+    AnswerAmbiguous(Wid),
     Write(Node, RequestId),
     Finish(Node, RequestId),
     Evict(Node),
@@ -361,9 +540,15 @@ impl Ownership {
         Self { cfg }
     }
 
-    fn fresh_proc(&self, node: Node, generation: u8, lineage: u8) -> Proc {
+    fn fresh_proc(&self, node: Node, generation: u8, lineage: u8, legacy: bool) -> Proc {
         Proc {
             state: State::new(name(node), core_config()),
+            legacy,
+            held: false,
+            seen: None,
+            claim_saw_rows: false,
+            claim_over_gap: false,
+            claim_saw_marker: false,
             generation,
             lineage,
             pending: Vec::new(),
@@ -375,13 +560,24 @@ impl Ownership {
         }
     }
 
-    fn token(&self, store: &mut Store, body_node: Option<Node>, epoch: Epoch) -> u16 {
+    fn token(
+        &self,
+        store: &mut Store,
+        body_node: Option<Node>,
+        epoch: Epoch,
+        marks: (Option<Nonce>, bool),
+    ) -> u16 {
         match self.cfg.token {
             TokenKind::PerWrite => {
                 store.next_token += 1;
                 store.next_token
             }
-            TokenKind::BodyHash => 1000 + body_node.map_or(0, |n| n as u16 + 1) * 16 + epoch as u16,
+            // The hash covers the whole body, the two fields included.
+            TokenKind::BodyHash => {
+                let (claim, marked) = marks;
+                let fields = claim.map_or(0, |nonce| nonce + 1) * 2 + u16::from(marked);
+                1000 + (fields * 8 + body_node.map_or(0, |n| n as u16 + 1)) * 16 + epoch as u16
+            }
         }
     }
 
@@ -391,6 +587,269 @@ impl Ownership {
 
     fn parse_etag(etag: &str) -> u16 {
         etag[1..].parse().expect("etag")
+    }
+
+    fn marker_read(world: &World) -> MarkerRead {
+        world.store.marker.map_or(MarkerRead::Absent, |nonce| {
+            MarkerRead::Holds(nonce_text(nonce))
+        })
+    }
+
+    /// A claim was refused. If nothing was lost, the refusal is wrong.
+    fn refuse(world: &mut World, node: Node, why: &str, labels: &mut Vec<&'static str>) {
+        if world.ghost.lost == 0 {
+            world.ghost.violations.push(Violation::new(
+                "refused_without_loss",
+                format!(
+                    "{} refused the cell, and no record was lost: {why}",
+                    name(node)
+                ),
+            ));
+        }
+        world.procs[node].as_mut().expect("proc").held = true;
+        labels.push("refused");
+    }
+
+    /// Compare the marker with the nonce of a record, and finish it when it is
+    /// absent: the read and the create-only write are one step here. `Err`: the
+    /// marker holds another nonce, and the cell is refused.
+    fn check_marker(
+        &self,
+        world: &mut World,
+        node: Node,
+        nonce: &str,
+        labels: &mut Vec<&'static str>,
+    ) -> Result<(), ()> {
+        let proven = match marker::confirm(nonce, &Self::marker_read(world)) {
+            Confirm::Proven => true,
+            Confirm::Finish => {
+                let applied = world.store.marker.is_none();
+                if applied {
+                    world.store.marker = Some(nonce[1..].parse().expect("nonce"));
+                    labels.push("marker_finished");
+                }
+                marker::finished(nonce, applied, &Self::marker_read(world)) == Confirm::Proven
+            }
+            Confirm::Refuse => self.cfg.mutant == ShellMutant::MarkerNotCompared,
+        };
+        if proven {
+            Ok(())
+        } else {
+            labels.push("marker_refused");
+            Self::refuse(world, node, "the marker holds another claim", labels);
+            Err(())
+        }
+    }
+
+    /// What the shell does before it sends a claim, and the claim it sends: its
+    /// body, the order of its writes, the nonce of its marker. The check over
+    /// another node's record is here. `Err`: the check refused the claim.
+    fn plan_claim(
+        &self,
+        world: &mut World,
+        node: Node,
+        guard: &CasGuard,
+        epoch: Epoch,
+        takeover: bool,
+        labels: &mut Vec<&'static str>,
+    ) -> Result<(ClaimWrite, Flow, Option<Nonce>), ()> {
+        let proc = world.procs[node].as_ref().expect("proc");
+        let legacy = proc.legacy;
+        let write = |claim, marked| ClaimWrite {
+            guard: guard.clone(),
+            epoch,
+            takeover,
+            claim,
+            marked,
+            legacy,
+        };
+        if legacy || self.cfg.mutant == ShellMutant::NoMarker {
+            return Ok((write(None, false), Flow::Alone, None));
+        }
+        match guard {
+            CasGuard::Absent => {
+                let nonce = world.ghost.next_nonce;
+                world.ghost.next_nonce += 1;
+                let flow = match self.cfg.mutant {
+                    ShellMutant::MarkerFirst => Flow::MarkerFirst,
+                    ShellMutant::MarkerWithRecord => Flow::Together,
+                    _ => Flow::RecordFirst,
+                };
+                Ok((write(Some(nonce), false), flow, Some(nonce)))
+            }
+            CasGuard::Match(etag) => {
+                let seen = proc
+                    .seen
+                    .clone()
+                    .filter(|seen| seen.token == Self::parse_etag(etag));
+                let (marks, confirmed) = seen.map_or((Marks::default(), false), |seen| {
+                    (seen.marks, seen.confirmed)
+                });
+                let written = if confirmed {
+                    marker::promoted(&marks, true)
+                } else {
+                    match marker::need(&marks) {
+                        Need::Marker(_) if self.cfg.mutant == ShellMutant::SkipCheckAtTakeover => {
+                            // Without the check, the claim promotes what it
+                            // did not prove.
+                            Marks {
+                                claim: None,
+                                marked: true,
+                            }
+                        }
+                        Need::Marker(nonce) => {
+                            self.check_marker(world, node, &nonce, labels)?;
+                            marker::promoted(&marks, true)
+                        }
+                        Need::Nothing if marks.marked => marker::promoted(&marks, false),
+                        // A record that names neither field: this build writes
+                        // the marker if it is absent, and then says so.
+                        Need::Nothing if self.cfg.mutant == ShellMutant::SkipBackfill => {
+                            Marks::default()
+                        }
+                        Need::Nothing => {
+                            if world.store.marker.is_none() {
+                                world.store.marker = Some(world.ghost.next_nonce);
+                                world.ghost.next_nonce += 1;
+                                labels.push("marker_backfilled");
+                            }
+                            Marks {
+                                claim: None,
+                                marked: true,
+                            }
+                        }
+                    }
+                };
+                Ok((write(None, written.marked), Flow::Alone, None))
+            }
+        }
+    }
+
+    /// The activation of a cell: the moment it can serve, judged for two
+    /// writers.
+    fn judge_activation(world: &mut World, node: Node, epoch: Epoch, fresh: bool) {
+        let writer = Self::writer_of(world, node);
+        let (saw_rows, over_gap, legacy, saw_marker) = {
+            let proc = world.procs[node].as_ref().expect("proc");
+            (
+                proc.claim_saw_rows,
+                proc.claim_over_gap,
+                proc.legacy,
+                proc.claim_saw_marker,
+            )
+        };
+        // A node of an older binary that read no marker is not judged: its stalled
+        // create-only write cannot know of one. One that read the marker and went on
+        // is: real older code refuses there.
+        let judged = !legacy || saw_marker;
+        if fresh {
+            if saw_rows {
+                world.ghost.violations.push(Violation::new(
+                    "new_over_data",
+                    format!("a first claim at epoch {epoch} activated over rows"),
+                ));
+            } else if judged
+                && !world.ghost.exposed
+                && (over_gap
+                    || world
+                        .ghost
+                        .fresh
+                        .iter()
+                        .any(|(other, at)| *other != writer || *at != epoch))
+            {
+                // Two writers of a new cell. A record existed and is gone, and
+                // the claimer saw no rows: it read the record before it existed
+                // (a stalled claim), or after a loss that left no rows and no
+                // marker. A first claim that only lost the race for the marker
+                // never activates, and is not here.
+                world.ghost.violations.push(Violation::new(
+                    STALLED_CREATE,
+                    format!(
+                        "a first claim by {writer:?} activated a cell that was activated at epochs {:?} and as a new one by {:?}, with rows {:?}",
+                        world.ghost.activated.keys().collect::<Vec<_>>(),
+                        world.ghost.fresh,
+                        world.store.bucket
+                    ),
+                ));
+            }
+            // An older binary's activation is not counted against this build's.
+            if !legacy {
+                world.ghost.fresh.insert(writer, epoch);
+            }
+        } else if over_gap && judged && !world.ghost.exposed {
+            world.ghost.violations.push(Violation::new(
+                STALLED_CREATE,
+                format!(
+                    "{writer:?} activated epoch {epoch} over a record that landed over a lost one"
+                ),
+            ));
+        } else if let Some(other) = world
+            .ghost
+            .activated
+            .get(&epoch)
+            .copied()
+            .filter(|other| *other != writer)
+        {
+            world.ghost.violations.push(Violation::new(
+                "epoch_two_claims",
+                format!("epoch {epoch} activated by {other:?} and {writer:?}"),
+            ));
+        }
+        world.ghost.activated.insert(epoch, writer);
+    }
+
+    /// The read of the record for a claim. A record that names this node is
+    /// checked here, because the core activates it without another write.
+    fn read_record(
+        &self,
+        world: &mut World,
+        node: Node,
+        labels: &mut Vec<&'static str>,
+    ) -> Result<Option<OwnerRecord>, Failure> {
+        if world.procs[node].as_ref().expect("proc").held {
+            labels.push("held_refusal");
+            return Err(Failure::Definite);
+        }
+        let Some(record) = world.store.owner.clone() else {
+            let legacy_blind = self.cfg.mutant == ShellMutant::LegacyIgnoresMarker
+                && world.procs[node].as_ref().expect("proc").legacy;
+            if (Self::has_data(world) || (world.store.marker.is_some() && !legacy_blind))
+                && self.cfg.mutant != ShellMutant::AbsentIsNew
+            {
+                labels.push("record_loss_refused");
+                Self::refuse(world, node, "no record next to a trace", labels);
+                return Err(Failure::Definite);
+            }
+            return Ok(None);
+        };
+        let marks = marks_of(&record);
+        let legacy = world.procs[node].as_ref().expect("proc").legacy;
+        let mut confirmed = false;
+        if !legacy && record.node == Some(node) && self.cfg.mutant != ShellMutant::SkipCheckAtSettle
+        {
+            if let Need::Marker(nonce) = marker::need(&marks) {
+                self.check_marker(world, node, &nonce, labels)
+                    .map_err(|()| Failure::Definite)?;
+                confirmed = true;
+            }
+        }
+        let proc = world.procs[node].as_mut().expect("proc");
+        proc.seen = Some(Seen {
+            token: record.token,
+            marks,
+            confirmed,
+        });
+        if record.node == Some(node) {
+            // A cell that is activated from this record, as the claim that
+            // settled is, is judged by the record's gap.
+            proc.claim_over_gap = record.gap;
+        }
+        Ok(Some(OwnerRecord {
+            node: record.node.map(name),
+            epoch: record.epoch,
+            by: None,
+            etag: Self::etag(record.token),
+        }))
     }
 
     // ---- driving the core ----
@@ -491,35 +950,68 @@ impl Ownership {
                 takeover,
                 ..
             } => {
-                let proc = world.procs[node].as_ref().expect("proc");
+                let saw_rows = Self::has_data(world);
+                let saw_marker = world.store.marker.is_some();
+                let proc = world.procs[node].as_mut().expect("proc");
+                if matches!(guard, CasGuard::Absent) {
+                    proc.claim_saw_rows = saw_rows;
+                    proc.claim_over_gap = false;
+                    proc.claim_saw_marker = saw_marker;
+                }
                 let (generation, lineage) = (proc.generation, proc.lineage);
-                world.writes.push(Wr {
+                let planned = self.plan_claim(world, node, &guard, epoch, takeover, labels);
+                let Ok((write, flow, nonce)) = planned else {
+                    // The check refused the claim: the answer is an error, as
+                    // any failure of the claim is, and the refusal is held.
+                    queue.push(Event::OwnerCasCompleted {
+                        op,
+                        result: Err(Failure::Ambiguous),
+                    });
+                    return;
+                };
+                let first = |kind| Wr {
                     node,
                     generation,
                     lineage,
                     op,
-                    kind: WriteKind::Claim {
-                        guard,
-                        epoch,
-                        takeover,
-                    },
+                    part: 0,
+                    kind,
                     landed: None,
+                    gap: false,
                     answered: false,
-                    saw_rows: Self::has_data(world),
-                });
+                };
+                let marker_write = |flow, then| Wr {
+                    part: 1,
+                    ..first(WriteKind::Marker {
+                        nonce: nonce.expect("a marker step has a nonce"),
+                        flow,
+                        then,
+                    })
+                };
+                match flow {
+                    Flow::MarkerFirst => world.writes.push(marker_write(flow, Some(write))),
+                    Flow::Together => {
+                        world.writes.push(first(WriteKind::Claim { write, flow }));
+                        world.writes.push(marker_write(flow, None));
+                    }
+                    Flow::RecordFirst | Flow::Alone => {
+                        world.writes.push(first(WriteKind::Claim { write, flow }));
+                    }
+                }
             }
             Effect::ReleaseOwner { op, epoch, .. } => {
                 let proc = world.procs[node].as_ref().expect("proc");
-                let (generation, lineage) = (proc.generation, proc.lineage);
+                let (generation, lineage, legacy) = (proc.generation, proc.lineage, proc.legacy);
                 world.writes.push(Wr {
                     node,
                     generation,
                     lineage,
                     op,
-                    kind: WriteKind::Release { epoch },
+                    part: 0,
+                    kind: WriteKind::Release { epoch, legacy },
                     landed: None,
+                    gap: false,
                     answered: false,
-                    saw_rows: false,
                 });
             }
             Effect::StartRuntime { op, .. } => queue.push(Event::RuntimeStarted {
@@ -728,21 +1220,7 @@ impl Ownership {
         let now = era_ms(world.era);
         let event = match effect {
             Effect::ReadOwner { op, .. } => {
-                let result = match &world.store.owner {
-                    Some(record) => Ok(Some(OwnerRecord {
-                        node: record.node.map(name),
-                        epoch: record.epoch,
-                        by: None,
-                        etag: Self::etag(record.token),
-                    })),
-                    None if Self::has_data(world)
-                        && self.cfg.mutant != ShellMutant::AbsentIsNew =>
-                    {
-                        labels.push("record_loss_refused");
-                        Err(Failure::Definite)
-                    }
-                    None => Ok(None),
-                };
+                let result = self.read_record(world, node, labels);
                 Event::OwnerRead {
                     op,
                     now_ms: now,
@@ -771,6 +1249,9 @@ impl Ownership {
                 }
             }
             Effect::Restore { op, spec, .. } => {
+                if spec.resume.is_none() {
+                    Self::judge_activation(world, node, spec.epoch, spec.fresh);
+                }
                 let max_used = world
                     .store
                     .bucket
@@ -959,22 +1440,30 @@ impl Ownership {
             && (lease.log != LogSt::Sealed || self.cfg.mutant == ShellMutant::SealedLogStillProves)
     }
 
-    fn land(&self, world: &mut World, node: Node, generation: u8, op: OpId) -> Vec<&'static str> {
-        let Some(index) = world
-            .writes
-            .iter()
-            .position(|w| w.node == node && w.generation == generation && w.op == op)
-        else {
+    fn find(world: &World, id: Wid) -> Option<usize> {
+        let (node, generation, op, part) = id;
+        world.writes.iter().position(|w| {
+            w.node == node && w.generation == generation && w.op == op && w.part == part
+        })
+    }
+
+    fn land(&self, world: &mut World, id: Wid) -> Vec<&'static str> {
+        let Some(index) = Self::find(world, id) else {
             return Vec::new();
         };
         let wr = world.writes[index].clone();
         let mut labels = Vec::new();
+        let mut landed_gap = false;
         let outcome = match &wr.kind {
-            WriteKind::Claim {
-                guard,
-                epoch,
-                takeover,
-            } => {
+            WriteKind::Claim { write, .. } => {
+                let ClaimWrite {
+                    guard,
+                    epoch,
+                    takeover,
+                    claim,
+                    marked,
+                    legacy,
+                } = write;
                 let allowed = self.cfg.mutant == ShellMutant::IgnoreGuard
                     || match guard {
                         CasGuard::Absent => world.store.owner.is_none(),
@@ -987,34 +1476,26 @@ impl Ownership {
                 if allowed {
                     let writer = (wr.node, wr.lineage);
                     let earlier = world.ghost.claimed.get(epoch).copied();
+                    let gap;
                     if matches!(guard, CasGuard::Absent) {
                         if world.store.owner.is_some() {
                             world.ghost.violations.push(Violation::new(
                                 "epoch_two_claims",
                                 format!("a create-only claim landed over a live record at epoch {epoch}"),
                             ));
-                        } else if wr.saw_rows {
-                            world.ghost.violations.push(Violation::new(
-                                "new_over_data",
-                                format!("a first claim at epoch {epoch} was made over rows"),
-                            ));
-                        } else if Self::has_data(world) || !world.ghost.claimed.is_empty() {
-                            // A record existed and is gone, and the claimer saw
-                            // no rows: it read the record before it existed
-                            // (a stalled claim), or after a loss that left no
-                            // rows in the bucket (the documented caveat).
-                            world.ghost.violations.push(Violation::new(
-                                STALLED_CREATE,
-                                format!(
-                                    "a first claim by {writer:?} landed over a cell that already had {} claim(s) and rows {:?}",
-                                    world.ghost.claimed.len(),
-                                    world.store.bucket
-                                ),
-                            ));
                         }
-                    }
-                    if let Some(other) = earlier.filter(|other| *other != writer) {
-                        if !matches!(guard, CasGuard::Absent) {
+                        // A first claim over a cell that was claimed is judged
+                        // when it activates, not now: a record that the marker
+                        // then refuses never does.
+                        gap = Self::has_data(world) || !world.ghost.activated.is_empty();
+                    } else {
+                        // A claim over a record that is over a gap is over it too.
+                        gap = world
+                            .store
+                            .owner
+                            .as_ref()
+                            .is_some_and(|r| r.gap && !r.legacy);
+                        if let Some(other) = earlier.filter(|other| *other != writer) {
                             world.ghost.violations.push(Violation::new(
                                 "epoch_two_claims",
                                 format!("epoch {epoch} claimed by {other:?} and {writer:?}"),
@@ -1025,30 +1506,71 @@ impl Ownership {
                     if *takeover {
                         labels.push("takeover_applied");
                     }
-                    let token = self.token(&mut world.store, Some(wr.node), *epoch);
+                    let token =
+                        self.token(&mut world.store, Some(wr.node), *epoch, (*claim, *marked));
                     world.store.owner = Some(Record {
                         node: Some(wr.node),
                         epoch: *epoch,
                         token,
+                        claim: *claim,
+                        marked: *marked,
+                        gap,
+                        legacy: *legacy,
                     });
+                    landed_gap = gap;
                     CasOutcome::Applied
                 } else {
                     labels.push("claim_rejected");
                     CasOutcome::Rejected
                 }
             }
-            WriteKind::Release { epoch } => {
+            WriteKind::Marker { nonce, .. } => match world.store.marker {
+                None => {
+                    world.store.marker = Some(*nonce);
+                    labels.push("marker_written");
+                    CasOutcome::Applied
+                }
+                Some(held) if held == *nonce => CasOutcome::Applied,
+                Some(_) => {
+                    labels.push("marker_rejected");
+                    CasOutcome::Rejected
+                }
+            },
+            WriteKind::Release { epoch, legacy } => {
                 let allowed = world
                     .store
                     .owner
                     .as_ref()
                     .is_some_and(|r| r.node == Some(wr.node) && r.epoch == *epoch);
                 if allowed {
-                    let token = self.token(&mut world.store, None, *epoch);
+                    // The release copies the fields it read. An older binary
+                    // drops them; the mutant promotes.
+                    let read = world.store.owner.as_ref().map(marks_of).unwrap_or_default();
+                    let written = if *legacy {
+                        Marks::default()
+                    } else if self.cfg.mutant == ShellMutant::ReleasePromotes {
+                        Marks {
+                            claim: None,
+                            marked: true,
+                        }
+                    } else {
+                        marker::copied(&read)
+                    };
+                    let claim = written
+                        .claim
+                        .as_deref()
+                        .map(|text| text[1..].parse().expect("nonce"));
+                    let token = self.token(&mut world.store, None, *epoch, (claim, written.marked));
+                    let gap = world.store.owner.as_ref().is_some_and(|r| r.gap);
+                    let author = world.store.owner.as_ref().is_some_and(|r| r.legacy);
                     world.store.owner = Some(Record {
                         node: None,
                         epoch: *epoch,
                         token,
+                        claim,
+                        marked: written.marked,
+                        gap,
+                        legacy: author || *legacy,
                     });
                     labels.push("released");
                     CasOutcome::Applied
@@ -1062,28 +1584,49 @@ impl Ownership {
             labels.push("late_landing");
         } else {
             world.writes[index].landed = Some(outcome);
+            // Only a record has a gap; a marker keeps the one of the record it
+            // follows.
+            if matches!(wr.kind, WriteKind::Claim { .. }) {
+                world.writes[index].gap = landed_gap;
+            }
         }
         labels
     }
 
-    fn answer(
+    /// Give the core the answer of a claim. `gap`: the record that applied is
+    /// over a gap, which the activation that follows is judged by.
+    fn deliver(
         &self,
         world: &mut World,
         node: Node,
-        generation: u8,
         op: OpId,
-        ambiguous: bool,
+        result: Result<CasOutcome, Failure>,
+        gap: bool,
     ) -> Vec<&'static str> {
-        let Some(index) = world
-            .writes
-            .iter()
-            .position(|w| w.node == node && w.generation == generation && w.op == op)
-        else {
+        if let Some(proc) = world.procs[node].as_mut() {
+            proc.claim_over_gap = gap;
+        }
+        self.send(world, node, Event::OwnerCasCompleted { op, result })
+    }
+
+    fn answer(&self, world: &mut World, id: Wid, ambiguous: bool) -> Vec<&'static str> {
+        let Some(index) = Self::find(world, id) else {
             return Vec::new();
         };
         let wr = world.writes[index].clone();
+        let (node, generation, op, _) = id;
+        let together = matches!(
+            &wr.kind,
+            WriteKind::Claim {
+                flow: Flow::Together,
+                ..
+            } | WriteKind::Marker {
+                flow: Flow::Together,
+                ..
+            }
+        );
         let mut labels = Vec::new();
-        let result = if ambiguous {
+        if ambiguous {
             world.budget.ambiguous -= 1;
             labels.push("ambiguous_answer");
             if wr.landed.is_some() {
@@ -1092,16 +1635,178 @@ impl Ownership {
             } else {
                 world.writes[index].answered = true;
             }
-            Err(Failure::Ambiguous)
-        } else {
-            world.writes.remove(index);
-            Ok(wr.landed.expect("landed"))
-        };
-        let event = match wr.kind {
-            WriteKind::Claim { .. } => Event::OwnerCasCompleted { op, result },
-            WriteKind::Release { .. } => Event::OwnerReleased { op, result },
-        };
-        labels.extend(self.send(world, node, event));
+            let event = match wr.kind {
+                WriteKind::Release { .. } => Event::OwnerReleased {
+                    op,
+                    result: Err(Failure::Ambiguous),
+                },
+                _ => {
+                    // A claim that was sent in two parts is answered once.
+                    if together {
+                        world.joins.insert((node, generation, op), Join::Abandoned);
+                    }
+                    Event::OwnerCasCompleted {
+                        op,
+                        result: Err(Failure::Ambiguous),
+                    }
+                }
+            };
+            labels.extend(self.send(world, node, event));
+            return labels;
+        }
+        world.writes.remove(index);
+        let outcome = wr.landed.expect("landed");
+        match wr.kind {
+            WriteKind::Release { .. } => {
+                labels.extend(self.send(
+                    world,
+                    node,
+                    Event::OwnerReleased {
+                        op,
+                        result: Ok(outcome),
+                    },
+                ));
+            }
+            WriteKind::Claim { write, flow } => match (flow, outcome) {
+                (Flow::Alone, outcome) => {
+                    labels.extend(self.deliver(world, node, op, Ok(outcome), wr.gap))
+                }
+                (Flow::RecordFirst, CasOutcome::Applied) => {
+                    let nonce = write.claim.expect("a first claim carries its nonce");
+                    let early = self.cfg.mutant == ShellMutant::ActivateBeforeMarker;
+                    world.writes.push(Wr {
+                        node,
+                        generation,
+                        lineage: wr.lineage,
+                        op,
+                        part: 1,
+                        kind: WriteKind::Marker {
+                            nonce,
+                            flow,
+                            then: None,
+                        },
+                        landed: None,
+                        // The marker's answer is judged by the record it
+                        // follows.
+                        gap: wr.gap,
+                        // The mutant answers the claim now, so the marker
+                        // is written with nobody waiting for it.
+                        answered: early,
+                    });
+                    if early {
+                        labels.extend(self.deliver(
+                            world,
+                            node,
+                            op,
+                            Ok(CasOutcome::Applied),
+                            wr.gap,
+                        ));
+                    }
+                }
+                (Flow::RecordFirst, outcome) => {
+                    labels.extend(self.deliver(world, node, op, Ok(outcome), wr.gap))
+                }
+                (Flow::Together, outcome) => {
+                    labels.extend(self.join(world, id, 0, outcome, wr.gap));
+                }
+                (Flow::MarkerFirst, _) => {
+                    unreachable!("the record of a marker-first claim is alone")
+                }
+            },
+            WriteKind::Marker { flow, then, .. } => match flow {
+                Flow::MarkerFirst => match (outcome, then) {
+                    (CasOutcome::Applied, Some(write)) => world.writes.push(Wr {
+                        node,
+                        generation,
+                        lineage: wr.lineage,
+                        op,
+                        part: 0,
+                        kind: WriteKind::Claim {
+                            write,
+                            flow: Flow::Alone,
+                        },
+                        landed: None,
+                        gap: false,
+                        answered: false,
+                    }),
+                    _ => {
+                        labels.push("marker_refused");
+                        Self::refuse(world, node, "the marker holds another claim", &mut labels);
+                        labels.extend(self.deliver(
+                            world,
+                            node,
+                            op,
+                            Err(Failure::Ambiguous),
+                            false,
+                        ));
+                    }
+                },
+                Flow::Together => labels.extend(self.join(world, id, 1, outcome, false)),
+                _ => match outcome {
+                    CasOutcome::Applied => labels.extend(self.deliver(
+                        world,
+                        node,
+                        op,
+                        Ok(CasOutcome::Applied),
+                        wr.gap,
+                    )),
+                    CasOutcome::Rejected => {
+                        labels.push("marker_refused");
+                        Self::refuse(world, node, "the marker holds another claim", &mut labels);
+                        labels.extend(self.deliver(
+                            world,
+                            node,
+                            op,
+                            Err(Failure::Ambiguous),
+                            false,
+                        ));
+                    }
+                },
+            },
+        }
+        labels
+    }
+
+    /// One of the two answers of a claim that sent its writes together.
+    fn join(
+        &self,
+        world: &mut World,
+        id: Wid,
+        part: u8,
+        outcome: CasOutcome,
+        gap: bool,
+    ) -> Vec<&'static str> {
+        let (node, generation, op, _) = id;
+        let key = (node, generation, op);
+        let mut labels = Vec::new();
+        match world.joins.remove(&key) {
+            Some(Join::Abandoned) => {}
+            None => {
+                world
+                    .joins
+                    .insert(key, Join::Waiting { part, outcome, gap });
+            }
+            Some(Join::Waiting {
+                part: first,
+                outcome: other,
+                gap: other_gap,
+            }) => {
+                let (record, marker) = if first == 0 {
+                    (other, outcome)
+                } else {
+                    (outcome, other)
+                };
+                let gap = if first == 0 { other_gap } else { gap };
+                let result = if marker == CasOutcome::Rejected {
+                    labels.push("marker_refused");
+                    Self::refuse(world, node, "the marker holds another claim", &mut labels);
+                    Err(Failure::Ambiguous)
+                } else {
+                    Ok(record)
+                };
+                labels.extend(self.deliver(world, node, op, result, gap));
+            }
+        }
         labels
     }
 }
@@ -1116,6 +1821,7 @@ impl Model for Ownership {
             era: 0,
             store: Store {
                 owner: None,
+                marker: None,
                 next_token: 0,
                 leases: (0..n)
                     .map(|_| Lease {
@@ -1131,6 +1837,7 @@ impl Model for Ownership {
             procs: Vec::new(),
             last: vec![(1, 1); n],
             writes: Vec::new(),
+            joins: BTreeMap::new(),
             budget: Budget {
                 requests: self.cfg.requests,
                 writes: self.cfg.writes,
@@ -1146,7 +1853,8 @@ impl Model for Ownership {
             ghost: Ghost::default(),
         };
         for node in 0..n {
-            world.procs.push(Some(self.fresh_proc(node, 1, 1)));
+            let legacy = self.cfg.legacy == Some(node);
+            world.procs.push(Some(self.fresh_proc(node, 1, 1, legacy)));
         }
         world
     }
@@ -1240,13 +1948,14 @@ impl Model for Ownership {
             let alive = world.procs[wr.node]
                 .as_ref()
                 .is_some_and(|p| p.generation == wr.generation);
+            let id = (wr.node, wr.generation, wr.op, wr.part);
             if wr.landed.is_none() {
-                actions.push(Action::Land(wr.node, wr.generation, wr.op));
+                actions.push(Action::Land(id));
             } else if !wr.answered && alive {
-                actions.push(Action::AnswerReal(wr.node, wr.generation, wr.op));
+                actions.push(Action::AnswerReal(id));
             }
             if !wr.answered && alive && world.budget.ambiguous > 0 {
-                actions.push(Action::AnswerAmbiguous(wr.node, wr.generation, wr.op));
+                actions.push(Action::AnswerAmbiguous(id));
             }
         }
         if world.budget.advances > 0 {
@@ -1290,15 +1999,9 @@ impl Model for Ownership {
             Action::Prove(node, op, source) => {
                 labels.extend(self.prove(&mut world, *node, *op, *source))
             }
-            Action::Land(node, generation, op) => {
-                labels.extend(self.land(&mut world, *node, *generation, *op))
-            }
-            Action::AnswerReal(node, generation, op) => {
-                labels.extend(self.answer(&mut world, *node, *generation, *op, false))
-            }
-            Action::AnswerAmbiguous(node, generation, op) => {
-                labels.extend(self.answer(&mut world, *node, *generation, *op, true))
-            }
+            Action::Land(id) => labels.extend(self.land(&mut world, *id)),
+            Action::AnswerReal(id) => labels.extend(self.answer(&mut world, *id, false)),
+            Action::AnswerAmbiguous(id) => labels.extend(self.answer(&mut world, *id, true)),
             Action::Write(node, request) => {
                 world.budget.writes -= 1;
                 let write = world.ghost.next_write;
@@ -1361,7 +2064,8 @@ impl Model for Ownership {
                 world.writes.retain(|w| {
                     !(w.node == *node && w.generation == generation && w.landed.is_some())
                 });
-                let mut next = self.fresh_proc(*node, generation + 1, lineage);
+                // The successor is this build, whatever its predecessor was.
+                let mut next = self.fresh_proc(*node, generation + 1, lineage, false);
                 next.pred_log_sealed = sealed;
                 next.local = old.local.map(|mut local| {
                     local.unproven.clear();
@@ -1422,7 +2126,8 @@ impl Model for Ownership {
                     expires: world.era + TTL_ERAS,
                     log: LogSt::None,
                 };
-                world.procs[*node] = Some(self.fresh_proc(*node, generation, lineage));
+                let legacy = self.cfg.legacy == Some(*node);
+                world.procs[*node] = Some(self.fresh_proc(*node, generation, lineage, legacy));
                 labels.push("restart");
             }
             Action::Advance => {
@@ -1442,6 +2147,19 @@ impl Model for Ownership {
             }
             Action::LoseRecord => {
                 world.budget.losses -= 1;
+                world.ghost.lost += 1;
+                // A record that names neither field, with no marker next to it, is
+                // a claim that an older binary made: a claim that stalled across
+                // its loss is as it was, and only a later read finds the rows.
+                if world.store.marker.is_none()
+                    && world
+                        .store
+                        .owner
+                        .as_ref()
+                        .is_some_and(|r| r.legacy && r.claim.is_none() && !r.marked)
+                {
+                    world.ghost.exposed = true;
+                }
                 let unflushed = world
                     .ghost
                     .acked
@@ -1473,6 +2191,32 @@ impl Model for Ownership {
 
     fn check(&self, world: &World) -> Vec<Violation> {
         let mut found = world.ghost.violations.clone();
+        // A record that this build wrote names a claim or says that proof exists. The
+        // mutant that writes no marker at all is judged by what it allows instead.
+        if self.cfg.mutant != ShellMutant::NoMarker
+            && world
+                .store
+                .owner
+                .as_ref()
+                .is_some_and(|r| !r.legacy && r.claim.is_none() && !r.marked)
+        {
+            found.push(Violation::new(
+                "record_without_trace",
+                format!(
+                    "a record of this build names neither field: {:?}",
+                    world.store.owner
+                ),
+            ));
+        }
+        if world.store.marker.is_none() && world.store.owner.as_ref().is_some_and(|r| r.marked) {
+            found.push(Violation::new(
+                "marked_without_proof",
+                format!(
+                    "the record {:?} says that proof exists, and no marker does",
+                    world.store.owner
+                ),
+            ));
+        }
         if let Some(text) = &world.ghost.panic {
             found.push(Violation::new("core_panic", text.clone()));
         }

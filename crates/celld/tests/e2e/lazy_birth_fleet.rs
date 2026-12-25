@@ -2106,11 +2106,13 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
                 let mut turn = worker;
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     let mut done = false;
+                    let mut attempts = Vec::new();
                     for attempt in 0..3 {
                         let url = {
                             let addresses = addresses.lock().unwrap();
                             addresses[(turn + attempt) % addresses.len()].clone()
                         };
+                        let asked = Instant::now();
                         let response = client
                             .get(format!("{url}/spawn?n=1"))
                             .timeout(Duration::from_secs(20))
@@ -2124,13 +2126,20 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
                             Ok(r) => {
                                 let status = r.status();
                                 let body = r.text().await.unwrap_or_default();
-                                eprintln!(
-                                    "S8 failed call: {status} {}",
-                                    &body[..body.len().min(160)]
-                                );
+                                let body: String = body.chars().take(160).collect();
+                                attempts.push(format!(
+                                    "{url} after {:?}: {status} {body}",
+                                    asked.elapsed()
+                                ));
                             }
-                            Err(error) => eprintln!("S8 failed call: {error}"),
+                            Err(error) => {
+                                attempts
+                                    .push(format!("{url} after {:?}: {error:?}", asked.elapsed()));
+                            }
                         }
+                    }
+                    if !done {
+                        eprintln!("S8 new agent failed on every attempt: {attempts:#?}");
                     }
                     let counter = if done { &ok } else { &bad };
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -1298,6 +1298,44 @@ impl Bucket {
         }
     }
 
+    /// The names of the first objects under `prefix/`, below that prefix, from one
+    /// listing: the same request as [`Self::list_any`]. It stops after `limit`
+    /// names, or after the first name that `done` accepts, so a store that pages
+    /// by single keys is not asked for a page that the answer does not need.
+    pub async fn list_names(
+        &self,
+        prefix: &str,
+        limit: usize,
+        done: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<Vec<String>> {
+        let path = Path::from(self.key(prefix.trim_end_matches('/')));
+        let below = format!("{path}/");
+        let mut listing = self.store.list(Some(&path));
+        let mut names = Vec::new();
+        while names.len() < limit {
+            match listing.next().await {
+                None => break,
+                Some(Ok(meta)) => {
+                    let location = meta.location.to_string();
+                    let name = location.strip_prefix(&below).unwrap_or(&location);
+                    let last = done(name);
+                    names.push(name.to_owned());
+                    if last {
+                        break;
+                    }
+                }
+                Some(Err(error)) => {
+                    return Err(anyhow!(error).context(format!(
+                        "list {}://{}/{path}",
+                        self.scheme(),
+                        self.name
+                    )))
+                }
+            }
+        }
+        Ok(names)
+    }
+
     /// One provider page of objects under `prefix/`.
     ///
     /// The opaque token resumes the same listing with the same prefix and
