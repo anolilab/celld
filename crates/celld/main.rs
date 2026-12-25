@@ -3692,10 +3692,10 @@ fn serve_http_connection(
     // ~70 ms floor on a sub-millisecond VPC path). Responses must leave
     // when written, on every surface.
     let _ = stream.set_nodelay(true);
-    // A second handle on the socket, so that the service can set an option on it
-    // once the stream belongs to the connection. It closes with the connection.
+    // The number of the descriptor, not a duplicate of it: every connection would
+    // hold a second descriptor for an option that only an upgrade needs.
     #[cfg(target_os = "linux")]
-    let socket_handle = std::os::fd::AsFd::as_fd(&stream).try_clone_to_owned().ok();
+    let socket_fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
     Box::pin(async move {
         let peer = stream.peer_addr().ok();
         // Serve on the runtime, not on this task. `main` drives its loop with
@@ -3710,9 +3710,12 @@ fn serve_http_connection(
                 // slowly can be told from one that reads nothing.
                 #[cfg(target_os = "linux")]
                 if request.headers().contains_key(hyper::header::UPGRADE) {
-                    if let Some(socket) = &socket_handle {
-                        celld::tcp_unsent::limit_unsent_bytes(socket);
-                    }
+                    // SAFETY: the service runs inside the connection future,
+                    // which owns the stream that `socket_fd` names, so the
+                    // descriptor is open for the whole call.
+                    celld::tcp_unsent::limit_unsent_bytes(&unsafe {
+                        std::os::fd::BorrowedFd::borrow_raw(socket_fd)
+                    });
                 }
                 let app = app.clone();
                 let shutdown = shutdown.clone();
