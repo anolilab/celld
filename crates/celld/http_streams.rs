@@ -111,10 +111,11 @@ struct TeeBranchCounters {
     /// another tee needs its room (see [`TeeSkewBudget::orphan`]). Any read of
     /// the branch clears it.
     orphaned: std::sync::atomic::AtomicBool,
-    /// Set, for good, the first time anything takes or reads the branch (a
-    /// checkout for a response body, a read). A taken copy is never an orphan,
-    /// whenever the request that teed it ends.
-    taken: std::sync::atomic::AtomicBool,
+    /// How many live holders the branch has: a response body that took it
+    /// (until the body ends or is dropped) and a read in flight. A held copy is
+    /// never an orphan; one with no holder is, when its request ends, even if
+    /// it was read before.
+    holders: std::sync::atomic::AtomicUsize,
     /// Set when the branch was failed or dropped and its bytes were returned
     /// to the budget: later sends are refused and later receives return
     /// nothing, so a byte is never released twice.
@@ -288,7 +289,7 @@ fn tee_channel() -> (TeeSender, TeeReceiver, Arc<TeeBranchCounters>) {
         consumed: AtomicU64::new(0),
         waiting: std::sync::atomic::AtomicBool::new(false),
         orphaned: std::sync::atomic::AtomicBool::new(false),
-        taken: std::sync::atomic::AtomicBool::new(false),
+        holders: std::sync::atomic::AtomicUsize::new(0),
         revoked: std::sync::atomic::AtomicBool::new(false),
     });
     (TeeSender(Arc::clone(&queue)), TeeReceiver(queue), counters)
@@ -321,14 +322,14 @@ impl TeeSkewBudget {
     /// stay readable, as they are on a source nobody owns, but when a pump
     /// needs room that the isolate's total denies it, orphans are failed first,
     /// at once and largest first, instead of making the pump wait for the
-    /// stall window. A copy that is being read or was taken (a checkout) is not
-    /// an orphan: any read clears the mark.
+    /// stall window. A copy with a live holder (a response body that took it, a
+    /// read in flight) is not an orphan, and any later read clears the mark.
     pub(crate) fn orphan(&self, ids: (u64, u64)) {
         {
             let inner = self.inner.lock().unwrap();
             for id in [ids.0, ids.1] {
                 if let Some(counters) = inner.branches.get(&id) {
-                    if !counters.taken.load(Ordering::Acquire) {
+                    if counters.holders.load(Ordering::Acquire) == 0 {
                         counters.orphaned.store(true, Ordering::Release);
                     }
                 }
@@ -392,7 +393,7 @@ impl TeeBranchState {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<Vec<u8>, String>>> {
         // Any read, even one that finds nothing, is a reader: not an orphan.
-        self.mark_taken();
+        self.counters.orphaned.store(false, Ordering::Release);
         match self.receiver.0.poll_recv(context) {
             std::task::Poll::Ready(received) => {
                 self.counters.waiting.store(false, Ordering::Release);
@@ -424,15 +425,6 @@ impl TeeBranchState {
         }
     }
 
-    /// Mark the branch taken, once, under the budget lock so that a concurrent
-    /// `orphan` either sees the flag or has its mark cleared here.
-    fn mark_taken(&self) {
-        if !self.counters.taken.swap(true, Ordering::AcqRel) {
-            let _inner = self.budget.inner.lock().unwrap();
-            self.counters.orphaned.store(false, Ordering::Release);
-        }
-    }
-
     async fn recv(&mut self) -> Option<Result<Vec<u8>, String>> {
         // A read that is dropped while it waits is no consumer waiting.
         struct Waiting(Arc<TeeBranchCounters>);
@@ -442,6 +434,7 @@ impl TeeBranchState {
             }
         }
         let _waiting = Waiting(Arc::clone(&self.counters));
+        let _holder = TeeHolder::new(&self.counters, &self.budget);
         futures_util::future::poll_fn(|context| self.poll_item(context)).await
     }
 }
@@ -457,10 +450,39 @@ impl Drop for TeeBranchState {
     }
 }
 
+/// One live holder of a branch (see `TeeBranchCounters::holders`). Counted under
+/// the budget lock, so a concurrent `orphan` either sees it or has its mark
+/// cleared here.
+struct TeeHolder(Arc<TeeBranchCounters>);
+
+impl TeeHolder {
+    fn new(counters: &Arc<TeeBranchCounters>, budget: &TeeSkewBudget) -> Self {
+        let _inner = budget.inner.lock().unwrap();
+        counters.holders.fetch_add(1, Ordering::AcqRel);
+        counters.orphaned.store(false, Ordering::Release);
+        Self(Arc::clone(counters))
+    }
+}
+
+impl Drop for TeeHolder {
+    fn drop(&mut self) {
+        self.0.holders.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A tee branch as a directly-polled stream. Owns the branch state so
 /// abandoning the stream revokes its outstanding bytes from the owner total.
+/// It is a live holder of the branch for as long as it exists.
 struct TeeBranchStream {
     state: TeeBranchState,
+    _holder: TeeHolder,
+}
+
+impl TeeBranchStream {
+    fn new(state: TeeBranchState) -> Self {
+        let _holder = TeeHolder::new(&state.counters, &state.budget);
+        Self { state, _holder }
+    }
 }
 
 impl Drop for TeeBranchStream {
@@ -2234,10 +2256,7 @@ fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
         HttpStreamSource::Receiver(receiver) => {
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
         }
-        HttpStreamSource::TeeBranch(state) => {
-            state.mark_taken();
-            Box::pin(TeeBranchStream { state })
-        }
+        HttpStreamSource::TeeBranch(state) => Box::pin(TeeBranchStream::new(state)),
         HttpStreamSource::Stream(stream) => stream,
     }
 }
@@ -2553,7 +2572,7 @@ fn pick_orphans(inner: &TeeBudgetInner, over: u64) -> Vec<u64> {
         .iter()
         .filter(|(_, counters)| {
             counters.orphaned.load(Ordering::Acquire)
-                && !counters.taken.load(Ordering::Acquire)
+                && counters.holders.load(Ordering::Acquire) == 0
                 && !counters.waiting.load(Ordering::Acquire)
         })
         .map(|(id, counters)| (counters.buffered.load(Ordering::Acquire), *id))
@@ -3731,7 +3750,7 @@ mod tee_budget_tests {
         let budget = test_budget();
         let (_a, state) = branch(&budget, 1);
         let counters = Arc::clone(&state.counters);
-        let mut stream = TeeBranchStream { state };
+        let mut stream = TeeBranchStream::new(state);
         assert!(stream.next().now_or_never().is_none());
         assert!(counters.waiting.load(Ordering::Acquire));
         drop(stream);
@@ -3976,7 +3995,7 @@ mod tee_budget_tests {
         let budget = test_budget();
         let (handle, state) = branch(&budget, 1);
         fill(&handle, 3);
-        let mut stream = TeeBranchStream { state };
+        let mut stream = TeeBranchStream::new(state);
         let mut reads = Vec::new();
         for _ in 0..3 {
             reads.push(stream.next().await);
@@ -4295,5 +4314,35 @@ mod tee_budget_tests {
             "abandoned tees hold {} MiB",
             used(&budget) / MIB as u64
         );
+    }
+
+    /// A copy that was read once and then abandoned has no live holder: when its
+    /// request ends it is an orphan and gives way at once when room is needed.
+    #[tokio::test]
+    async fn a_copy_read_once_and_abandoned_is_an_orphan_when_its_request_ends() {
+        crate::asyncrt::install_test_host_runtime();
+        let budget = test_budget();
+        let service = Arc::new(HttpStreamService::default());
+        let (abandoned, mut abandoned_state) = branch(&budget, 1);
+        let (_sibling, _sibling_state) = branch(&budget, 2);
+        fill(&abandoned, 10);
+        assert!(abandoned_state.recv().now_or_never().is_some());
+        budget.orphan((1, 2));
+        let (x1, _x1_state) = branch(&budget, 3);
+        let (x2, _x2_state) = branch(&budget, 4);
+        let (y, _y_state) = branch(&budget, 5);
+        let (z, _z_state) = branch(&budget, 6);
+        fill(&x1, 32);
+        fill(&x2, 21);
+        fill(&y, 2);
+        assert_eq!(used(&budget), HTTP_TEE_ISOLATE_BYTES);
+        let outcome = crate::asyncrt::timeout(
+            WINDOW / 4,
+            send_http_tee_item_for_test(&service, &y, &z, Ok(vec![0; MIB])),
+        )
+        .await
+        .expect("the pump waited for the window instead of failing the orphan");
+        assert_eq!(outcome, HttpTeeSendOutcome::Sent);
+        assert!(abandoned.counters.revoked.load(Ordering::Acquire));
     }
 }
