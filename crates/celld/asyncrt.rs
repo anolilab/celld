@@ -490,6 +490,10 @@ pub enum OpLifetime {
     Handler,
     IoContext,
     Unrefed,
+    /// Unreferenced like `Unrefed`, and an `AbortSignal.timeout`: a call the
+    /// event waits on is not hung while one is pending, because the signal
+    /// still fires and settles it.
+    UnrefedTimer,
 }
 
 /// One enqueued operation, waiting for a driver to take it.
@@ -572,6 +576,13 @@ pub(crate) fn enqueue_unrefed<T: Into<OpOut>>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> u64 {
     enqueue_with_lifetime(future, OpLifetime::Unrefed)
+}
+
+/// Register an unreferenced timer an abort signal waits on.
+pub(crate) fn enqueue_unrefed_timer<T: Into<OpOut>>(
+    future: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> u64 {
+    enqueue_with_lifetime(future, OpLifetime::UnrefedTimer)
 }
 
 pub fn drain_spawns() -> Vec<(u64, OpFuture, OpLifetime, Option<u64>)> {

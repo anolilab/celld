@@ -1,6 +1,17 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 const HOUR = 60 * 60 * 1000;
+
+// An entrypoint the Worker calls in its own isolate, which waits for an
+// `AbortSignal.timeout` and nothing else.
+export class Timed extends WorkerEntrypoint {
+  async wait() {
+    await new Promise((resolve) => {
+      AbortSignal.timeout(100).addEventListener("abort", resolve);
+    });
+    return "aborted";
+  }
+}
 
 // `pin` answers at once and leaves a referenced interval behind it, the way an
 // event that never awaits its own timer does. Each tick is stored, so a
@@ -228,6 +239,14 @@ export default {
         return new Response("ready");
       case "/version":
         return new Response("v1");
+      case "/entry-abort-timeout":
+        return new Response(await ctx.exports.Timed.wait());
+      // The same call, with the answer sent first and the call kept alive.
+      case "/entry-abort-timeout-wait-until": {
+        const call = ctx.exports.Timed.wait();
+        ctx.waitUntil(call);
+        return new Response(await call);
+      }
       case "/pin":
         ctx.waitUntil(new Promise((resolve) => setTimeout(resolve, HOUR)));
         return new Response("pinned");

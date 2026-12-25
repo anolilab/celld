@@ -373,6 +373,23 @@ async fn an_abort_timeout_listener_that_throws_is_reported_and_the_signal_still_
     .await;
 }
 
+/// A Worker that calls an entrypoint of its own isolate which waits only for an
+/// `AbortSignal.timeout` is not hung: the signal fires, and the call returns.
+#[tokio::test]
+async fn an_entrypoint_call_waiting_for_an_abort_timeout_is_not_cancelled_as_hung() {
+    let server = Server::start("retire", &[("CELLD_OPERATOR_TOKEN", TOKEN)]).await;
+    for path in ["/entry-abort-timeout", "/entry-abort-timeout-wait-until"] {
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(20),
+            get_within_budget(&reqwest::Client::new(), &server.url(path)),
+        )
+        .await
+        .expect("the call did not return");
+        assert!(status.is_success(), "{path}: {status} {body}");
+        assert_eq!(body, "aborted", "{path}");
+    }
+}
+
 /// A request running when its object is moved to the new deployment by force
 /// is ended, though its client is still connected: the node answers 503 with
 /// `Retry-After` and says why, and asking again is served.
