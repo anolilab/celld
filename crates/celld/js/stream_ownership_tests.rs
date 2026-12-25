@@ -120,6 +120,22 @@ fn a_body_claimed_by_a_request_is_not_another_requests() {
     });
 }
 
+/// A copy of a source that no request owned (a fetch response, a body kept in a
+/// global) stays usable by the later requests of the isolate that made it.
+#[test]
+fn a_stream_no_request_claimed_stays_usable_by_later_requests_of_its_isolate() {
+    on_engine_thread(|| {
+        let mut worker = load("streams-later");
+        let id = make_stream(&mut worker);
+        {
+            let _later = CurrentGuard::enter(IoContext::new());
+            worker
+                .eval_internal_for_test(&format!("__celld.__http_stream_cancel({id}); return '';"));
+        }
+        assert!(!registered(id), "a later request could not use the stream");
+    });
+}
+
 #[test]
 fn a_body_stream_keeps_its_id_where_a_script_cannot_write_it() {
     on_engine_thread(|| {

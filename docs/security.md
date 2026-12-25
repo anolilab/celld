@@ -613,6 +613,35 @@ own: a rewriter whose handler waits on a promise another request started is
 still driven to the end of its body. Retiring a request frees the rewriters it
 created.
 
+## Streams belong to the isolate that made them
+
+A body, a response stream, an RPC signal and a container process are named by a
+number. The number says nothing about who may use it:
+
+- A stream belongs to the isolate that made it, and, when a request came with
+  it (an incoming body, and the copies a tee makes of it), to that request. The
+  host reads, tees, writes, closes and ends a stream only for its owner. A
+  stream of another isolate, or of another request, answers as one that does
+  not exist, and is not disturbed by the question. A stream that no request
+  claimed, such as the body of a `fetch()` response, stays usable by the later
+  requests of its isolate.
+- A stream changes hands only where the host moves it: an incoming body when the
+  request starts, the copies of a tee, and a body that a call carries to its
+  callee, which the calling request must own.
+- The ids of streams, signals and processes are random and not a count. An
+  RPC signal can be watched by whoever it was sent to, and aborted or released
+  only by the isolate that made it.
+- A body stream keeps its id where a script cannot write it, so the id a script
+  can set on a stream is one nothing reads.
+
+### Upgrading: streams
+
+The next release (placeholder: the version that ships this note) enforces these
+rules inside each node. Application code that held a stream in a global and read
+it in a later request of the same Worker keeps working; the body of one request
+read from another request does not. Nothing crosses nodes, so a rolling upgrade
+has no mixed-version window for these rules.
+
 ## Reserved response headers
 
 The headers that nodes use to talk to each other are never taken from a Worker.
