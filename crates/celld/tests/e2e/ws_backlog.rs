@@ -91,6 +91,42 @@ async fn a_client_that_closes_while_a_frame_is_stuck_does_not_keep_the_socket() 
     );
 }
 
+/// A client that closes during the object's 32 MiB frame but goes on reading it,
+/// slowly, is not cut off: celld ends the connection only when the socket takes
+/// no byte for its idle time, and a reader that drains the kernel's buffers at
+/// 150 KiB/s keeps taking bytes for far longer than that.
+#[tokio::test]
+async fn a_client_that_closes_but_keeps_reading_slowly_is_not_cut_off() {
+    use tokio::io::AsyncReadExt;
+
+    let server = Server::start("ws-backlog", &[]).await;
+    let mut socket = client(&server, "/object/stuck").await;
+    socket.set_auto_close(false);
+    socket
+        .write_frame(Frame::text(Payload::Borrowed(b"go")))
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    socket
+        .write_frame(Frame::close(1000, b""))
+        .await
+        .expect("close");
+    let mut stream = socket.into_inner();
+    let began = std::time::Instant::now();
+    let mut buffer = vec![0_u8; 15 * 1024];
+    let mut received = 0;
+    while began.elapsed() < Duration::from_secs(14) {
+        let read = stream.read(&mut buffer).await.expect("read");
+        assert!(
+            read > 0,
+            "cut off after {:?} with {received} bytes read",
+            began.elapsed()
+        );
+        received += read;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_worker_socket_whose_client_does_not_read_is_closed_with_1011_at_16_mib() {
     let server = Server::start("ws-backlog", &[]).await;

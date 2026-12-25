@@ -1988,8 +1988,8 @@ async fn upstream_websocket_task<S>(
 /// client, the close of the upstream connection, and the drain of its queue.
 ///
 /// A client whose writer was given up on, or whose echo did not finish, may have
-/// half a frame on its connection: that connection is dropped at once, and never
-/// held for the drain below.
+/// half a frame on its connection: that connection is dropped at once, whatever
+/// ended the pump, and never held for the drain below.
 async fn finish_upstream_close<S>(
     close: &PumpClose,
     writer: SocketWriter<S>,
@@ -2000,19 +2000,24 @@ async fn finish_upstream_close<S>(
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
+    let mut writer = (!close.writer_dead).then_some(writer);
     match close.initiator {
         CloseInitiator::Peer => {
-            let echoed = !close.writer_dead
-                && echo_websocket_close(
-                    &writer,
-                    &close.state,
-                    false,
-                    tokio::time::Instant::now(),
-                    limits,
-                )
-                .await;
+            let echoed = match &writer {
+                Some(open) => {
+                    echo_websocket_close(
+                        open,
+                        &close.state,
+                        false,
+                        tokio::time::Instant::now(),
+                        limits,
+                    )
+                    .await
+                }
+                None => false,
+            };
             if !echoed {
-                drop(writer);
+                writer = None;
             }
             let code =
                 celld_logic::schedule::websocket_echo_close(close.state.0, close.state.2, false)
@@ -2029,7 +2034,9 @@ async fn finish_upstream_close<S>(
         CloseInitiator::Application => return,
     }
     // The connector writes the close once it is free of what the upstream
-    // still sends, which only a reader of the queue allows.
+    // still sends, which only a reader of the queue allows. The client's
+    // connection stays open meanwhile, unless it was dropped above.
+    let _connection = writer;
     drain(frames).await;
 }
 
@@ -3378,39 +3385,57 @@ mod pipe_tests {
         assert_eq!(*closes.lock().unwrap(), [(1000, "bye".to_string())]);
     }
 
-    /// A writer the pump gave up on is dropped at once, and the connection is not
-    /// held for the drain of the upstream queue: the client sees its end while the
-    /// drain still waits for the upstream.
+    /// A writer the pump gave up on is dropped at once, whatever ended the pump,
+    /// and the connection is not held for the drain of the upstream queue: the
+    /// client sees its end while the drain still waits for the upstream.
     #[tokio::test]
     async fn an_upstream_client_whose_writer_was_given_up_is_dropped_before_the_drain() {
         use tokio::io::AsyncReadExt;
-        let (near, mut far) = tokio::io::duplex(1024);
-        let (writer, _) = tail_writer(near);
-        let (_pull, mut frames) = celld::js::ws_pull_channel();
-        let (closes, record) = upstream_closes();
-        let task = tokio::spawn(async move {
-            finish_upstream_close(
-                &client_close(CloseInitiator::Peer, true),
-                writer,
-                &mut frames,
-                STALL_LIMITS,
-                record,
-                drain_for_test,
-            )
-            .await;
-        });
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_millis(500), far.read_to_end(&mut rest))
-            .await
-            .expect("the connection was held for the drain")
-            .unwrap();
-        assert!(
-            rest.is_empty(),
-            "a frame followed a writer that was given up"
-        );
-        assert!(!task.is_finished(), "the drain ended without the upstream");
-        assert_eq!(*closes.lock().unwrap(), [(1000, "bye".to_string())]);
-        task.abort();
+        for (close, heard) in [
+            (client_close(CloseInitiator::Peer, true), (1000, "bye")),
+            (
+                client_close(CloseInitiator::Transport, true),
+                (1001, "client went away"),
+            ),
+            (
+                PumpClose {
+                    writer_dead: true,
+                    ..PumpClose::message_too_big()
+                },
+                (
+                    celld::ws_message::WS_MESSAGE_TOO_BIG_CODE,
+                    celld::ws_message::WS_MESSAGE_TOO_BIG_REASON,
+                ),
+            ),
+        ] {
+            let (near, mut far) = tokio::io::duplex(1024);
+            let (writer, _) = tail_writer(near);
+            let (_pull, mut frames) = celld::js::ws_pull_channel();
+            let (closes, record) = upstream_closes();
+            let task = tokio::spawn(async move {
+                finish_upstream_close(
+                    &close,
+                    writer,
+                    &mut frames,
+                    STALL_LIMITS,
+                    record,
+                    drain_for_test,
+                )
+                .await;
+            });
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_millis(500), far.read_to_end(&mut rest))
+                .await
+                .expect("the connection was held for the drain")
+                .unwrap();
+            assert!(
+                rest.is_empty(),
+                "a frame followed a writer that was given up"
+            );
+            assert!(!task.is_finished(), "the drain ended without the upstream");
+            assert_eq!(*closes.lock().unwrap(), [(heard.0, heard.1.to_string())]);
+            task.abort();
+        }
     }
 
     /// An echo the client does not take ends at its limit, and the connection is

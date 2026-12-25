@@ -164,14 +164,20 @@ and its value.
   - The client closes. Then the frame celld is writing, the frames queued
     behind it and the close echo have to go out.
 
-  In both cases the client may take bytes as slowly as it likes, but celld ends
-  the connection when the client takes no byte for 5 s, or when 60 s have
-  passed since the queue passed 16 MiB or since the close, whichever comes
-  first. A client that keeps reading at a rate that finishes inside the cap, such
-  as 1 MiB/s while it closes during an 8 MiB frame, therefore receives the
-  whole frame and a clean close, and a client that trickles bytes cannot hold a socket for good. When a
-  limit runs out, celld drops the connection without finishing the frame or the
-  close, and the client sees 1006. The cell's close handler runs either way.
+  In both cases celld ends the connection when its socket accepts no byte for
+  5 s, or when 60 s have passed since the queue passed 16 MiB or since the
+  close, whichever comes first. What counts is a byte that the connection's
+  send buffer accepts, so it follows how the client's reading frees that
+  buffer: a client that reads steadily keeps it moving, and in a local test a
+  client that read 10 KiB/s of a 32 MiB frame after it had closed was not cut
+  off for 14 s. A client that reads in bursts more than 5 s apart can be given
+  up on while it is still reading, and one that reads below the rate that
+  finishes inside the cap is given up on at the cap. A client that reads at a
+  steady rate that finishes inside the cap, such as 1 MiB/s while it closes
+  during an 8 MiB frame, therefore receives the whole frame and a clean close.
+  When a limit runs out, celld drops the connection without finishing the frame
+  or the close, and the client sees 1006. The cell's close handler runs either
+  way, and the time it takes counts against the 60 s of a close.
 - A ping from the client is answered between frames, never in the middle of
   one, and celld keeps only the newest unanswered ping, as RFC 6455 section
   5.5.3 allows. A frame the client is slow to take therefore never delays
