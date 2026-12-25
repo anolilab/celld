@@ -917,6 +917,10 @@ fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
 /// refuses another `CREATE VIRTUAL TABLE`.
 const MAX_TRACKED_VIRTUAL_TABLES: usize = 1024;
 
+/// The longest name of a virtual table that is tracked, in bytes. A longer one
+/// is refused, so the set stays small whatever the statements are.
+const MAX_VIRTUAL_TABLE_NAME_BYTES: usize = 256;
+
 /// Install the authorizer on a cell connection: [`authorize_sql`], with a table
 /// altered only if it is not virtual.
 ///
@@ -949,6 +953,9 @@ fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
         let (Some(name), Authorization::Allow) = (created, &verdict) else {
             return verdict;
         };
+        if name.len() > MAX_VIRTUAL_TABLE_NAME_BYTES {
+            return Authorization::Deny;
+        }
         let mut tables = virtual_tables().lock().unwrap();
         let tracked = tables.entry(handle).or_default();
         if tracked.len() >= MAX_TRACKED_VIRTUAL_TABLES && !tracked.contains(&name) {
@@ -5988,5 +5995,23 @@ mod defensive_mode_tests {
             ));
         }
         assert!(exec(&scope, "CREATE VIRTUAL TABLE one_more USING fts5(body);").is_err());
+    }
+
+    #[test]
+    fn the_name_of_a_virtual_table_is_bounded() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("long", false);
+        let long = "n".repeat(MAX_VIRTUAL_TABLE_NAME_BYTES + 1);
+        assert!(exec(
+            &scope,
+            &format!("CREATE VIRTUAL TABLE {long} USING fts5(body);")
+        )
+        .is_err());
+        let longest = "n".repeat(MAX_VIRTUAL_TABLE_NAME_BYTES);
+        ran(exec(
+            &scope,
+            &format!("CREATE VIRTUAL TABLE {longest} USING fts5(body);"),
+        ));
     }
 }

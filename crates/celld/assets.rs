@@ -1440,18 +1440,27 @@ fn decode_request_path(path: &str) -> Option<String> {
 }
 
 /// Whether `destination`, a rule's destination with its captures put in, leaves
-/// the origin although the rule's own destination does not: it reads as
-/// `//host` or `/\host` once the bytes a browser deletes are gone. A rule that
-/// its owner wrote as an off-site destination is theirs to write.
+/// the origin: it reads as `//host` or `/\host` once the bytes a browser
+/// deletes are gone, and the host is not the one the rule's own destination
+/// names. A rule its owner wrote as `//host/:splat` keeps `host`; a capture
+/// that stands in for the host, or that makes a host of a path, does not.
 fn leaves_origin(template: &str, destination: &str) -> bool {
-    fn protocol_relative(url: &str) -> bool {
+    /// The authority of a protocol-relative URL, as a browser reads it.
+    fn authority(url: &str) -> Option<String> {
         let stripped: String = url
             .chars()
             .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
             .collect();
-        stripped.starts_with("//") || stripped.starts_with("/\\")
+        let rest = stripped
+            .strip_prefix("//")
+            .or_else(|| stripped.strip_prefix("/\\"))?;
+        let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+        Some(rest[..end].to_string())
     }
-    protocol_relative(destination) && !protocol_relative(template)
+    match authority(destination) {
+        None => false,
+        Some(host) => authority(template) != Some(host),
+    }
 }
 
 /// A stored path must survive request-path decoding unchanged. The deployer
