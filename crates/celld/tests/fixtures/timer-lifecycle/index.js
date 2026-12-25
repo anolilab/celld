@@ -117,6 +117,23 @@ export class Flaky extends DurableObject {
   }
 }
 
+// An object whose constructor starts a critical section that holds timers.
+export class Blocky extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    state.blockConcurrencyWhile(async () => {
+      setInterval(() => {
+        state.storage.put("tick", (globalThis.blockyTicks = (globalThis.blockyTicks ?? 0) + 1));
+      }, 100);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    });
+  }
+
+  async fetch() {
+    return new Response(String((await this.ctx.storage.get("tick")) ?? 0));
+  }
+}
+
 export default {
   async fetch(request, env) {
     const object = env.LC.get(env.LC.idFromName("lc"));
@@ -131,6 +148,8 @@ export default {
       await call.catch(() => {});
       return new Response("aborted");
     }
+    if (new URL(request.url).pathname.startsWith("/blocky"))
+      return env.BLOCKY.get(env.BLOCKY.idFromName("blocky")).fetch(request);
     if (new URL(request.url).pathname.startsWith("/flaky"))
       return env.FLAKY.get(env.FLAKY.idFromName("flaky")).fetch(request);
     return object.fetch(request);

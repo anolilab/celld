@@ -138,6 +138,39 @@ export class Holder extends DurableObject {
         break;
       case "/most":
         return new Response(String(this.most ?? 0));
+      // A listener whose callback opens a transaction, and a call that holds
+      // the object in one while it is due.
+      case "/tx-arm":
+        AbortSignal.timeout(300).addEventListener("abort", () => {
+          this.ctx.storage.transaction(async (txn) => {
+            await txn.put("woken", "yes");
+          });
+        });
+        return new Response("armed");
+      case "/tx-hold":
+        await this.ctx.storage.transaction(async (txn) => {
+          await txn.put("held", "yes");
+          await new Promise((resolve) => setTimeout(resolve, 900));
+        });
+        return new Response("committed");
+      case "/tx-read":
+        return new Response(
+          `${(await this.ctx.storage.get("held")) ?? "none"},${(await this.ctx.storage.get("woken")) ?? "none"}`,
+        );
+      // A listener left behind, then an abort inside a transaction.
+      case "/abort-in-tx":
+        AbortSignal.timeout(400).addEventListener("abort", () => {
+          this.ctx.storage.put("after-abort", "old");
+        });
+        await this.ctx.storage.transaction(async (txn) => {
+          await txn.put("in-tx", "yes");
+          this.ctx.abort();
+        });
+        return new Response("not reached");
+      case "/after-abort":
+        return new Response(
+          `${(await this.ctx.storage.get("in-tx")) ?? "none"},${(await this.ctx.storage.get("after-abort")) ?? "none"}`,
+        );
       // A listener left behind that sets an alarm when it runs.
       case "/leave-alarm":
         AbortSignal.timeout(SHORT).addEventListener("abort", () => {

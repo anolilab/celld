@@ -7,8 +7,9 @@
   "durable_objects": {
     "bindings": [
       { "name": "LC", "class_name": "Lifecycle" },
-      { "name": "FLAKY", "class_name": "Flaky" }
+      { "name": "FLAKY", "class_name": "Flaky" },
+      { "name": "BLOCKY", "class_name": "Blocky" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle", "Flaky"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle", "Flaky", "Blocky"] }]
 }

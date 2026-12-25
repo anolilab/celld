@@ -111,6 +111,34 @@ async fn the_timers_of_an_object_reset_by_a_failed_block_do_not_write_for_the_ne
     ticks_stop_after(&server, "/ticks").await;
 }
 
+/// The client of a call that is building an object leaves while the object's
+/// constructor holds a critical section with an interval in it.
+#[tokio::test]
+async fn a_constructor_block_whose_client_left_keeps_the_timers_it_armed() {
+    let server = Server::start(
+        "timer-lifecycle",
+        &[
+            ("CELLD_HANDLER_BUDGET_S", "30"),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+        ],
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(400))
+        .build()
+        .expect("client");
+    assert!(client.get(server.url("/blocky")).send().await.is_err());
+    // The block ends by itself, and the object is built.
+    let ticks: u32 = wait_until("the object", Duration::from_secs(20), || async {
+        let response = reqwest::get(server.url("/blocky")).await.ok()?;
+        response.text().await.ok()?.parse().ok()
+    })
+    .await;
+    // The client leaving did not end what builds the object, and what it
+    // armed ran while it did.
+    assert!(ticks >= 5, "the block's interval ran {ticks} times");
+}
+
 async fn a_constructor_that_threw(build_after: Duration) {
     let server = Server::start(
         "timer-lifecycle",

@@ -137,7 +137,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
-unicode-ident.workspace = true
 url.workspace = true
 urlpattern.workspace = true
 v8.workspace = true
@@ -146,6 +145,9 @@ webpki-roots.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 nix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

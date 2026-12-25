@@ -207,3 +207,31 @@ async fn an_interval_that_outlasts_its_period_does_not_pile_up_callbacks() {
         "the skipped rounds were not logged"
     );
 }
+
+/// A due timer whose callback opens a transaction while another call holds one
+/// takes its place in the line: it waits for that call, and commits.
+#[tokio::test]
+async fn a_timer_that_opens_a_transaction_waits_for_the_one_that_is_open() {
+    let server = server().await;
+    assert_eq!(server.get_text("/tx-arm/a").await, "armed");
+    assert_eq!(server.get_text("/tx-hold/a").await, "committed");
+    wait_until(
+        "the callback's transaction",
+        Duration::from_secs(10),
+        || async { (server.get_text("/tx-read/a").await == "yes,yes").then_some(()) },
+    )
+    .await;
+}
+
+/// An abort inside a transaction rolls it back, and the timers the object left
+/// pending never run for the next one: no callback writes, and none fails on the
+/// closed storage.
+#[tokio::test]
+async fn an_abort_inside_a_transaction_takes_the_pending_timers_with_it() {
+    let server = server().await;
+    let _ = reqwest::get(server.url("/abort-in-tx/a")).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(server.get_text("/after-abort/a").await, "none,none");
+    let log = server.log_text();
+    assert!(!log.contains("storage is closed"), "{log}");
+}

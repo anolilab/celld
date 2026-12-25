@@ -1490,14 +1490,32 @@ const __dueTimers = (origin, by) => {
 // rest wait for the cell's own wake, which the host sets from what is
 // reported here.
 const __REARM_WINDOW = 1000;
+// Does the code running now hold the gate of `scope`, or wait in its line for
+// it? An event that does runs alone, and a callback armed for it would join its
+// transaction, or its block, and be rolled back or nested with it.
+const __holdsOrWaitsForGate = (scope) => {
+  if (__belongsToBlock(scope) || __carriesSection(scope)) return true;
+  const context = String(__io_context_id());
+  const driver = String(__io_context_id(true));
+  for (const wait of __cellWaits.get(scope) ?? []) {
+    if (wait.reaction === context || wait.owner === driver) return true;
+  }
+  return false;
+};
 __celld.__rehomeTimers = (origin, lostOps) => {
   __absorbLostTimers(lostOps);
   __enforceOrphanCaps(origin);
-  for (const timer of __dueTimers(origin, __timer_now() + __REARM_WINDOW)) {
+  // Such an event leaves the timers to the cell's own wake, which takes its
+  // place in the line like any other event.
+  const taken = __holdsOrWaitsForGate(origin)
+    ? []
+    : __dueTimers(origin, __timer_now() + __REARM_WINDOW);
+  for (const timer of taken) {
     __removeWaiting(timer);
     timer.rearm(origin);
   }
   if (__waiting.has(origin) || __droppedTimers > 0) __reportOrphans(origin);
+  return taken.length > 0;
 };
 // Makes a cell resident for the host's test of `__timerWake`, which no
 // Durable Object class stands behind there.
@@ -1808,6 +1826,8 @@ class SqlCursor {
   }
   [Symbol.iterator]() { return this; }
 }
+const __storageClosed = () =>
+  new Error("the Durable Object was reset; this event's storage is closed");
 class SqlStorage {
   // The state is what the abort guard in `exec` reads; a storage built
   // without one would bypass the guard silently.
@@ -1827,11 +1847,8 @@ class SqlStorage {
     this._storage._assertTransactionActive("sql.exec");
     // A callback that outlived its block runs on an object that was reset,
     // whose replacement uses the same connection: a statement from it
-    // would land in the replacement's state. The KV surface drops such
-    // writes silently; SQL refuses aloud, since a cursor can carry reads.
-    if (this._state._aborted) {
-      throw new Error("the Durable Object was reset; this event's storage is closed");
-    }
+    // would land in the replacement's state.
+    if (this._state._aborted) throw __storageClosed();
     const jsonBinds = [];
     const byteBinds = [];
     for (let index = 0; index < binds.length; index++) {
@@ -1988,7 +2005,7 @@ class DurableObjectStorage {
     this._transactionControl = transactionControl;
     if (!transactionRoot) {
       this._transactionSerial = 0;
-      this._transactionTail = Promise.resolve();
+      this._heldTail = undefined;
       this._transactionOwner = "";
       this._activeTransaction = null;
       this._activeSyncTransaction = null;
@@ -2006,6 +2023,10 @@ class DurableObjectStorage {
     return status;
   }
   _assertTransactionActive(operation) {
+    // Every operation passes here first, so nothing of a reset object reaches
+    // the connection its replacement uses, or the writes queued under its scope.
+    // `sync` says so in its own words.
+    if (operation !== "sync" && this._state?._aborted) throw __storageClosed();
     const status = this._transactionStatus();
     // workerd's wording, which applications match on.
     if (status === "committed")
@@ -2019,7 +2040,7 @@ class DurableObjectStorage {
     // An admitted put can resume after its boundary flushed and ended the
     // transaction. Its promise completes without flushing a later scope.
     if (this._transactionStatus()) return false;
-    if (this._state && this._state._aborted) return false;
+    if (this._state && this._state._aborted) throw __storageClosed();
     __storage_flush_pending_puts(this._scope);
     return true;
   }
@@ -2334,8 +2355,11 @@ class DurableObjectStorage {
     }
     const root = this._transactionRoot;
     const owner = String(__io_context_id());
-    if (owner !== "" && root._transactionOwner === owner &&
-        root._activeTransaction !== null)
+    // The open transaction takes a call of its own event, and one a stub the
+    // transaction minted makes: either is part of it.
+    if (root._activeTransaction !== null &&
+        ((owner !== "" && root._transactionOwner === owner) ||
+          __carriesSection(root._scope)))
       return root._activeTransaction.transaction(f);
     // Workerd runs the callback under blockConcurrencyWhile: the input gate
     // shuts, so no other event starts in the object while the transaction is
@@ -2346,18 +2370,24 @@ class DurableObjectStorage {
     // rolls back and rejects, and must not reset the object the way a failed
     // critical section does.
     //
-    // The tail orders transactions one event starts concurrently, which the
-    // gate does not separate. Its slot is taken here, in call order: taken
-    // inside the block it would be taken in the order the gate woke the
-    // callers, which is not theirs to keep. It is released inside the block,
-    // when the callback has settled, and not when the block has: a second
-    // transaction the same event starts while the first runs rides the
-    // outer hold as a nested block, and the outer block waits for nested
-    // ones before it releases, so a slot held until the block's end would
-    // wait on itself.
-    const previous = root._transactionTail;
-    let release;
-    root._transactionTail = new Promise((resolve) => { release = resolve; });
+    // Every transaction and block that does not nest takes its place in one
+    // line, in call order, in `_blockConcurrencyWhile`, and runs when the places
+    // ahead of it are done. That keeps them in order, puts the call on the
+    // readiness gate at once, and keeps its event alive while it waits.
+    //
+    // The caller that holds the gate by a block of its own does not queue:
+    // callers waiting for the gate cannot start until it opens, and the block
+    // may wait on this very transaction. It nests under its own hold, after the
+    // transactions it nested before.
+    const state = root._state;
+    const nests = state._nests();
+    let release = () => {};
+    let previous = null;
+    if (nests) {
+      previous = root._heldTail;
+      const slot = new Promise((resolve) => { release = resolve; });
+      root._heldTail = slot;
+    }
     let control = null;
     let started = false;
     let abandoned = null;
@@ -2365,28 +2395,29 @@ class DurableObjectStorage {
       started = true;
       let ownsTransaction = false;
       try {
-        await previous;
-        // The block ended while this waited for its slot, or the object was
+        if (previous) await previous;
+        // The block ended while this waited for the gate, or the object was
         // reset under it by an enclosing block that failed: the caller has
         // its rejection and the gate is open again, so starting the
         // transaction now would run it beside whatever the object serves.
         if (abandoned !== null) return { error: abandoned };
         if (root._state._aborted) {
-          return { error: new Error("the Durable Object was reset before the transaction started") };
+          return { error: new Error(RESET_BEFORE_START) };
         }
         // A callback can compose a helper which reaches the root
         // `ctx.storage` handle instead of the transaction view. The input
         // gate excludes other events, but an event which entered before the
-        // gate closed can still be waiting for this slot. Keep the owner with
+        // gate closed can still be waiting for its place. Keep the owner with
         // the open transaction so only the callback's event takes the
-        // savepoint path; another event still waits on the tail.
-        root._transactionOwner = owner;
-        ownsTransaction = true;
+        // savepoint path; another event still waits in line.
         // The start is a host op that can fail like any other statement, and
         // a failure there is the transaction's to report, not the block's:
-        // a throw that escaped here would reset the object.
+        // a throw that escaped here would reset the object. A start that fails
+        // has opened nothing and leaves the open transaction's owner alone.
         try {
           const savepoint = this._transactionStart();
+          root._transactionOwner = owner;
+          ownsTransaction = true;
           control = this._newTransactionControl(savepoint);
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
@@ -2402,7 +2433,8 @@ class DurableObjectStorage {
     };
     let outcome;
     try {
-      outcome = await root._state.blockConcurrencyWhile(guarded);
+      outcome = await __with_input_gate_context(
+        () => state._blockConcurrencyWhile(guarded, nests));
     } catch (error) {
       // The block itself failed: its limit ended the callback while it still
       // ran, or the block ahead of it failed and this one never started. A
@@ -2485,6 +2517,14 @@ const __durableObjectRoutingError = (error) => {
 // `IoContext::makeReentryCallback`, and without it a callback the
 // block itself sent out could never come back.
 const __cellBlocks = new Map();
+// The calls of a cell that wait for their place in its line and have taken no
+// gate yet, so no block record names them: scope -> their waits. The
+// retirement of an event ends the waits of its calls.
+const __cellWaits = new Map();
+const RETIRED_INITIALISATION =
+  "the event ended before the block that initialises the object ran";
+const RESET_BEFORE_START =
+  "the Durable Object was reset before the transaction started";
 const __blockEnter = (scope, event, owner) => {
   let settleReady;
   let rejectReady;
@@ -3286,16 +3326,34 @@ class DurableObjectState {
   blockConcurrencyWhile(f) {
     // The native context binds the gate and its operations to one driver.
     // Its async continuations keep that driver even inside a foreign turn.
-    return __with_input_gate_context(() => this._blockConcurrencyWhile(f));
+    const nests = this._nests();
+    return __with_input_gate_context(() => this._blockConcurrencyWhile(f, nests));
   }
-  _blockConcurrencyWhile(f) {
+  // The one rule for nesting. A call nests under the block that holds the gate
+  // when it belongs to that block: it comes from the event whose caller opened
+  // it, or from a stub the block minted, which carries the block's token. The
+  // origin is the event whose code makes the call, whichever turn runs it:
+  // another event's turn can resume it. The driver of a turn is not that. Every
+  // other call takes its place in the line. It is read where the call is made,
+  // outside the wrapper that binds the gate, and a caller whose own origin
+  // cannot be read has ended, which the nested path refuses.
+  _nests() {
+    if (this._blockDepth === 0) return false;
+    const block = __cellBlocks.get(this._scope);
+    return block?.events.get(block.holder) === undefined ||
+      String(__io_context_id()) === "" || __belongsToBlock(this._scope);
+  }
+  // A block nests under an open one only when its caller is the event that holds
+  // the gate. Every other block and transaction takes its place in one line, in
+  // call order, and takes the gate when the places ahead of it are done.
+  _blockConcurrencyWhile(f, nests = false) {
     if (typeof f !== "function")
       throw new TypeError("blockConcurrencyWhile() requires a function");
     if (this._blockDepth >= 64)
       throw new Error(
         "blockConcurrencyWhile() calls are nested too deeply.",
       );
-    if (this._blockDepth > 0) {
+    if (this._blockDepth > 0 && nests) {
       // A stale reaction can run while an unrelated live block makes this
       // actor's depth nonzero. It cannot ride that hold when either half of
       // its retained [origin, driver] pair has already retired.
@@ -3317,6 +3375,117 @@ class DurableObjectState {
       (this._nestedBlocks ||= []).push(nested.then(() => null, __describeFailure));
       return nested;
     }
+    const place = this._takePlace();
+    // A block taken in the constructor is to initialise the object.
+    place.initial = this._constructing === true;
+    if (place.previous === null) return this._holdGate(f, place, null);
+    // Places are ahead. The call is on the readiness gate now, so a constructor's
+    // event is held back from the call, and not from when its turn comes.
+    let settleReady;
+    let rejectReady;
+    const ready = new Promise((resolve, reject) => {
+      settleReady = resolve;
+      rejectReady = reject;
+    });
+    this._gate = Promise.all([this._gate, ready]).then(() => undefined);
+    this._gate.catch(() => {});
+    // What the end of the call's event finds, while the call waits.
+    const wait = {
+      owner: String(__io_context_id(true)),
+      reaction: String(__io_context_id()),
+      initial: place.initial,
+      ended: false,
+      end: undefined,
+      record: undefined,
+    };
+    const waits = __cellWaits.get(this._scope) ?? new Set();
+    waits.add(wait);
+    __cellWaits.set(this._scope, waits);
+    const leave = () => {
+      waits.delete(wait);
+      if (waits.size === 0 && __cellWaits.get(this._scope) === waits)
+        __cellWaits.delete(this._scope);
+    };
+    const queued = this._waitForPlace(place.previous, wait).then(
+      () => {
+        leave();
+        return this._holdGate(f, place, wait);
+      },
+      (error) => {
+        leave();
+        // An ended event gives its place up where it stands: the places behind
+        // it go on in their order, so it is released when the one ahead is.
+        if (wait.ended) place.previous.then(place.release);
+        else place.release();
+        throw error;
+      },
+    );
+    queued.then(settleReady, (error) =>
+      this._settleEnded(
+        place.initial,
+        wait.ended || wait.record?.retired || wait.record?.refused,
+        error, settleReady, rejectReady));
+    return queued;
+  }
+  // The next place in line. `previous` is the place to wait for, or null when
+  // nothing is ahead, and the gate can be taken in this very call.
+  _takePlace() {
+    const previous = (this._lineLength ?? 0) > 0 ? this._lineTail : null;
+    let done;
+    this._lineTail = new Promise((resolve) => { done = resolve; });
+    this._lineLength = (this._lineLength ?? 0) + 1;
+    let released = false;
+    return {
+      previous,
+      release: () => {
+        if (released) return;
+        released = true;
+        this._lineLength--;
+        done();
+      },
+    };
+  }
+  // Waits for the place ahead. The wait holds its event open, as an operation
+  // does, so an event that answers while its call waits is not retired and
+  // loses nothing, until the budget of its `waitUntil` work ends it. It fails
+  // if the object resets or the event ends first, and `wait.ended` says the
+  // event is the reason.
+  async _waitForPlace(previous, wait) {
+    const id = __timer_alloc();
+    wait.cancelAlive = () => __timer_cancel(id);
+    const alive = __op_keep_alive(id, this._scope).then(
+      () => {
+        // Ended from outside this event's turn: an abort terminates the
+        // execution that rejects the waiters, so their rejection can never run,
+        // and the operation is how this wait finds out it is over.
+        if (this._aborted) throw new Error(RESET_BEFORE_START);
+        return new Promise(() => {});
+      },
+      (error) => {
+        wait.ended = true;
+        throw error;
+      },
+    );
+    alive.catch(() => {});
+    const turn = this._untilSlotOrReset(previous);
+    turn.catch(() => {});
+    const ended = new Promise((_, reject) => {
+      wait.end = (error) => {
+        wait.ended = true;
+        reject(error);
+      };
+    });
+    ended.catch(() => {});
+    try {
+      await Promise.race([turn, alive, ended]);
+    } finally {
+      __timer_cancel(id);
+    }
+  }
+  // Takes the gate for the place `place` holds, and releases the place with it.
+  // `wait` is the call's wait when it queued, and then the call is on the
+  // readiness gate already.
+  _holdGate(f, place, wait) {
     // The host owns the gate (celld_logic::gate::InputGate). It replaces a
     // promise chain that could only order blocks against each other; the
     // gate sits at the delivery points, so nothing else is delivered to this
@@ -3337,21 +3506,44 @@ class DurableObjectState {
     // queue behind the first. Calling this inside the async body instead
     // costs one microtask, and an event delivered in that window walks
     // straight into the critical section.
-    const [eventText, owner, acquired] = __gate_acquire(this._scope);
-    // An empty owner is an immediate refusal. Return its already-rejected
-    // promise before recording the block, because no driver exists to settle
-    // native work or to repair a readiness gate installed for stale work.
-    if (owner === "") return acquired;
-    const event = Number(eventText);
-    const { block, record } = __blockEnter(this._scope, event, owner);
+    let eventText, owner, acquired, event, block, record;
+    try {
+      [eventText, owner, acquired] = __gate_acquire(this._scope);
+      // An empty owner is an immediate refusal. Return its already-rejected
+      // promise before recording the block, because no driver exists to settle
+      // native work or to repair a readiness gate installed for stale work.
+      if (owner === "") {
+        place.release();
+        // The refusal is the end of the call's event.
+        if (wait !== null) wait.ended = true;
+        return acquired;
+      }
+      event = Number(eventText);
+      ({ block, record } = __blockEnter(this._scope, event, owner));
+    } catch (error) {
+      place.release();
+      throw error;
+    }
+    // The block's end cannot always run its `finally`: the retirement of its
+    // event releases the place for it.
+    record.place = place;
+    if (wait !== null) wait.record = record;
     const next = (async () => {
       try {
-        await acquired;
+        try {
+          await acquired;
+        } catch (error) {
+          // A refusal that no reset explains is the end of the event.
+          if (!this._aborted) record.refused = true;
+          throw error;
+        }
         // A shutdown can retire the promise reaction while another event
         // owns this queued acquisition. The owner still has to consume its
         // ticket, but the retired callback must not run.
         if (record.retired) {
           __gate_release(this._scope, event, owner, null);
+          // The block that initialises the object did not run.
+          if (place.initial) throw new Error(RETIRED_INITIALISATION);
           return;
         }
         block.holder = event;
@@ -3385,6 +3577,9 @@ class DurableObjectState {
         // Also on a rejected `acquired`: the block ahead failed, this one
         // never ran, and the cell must not stay shut on its behalf.
         __blockLeave(this._scope, block, event);
+        // After the gate is released, so whoever waits for this place takes
+        // the gate in the same turn, before any event is delivered.
+        place.release();
       }
     })();
     // `_ready()` awaits this. The host gate stops *other* events, but a
@@ -3392,13 +3587,50 @@ class DurableObjectState {
     // being delivered, so nothing external can hold that event back -- the
     // promise does. Concurrent blocks within one event go through
     // `_blockDepth` above and never reach here.
-    this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
-    // `_ready()` observes the original promise. This extra handler prevents
-    // a constructor-time rejection from becoming unhandled before an event
-    // reaches `_ready()`.
-    this._gate.catch(() => {});
-    next.then(record.settleReady, record.rejectReady);
+    if (wait === null) {
+      this._gate = Promise.all([this._gate, record.ready]).then(() => undefined);
+      // `_ready()` observes the original promise. This extra handler prevents
+      // a constructor-time rejection from becoming unhandled before an event
+      // reaches `_ready()`.
+      this._gate.catch(() => {});
+    }
+    next.then(record.settleReady, (error) =>
+      this._settleEnded(
+        place.initial, record.retired || record.refused,
+        error, record.settleReady, record.rejectReady));
     return next;
+  }
+  // The readiness gate of a call that failed. An ended event leaves the object
+  // as it was, and what it waited for is not a failure the next event is to find
+  // on the gate; a reset does fail it, since the next event is sent to a fresh
+  // object. A block taken in the constructor was to initialise the object: it
+  // did not run, so the object is discarded for the next event to build anew,
+  // and whoever waits for it fails with it.
+  _settleEnded(initial, ended, error, settle, reject) {
+    if (!ended) return reject(error);
+    if (!initial) return settle();
+    this._discard();
+    return reject(error);
+  }
+  // Drops this object for the next event to build anew, as a reset does, when
+  // nothing has failed that an application could answer for.
+  _discard() {
+    if (this._aborted) return;
+    this._aborted = true;
+    this._dropTimers();
+    this._rejectResetWaiters();
+    const instance = __cell.instances[this._scope];
+    if (instance && instance.__celldState === this) {
+      __storage_cancel_pending_puts(this._scope);
+      delete __cell.instances[this._scope];
+    }
+  }
+  // The timers this object made never run for the next one. A replacement that
+  // is already built keeps its own.
+  _dropTimers() {
+    const instance = __cell.instances[this._scope];
+    if (instance === undefined || instance.__celldState === this)
+      __dropCellTimers(this._scope, false);
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
@@ -3439,11 +3671,34 @@ class DurableObjectState {
       },
     );
   }
+  // Resolves when `slot` does, and rejects when the object is reset first.
+  _untilSlotOrReset(slot) {
+    if (this._aborted) {
+      return Promise.reject(new Error(RESET_BEFORE_START));
+    }
+    return new Promise((resolve, reject) => {
+      const waiters = this._resetWaiters ??= new Set();
+      const fail = () => reject(new Error(RESET_BEFORE_START));
+      waiters.add(fail);
+      slot.then(() => {
+        waiters.delete(fail);
+        resolve();
+      });
+    });
+  }
+  _rejectResetWaiters() {
+    for (const wait of __cellWaits.get(this._scope) ?? []) wait.cancelAlive?.();
+    const waiters = this._resetWaiters;
+    if (waiters === undefined) return;
+    this._resetWaiters = undefined;
+    for (const fail of waiters) fail();
+  }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
     this._aborted = true;
+    this._dropTimers();
+    this._rejectResetWaiters();
     __storage_cancel_pending_puts(this._scope);
-    __dropCellTimers(this._scope, false);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3454,11 +3709,44 @@ class DurableObjectState {
     if (__currentActorScope() !== this._scope)
       __actorBreak(this._scope, error);
   }
+  // The transaction open on this object's connection, if any, which the
+  // replacement of an aborted object would read through and commit. The
+  // outermost layer rolls back, and every layer under it is marked done, so
+  // none commits or rolls back again.
+  _rollBackOpenTransaction() {
+    const root = this.storage._transactionRoot;
+    let control = (root._activeTransaction ?? root._activeSyncTransaction)
+      ?._transactionControl;
+    if (!control) return;
+    const layers = [];
+    for (; control; control = control.parent) layers.push(control);
+    const outermost = layers.at(-1);
+    if (outermost.committed || outermost.rollbackPerformed) return;
+    try {
+      outermost.rollback();
+    } finally {
+      // Whether or not it worked, no layer commits after the abort.
+      for (const layer of layers) layer.rolledBack = true;
+    }
+    for (const layer of layers) layer.rollbackPerformed = true;
+  }
   abort(reason) {
     if (this._aborted) return;
     this._aborted = true;
+    // The timers go first: nothing of the object runs after this, not even a
+    // callback a step below lets in.
+    this._dropTimers();
+    // The queued puts go first, so a flush cannot stand between the rollback and
+    // the connection. A rollback that fails is logged, and the abort goes on: it
+    // is what ends the object.
     __storage_cancel_pending_puts(this._scope);
-    __dropCellTimers(this._scope, false);
+    try {
+      this._rollBackOpenTransaction();
+    } catch (rollbackError) {
+      this.storage._abortAfterFailedRollback(rollbackError, reason);
+    }
+    this._rejectResetWaiters();
+    __storage_cancel_pending_puts(this._scope);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3555,12 +3843,15 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
+    state._constructing = true;
     try {
       inst = new cls(state, __cell.env);
     } catch (error) {
       // What the constructor armed before it threw belongs to no instance.
       __dropCellTimers(scope, false);
       throw error;
+    } finally {
+      state._constructing = false;
     }
     Object.defineProperty(inst, "__celldState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
@@ -3625,7 +3916,28 @@ __celld.__registerIncomingRequest = (requestId, request) => {
 __celld.__finishIncomingRequest = (requestId) => {
   __incomingRequestSignals.delete(String(requestId));
 };
+// Ends the calls of an event that wait for their place and have not started: a
+// client that has been told the event failed may retry it. The calls the event
+// made are its own; those it only drives for another event end with it only
+// when it is retired, which no driver survives.
+__celld.__endPlaceWaits = (context, byDriver) => {
+  for (const waits of [...__cellWaits.values()]) {
+    for (const wait of [...waits]) {
+      if (wait.reaction !== context && !(byDriver && wait.owner === context))
+        continue;
+      // A client that goes does not end what initialises the object: it would
+      // leave the object half built, to be built again over the data the block
+      // that is running is changing. Only the retirement of the event does.
+      if (wait.initial && !byDriver) continue;
+      waits.delete(wait);
+      wait.end?.(new Error(
+        "the event ended while its call waited for its place",
+      ));
+    }
+  }
+};
 __celld.__retireInputGateContext = (context) => {
+  __celld.__endPlaceWaits(context, true);
   for (const [scope, block] of __cellBlocks) {
     const retired = [...block.events].filter(([, record]) =>
       record.owner === context || record.reaction === context
@@ -3637,7 +3949,17 @@ __celld.__retireInputGateContext = (context) => {
       // callback, and let an unrelated holder continue with the same state.
       for (const [event, record] of retired) {
         record.retired = true;
-        record.settleReady();
+        if (record.place?.initial) {
+          // The block that initialises the object did not run: the next event
+          // builds it anew, and whoever waits for it fails.
+          __cell.instances[scope]?.__celldState?._discard();
+          record.rejectReady(new Error(RETIRED_INITIALISATION));
+        } else {
+          record.settleReady();
+        }
+        // Its own `finally` waits for the gate to settle the acquisition,
+        // which an event ended without a turn does not do.
+        record.place?.release();
         block.events.delete(event);
         if (record.actorEvent !== undefined)
           __endActorEvent(record.actorEvent);
@@ -3657,7 +3979,10 @@ __celld.__retireInputGateContext = (context) => {
       "the cell's critical section ended without releasing",
     );
     const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._aborted = true;
+    if (instance !== undefined) {
+      instance.__celldState._aborted = true;
+      instance.__celldState._rejectResetWaiters();
+    }
     __storage_cancel_pending_puts(scope);
     __dropCellTimers(scope, false);
     if (instance !== undefined && __cell.instances[scope] === instance)
@@ -3665,6 +3990,9 @@ __celld.__retireInputGateContext = (context) => {
     for (const record of block.events.values()) {
       record.retired = true;
       record.settleReady();
+      // The holder cannot reach its own `finally`, so the places behind it
+      // would wait for ever on the object that is reset here.
+      record.place?.release();
       if (record.actorEvent !== undefined)
         __endActorEvent(record.actorEvent);
     }
@@ -4536,6 +4864,37 @@ const __ctxRun = (id, fn) => {
     __als_set(prior);
   }
 };
+// The critical section whose stub is running. A call of the stub carries the
+// token of the section that minted it, as workerd's makeReentryCallback does,
+// and what it starts nests under that section, whichever event runs it. The
+// frame keeps the token across the awaits of the call.
+const __sectionKey = Symbol("celld.section");
+const __sectionNow = () => __als_get()?.get(__sectionKey);
+const __withSection = (section, fn) => {
+  const prior = __als_get();
+  const frame = new Map(prior);
+  frame.set(__sectionKey, section);
+  __als_set(frame);
+  try {
+    return fn();
+  } finally {
+    __als_set(prior);
+  }
+};
+// Does the code running now belong to the block that holds the gate of
+// `scope`? It does when it runs for the event whose caller opened the block, or
+// under the token of a stub the block minted.
+const __carriesSection = (scope) => {
+  const block = __cellBlocks.get(scope);
+  return block !== undefined && block.holder !== null &&
+    __sectionNow() === block.holder;
+};
+const __belongsToBlock = (scope) => {
+  const block = __cellBlocks.get(scope);
+  const holder = block?.events.get(block.holder);
+  return holder !== undefined &&
+    (holder.reaction === String(__io_context_id()) || __carriesSection(scope));
+};
 const __ctxError = (kind) => new Error(
   "Cannot perform I/O on behalf of a different request. I/O " +
   "objects (such as streams, request/response bodies, and others) " +
@@ -4647,7 +5006,7 @@ const __newEntry = (target) => {
   const scope = __currentActorScope() || undefined;
   const entry = {
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
-    section: __cellBlocks.get(scope)?.holder ?? null,
+    section: __belongsToBlock(scope) ? __cellBlocks.get(scope).holder : null,
   };
   __stubEntries.set(entry.id, entry);
   return entry;
@@ -4679,6 +5038,17 @@ const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
   __dropCellTimers(scope, true);
   __cell.instances[scope]?.ctx?.facets?._release();
+  // Calls that wait for their place on this residency's object are refused:
+  // nothing will run them.
+  const released = __cell.instances[scope]?.__celldState;
+  if (released !== undefined) {
+    released._aborted = true;
+    released._rejectResetWaiters();
+  }
+  // What an event still running queued for this residency must not reach the
+  // next one, which uses the same scope.
+  __storage_cancel_pending_puts(scope);
+  __cellWaits.delete(scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
@@ -5375,11 +5745,13 @@ const __stubOp = (meta, path, args) => {
     // section re-enters it; everything else queues, and a section
     // that failed refuses what queued.
     const cell = entry.scope;
+    let section = null;
     if (cell !== undefined) {
       const block = __cellBlocks.get(cell);
       if (block !== undefined && (entry.section === null ||
           entry.section !== block.holder))
         await __gate_wait(cell);
+      else if (block !== undefined) section = entry.section;
     }
     // The target runs inside the caller's event, and its code acts on the
     // cell that minted it. The host is told so for the length of the call:
@@ -5388,7 +5760,7 @@ const __stubOp = (meta, path, args) => {
     if (delegated !== undefined) __cell_delegate(delegated, true);
     let reply;
     try {
-      reply = await __ctxRun(entry.ctx,
+      const run = () => __ctxRun(entry.ctx,
         () => __rpcRun(async () => {
           const decoded =
             argsSc === null ? null : __rpcDesArgs(argsSc);
@@ -5401,6 +5773,7 @@ const __stubOp = (meta, path, args) => {
                 __disposeStub(handle);
           }
         }, true));
+      reply = await (section === null ? run() : __withSection(section, run));
     } finally {
       if (delegated !== undefined) __cell_delegate(delegated, false);
     }
