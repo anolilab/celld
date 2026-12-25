@@ -5965,9 +5965,9 @@ impl State {
             // within the deadline. Closing it without a proof would drop what
             // it holds beyond the bucket, and retrying for ever would hold the
             // cell's slot, so it parks dormant with the database left open, as
-            // a failed restart did before it was stopped: the record stays
-            // with this node (`restore_failed`) and the open replica goes on
-            // shipping what it holds. The next activation claims a new epoch.
+            // a failed restart did before it was stopped, and the record stays
+            // with this node (`restore_failed`). The next activation claims a
+            // new epoch.
             cell.isolate = None;
             set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
             self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);

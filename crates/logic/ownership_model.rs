@@ -51,9 +51,12 @@
 //!   node ends there.
 //! - Alarms, websockets and the capacity lookup are not driven.
 //! - A runtime start fails only as a budgeted fault of the first starts of the
-//!   run, and the cleanup stop it causes proves and closes the database in one
-//!   step. The invariant is that no process parks the cell with its database
-//!   open.
+//!   run, which fall on a fresh or restored file and never on a swap. The file
+//!   is marked as one that did not open, and the stop that follows removes it
+//!   in one step. The invariants are that no process parks the cell with its
+//!   database open, and that nothing uploads a file that did not open. A start
+//!   that fails after rows were written at its epoch, and a file left by a
+//!   crashed predecessor, are not explored.
 //! - A preserved restart runs through the core's lease start and its local
 //!   resume, but the predecessor's quiesce is one step, taken only when every
 //!   row its log holds is already in the bucket.
@@ -119,9 +122,9 @@ pub(crate) struct ModelConfig {
     pub drains: u8,
     pub preserved: u8,
     pub flushes: u8,
-    /// How many runtime starts fail, the first ones of the run: the
-    /// application will not load. A failed start stops the runtime with a
-    /// cleanup stop, which proves and closes the database its restore opened.
+    /// How many runtime starts fail, the first ones of the run: the file will
+    /// not open. A failed start stops the runtime and removes the file without
+    /// a capture.
     pub start_failures: u8,
     /// Nodes may renew their leases, and a renewal that finds its lease
     /// fenced ends the process.
@@ -565,7 +568,7 @@ impl Ownership {
                 op, epoch, cause, ..
             } => {
                 match cause {
-                    // A cleanup proves the database durable before it closes it.
+                    // A stop that proves the database durable before it closes it.
                     StopCause::Cleanup | StopCause::StartFailed { after_swap: true } => {
                         self.upload_local(world, node, epoch);
                     }

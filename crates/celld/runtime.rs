@@ -1614,11 +1614,14 @@ impl RuntimeManager {
                         )
                         .await
                         .map(|_| ()),
-                    StopMode::Rebase | StopMode::FailedStart { prove: true } => {
-                        replication.release(cell, epoch).await
+                    StopMode::Rebase => replication.release(cell, epoch).await,
+                    StopMode::FailedStart { prove } => {
+                        replication
+                            .stop_after_failed_start(cell, epoch, *prove)
+                            .await
                     }
                     StopMode::CloseInPlace => replication.close_in_place(cell, epoch).await,
-                    StopMode::Discard | StopMode::FailedStart { prove: false } => {
+                    StopMode::Discard => {
                         replication.ltx().discard(cell, epoch);
                         Ok(())
                     }
@@ -1643,11 +1646,14 @@ impl RuntimeManager {
                         .evict(&facet, epoch, crate::ltx_repl::Retained::Nothing, None)
                         .await
                         .map(|_| ()),
-                    StopMode::Rebase | StopMode::FailedStart { prove: true } => {
-                        replication.release(&facet, epoch).await
+                    StopMode::Rebase => replication.release(&facet, epoch).await,
+                    StopMode::FailedStart { prove } => {
+                        replication
+                            .stop_after_failed_start(&facet, epoch, *prove)
+                            .await
                     }
                     StopMode::CloseInPlace => replication.close_in_place(&facet, epoch).await,
-                    StopMode::Discard | StopMode::FailedStart { prove: false } => {
+                    StopMode::Discard => {
                         replication.ltx().discard(&facet, epoch);
                         Ok(())
                     }

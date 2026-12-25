@@ -116,6 +116,15 @@ impl Replication {
         self.ltx.spawn_boot_epoch_sweep();
     }
 
+    pub(crate) async fn stop_after_failed_start(
+        &self,
+        cell: &str,
+        epoch: u64,
+        prove: bool,
+    ) -> anyhow::Result<()> {
+        self.ltx.stop_after_failed_start(cell, epoch, prove).await
+    }
+
     pub async fn close_activations_for_reload(&self) {
         self.ltx.close_activations_for_reload().await
     }

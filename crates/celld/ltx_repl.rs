@@ -3613,6 +3613,33 @@ impl LtxRepl {
         Ok(())
     }
 
+    /// Close this cell after a runtime start failed, and keep nothing of it.
+    ///
+    /// After a restore or a resume (`prove` false) the application never ran at
+    /// this epoch. The file is a copy of what the bucket holds, an eviction or a
+    /// clean reload having proved it, and it may be the reason the start
+    /// failed. Nothing is captured from it, so it can never be uploaded, and it
+    /// is removed so that no later activation takes it for a base.
+    ///
+    /// After a generation swap (`prove` true) the application ran at this
+    /// epoch and its last writes may be unproven, so the final position is
+    /// proven first, and the failure of that proof is returned for the caller
+    /// to retry within its deadline. The files are removed in both cases: a file
+    /// that just failed to open must not become the next epoch's base, and a
+    /// kept copy outside the resident set makes a clean reload give up.
+    pub(crate) async fn stop_after_failed_start(
+        &self,
+        cell: &str,
+        epoch: u64,
+        prove: bool,
+    ) -> anyhow::Result<()> {
+        if prove {
+            self.final_durability_barrier(cell, epoch).await?;
+        }
+        self.remove_local(cell, epoch, Retained::Nothing);
+        Ok(())
+    }
+
     /// Close this cell's managed database, leaving every file in place.
     ///
     /// Background work can retain the handle after registry removal. The method
