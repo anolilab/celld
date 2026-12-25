@@ -2278,9 +2278,22 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
         let publish = |fleet: &Fleet| {
             *addresses.lock().unwrap() = fleet.nodes.iter().map(|n| n.public.clone()).collect();
         };
+        // A node that is about to stop leaves the list first, as an orchestrator
+        // takes it out of its balancer: its address is not offered to a client
+        // that has not yet been told that the node goes.
+        let withdraw = |fleet: &Fleet, index: usize| {
+            *addresses.lock().unwrap() = fleet
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, node)| node.public.clone())
+                .collect();
+        };
         // A rolling restart by a drain.
         for index in 0..3 {
             let t = Instant::now();
+            withdraw(&fleet, index);
             fleet.nodes[index].stop();
             fleet.respawn(index, env).await;
             publish(&fleet);
@@ -2291,6 +2304,7 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
             for index in 0..3 {
                 let t = Instant::now();
                 let client = fleet.client.clone();
+                withdraw(&fleet, index);
                 fleet.nodes[index].preserve(&client).await;
                 let node = Node::spawn(fleet.home.path(), index, &fleet.spec, &fleet.endpoint, env);
                 node.wait_ready(&fleet.client).await;
@@ -2369,6 +2383,49 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
         }
     };
     let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A node that begins a stop says so in its lease while it is still running, so
+/// that the nodes that choose log members pass over it. A preserved stop gives no
+/// cell away, so it is the stop for which nothing else would say it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_begins_a_stop_publishes_it_in_its_lease_before_it_exits() {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let mut node = fleet.nodes.remove(0);
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let client = fleet.client.clone();
+        let exited = std::sync::atomic::AtomicBool::new(false);
+        let saw = std::sync::atomic::AtomicBool::new(false);
+        let watch = async {
+            while !exited.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(lease) = fleet.object("nodes/lazy-0.json").await {
+                    if lease["load"]["draining"] == true {
+                        saw.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        };
+        let stop = async {
+            node.preserve(&client).await;
+            exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        tokio::join!(watch, stop);
+        assert!(
+            saw.load(std::sync::atomic::Ordering::SeqCst),
+            "the stopping node never published `draining` before it exited"
+        );
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    drop(node);
     fleet.nodes.clear();
     fleet.clean().await;
     if let Err(panic) = outcome {

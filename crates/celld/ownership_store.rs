@@ -1240,6 +1240,12 @@ pub struct LiveLoad {
     /// Set for the rest of the process once a drain begins, so a peer never
     /// hands a cell to a node that is giving its own away.
     pub draining: AtomicBool,
+    /// Set for the rest of the process once a graceful stop begins, of either
+    /// kind. A preserved stop gives no cell away, so the core never sets
+    /// `draining` for it, yet the process stops answering its followers' peers
+    /// all the same. The lease publishes it as `draining`, so that a node that
+    /// recruits log members stops naming this one before it exits.
+    pub stopping: AtomicBool,
     /// Set once from the configured residency; the node hosts no cells.
     pub ingress_only: AtomicBool,
 }
@@ -3455,7 +3461,9 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         shed_cells: live.shed_cells.load(Ordering::Relaxed),
         restoring: live.restoring.load(Ordering::Relaxed),
         rebalance_paused: Some(live.rebalance_paused.load(Ordering::Relaxed)),
-        draining: Some(live.draining.load(Ordering::Relaxed)),
+        draining: Some(
+            live.draining.load(Ordering::Relaxed) || live.stopping.load(Ordering::Relaxed),
+        ),
         ingress_only: Some(live.ingress_only.load(Ordering::Relaxed)),
         // Published each renewal, so a peer sees a start or stop within a
         // renewal and a sample refresh. Empty on a node with no engine.
@@ -3537,6 +3545,20 @@ mod session_wire_tests {
             body,
             r##"{"node":"n1","expires_ms":5,"addr":"a","probe_public_key":"k","peer_protocol":1,"paced_handoff":false,"ownership_index_generation":"k","load":{"sampled_ms":0,"owned_cells":null,"placement_weight":null,"bucket_format":null,"registry":false,"resident_cells":0,"host_websockets":0,"rss_bytes":0,"in_use_bytes":null,"cgroup_working_set_bytes":null,"cgroup_current_bytes":null,"cpu_percent_x100":0,"open_fds":0,"fd_limit":0,"pressured":false,"memory_headroom":null,"shed_cells":0,"restoring":0,"rebalance_paused":null,"draining":null,"ingress_only":null}}"##
         );
+    }
+
+    /// A node that begins a graceful stop says so in its lease, whether or not the
+    /// core has begun to give cells away: a preserved stop gives none away, and a
+    /// peer that recruits log members must still pass over it.
+    #[test]
+    fn a_stopping_node_publishes_draining_in_its_lease() {
+        let live = LiveLoad::default();
+        assert_eq!(process_load(&live).draining, Some(false));
+        live.stopping.store(true, Ordering::Relaxed);
+        assert_eq!(process_load(&live).draining, Some(true));
+        let live = LiveLoad::default();
+        live.draining.store(true, Ordering::Relaxed);
+        assert_eq!(process_load(&live).draining, Some(true));
     }
 
     #[test]

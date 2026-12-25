@@ -5614,6 +5614,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // cells outside the current batch must remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Tell the fleet through the lease, renewed at once, before the node
+    // exits: a node that recruits log members passes over a stopping peer.
+    if let Some(ownership) = &ready_ownership {
+        ownership
+            .live()
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.tx.send(Message::NudgeNodeLease);
+    }
     let stall_window = std::time::Duration::from_millis(drain_ms);
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
