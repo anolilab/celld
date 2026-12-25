@@ -17,8 +17,9 @@
 //! I/O and calls [`handoff_snapshot_needed`]. A skip declines the snapshot
 //! exactly like the over-budget/paged paths (compaction pause held, run lock
 //! taken) and ends in the existing L0-chain proof: `confirm_closed` asks the
-//! bucket for the position the cell closed at. The caller adds one proof of
-//! its own and one condition to this decision: it skips only when
+//! bucket for the position the cell closed at, unless the eviction gate asked
+//! for that same position moments ago and nothing has moved. The caller adds
+//! one proof of its own and one condition to this decision: it skips only when
 //! `Db::has_uncaptured_changes` finds nothing in the WAL past the last capture
 //! and the per-cell prefix covers the local position. Then the proof needs no
 //! `sync_wait`, which would mint a content-free txid or upload one more object
