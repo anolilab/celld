@@ -1731,6 +1731,10 @@ pub(super) fn op_webcrypto_hmac_sign(
 /// allocated a `Vec` on every one of the 100,000-plus iterations a real
 /// caller asks for; the crate primes one HMAC and clones the primed state per
 /// iteration, which is about twice as fast.
+/// The most bytes one PBKDF2 call derives: 1 MiB, far past any key a caller
+/// uses and small enough that a direct call cannot ask for gigabytes.
+const MAX_KDF_OUTPUT: usize = 1 << 20;
+
 fn pbkdf2_kdf<D: hmac::EagerHash>(
     password: &[u8],
     salt: &[u8],
@@ -1762,6 +1766,9 @@ fn hkdf_kdf<D: hmac::EagerHash>(
     info: &[u8],
     length: usize,
 ) -> Option<Vec<u8>> {
+    if length > 255 * <D as hmac::digest::OutputSizeUser>::output_size() {
+        return None;
+    }
     let mut out = vec![0u8; length];
     hkdf::Hkdf::<D>::new(Some(salt), ikm)
         .expand(info, &mut out)
@@ -1803,6 +1810,16 @@ pub(super) fn op_node_pbkdf2(
     };
     let iterations = args.get(3).uint32_value(scope).unwrap_or(0).max(1);
     let keylen = args.get(4).uint32_value(scope).unwrap_or(0) as usize;
+    if keylen > MAX_KDF_OUTPUT {
+        let message = v8::String::new(
+            scope,
+            &format!("PBKDF2 output of {keylen} bytes exceeds the limit of {MAX_KDF_OUTPUT}"),
+        )
+        .unwrap();
+        let exception = v8::Exception::range_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    }
     let out = dispatch_digest!(
         algorithm.as_str(),
         pbkdf2_kdf,
@@ -2533,5 +2550,61 @@ mod pss_tests {
             .unwrap_err()
             .to_string()
             .starts_with("NotSupportedError"));
+    }
+}
+
+#[cfg(test)]
+mod kdf_limit_tests {
+    use super::*;
+    use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
+
+    fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+        crate::runtime::init_v8();
+        crate::asyncrt::install_test_host_runtime();
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    fn eval(body: &str) -> String {
+        let config = WorkerConfig::new(WorkerConfigOptions {
+            src: "export default { fetch() { return new Response('ok'); } };".to_string(),
+            script_name: "kdf-limits".to_string(),
+            compat: Compat::default(),
+            ..Default::default()
+        });
+        Worker::load_config(Arc::new(config))
+            .expect("load worker")
+            .eval_internal_for_test(body)
+    }
+
+    #[test]
+    fn a_pbkdf2_output_past_the_ceiling_throws_a_range_error() {
+        on_engine_thread(|| {
+            let out = eval(&format!(
+                r#"
+                const derive = (keylen) => {{
+                  try {{
+                    const key = __celld.$$pbkdf2(
+                      "SHA-256", new Uint8Array(1), new Uint8Array(1), 1, keylen);
+                    return "derived " + key.length;
+                  }} catch (error) {{ return error.name + ": " + error.message; }}
+                }};
+                return [derive({MAX_KDF_OUTPUT}), derive({MAX_KDF_OUTPUT} + 1), derive(4294967295)].join("\n");
+                "#
+            ));
+            let lines: Vec<_> = out.lines().collect();
+            assert_eq!(lines[0], format!("derived {MAX_KDF_OUTPUT}"), "{out}");
+            for line in &lines[1..] {
+                assert!(line.starts_with("RangeError: PBKDF2 output"), "{out}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_hkdf_length_past_255_blocks_is_refused_before_it_is_allocated() {
+        assert!(hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", 255 * 32).is_some());
+        assert!(hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", 255 * 32 + 1).is_none());
+        assert!(hkdf_kdf::<sha2::Sha512>(b"ikm", b"salt", b"info", 255 * 64).is_some());
+        assert!(hkdf_kdf::<sha2::Sha512>(b"ikm", b"salt", b"info", 255 * 64 + 1).is_none());
+        assert!(hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", usize::MAX / 2).is_none());
     }
 }
