@@ -507,6 +507,18 @@ fn isolate_streams(scope: &mut v8::PinScope) -> IsolateStreams {
     IsolateStreams::new(http_stream_service(), isolate_owner(scope))
 }
 
+/// Answer a stream op with the rejection that a stream that does not exist
+/// gets.
+fn reject_unknown_stream(
+    scope: &mut v8::PinScope,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    stream_id: u64,
+) {
+    let message = format!("HTTP stream {stream_id} expired or is not registered");
+    let promise = rejected_promise(scope, &message);
+    rv.set(promise);
+}
+
 /// Whether the calling isolate, in the request that is running, may use
 /// `stream_id`.
 fn owns_stream(scope: &mut v8::PinScope, stream_id: u64) -> bool {
@@ -10425,10 +10437,7 @@ fn op_http_stream_read(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     if !owns_stream(scope, stream_id) {
-        let message = format!("HTTP stream {stream_id} expired or is not registered");
-        let promise = rejected_promise(scope, &message);
-        rv.set(promise);
-        return;
+        return reject_unknown_stream(scope, &mut rv, stream_id);
     }
     let service = http_stream_service();
     let read = http_stream_read(service, stream_id);
@@ -10547,10 +10556,7 @@ fn op_response_stream_write(
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
     if !owns_stream(scope, stream_id) {
-        let message = format!("HTTP stream {stream_id} expired or is not registered");
-        let promise = rejected_promise(scope, &message);
-        rv.set(promise);
-        return;
+        return reject_unknown_stream(scope, &mut rv, stream_id);
     }
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
     let service = http_stream_service();
@@ -10599,10 +10605,7 @@ fn op_response_stream_close(
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let error = args.get(1).to_rust_string_lossy(scope);
     if !owns_stream(scope, stream_id) {
-        let message = format!("HTTP stream {stream_id} expired or is not registered");
-        let promise = rejected_promise(scope, &message);
-        rv.set(promise);
-        return;
+        return reject_unknown_stream(scope, &mut rv, stream_id);
     }
     let close = response_stream_close(http_stream_service(), stream_id, error);
     let id = asyncrt::enqueue(async move {

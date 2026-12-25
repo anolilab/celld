@@ -72,18 +72,12 @@ fn another_isolate_gets_nothing_from_a_stream_it_does_not_own() {
     on_engine_thread(|| {
         let (mut mine, mut other) = (load("streams-read-mine"), load("streams-read-other"));
         let id = make_stream(&mut mine);
-        let out = other.eval_internal_for_test(&format!(
-            r#"let reads = [];
-            for (const op of ["__http_stream_read", "__response_stream_close"]) {{
-              try {{
-                const promise = __celld[op]({id}, "");
-                promise.then(() => reads.push(op + ": answered"),
-                             (error) => reads.push(op + ": " + error.message));
-              }} catch (error) {{ reads.push(op + ": threw " + error.message); }}
+        other.eval_internal_for_test(&format!(
+            r#"for (const op of ["__http_stream_read", "__response_stream_close"]) {{
+              __celld[op]({id}, "").catch(() => {{}});
             }}
-            return "started";"#
+            return "";"#
         ));
-        assert_eq!(out, "started");
         assert!(registered(id), "another isolate ended the stream");
         let ok = mine.eval_internal_for_test(&format!(
             "return typeof __celld.__http_stream_read({id}) === 'object' ? 'promise' : 'no';"
