@@ -2120,6 +2120,8 @@ const __cellBlocks = new Map();
 // gate yet, so no block record names them: scope -> their waits. The
 // retirement of an event ends the waits of its calls.
 const __cellWaits = new Map();
+const RETIRED_INITIALISATION =
+  "the event ended before the block that initialises the object ran";
 const RESET_BEFORE_START =
   "the Durable Object was reset before the transaction started";
 const __blockEnter = (scope, event, owner) => {
@@ -3138,6 +3140,8 @@ class DurableObjectState {
         // ticket, but the retired callback must not run.
         if (record.retired) {
           __gate_release(this._scope, event, owner, null);
+          // The block that initialises the object did not run.
+          if (place.initial) throw new Error(RETIRED_INITIALISATION);
           return;
         }
         block.holder = event;
@@ -3203,12 +3207,20 @@ class DurableObjectState {
   _settleEnded(initial, ended, error, settle, reject) {
     if (!ended) return reject(error);
     if (!initial) return settle();
+    this._discard();
+    return reject(error);
+  }
+  // Drops this object for the next event to build anew, as a reset does, when
+  // nothing has failed that an application could answer for.
+  _discard() {
+    if (this._aborted) return;
     this._aborted = true;
     this._rejectResetWaiters();
     const instance = __cell.instances[this._scope];
-    if (instance && instance.__celldState === this)
+    if (instance && instance.__celldState === this) {
+      __storage_cancel_pending_puts(this._scope);
       delete __cell.instances[this._scope];
-    return reject(error);
+    }
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
@@ -3485,7 +3497,14 @@ __celld.__retireInputGateContext = (context) => {
       // callback, and let an unrelated holder continue with the same state.
       for (const [event, record] of retired) {
         record.retired = true;
-        record.settleReady();
+        if (record.place?.initial) {
+          // The block that initialises the object did not run: the next event
+          // builds it anew, and whoever waits for it fails.
+          __cell.instances[scope]?.__celldState?._discard();
+          record.rejectReady(new Error(RETIRED_INITIALISATION));
+        } else {
+          record.settleReady();
+        }
         // Its own `finally` waits for the gate to settle the acquisition,
         // which an event ended without a turn does not do.
         record.place?.release();
