@@ -192,7 +192,11 @@ stopped.
   build.
 - After an object is reset or aborted, every storage and SQL call of its
   callbacks that still run fails with "storage is closed" before it queues
-  anything. An abort inside a transaction rolls it back.
+  anything. Every reset of the object (an abort, `process.exit`, a failed or
+  timed-out block, the retirement of the event that holds the gate) rolls back
+  the transaction that is open, before the next event can read through it, and
+  a callback of the old object that settles later neither commits nor rolls
+  back anything.
 - A failed handler still waits for the durability of any value or write that it
   can expose. A celld-generated failure that exposes no object value returns
   immediately.
