@@ -208,6 +208,20 @@ pub(super) fn may_call_service(
     false
 }
 
+/// Refuse the assets of a script other than the running one. The assets binding
+/// is the script's own; the name it carries is one a script can write itself.
+/// Throws and returns `false`.
+pub(super) fn may_read_assets_of(scope: &mut v8::PinScope, script: &str) -> bool {
+    if actor_runtime_state(scope).declared.script() == script {
+        return true;
+    }
+    loader_throw(
+        scope,
+        "assets: this script's assets binding serves its own assets only",
+    );
+    false
+}
+
 /// The R2 bucket identities the script declared, for an op that checks them
 /// later, once it has resolved what the caller named.
 pub(super) fn declared_buckets(scope: &mut v8::PinScope) -> HashSet<String> {
@@ -752,6 +766,92 @@ mod tests {
                     );
                     assert!(out.contains(&format!("{op}9002: continued")), "{out}");
                 }
+            });
+        }
+
+        const ATTEMPT: &str = r#"
+            const out = [];
+            const attempt = (name, run) => {
+              try { run(); out.push(name + ": reached"); }
+              catch (error) { out.push(name + ": " + String(error.message ?? error)); }
+            };
+        "#;
+
+        #[test]
+        fn assets_are_read_only_for_the_script_that_owns_them() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(&format!(
+                    r#"{ATTEMPT}
+                    attempt("other", () => __celld.__asset_fetch(
+                      "stranger", "GET", "http://x/", "[]"));
+                    attempt("own", () => __celld.__asset_fetch(
+                      "caller", "GET", "http://x/", "[]"));
+                    return out.join("\n");"#
+                ));
+                assert!(
+                    out.contains(
+                        "other: assets: this script's assets binding serves its own assets only"
+                    ),
+                    "{out}"
+                );
+                assert!(out.contains("own: reached"), "{out}");
+            });
+        }
+
+        #[test]
+        fn a_queue_dispatch_leaves_only_the_cell_of_its_queue() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(&format!(
+                    r#"{ATTEMPT}
+                    attempt("dispatch", () => __celld.__queue_dispatch("consumer", "jobs", "{{}}"));
+                    return out.join("\n");"#
+                ));
+                assert!(
+                    out.contains(
+                        "dispatch: Queue dispatch names a queue other than the running cell's"
+                    ),
+                    "{out}"
+                );
+            });
+        }
+
+        /// An id that another isolate's load made is an unknown Worker here, and
+        /// freeing it frees nothing.
+        #[test]
+        fn a_loaded_worker_id_belongs_to_the_isolate_that_loaded_it() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let (_, state) = tokio::sync::watch::channel(crate::js::LoaderState::Loading);
+                let id = crate::js::admit_loaded_worker(
+                    crate::js::LoaderOwner::fresh("another-script", 0),
+                    state,
+                )
+                .expect("room for one more loaded worker");
+                let out = worker.eval_internal_for_test(&format!(
+                    r#"{ATTEMPT}
+                    attempt("fetch", () => __celld.__loader_fetch(
+                      {id}, "http://x/", "GET", new Uint8Array(0), "[]", undefined,
+                      "default", new Uint8Array(0), "null", false, false));
+                    attempt("rpc", () => __celld.__loader_rpc(
+                      {id}, "default", "m", new Uint8Array(0), new Uint8Array(0), "null"));
+                    attempt("drop", () => __celld.__loader_drop({id}));
+                    return out.join("\n");"#
+                ));
+                assert!(
+                    out.contains("fetch: worker loader: unknown worker"),
+                    "{out}"
+                );
+                assert!(out.contains("rpc: worker loader: unknown worker"), "{out}");
+                assert!(
+                    crate::js::loader_registry()
+                        .lock()
+                        .unwrap()
+                        .contains_key(&id),
+                    "another isolate freed the loaded Worker: {out}"
+                );
+                crate::js::loader_registry().lock().unwrap().remove(&id);
             });
         }
 
