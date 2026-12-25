@@ -1506,12 +1506,12 @@ mod redirect_tests {
     #[test]
     fn a_control_byte_in_a_splat_capture_cannot_make_an_off_site_redirect() {
         for encoded in [
-            "/en/%09/evil.example/x",
-            "/en/%0d%0a/evil.example/x",
-            "/en/%0A/evil.example/x",
-            "/en/%7F/evil.example/x",
-            "/en/%00/evil.example/x",
-            "/en/%1f/evil.example/x",
+            "/en/%09/other.example/x",
+            "/en/%0d%0a/other.example/x",
+            "/en/%0A/other.example/x",
+            "/en/%7F/other.example/x",
+            "/en/%00/other.example/x",
+            "/en/%1f/other.example/x",
         ] {
             assert_eq!(
                 location("/en/* /:splat 301", None, encoded),
@@ -1547,11 +1547,11 @@ mod redirect_tests {
 
     #[test]
     fn a_capture_that_adds_a_second_slash_up_front_leaves_the_origin() {
-        assert!(leaves_origin("/:splat", "//evil.example/x"));
-        assert!(leaves_origin("/:splat", "/\\evil.example/x"));
-        assert!(leaves_origin("/:splat", "/\\/evil.example/x"));
-        assert!(leaves_origin("/:splat", "/\t/evil.example/x"));
-        assert!(leaves_origin("/:splat", "/\r\n/evil.example/x"));
+        assert!(leaves_origin("/:splat", "//other.example/x"));
+        assert!(leaves_origin("/:splat", "/\\other.example/x"));
+        assert!(leaves_origin("/:splat", "/\\/other.example/x"));
+        assert!(leaves_origin("/:splat", "/\t/other.example/x"));
+        assert!(leaves_origin("/:splat", "/\r\n/other.example/x"));
         assert!(!leaves_origin("/:splat", "/docs/a.html"));
         assert!(!leaves_origin("/:splat", "/a\tb"));
         assert!(!leaves_origin(

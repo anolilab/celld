@@ -54,7 +54,7 @@ fn cgroup_memory() -> Option<CgroupMemory> {
         let Ok(current) = std::fs::read_to_string(current_path) else {
             continue;
         };
-        let Some(current_bytes) = current.trim().parse::<u64>().ok() else {
+        let Some(current_bytes) = readable_current_bytes(&current) else {
             continue;
         };
         let stat = std::fs::read_to_string(stat_path).unwrap_or_default();
@@ -66,6 +66,15 @@ fn cgroup_memory() -> Option<CgroupMemory> {
 #[cfg(not(target_os = "linux"))]
 fn cgroup_memory() -> Option<CgroupMemory> {
     None
+}
+
+/// What a `memory.current` file says, when it says something. A group that
+/// reports 0 holds no charge, which a running node never does: the file is not
+/// accounting for this process, and a working set derived from it would bound
+/// the measurement to nothing and hide every cell from the pressure gates.
+#[cfg(target_os = "linux")]
+fn readable_current_bytes(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|bytes| *bytes > 0)
 }
 
 #[cfg(target_os = "linux")]
@@ -332,5 +341,17 @@ pub fn tune_allocator() {
             "the allocator will not run a background thread, so freed pages \
              return only when a thread allocates again"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_memory_current_of_zero_is_not_a_reading() {
+        assert_eq!(readable_current_bytes("0\n"), None);
+        assert_eq!(readable_current_bytes("not a number"), None);
+        assert_eq!(readable_current_bytes("123456\n"), Some(123_456));
     }
 }
