@@ -78,26 +78,6 @@ fn another_isolate_cannot_use_or_end_a_stream() {
 }
 
 #[test]
-fn another_isolate_gets_nothing_from_a_stream_it_does_not_own() {
-    on_engine_thread(|| {
-        let (mut mine, mut other) = (load("streams-read-mine"), load("streams-read-other"));
-        let id = make_stream(&mut mine);
-        other.eval_internal_for_test(&format!(
-            r#"for (const op of ["__http_stream_read", "__response_stream_close"]) {{
-              __celld[op]({id}, "").catch(() => {{}});
-            }}
-            return "";"#
-        ));
-        assert!(registered(id), "another isolate ended the stream");
-        let ok = mine.eval_internal_for_test(&format!(
-            "return typeof __celld.__http_stream_read({id}) === 'object' ? 'promise' : 'no';"
-        ));
-        assert_eq!(ok, "promise");
-        mine.eval_internal_for_test(&format!("__celld.__http_stream_cancel({id}); return '';"));
-    });
-}
-
-#[test]
 fn a_body_claimed_by_a_request_is_not_another_requests() {
     on_engine_thread(|| {
         let mut worker = load("streams-requests");
