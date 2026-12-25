@@ -654,10 +654,11 @@ where
 /// wait for stops happening on time: a node lease takes seconds to renew, a
 /// peer fences itself, a recovering node cannot reach its witnesses, and the
 /// store itself answers 503 to a node that boots. So the number of fleets is
-/// kept at half the cores, and at least two.
+/// kept one below the cores, and at least two: half the cores held the fleet
+/// tests of a 4-core runner back by about eight minutes.
 fn default_fleets() -> usize {
     std::thread::available_parallelism()
-        .map_or(2, |cores| cores.get() / 2)
+        .map_or(2, |cores| cores.get().saturating_sub(1))
         .max(2)
 }
 
