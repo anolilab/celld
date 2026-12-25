@@ -19,7 +19,7 @@ async fn synced_at(rig: &Rig, epoch: u64) {
     ));
 }
 
-async fn successor_rows(rig: &Rig) -> Vec<i64> {
+pub(super) async fn successor_rows(rig: &Rig) -> Vec<i64> {
     let successor = rig_over(rig);
     let next = successor
         .ltx
