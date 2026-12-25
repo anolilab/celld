@@ -26,12 +26,17 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_at("")
+}
+
+/// A rig whose keys all begin with `prefix`, as a bucket opened with a key prefix.
+fn rig_at(prefix: &str) -> Rig {
     crate::asyncrt::install_test_host_runtime();
     let dir = tempfile::tempdir().unwrap();
     let counting = Arc::new(Counting::default());
     let local =
         Arc::new(crate::local_store::LocalStore::open(dir.path().join("db.sqlite")).unwrap());
-    let bucket = Bucket::for_test(counting.clone(), local, "", StorageBackend::Local);
+    let bucket = Bucket::for_test(counting.clone(), local, prefix, StorageBackend::Local);
     Rig {
         counting,
         bucket,
@@ -138,6 +143,23 @@ async fn the_listing_answers_in_three_ways_with_one_request() {
     rig.reset();
     assert_eq!(bucket.ltx_listing(CELL).await.unwrap(), Listing::Ltx);
     assert_eq!(rig.keys(), [LTX], "the marker is not a second request");
+}
+
+/// The names that the listing returns carry the key prefix; if it were not
+/// stripped, the marker would read as another object and a cell that holds only
+/// the marker would read as one with LTX.
+#[tokio::test]
+async fn the_listing_tells_the_marker_from_ltx_under_a_key_prefix() {
+    let rig = rig_at("fleet/");
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    assert_eq!(bucket.ltx_listing(CELL).await.unwrap(), Listing::Empty);
+    rig.marker("n1").await;
+    rig.reset();
+    assert_eq!(bucket.ltx_listing(CELL).await.unwrap(), Listing::MarkerOnly);
+    assert_eq!(rig.keys(), ["fleet/cells/c/ltx"], "one request");
+    rig.ltx().await;
+    assert_eq!(bucket.ltx_listing(CELL).await.unwrap(), Listing::Ltx);
 }
 
 #[tokio::test]
@@ -386,6 +408,37 @@ async fn a_claim_whose_record_was_not_read_here_reads_it_and_is_lost_if_it_chang
         .unwrap();
     assert!(matches!(lost, CasOutcome::Rejected));
     assert_eq!(rig.record_text().await["epoch"], 2);
+}
+
+// ---- the records kept for the claim that follows a read ----
+
+#[test]
+fn the_records_kept_for_a_claim_are_bounded_by_age_and_by_count() {
+    let seen = |read_ms: u64| SeenRecord {
+        etag: "e".into(),
+        epoch: 1,
+        marks: Marks::default(),
+        confirmed: false,
+        read_ms,
+    };
+    let kept = SeenRecords::default();
+    for index in 0..SEEN_RECORDS_CAP {
+        kept.set(&format!("c{index}"), seen(0));
+    }
+    // A read after the keep time drops what nobody claimed.
+    kept.set("fresh", seen(SEEN_RECORDS_KEEP_MS + 1));
+    assert_eq!(kept.0.lock().unwrap().len(), 1);
+    assert!(kept.take("fresh", "e").is_some());
+    assert!(kept.take("fresh", "e").is_none(), "used once");
+
+    // More cells than the cap inside one keep time: the map still holds the cap.
+    for index in 0..=SEEN_RECORDS_CAP {
+        kept.set(&format!("c{index}"), seen(1));
+    }
+    assert!(kept.0.lock().unwrap().len() <= SEEN_RECORDS_CAP);
+    // A record of another etag is not the one that was read.
+    kept.set("one", seen(2));
+    assert!(kept.take("one", "other").is_none());
 }
 
 // ---- release and re-tag ----

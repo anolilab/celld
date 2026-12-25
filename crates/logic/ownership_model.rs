@@ -59,7 +59,8 @@
 //! rows, and refuses. The next claim by a node of this build backfills its marker. The same
 //! holds for a first claim that a node of an older binary activates, which does
 //! not know the marker: its stalled create-only write lands over a lost record
-//! and nothing stops it. Both are in the plan's table for a mixed fleet.
+//! and nothing stops it. Both are the exposure of a fleet that still runs an older
+//! binary, and they end when the last such node does.
 //!
 //! # What the model leaves out
 //!

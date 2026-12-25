@@ -103,7 +103,7 @@ impl K5Plans {
 }
 
 /// How many times a record that changed under the birth-form guard is judged
-/// again before the cell is left to the next request.
+/// again before the read fails, without a hold, and the next request tries again.
 const BIRTH_REJUDGES: usize = 2;
 
 /// One judgement of a record.
@@ -187,9 +187,12 @@ impl BucketOwnership {
                 Round::Changed(record) => judged = record,
             }
         }
-        // It kept changing. Nothing is known to be lost, so the cell is refused for
-        // now and judged again by the next request, without the hold of a loss.
-        Ok(Verdict::TimedOut)
+        // It kept changing. Nothing is known to be lost, so this is no refusal and
+        // no hold: the read fails like any failed read, and the next request judges
+        // the cell again.
+        anyhow::bail!(
+            "the record of {cell} changed under the birth-form guard {BIRTH_REJUDGES} times"
+        )
     }
 
     /// One judgement of the record as it is read. The birth-form guard reads the

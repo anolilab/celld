@@ -146,6 +146,8 @@ struct SeenRecord {
     epoch: u64,
     marks: Marks,
     confirmed: bool,
+    /// When the claim path read it, in monotonic milliseconds.
+    read_ms: u64,
 }
 
 /// The records the claim path read, by cell. A form travels from the read to the
@@ -154,14 +156,26 @@ struct SeenRecord {
 #[derive(Default)]
 pub(crate) struct SeenRecords(std::sync::Mutex<std::collections::HashMap<String, SeenRecord>>);
 
-/// The most records kept; past it the map starts again.
+/// The most records kept.
 const SEEN_RECORDS_CAP: usize = 4_096;
+
+/// How long a record is kept for the claim that follows its read. A claim over a
+/// record waits at most for the recovery of the node log of the record's owner.
+/// Every read of a cell leaves a record here, also those of a cell that is only
+/// forwarded to its owner and is never claimed here, so what is older than this
+/// goes when the map is full.
+const SEEN_RECORDS_KEEP_MS: u64 = 120_000;
 
 impl SeenRecords {
     fn set(&self, cell: &str, seen: SeenRecord) {
         let mut map = self.0.lock().unwrap();
-        if map.len() >= SEEN_RECORDS_CAP {
-            map.clear();
+        if map.len() >= SEEN_RECORDS_CAP && !map.contains_key(cell) {
+            map.retain(|_, kept| seen.read_ms.saturating_sub(kept.read_ms) < SEEN_RECORDS_KEEP_MS);
+            // Reads of more cells than the cap inside one keep time: the claims of
+            // those cells read their record again, one request each.
+            if map.len() >= SEEN_RECORDS_CAP {
+                map.clear();
+            }
         }
         map.insert(cell.to_string(), seen);
     }
@@ -1406,6 +1420,7 @@ impl BucketOwnership {
                 epoch: record.epoch,
                 marks: form.marks(),
                 confirmed,
+                read_ms: crate::asyncrt::mono_ms(),
             },
         );
     }
@@ -2740,6 +2755,7 @@ impl BucketOwnership {
                     epoch: record.epoch,
                     marks: form.marks(),
                     confirmed: false,
+                    read_ms: crate::asyncrt::mono_ms(),
                 },
                 _ => return Ok(None),
             },
