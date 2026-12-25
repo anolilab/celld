@@ -70,7 +70,7 @@ export class Late extends WorkflowEntrypoint {
       { timeout: 1700, retries: { limit: 0, delay: 1 } },
       async () => {
         await count(this.env, "late", "/inc");
-        await sleep(1400);
+        await sleep(1000);
         return "ok";
       },
     );
