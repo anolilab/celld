@@ -60,3 +60,43 @@ async fn a_lost_record_without_ltx_does_not_admit_a_second_first_claim() {
          node-a still serves it"
     );
 }
+
+/// An operator's repair: a released record at the newest `e<N>` prefix plus
+/// 2^20. A claim reads it as an ordinary record, over LTX that it has, and the
+/// takeover at the next epoch applies.
+#[tokio::test]
+async fn a_released_record_far_above_the_newest_prefix_is_claimed_at_the_next_epoch() {
+    crate::asyncrt::install_test_host_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::open_dev(&dir.path().join("bucket.db")).unwrap();
+    let node_b = node(&bucket, "node-b");
+    let newest = 7_u64;
+    let repaired = newest + (1 << 20);
+
+    bucket
+        .put(
+            "cells/c/ltx/e7/0000/0000000000000001-0000000000000001.ltx",
+            b"ltx".to_vec(),
+        )
+        .await
+        .unwrap();
+    bucket
+        .put(
+            "cells/c/own.json",
+            format!(r#"{{"node": "", "epoch": {repaired}}}"#).into_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let record = node_b
+        .read_owner_for_claim("c")
+        .await
+        .unwrap()
+        .expect("the repaired record is read, not refused");
+    assert_eq!((record.node, record.epoch), (None, repaired));
+    let claimed = node_b
+        .cas_owner("c", CasGuard::Match(record.etag), repaired + 1)
+        .await
+        .unwrap();
+    assert!(matches!(claimed, CasOutcome::Applied));
+}

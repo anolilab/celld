@@ -131,3 +131,59 @@ fn a_restore_planned_against_objects_a_trim_then_deletes_plans_again_and_succeed
         assert_eq!(rows(&next.path), [1, 2]);
     });
 }
+
+/// The epoch an operator writes into a repaired record: the newest `e<N>`
+/// prefix plus 2^20, so an epoch that the lost record named but that shipped
+/// nothing is never reused.
+const REPAIR_DISTANCE: u64 = 1 << 20;
+
+/// A cell whose newest LTX is at `e7`, woken at the epoch after a repaired
+/// record at `7 + 2^20`, restores its data and writes into its own prefix.
+#[test]
+fn a_restore_at_an_epoch_far_above_the_newest_prefix_restores_the_data_and_wakes() {
+    run(async {
+        let rig = rig();
+        let activated = rig
+            .ltx
+            .activate(options(7, true, false))
+            .await
+            .expect("activate at epoch 7");
+        write(
+            &activated.path,
+            "CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);",
+        );
+        keep_snapshot(&rig, 7);
+        rig.ltx
+            .evict(CELL, 7, Retained::Base, None)
+            .await
+            .expect("eviction at epoch 7");
+
+        let woken = 7 + REPAIR_DISTANCE + 1;
+        let next = rig
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(woken, false, false)
+            })
+            .await
+            .expect("a restore accepts an epoch far above the newest prefix");
+        assert_eq!(rows(&next.path), [1]);
+
+        // It wakes: the next write lands under its own epoch and a later
+        // restore, above both, reads both rows.
+        write(&next.path, "INSERT INTO t VALUES (2);");
+        rig.ltx
+            .evict(CELL, woken, Retained::Base, None)
+            .await
+            .expect("eviction at the repaired epoch");
+        let again = rig
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(woken + 1, false, false)
+            })
+            .await
+            .expect("the next restore");
+        assert_eq!(rows(&again.path), [1, 2]);
+    });
+}
