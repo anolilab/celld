@@ -1511,12 +1511,14 @@ const __reportOrphans = (origin) => {
   });
 };
 // The object a timer was made for: the instance of its cell that was running
-// then, or being built. A timer of an object that was replaced since is stale,
-// and never runs for the next one, whose state it would overwrite. Nothing
-// counts the instances, so nothing is forgotten.
+// then, or being built, by its record in `__stateCells`. A timer of an object
+// that was replaced since is stale, and never runs for the next one, whose state
+// it would overwrite. The record names the instance and does not refer to it, so
+// neither a timer nor an event that ended keeps an object that left alive.
 const __constructing = new Map();
 const __timerOwner = (origin) =>
-  __mapGet(__constructing, origin) ?? __cell.instances[origin]?.__celldState;
+  __mapGet(__constructing, origin) ??
+  __weakGet(__stateCells, __cell.instances[origin]?.__celldState);
 // The instance each event was given, for as long as the events that came after
 // it do not push it out: an event keeps arming timers for the instance it was
 // given after the object is reset, and after its handler has answered (in
@@ -1525,20 +1527,19 @@ const __OWNER_RING = 4096;
 const __eventOwners = new Map();
 const __ownerRing = new Array(__OWNER_RING);
 let __ownerNext = 0;
-const __recordOwner = (context, state) => {
+const __recordOwner = (context, owner) => {
+  if (__mapGet(__eventOwners, context) === owner) return;
   const old = __ownerRing[__ownerNext];
   if (old !== undefined) __mapDelete(__eventOwners, old);
   __ownerRing[__ownerNext] = context;
   __ownerNext = (__ownerNext + 1) % __OWNER_RING;
-  __mapSet(__eventOwners, context, state);
+  __mapSet(__eventOwners, context, owner);
 };
 const __armingOwner = (origin) => {
   const constructing = __mapGet(__constructing, origin);
   if (constructing !== undefined) return constructing;
   const given = __mapGet(__eventOwners, String(__io_context_id()));
-  return given !== undefined && __weakGet(__stateCells, given) === origin
-    ? given
-    : __timerOwner(origin);
+  return given?.cell === origin ? given : __timerOwner(origin);
 };
 const __stale = (timer) => timer.owner !== __timerOwner(timer.origin);
 // Runs a timer callback in the async context it was made in, with the I/O
@@ -3507,9 +3508,9 @@ class Container {
     return Promise.reject(new Error("interceptOutboundTcp() is not implemented in celld"));
   }
 }
-// The cell of each state that the harness made for an instance. `_scope` is a
-// property that application code can write, so it cannot say for which cell a
-// reset may act.
+// The record of each state that the harness made for an instance, with its cell.
+// `_scope` is a property that application code can write, so it cannot say for
+// which cell a reset may act.
 const __stateCells = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
@@ -3517,7 +3518,7 @@ const __stateCells = new WeakMap();
 // op is called directly with plain values, because no application code may run
 // while that holds.
 const __rollBackCell = (state) => {
-  const cell = __weakGet(__stateCells, state);
+  const cell = __weakGet(__stateCells, state)?.cell;
   if (cell === undefined) throw new Error("this object has no storage to end");
   __cell_delegate(cell, true);
   try {
@@ -3854,7 +3855,7 @@ class DurableObjectState {
   // The timers this object made never run for the next one. A replacement that
   // is already built keeps its own.
   _dropTimers() {
-    const cell = __weakGet(__stateCells, this);
+    const cell = __weakGet(__stateCells, this)?.cell;
     if (cell === undefined) return;
     const instance = __cell.instances[cell];
     if (instance === undefined || instance.__celldState === this)
@@ -4073,9 +4074,10 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    __weakSet(__stateCells, state, scope);
+    const record = { cell: scope };
+    __weakSet(__stateCells, state, record);
     state._constructing = true;
-    __mapSet(__constructing, scope, state);
+    __mapSet(__constructing, scope, record);
     try {
       inst = new cls(state, __cell.env);
     } catch (error) {
@@ -4099,7 +4101,8 @@ function _instance(scope) {
 async function _readyInstance(scope) {
   const inst = _instance(scope);
   const context = String(__io_context_id());
-  if (context !== "") __recordOwner(context, inst.__celldState);
+  if (context !== "")
+    __recordOwner(context, __weakGet(__stateCells, inst.__celldState));
   await inst.__celldState._ready();
   return inst;
 }
