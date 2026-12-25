@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 use celld::bucket::Bucket;
 use futures_util::FutureExt as _;
 
-use super::harness::{client, fixture_dir, run_id, signal_group, wait_until};
+use super::harness::{
+    client, delete_all, fixture_dir, fleet_permit, free_port, run_id, signal_group,
+    wait_fleet_node_ready, wait_until_in_fleet,
+};
 
 const CELLD: &str = env!("CARGO_BIN_EXE_celld");
 const TOKEN: &str = "node-log-fleet-token";
@@ -100,20 +103,7 @@ impl Node {
     }
 
     async fn wait_ready(&self, client: &reqwest::Client) {
-        wait_until(
-            &format!("the node at {} to be ready", self.public),
-            Duration::from_secs(120),
-            || async {
-                for path in ["/.well-known/celld/health", "/__ready"] {
-                    let response = client.get(format!("{}{path}", self.public)).send().await;
-                    if !response.is_ok_and(|response| response.status().is_success()) {
-                        return None;
-                    }
-                }
-                Some(())
-            },
-        )
-        .await;
+        wait_fleet_node_ready(client, &self.public, &self.home, Duration::from_secs(120)).await;
     }
 
     /// Stop the node as an orchestrator does: TERM, then wait for its drain.
@@ -142,14 +132,6 @@ fn drop_child(child: Option<Child>) {
     }
     signal_group(child.id(), "KILL");
     let _ = child.wait();
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("read the local address")
-        .port()
 }
 
 /// The seconds into the day of a log line, from its RFC 3339 prefix.
@@ -269,6 +251,7 @@ async fn a_rolling_restart_does_not_recruit_the_restarting_peer() {
         eprintln!("skipped: CELLD_STORE_CONTRACT_BUCKET is not set");
         return;
     };
+    let _fleet = fleet_permit().await;
     let endpoint = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
     let run = run_id("nodelog");
     let spec = format!("{}/{run}", bucket.trim_end_matches('/'));
@@ -310,9 +293,10 @@ async fn a_rolling_restart_does_not_recruit_the_restarting_peer() {
         }
         // The followers form their ensembles a few seconds after they are
         // ready.
-        wait_until(
+        wait_until_in_fleet(
             "every node to open a log ensemble",
             Duration::from_secs(90),
+            &nodes[0].home,
             || {
                 let all = nodes
                     .iter()
@@ -389,9 +373,10 @@ async fn a_rolling_restart_does_not_recruit_the_restarting_peer() {
             restarts.push(t.elapsed());
             // The ensembles settle before the next node goes: the restarted
             // node has opened its own, and a peer has recruited it again.
-            wait_until(
+            wait_until_in_fleet(
                 &format!("{name} to be in the ensembles again"),
                 Duration::from_secs(60),
+                &nodes[index].home,
                 || {
                     let settled = count(&nodes[index].log(), "log ensemble open") > own_before
                         && opens_naming(&nodes, index, &name) > named_before;
@@ -458,16 +443,7 @@ async fn a_rolling_restart_does_not_recruit_the_restarting_peer() {
         }
     }
     nodes.clear();
-    let keys: Vec<String> = store
-        .list("")
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|meta| meta.location.to_string())
-        .collect();
-    let deleted: std::collections::BTreeSet<String> =
-        store.delete_many(&keys).await.into_iter().collect();
-    let leftovers: Vec<&String> = keys.iter().filter(|key| !deleted.contains(*key)).collect();
+    let leftovers = delete_all(&store).await;
     // An earlier failure is reported first; the cleanup follows it.
     if let Err(panic) = outcome {
         if !leftovers.is_empty() {
@@ -546,6 +522,7 @@ async fn whole_fleet_kill(outage: Duration, restart: Restart) {
         eprintln!("skipped: CELLD_STORE_CONTRACT_BUCKET is not set");
         return;
     };
+    let _fleet = fleet_permit().await;
     let endpoint = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
     let run = run_id("nodelog");
     let spec = format!("{}/{run}", bucket.trim_end_matches('/'));
@@ -580,9 +557,10 @@ async fn whole_fleet_kill(outage: Duration, restart: Restart) {
         for node in &nodes {
             node.wait_ready(&client).await;
         }
-        wait_until(
+        wait_until_in_fleet(
             "every node to open a log ensemble",
             Duration::from_secs(90),
+            &nodes[0].home,
             || {
                 let all = nodes
                     .iter()
@@ -768,16 +746,7 @@ async fn whole_fleet_kill(outage: Duration, restart: Restart) {
         }
     }
     nodes.clear();
-    let keys: Vec<String> = store
-        .list("")
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|meta| meta.location.to_string())
-        .collect();
-    let deleted: std::collections::BTreeSet<String> =
-        store.delete_many(&keys).await.into_iter().collect();
-    let leftovers: Vec<&String> = keys.iter().filter(|key| !deleted.contains(*key)).collect();
+    let leftovers = delete_all(&store).await;
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
