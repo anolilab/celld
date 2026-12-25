@@ -1904,19 +1904,54 @@ async fn s5_run(mode: &'static str) -> (Duration, usize) {
     value
 }
 
+/// How many times S5 runs each mode.
+fn s5_rounds() -> usize {
+    std::env::var("LAZY_FLEET_S5_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2)
+}
+
 #[tokio::test]
 async fn s5_killing_the_minting_node_loses_no_write_and_answers_again() {
-    let (read, wrong_read) = s5_run("read").await;
-    let (off, wrong_off) = s5_run("off").await;
+    // The modes alternate, and the one that goes first swaps from one round to
+    // the next, so that what the second run of a pair inherits (a warm store, a
+    // busy host) falls on both modes. The time of a run can only be made longer
+    // by a busy host, so the modes are compared by their fastest run.
+    let rounds = s5_rounds();
+    let (mut read, mut off) = (Vec::new(), Vec::new());
+    let (mut wrong_read, mut wrong_off) = (0, 0);
+    for round in 0..rounds {
+        let order = if round % 2 == 0 {
+            ["read", "off"]
+        } else {
+            ["off", "read"]
+        };
+        for mode in order {
+            let (time, wrong) = s5_run(mode).await;
+            if mode == "read" {
+                read.push(time);
+                wrong_read += wrong;
+            } else {
+                off.push(time);
+                wrong_off += wrong;
+            }
+        }
+    }
+    let fastest = |times: &[Duration]| times.iter().min().copied().unwrap_or_default();
+    let (read_best, off_best) = (fastest(&read), fastest(&off));
     eprintln!(
-        "S5 agents {}: every agent answers {:.1}s after the kill in read (wrong answers {wrong_read}), {:.1}s with it off (wrong {wrong_off})",
+        "S5 agents {}: every agent answers after the kill, in read {:?} (wrong answers {wrong_read}), \
+         with the flag off {:?} (wrong {wrong_off}); fastest {:.1}s in read, {:.1}s off",
         agents_in_drills(),
-        read.as_secs_f64(),
-        off.as_secs_f64()
+        read.iter().map(Duration::as_secs_f64).collect::<Vec<_>>(),
+        off.iter().map(Duration::as_secs_f64).collect::<Vec<_>>(),
+        read_best.as_secs_f64(),
+        off_best.as_secs_f64()
     );
     assert_eq!(wrong_read, 0, "a write was lost");
     assert!(
-        read <= off + Duration::from_secs(1),
+        read_best <= off_best + Duration::from_secs(1),
         "the plan allows the control plus one second"
     );
 }
