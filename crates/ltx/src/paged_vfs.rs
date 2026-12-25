@@ -644,6 +644,12 @@ pub fn register_paged_vfs(
             xNextSystemCall: None,
         }));
         let mut registrations = REGISTRATIONS.lock().unwrap();
+        if registrations.contains_key(name) {
+            release(vfs);
+            return Err(crate::error::Error::Other(
+                format!("vfs {name} is registered already").into(),
+            ));
+        }
         let rc = ffi::sqlite3_vfs_register(vfs, 0);
         if rc != ffi::SQLITE_OK {
             release(vfs);
@@ -660,13 +666,20 @@ pub fn register_paged_vfs(
 /// database goes through here: SQLite finds the registration by name and calls
 /// its `xOpen` a moment later, and the pin keeps it alive in between. A name
 /// that is not a paged registration (a host's own VFS) opens as it is.
+///
+/// The connection keeps the registration alive through its main file, so a
+/// database without a file (`:memory:`, an empty name) is refused.
 pub fn open_connection(
     path: &Path,
     flags: rusqlite::OpenFlags,
     vfs: &str,
 ) -> rusqlite::Result<rusqlite::Connection> {
-    let _pin = Pin::find(vfs);
-    rusqlite::Connection::open_with_flags_and_vfs(path, flags, vfs)
+    let pin = Pin::find(vfs);
+    let conn = rusqlite::Connection::open_with_flags_and_vfs(path, flags, vfs)?;
+    if pin.is_some() && conn.path().is_none_or(str::is_empty) {
+        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+    }
+    Ok(conn)
 }
 
 /// How much of the cut the cell's file holds.

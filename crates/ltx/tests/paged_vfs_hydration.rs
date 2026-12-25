@@ -313,3 +313,95 @@ fn a_registration_can_end_while_its_hydrator_opens_and_steps() {
         std::fs::remove_file(&path).expect("remove the file");
     }
 }
+
+/// Serves an ordinary database as the cut, read from a copy of its file.
+struct FileReader(Vec<u8>);
+
+impl PageReader for FileReader {
+    fn page_size(&self) -> u32 {
+        4096
+    }
+
+    fn commit(&self) -> u32 {
+        (self.0.len() / 4096) as u32
+    }
+
+    fn read_run(&self, pgno: u32) -> Result<Vec<(u32, Vec<u8>)>> {
+        let start = (pgno as usize - 1) * 4096;
+        Ok(self
+            .0
+            .get(start..start + 4096)
+            .map(|page| (pgno, page.to_vec()))
+            .into_iter()
+            .collect())
+    }
+}
+
+/// A connection outlives the name it was opened by: it reads pages it has not
+/// seen, writes, and deletes its log at the close, all through the registration,
+/// which goes with the connection's last file.
+#[test]
+fn an_open_connection_keeps_its_registration_until_it_closes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = dir.path().join("source.sqlite");
+    let made = rusqlite::Connection::open(&source).expect("source");
+    made.execute_batch(
+        "PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+         INSERT INTO t SELECT i, zeroblob(1000) FROM n;",
+    )
+    .expect("fill");
+    drop(made);
+    let reader = Arc::new(FileReader(std::fs::read(&source).expect("read")));
+
+    let path = dir.path().join("cell.sqlite");
+    let name = "test-paged-outlives";
+    register_paged_vfs(name, None, &path, reader.clone()).expect("register");
+    let conn = open_connection(&path, rusqlite::OpenFlags::default(), name).expect("open");
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .expect("wal");
+    unregister_paged_vfs(name).expect("unregister");
+    assert!(
+        Arc::strong_count(&reader) > 1,
+        "the connection still uses it"
+    );
+    let rows = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM t WHERE length(v) = 1000", [], |row| {
+            row.get(0)
+        })
+        .expect("count")
+    };
+    assert_eq!(rows(&conn), 200);
+    conn.execute("INSERT INTO t(v) VALUES (zeroblob(1000))", [])
+        .expect("write");
+    assert_eq!(rows(&conn), 201);
+    conn.close().expect("close");
+    assert_eq!(
+        Arc::strong_count(&reader),
+        1,
+        "and it goes with the connection"
+    );
+}
+
+/// One name is one registration, and a connection without a file, which would
+/// not keep it alive, is refused.
+#[test]
+fn a_name_is_registered_once_and_opens_only_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("once.sqlite");
+    let name = "test-paged-once";
+    let first = register(name, &path, TestReader::new(1024, 8, 1));
+    let second: Arc<TestReader> = Arc::new(TestReader::new(1024, 8, 1));
+    assert!(register_paged_vfs(name, None, &path, second.clone()).is_err());
+    assert_eq!(Arc::strong_count(&second), 1, "the refused one is freed");
+    for no_file in [":memory:", "", "file::memory:"] {
+        let flags = rusqlite::OpenFlags::default();
+        assert!(
+            open_connection(Path::new(no_file), flags, name).is_err(),
+            "{no_file:?}"
+        );
+    }
+    unregister_paged_vfs(name).expect("unregister");
+    assert!(hydration(name).is_none());
+    assert_eq!(Arc::strong_count(&first), 1);
+}
