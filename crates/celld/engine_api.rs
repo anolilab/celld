@@ -863,6 +863,20 @@ pub(crate) enum StopMode {
     },
     /// Prove the final position and retain it for the successor epoch.
     Rebase,
+    /// A runtime start failed. The cell keeps its container, which the idle
+    /// sweep owns, and no file of the epoch is kept. With `prove` (a swap
+    /// restart, whose application ran at this epoch) the final position is
+    /// proven first. Without it the application never ran at this epoch, so
+    /// the database is a copy of what the bucket holds that may be the reason
+    /// the start failed: nothing is captured or uploaded from it.
+    ///
+    /// A proof that keeps failing is given up at `deadline_mono_ms`, which
+    /// bounds the stops of the facets too: the stop of a facet is otherwise
+    /// retried for ever once its root has stopped.
+    FailedStart {
+        prove: bool,
+        deadline_mono_ms: Option<u64>,
+    },
     /// Close without a remote write because the caller lacks authority.
     CloseInPlace,
     /// Remove an image whose durability proof failed.

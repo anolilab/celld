@@ -1934,13 +1934,14 @@ class DurableObjectStorage {
       // workerd hands the callback nothing: the root's own methods write
       // inside the transaction, and a throw rolls it back.
       const value = f();
+      if (root._state?._aborted) throw __storageClosed();
       if (!control.rolledBack) {
         this._transactionCommit(savepoint);
         control.committed = true;
       }
       return value;
     } catch (error) {
-      if (!control.rolledBack) {
+      if (!control.rolledBack && !root._state?._aborted) {
         try {
           this._transactionRollback(savepoint);
           control.rolledBack = true;
@@ -1985,6 +1986,10 @@ class DurableObjectStorage {
       // savepoint, so ending this layer first would make SQLite release the
       // child's savepoint and let its continuation run against a false owner.
       await this._drainNestedTransactions(control);
+      // A reset object has ended its storage, rolled this transaction back and
+      // handed the connection on: neither a commit nor a rollback of this layer
+      // may touch it, and the savepoint names are the replacement's too.
+      if (root._state?._aborted) throw __storageClosed();
       if (!control.rolledBack) {
         this._transactionCommit(savepoint);
         control.committed = true;
@@ -1994,7 +1999,7 @@ class DurableObjectStorage {
       return value;
     } catch (error) {
       await this._drainNestedTransactions(control);
-      if (!control.rollbackPerformed) {
+      if (!control.rollbackPerformed && !root._state?._aborted) {
         // The flag records a rollback that happened, not one that was
         // attempted: a rollback that fails leaves the savepoint open, and a
         // later transaction on the same connection would commit its writes.
@@ -2147,7 +2152,8 @@ class DurableObjectStorage {
       // before the callback started holds nothing, so its slot is released
       // here or nothing ever would.
       abandoned = error;
-      if (control && !control.rolledBack && !control.committed) {
+      if (control && !control.rolledBack && !control.committed &&
+          !state._aborted) {
         try {
           if (control.pending.size === 0) control.rollback();
           control.rolledBack = true;
@@ -2998,6 +3004,25 @@ class Container {
     return Promise.reject(new Error("interceptOutboundTcp() is not implemented in celld"));
   }
 }
+// The cell of each state that the harness made for an instance. `_scope` is a
+// property that application code can write, so it cannot say for which cell a
+// reset may act.
+const __stateCells = new WeakMap();
+// Rolls back whatever transaction is open on the connection of the state's cell.
+// The event that drives a reset can be another cell's, whose stub call the reset
+// cell answered, so the host is told that this one call acts for the cell. The
+// op is called directly with plain values, because no application code may run
+// while that holds.
+const __rollBackCell = (state) => {
+  const cell = __weakGet(__stateCells, state);
+  if (cell === undefined) throw new Error("this object has no storage to end");
+  __cell_delegate(cell, true);
+  try {
+    __storage_transaction_control(cell, "rollback", false, "");
+  } finally {
+    __cell_delegate(cell, false);
+  }
+};
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
@@ -3318,13 +3343,11 @@ class DurableObjectState {
   // nothing has failed that an application could answer for.
   _discard() {
     if (this._aborted) return;
-    this._aborted = true;
+    this._endStorage();
     this._rejectResetWaiters();
     const instance = __cell.instances[this._scope];
-    if (instance && instance.__celldState === this) {
-      __storage_cancel_pending_puts(this._scope);
+    if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
-    }
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
@@ -3393,9 +3416,8 @@ class DurableObjectState {
   }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
-    this._aborted = true;
+    this._endStorage(error);
     this._rejectResetWaiters();
-    __storage_cancel_pending_puts(this._scope);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3406,41 +3428,41 @@ class DurableObjectState {
     if (__currentActorScope() !== this._scope)
       __actorBreak(this._scope, error);
   }
-  // The transaction open on this object's connection, if any, which the
-  // replacement of an aborted object would read through and commit. The
-  // outermost layer rolls back, and every layer under it is marked done, so
-  // none commits or rolls back again.
-  _rollBackOpenTransaction() {
-    const root = this.storage._transactionRoot;
-    let control = (root._activeTransaction ?? root._activeSyncTransaction)
-      ?._transactionControl;
-    if (!control) return;
-    const layers = [];
-    for (; control; control = control.parent) __append(layers, control);
-    const outermost = layers.at(-1);
-    if (outermost.committed || outermost.rollbackPerformed) return;
+  // Ends what this object holds on the connection its replacement will use: it
+  // is marked aborted, the puts queued under its scope are dropped, and the
+  // outermost open transaction is rolled back, with every layer under it marked
+  // done so none commits or rolls back again. Every path that resets or drops
+  // the object calls this, and before the gate is released or the instance is
+  // dropped, so that no other event sees the open transaction. A rollback that
+  // fails is logged: the reset goes on, since it is what ends the object.
+  _endStorage(cause) {
+    this._aborted = true;
+    __storage_cancel_pending_puts(this._scope);
     try {
-      outermost.rollback();
-    } finally {
-      // Whether or not it worked, no layer commits after the abort.
-      for (const layer of layers) layer.rolledBack = true;
+      const root = this.storage._transactionRoot;
+      let control = (root._activeTransaction ?? root._activeSyncTransaction)
+        ?._transactionControl;
+      const layers = [];
+      for (; control; control = control.parent) __append(layers, control);
+      const outermost = layers.at(-1);
+      if (outermost === undefined || outermost.committed ||
+          outermost.rollbackPerformed)
+        return;
+      try {
+        __rollBackCell(this);
+      } finally {
+        // Whether or not it worked, no layer commits after the reset.
+        for (const layer of layers) layer.rolledBack = true;
+      }
+      for (const layer of layers) layer.rollbackPerformed = true;
+    } catch (rollbackError) {
+      this.storage._abortAfterFailedRollback(rollbackError, cause);
     }
-    for (const layer of layers) layer.rollbackPerformed = true;
   }
   abort(reason) {
     if (this._aborted) return;
-    this._aborted = true;
-    // The queued puts go first, so a flush cannot stand between the rollback and
-    // the connection. A rollback that fails is logged, and the abort goes on: it
-    // is what ends the object.
-    __storage_cancel_pending_puts(this._scope);
-    try {
-      this._rollBackOpenTransaction();
-    } catch (rollbackError) {
-      this.storage._abortAfterFailedRollback(rollbackError, reason);
-    }
+    this._endStorage(reason);
     this._rejectResetWaiters();
-    __storage_cancel_pending_puts(this._scope);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -3537,6 +3559,7 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
+    __weakSet(__stateCells, state, scope);
     state._constructing = true;
     try {
       inst = new cls(state, __cell.env);
@@ -3682,18 +3705,17 @@ __celld.__retireInputGateContext = (context) => {
     // that started the callback differs from the turn that owns its work.
     const holderEvent = holder[0];
     const holderRecord = holder[1];
+    // The open transaction is rolled back before the gate is released, so the
+    // next event, which the release lets in, does not see it.
+    const instance = __cell.instances[scope];
+    if (instance !== undefined) instance.__celldState._endStorage();
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    const instance = __cell.instances[scope];
-    if (instance !== undefined) {
-      instance.__celldState._aborted = true;
-      instance.__celldState._rejectResetWaiters();
-    }
-    __storage_cancel_pending_puts(scope);
+    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     const all = __mapValues(block.events);
@@ -4767,12 +4789,9 @@ const __cellRelease = (scope) => {
   // nothing will run them.
   const released = __cell.instances[scope]?.__celldState;
   if (released !== undefined) {
-    released._aborted = true;
+    released._endStorage();
     released._rejectResetWaiters();
   }
-  // What an event still running queued for this residency must not reach the
-  // next one, which uses the same scope.
-  __storage_cancel_pending_puts(scope);
   __mapDelete(__cellWaits, scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];

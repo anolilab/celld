@@ -704,32 +704,55 @@ const LAZY_GLOBALS: &[LazyGlobal] = &[
 
 /// Runs once per group, the first time one of its names is read. V8 then
 /// replaces the accessor with the returned value, so the script never
-/// compiles twice.
+/// compiles twice. A read that fails throws, and V8 keeps the accessor, so the
+/// next read tries again: the first read of a name can come from a script that
+/// has used up its stack, and that must cost the script, not the process.
 fn lazy_global_getter(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let index = args.data().integer_value(scope).unwrap();
-    let group = &LAZY_GLOBALS[index as usize];
+    v8::tc_scope!(let scope, scope);
+    if let Some(value) = load_lazy_global(scope, name, args.data()) {
+        rv.set(value);
+        return;
+    }
+    if !scope.has_caught() {
+        if let Some(message) = v8::String::new(scope, "a built-in global failed to load") {
+            let exception = v8::Exception::error(scope, message);
+            scope.throw_exception(exception);
+        }
+    }
+    scope.rethrow();
+}
+
+/// The value of one lazy global, after running the script of its group. `None`
+/// when V8 could not run it, with the exception pending.
+fn load_lazy_global<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: v8::Local<v8::Name>,
+    group: v8::Local<v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let group = LAZY_GLOBALS.get(usize::try_from(group.integer_value(scope)?).ok()?)?;
     let code = v8_strings::source(scope, group.source);
     let arguments = internal_arguments(scope);
-    let exports = super::bootstrap::run_internal_script(scope, None, code, &arguments).unwrap();
-    let exports: v8::Local<v8::Object> = exports.try_into().unwrap();
+    let exports = super::bootstrap::run_internal_script(scope, None, code, &arguments).ok()?;
+    let exports: v8::Local<v8::Object> = exports.try_into().ok()?;
+    let value = exports.get(scope, name.into())?;
     // The group's other names are still lazy; define them now or reading one
     // would compile the same script again. Not this one — V8 asserts the
     // property is still an accessor when the getter returns.
     let global = scope.get_current_context().global(scope);
     for other in group.names {
-        let key = v8::String::new(scope, other).unwrap();
+        let key = v8::String::new(scope, other)?;
         if name.strict_equals(key.into()) {
             continue;
         }
-        let value = exports.get(scope, key.into()).unwrap();
-        global.create_data_property(scope, key.into(), value);
+        let value = exports.get(scope, key.into())?;
+        global.create_data_property(scope, key.into(), value)?;
     }
-    rv.set(exports.get(scope, name.into()).unwrap());
+    Some(value)
 }
 
 pub(super) fn install_lazy_globals(scope: &mut v8::PinScope) -> Result<()> {
