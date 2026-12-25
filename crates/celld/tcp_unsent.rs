@@ -55,11 +55,28 @@ mod tests {
         value
     }
 
-    /// The limit holds whatever the host's own default is.
+    fn set_lowat(socket: &std::net::TcpStream, value: libc::c_int) {
+        // SAFETY: the descriptor is open, and `value` has the size passed.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&raw const value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// The limit holds whatever the default of the host is: the socket starts
+    /// from a value that is not the limit, as on a host whose default is none.
     #[test]
     fn the_limit_replaces_the_default_of_the_host() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_lowat(&socket, 1 << 20);
+        assert_eq!(lowat(&socket), 1 << 20);
         limit_unsent_bytes(socket.as_fd());
         assert_eq!(lowat(&socket), UNSENT_LIMIT as libc::c_int);
     }

@@ -177,15 +177,22 @@ and its value.
   Linux the kernel reports a socket writable only after a large part of its send
   buffer, which grows to megabytes, is free, so a client that reads at 150 KiB/s
   would show no accepted byte for tens of seconds. celld therefore limits the
-  unsent bytes of the connection of a WebSocket, of an outbound WebSocket (also
-  under TLS) and of a peer tunnel to 128 KiB (`TCP_NOTSENT_LOWAT`), whatever the
-  host's `net.ipv4.tcp_notsent_lowat` is, so each byte that the client's window
-  lets through lets the next write through. In a local test on Linux, clients
-  that read at 50, 150, 250 KiB/s and 1 MiB/s received frames that they take
-  about 50 s or less to read, whole and with a clean close, and a client that
-  read nothing after it had closed was given up on 5.2 s later. A client that
-  reads in bursts more than 5 s apart can still be given up on, and one that
-  reads too slowly to finish inside the 60 s is given up on at the end of them.
+  unsent bytes of every connection that carries an `Upgrade` request, on every
+  listener (a WebSocket and a peer tunnel), and of an outbound WebSocket, also
+  under TLS, to 128 KiB (`TCP_NOTSENT_LOWAT`), whatever the host's
+  `net.ipv4.tcp_notsent_lowat` is. Each byte that the client's window lets
+  through then lets the next write through. In a local test on Linux with the
+  kernel's default for that setting, a client that closed during a frame and
+  read at 50, 150, 250 KiB/s and 1 MiB/s, frames that it takes about 50 s or
+  less to read, got them whole and with a clean close, and a client that read
+  nothing after it had closed was given up on 5.2 s later. Without the limit
+  the same clients at 150 KiB/s, 250 KiB/s and 1 MiB/s were cut off. Rates
+  below 50 KiB/s were not measured. The kernel sends in steps of up to 64 KiB
+  on a local connection and the client's window updates add to that, so a
+  client that reads below roughly 15 KiB/s may still show 5 s without a byte.
+  A client that reads in bursts more than 5 s apart can be given up on, and one
+  that reads too slowly to finish inside the 60 s is given up on at the end of
+  them.
   On other systems celld sets no such limit and counts the writes that the
   kernel accepts. This was not measured there.
 - A WebSocket that lives on another node is served through the peer tunnel. The

@@ -130,7 +130,7 @@ async fn read_slowly(
     let expected = 10 + frame + 4;
     let began = std::time::Instant::now();
     let mut received = 0;
-    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; (rate / 10).max(64 * 1024)];
     while received < expected {
         let slow = began.elapsed() < slow_for;
         let wanted = if slow { rate / 10 } else { buffer.len() };
