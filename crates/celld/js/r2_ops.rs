@@ -97,7 +97,7 @@ pub(super) fn op_r2_get(
     let key = args.get(1).to_rust_string_lossy(scope);
     let request = serde_json::from_str::<GetRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 get options: {error}"));
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         let request = request?;
         let range = request

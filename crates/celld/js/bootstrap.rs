@@ -1119,6 +1119,13 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     }
     let name = storage::get_actor_name(cell).context("read actor name")?;
     register_actor_name(tc, cell, name.as_deref())?;
+    // The cell is resident again, a facet as much as a root: what its timers
+    // set from here on is the new residency's.
+    actor_runtime_state(tc)
+        .released_timer_cells
+        .lock()
+        .unwrap()
+        .remove(cell);
     Ok(storage::get_alarm(cell))
 }
 
@@ -1216,6 +1223,9 @@ pub(super) fn begin_job_event(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,

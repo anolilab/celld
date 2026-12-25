@@ -138,6 +138,11 @@ impl Shell {
         effects
     }
 
+    /// The clock now.
+    pub(crate) fn now_mono_ms(&self) -> u64 {
+        self.now
+    }
+
     /// Advance the clock and return it.
     pub(crate) fn tick(&mut self, ms: u64) -> u64 {
         self.now += ms;

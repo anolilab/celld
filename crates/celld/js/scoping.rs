@@ -313,6 +313,15 @@ pub(super) fn op_cell_delegate(
     let cell = args.get(0).to_rust_string_lossy(scope);
     let on = args.get(1).boolean_value(scope);
     let context = event_context(scope);
+    // A call may act as a cell this isolate hosts, a facet included, or as one
+    // of the runtime for the runtime's own events: the scope the harness names
+    // is checked here too.
+    if on && !runtime_event(&context) && !crate::storage::is_open(&cell) {
+        return loader_throw(
+            scope,
+            "this operation names a cell this script does not host",
+        );
+    }
     let mut delegated = context.delegated_cells.lock().unwrap();
     if on {
         *delegated.entry(cell).or_default() += 1;
@@ -473,6 +482,11 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__response_stream_closed",
     "__response_stream_close",
     "__op_timer",
+    "__timer_origin",
+    "__timer_now",
+    "__timers_orphaned",
+    "__timers_forget",
+    "__timers_lost",
     "__op_keep_alive",
     "__isolate_condemn",
     "__timer_alloc",
@@ -857,6 +871,31 @@ mod tests {
             });
         }
 
+        /// The cell a call is told to act as is checked by the host: a cell whose
+        /// storage this isolate has open (a facet's too), and no other.
+        #[test]
+        fn a_call_acts_only_as_a_cell_this_isolate_hosts() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(&format!(
+                    r#"{ATTEMPT}
+                    attempt("other", () => __celld.__cell_delegate("Another:x", true));
+                    attempt("none", () => __celld.__cell_delegate("nocolon", true));
+                    attempt("release", () => __celld.__cell_delegate("Another:x", false));
+                    return out.join("\n");"#
+                ));
+                assert!(
+                    out.contains("other: this operation names a cell this script does not host"),
+                    "{out}"
+                );
+                assert!(
+                    out.contains("none: this operation names a cell this script does not host"),
+                    "{out}"
+                );
+                assert!(out.contains("release: reached"), "{out}");
+            });
+        }
+
         /// A facet runs in a loaded Worker named by id, and only one this
         /// isolate loaded.
         #[test]
@@ -870,17 +909,11 @@ mod tests {
                     crate::js::LoadedRebuild::without_config(sender),
                 )
                 .expect("room for one more loaded worker");
-                let out = worker.eval_internal_for_test(&format!(
-                    r#"{ATTEMPT}
-                    __celld.__cell_delegate("Cls:x", true);
-                    attempt("abort", () => __celld.__facet_abort(
-                      {id}, "Facet", "Cls:x", "Cls:x", "name"));
-                    return out.join("\n");"#
-                ));
+                let host = worker.with_scope_for_test(|scope| crate::js::FacetHost::of(scope, id));
                 crate::js::loader_registry().lock().unwrap().remove(&id);
                 assert!(
-                    out.contains("abort: worker loader: unknown worker"),
-                    "{out}"
+                    matches!(host, Err(error) if error.contains("unknown worker")),
+                    "another isolate's Worker hosted a facet"
                 );
             });
         }
