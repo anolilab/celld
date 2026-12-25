@@ -32,6 +32,18 @@ const __primSetForEach = Set.prototype.forEach;
 const __primSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
 const __primWeakSetAdd = WeakSet.prototype.add;
 const __primWeakSetHas = WeakSet.prototype.has;
+// Appending to an array with `array[array.length] = value` or `push` looks the
+// index or the method up on the prototype chain, which a script can have given
+// an accessor or a replacement, so a value that carries a stub, a record or a
+// route is added by defining the element on the array itself, with a
+// descriptor that has no prototype to inherit a getter or a setter from.
+const __primDefineProperty = Reflect.defineProperty;
+const __append = (array, value) => {
+  __primDefineProperty(array, array.length, {
+    __proto__: null, value, writable: true, enumerable: true, configurable: true,
+  });
+  return array;
+};
 const __mapGet = (map, key) => __primReflectApply(__primMapGet, map, [key]);
 const __mapSet = (map, key, value) => {
   __primReflectApply(__primMapSet, map, [key, value]);
@@ -43,13 +55,13 @@ const __mapSize = (map) => __primReflectApply(__primMapSize, map, []);
 const __mapEntries = (map) => {
   const out = [];
   __primReflectApply(__primMapForEach, map, [(value, key) => {
-    out[out.length] = [key, value];
+    __append(out, [key, value]);
   }]);
   return out;
 };
 const __mapValues = (map) => {
   const out = [];
-  __primReflectApply(__primMapForEach, map, [(value) => { out[out.length] = value; }]);
+  __primReflectApply(__primMapForEach, map, [(value) => { __append(out, value); }]);
   return out;
 };
 const __setAdd = (set, value) => {
@@ -61,7 +73,7 @@ const __setDelete = (set, value) => __primReflectApply(__primSetDelete, set, [va
 const __setSize = (set) => __primReflectApply(__primSetSize, set, []);
 const __setValues = (set) => {
   const out = [];
-  __primReflectApply(__primSetForEach, set, [(value) => { out[out.length] = value; }]);
+  __primReflectApply(__primSetForEach, set, [(value) => { __append(out, value); }]);
   return out;
 };
 const __wsetAdd = (set, value) => {
@@ -2220,6 +2232,7 @@ const __blockEnter = (scope, event, owner) => {
     rejectReady = reject;
   });
   const record = {
+    __proto__: null,
     owner,
     reaction: String(__io_context_id()),
     actorEvent: __currentActorEvent(),
@@ -2234,6 +2247,7 @@ const __blockEnter = (scope, event, owner) => {
     return { block, record };
   }
   const fresh = {
+    __proto__: null,
     holder: null,
     events: new Map([[event, record]]),
   };
@@ -3078,6 +3092,7 @@ class DurableObjectState {
     this._gate.catch(() => {});
     // What the end of the call's event finds, while the call waits.
     const wait = {
+      __proto__: null,
       owner: String(__io_context_id(true)),
       reaction: String(__io_context_id()),
       initial: place.initial,
@@ -3401,7 +3416,7 @@ class DurableObjectState {
       ?._transactionControl;
     if (!control) return;
     const layers = [];
-    for (; control; control = control.parent) layers.push(control);
+    for (; control; control = control.parent) __append(layers, control);
     const outermost = layers.at(-1);
     if (outermost.committed || outermost.rollbackPerformed) return;
     try {
@@ -3556,8 +3571,8 @@ const __currentActorEvent = () => {
 const __currentActorScope = () => __currentActorEvent()?.scope ?? "";
 const __beginActorEvent = (scope) => {
   __rpcSignalRefresh();
-  const event = { scope, context: String(__io_context_id()) };
-  __actorEventStack.push(event);
+  const event = { __proto__: null, scope, context: String(__io_context_id()) };
+  __append(__actorEventStack, event);
   return event;
 };
 const __endActorEvent = (event) => {
@@ -3626,7 +3641,7 @@ __celld.__retireInputGateContext = (context) => {
     for (let i = 0; i < records.length; i++) {
       const record = records[i][1];
       if (record.owner === context || record.reaction === context)
-        retired[retired.length] = records[i];
+        __append(retired, records[i]);
     }
     if (retired.length === 0) continue;
     let holder;
@@ -4087,7 +4102,7 @@ __celld.__makeLoader = () => {
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
         seen.set(v, marker);
-        envRoutes.push([
+        __append(envRoutes, [
           route.script,
           route.entrypoint,
           route.propsSc ?? (route.props === undefined
@@ -4401,7 +4416,8 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __weakSet(__outboundMeta, binding, { script, entrypoint, propsSc });
+  __weakSet(__outboundMeta, binding,
+    { __proto__: null, script, entrypoint, propsSc });
   return binding;
 };
 
@@ -4709,9 +4725,15 @@ const __newEntry = (target) => {
   // stub re-enters it rather than queueing behind it.
   const scope = __currentActorScope() || undefined;
   const entry = {
-    id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
+    __proto__: null,
+    id: __nextStubId++, target, refs: 1, ctx: __ctxNow(),
     section: __belongsToBlock(scope) ? __mapGet(__cellBlocks, scope).holder : null,
   };
+  // The cell that minted the entry is fixed for its life: the host is told to
+  // let calls on the stub act as that cell, so nothing may change it.
+  __primDefineProperty(entry, "scope", {
+    __proto__: null, value: scope, enumerable: true,
+  });
   __mapSet(__stubEntries, entry.id, entry);
   return entry;
 };
@@ -5277,7 +5299,7 @@ const __stubRevive = (value) => {
         ? __foreignStub()
         : __makeStub(entry, v.c);
       const meta = __weakGet(__stubMeta, stub);
-      if (meta) handles.push(meta);
+      if (meta) __append(handles, meta);
       return stub;
     }
     const svcName = v["__celld$svc"];
@@ -5319,7 +5341,7 @@ const __stubRevive = (value) => {
     for (const key of Object.keys(v)) {
       if (key === "__celld$disp") {
         const entry = __mapGet(__stubEntries, v[key]);
-        if (entry) disposers.push(entry);
+        if (entry) __append(disposers, entry);
         delete v[key];
         continue;
       }
@@ -5606,7 +5628,7 @@ const __makeNode = (session, path, ctx) => {
 };
 const __makeStub = (entry, callable) => {
   const meta =
-    { entry, callable, disposed: false, ctx: __ctxNow() };
+    { __proto__: null, entry, callable, disposed: false, ctx: __ctxNow() };
   __ctxRegister(meta);
   const stub = new Proxy(function () {}, {
     getPrototypeOf: () => __cf.RpcStub.prototype,
@@ -5667,8 +5689,9 @@ const __entrypointStub = (name, props) => {
     apply: (_b, _this, args) =>
       __entrypointStub(name, args[0]?.props),
   });
-  __weakSet(__svcMeta, stub, { name, props });
+  __weakSet(__svcMeta, stub, { __proto__: null, name, props });
   __weakSet(__outboundMeta, stub, {
+    __proto__: null,
     script: __cell.script,
     entrypoint: name,
     props,
