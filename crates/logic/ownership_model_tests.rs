@@ -349,6 +349,38 @@ fn mutant_config(mutant: ShellMutant) -> ModelConfig {
             writes: 0,
             ..base
         },
+        ShellMutant::NoMarker => ModelConfig {
+            durability: Durability::Bucket,
+            losses: 1,
+            writes: 0,
+            ..base
+        },
+        // The refused claimer restarts and claims over its own record.
+        ShellMutant::MarkerNotCompared => ModelConfig {
+            durability: Durability::Bucket,
+            losses: 1,
+            crashes: 1,
+            advances: 0,
+            requests: 3,
+            writes: 0,
+            ..base
+        },
+        // An older binary claims, and this build takes its record over.
+        ShellMutant::SkipBackfill => ModelConfig {
+            durability: Durability::Bucket,
+            legacy: Some(0),
+            crashes: 1,
+            writes: 0,
+            ..base
+        },
+        // This build claims, the record is lost, and an older binary claims.
+        ShellMutant::LegacyIgnoresMarker => ModelConfig {
+            durability: Durability::Bucket,
+            legacy: Some(0),
+            losses: 1,
+            writes: 0,
+            ..base
+        },
         _ => base,
     }
 }
@@ -368,6 +400,10 @@ fn each_shell_mutant_breaks_an_invariant_its_control_keeps() {
         (ShellMutant::SkipCheckAtTakeover, "marked_without_proof"),
         (ShellMutant::SkipCheckAtSettle, STALLED_CREATE),
         (ShellMutant::ReleasePromotes, "marked_without_proof"),
+        (ShellMutant::NoMarker, STALLED_CREATE),
+        (ShellMutant::MarkerNotCompared, STALLED_CREATE),
+        (ShellMutant::SkipBackfill, "record_without_trace"),
+        (ShellMutant::LegacyIgnoresMarker, STALLED_CREATE),
     ];
     let mut survivors = Vec::new();
     for (mutant, expected) in cases {
@@ -463,4 +499,36 @@ fn config_of(mutant: ShellMutant, requests: u8) -> ModelConfig {
         requests,
         ..mutant_config(mutant)
     }
+}
+
+/// What an older binary leaves open, as today's design left it: its claim has no
+/// marker, so after the loss of its record a second claim can start over the
+/// writes that only its node log holds, and the acknowledgements at the lower epoch
+/// are stale. The model reports exactly these two and nothing else, and none of
+/// them for a cell that this build claimed.
+#[test]
+fn an_older_binary_with_one_write_keeps_todays_exposure() {
+    let cfg = ModelConfig {
+        legacy: Some(0),
+        durability: Durability::Fleet,
+        losses: 1,
+        crashes: 0,
+        ambiguous: 1,
+        evicts: 0,
+        ..config(2, 1)
+    };
+    let report = run("an older binary, a write, a loss", cfg.clone(), false);
+    assert!(report.complete());
+    let found: Vec<_> = report.violations.keys().copied().collect();
+    assert_eq!(found, ["lost_ack", "stale_ack"]);
+    // The same run with this build on both nodes holds every invariant.
+    let report = run(
+        "the same, this build only",
+        ModelConfig {
+            legacy: None,
+            ..cfg
+        },
+        false,
+    );
+    assert!(report.passed() && report.complete());
 }

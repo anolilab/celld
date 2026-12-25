@@ -50,6 +50,7 @@
 //! | `stalled_create_over_lost_record` | a first claim activates over a cell that an earlier claim activated: its claimer read the record as absent before the record existed (a stalled claim) or after the loss while nothing marked the cell. Judged when the cell becomes active, not when its record lands: a late record that the marker refuses never activates |
 //! | `refused_without_loss` | a claim is refused, by the marker or by a record that is absent next to a trace, although no record was lost. It catches the wrong order of the two writes |
 //! | `marked_without_proof` | a record says that permanent proof exists and the marker does not |
+//! | `record_without_trace` | a record that this build wrote names neither field |
 //! | `core_panic` | the decision core refused an event it was sent |
 //!
 //! A record that names neither field, which only a node of an older binary
@@ -159,6 +160,15 @@ pub(crate) enum ShellMutant {
     SkipCheckAtSettle,
     /// A release writes `marked: true` whatever the record said.
     ReleasePromotes,
+    /// A claim writes neither the marker nor its nonce: the protocol without it.
+    NoMarker,
+    /// The marker is looked for and not compared.
+    MarkerNotCompared,
+    /// A claim over a record that names neither field does not write the marker.
+    SkipBackfill,
+    /// A node of an older binary does not refuse a missing record next to the
+    /// marker, which real older code does: its listing finds the key.
+    LegacyIgnoresMarker,
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +273,8 @@ struct Record {
     /// cell that an earlier claim had activated (the record was lost, or the
     /// claim stalled across it).
     gap: bool,
+    /// Not a field either: a node of an older binary wrote it.
+    legacy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +323,7 @@ struct ClaimWrite {
     /// What the body carries.
     claim: Option<Nonce>,
     marked: bool,
+    legacy: bool,
 }
 
 /// How a first claim sequences its two writes.
@@ -418,6 +431,8 @@ struct Proc {
     /// The record of the first claim landed over a cell that an earlier claim
     /// had activated: the record was lost, or this claim stalled across it.
     claim_over_gap: bool,
+    /// The marker was there when the first claim was asked for.
+    claim_saw_marker: bool,
     generation: u8,
     lineage: u8,
     /// Effects whose answer the schedule chooses the moment of.
@@ -533,6 +548,7 @@ impl Ownership {
             seen: None,
             claim_saw_rows: false,
             claim_over_gap: false,
+            claim_saw_marker: false,
             generation,
             lineage,
             pending: Vec::new(),
@@ -614,7 +630,7 @@ impl Ownership {
                 }
                 marker::finished(nonce, applied, &Self::marker_read(world)) == Confirm::Proven
             }
-            Confirm::Refuse => false,
+            Confirm::Refuse => self.cfg.mutant == ShellMutant::MarkerNotCompared,
         };
         if proven {
             Ok(())
@@ -638,14 +654,16 @@ impl Ownership {
         labels: &mut Vec<&'static str>,
     ) -> Result<(ClaimWrite, Flow, Option<Nonce>), ()> {
         let proc = world.procs[node].as_ref().expect("proc");
+        let legacy = proc.legacy;
         let write = |claim, marked| ClaimWrite {
             guard: guard.clone(),
             epoch,
             takeover,
             claim,
             marked,
+            legacy,
         };
-        if proc.legacy {
+        if legacy || self.cfg.mutant == ShellMutant::NoMarker {
             return Ok((write(None, false), Flow::Alone, None));
         }
         match guard {
@@ -686,6 +704,9 @@ impl Ownership {
                         Need::Nothing if marks.marked => marker::promoted(&marks, false),
                         // A record that names neither field: this build writes
                         // the marker if it is absent, and then says so.
+                        Need::Nothing if self.cfg.mutant == ShellMutant::SkipBackfill => {
+                            Marks::default()
+                        }
                         Need::Nothing => {
                             if world.store.marker.is_none() {
                                 world.store.marker = Some(world.ghost.next_nonce);
@@ -708,17 +729,26 @@ impl Ownership {
     /// writers.
     fn judge_activation(world: &mut World, node: Node, epoch: Epoch, fresh: bool) {
         let writer = Self::writer_of(world, node);
-        let (saw_rows, over_gap, legacy) = {
+        let (saw_rows, over_gap, legacy, saw_marker) = {
             let proc = world.procs[node].as_ref().expect("proc");
-            (proc.claim_saw_rows, proc.claim_over_gap, proc.legacy)
+            (
+                proc.claim_saw_rows,
+                proc.claim_over_gap,
+                proc.legacy,
+                proc.claim_saw_marker,
+            )
         };
+        // A node of an older binary that read no marker is not judged: its stalled
+        // create-only write cannot know of one. One that read the marker and went on
+        // is: real older code refuses there.
+        let judged = !legacy || saw_marker;
         if fresh {
             if saw_rows {
                 world.ghost.violations.push(Violation::new(
                     "new_over_data",
                     format!("a first claim at epoch {epoch} activated over rows"),
                 ));
-            } else if !legacy
+            } else if judged
                 && !world.ghost.exposed
                 && (over_gap
                     || world
@@ -746,6 +776,13 @@ impl Ownership {
             if !legacy {
                 world.ghost.fresh.insert(writer, epoch);
             }
+        } else if over_gap && judged && !world.ghost.exposed {
+            world.ghost.violations.push(Violation::new(
+                STALLED_CREATE,
+                format!(
+                    "{writer:?} activated epoch {epoch} over a record that landed over a lost one"
+                ),
+            ));
         } else if let Some(other) = world
             .ghost
             .activated
@@ -774,7 +811,9 @@ impl Ownership {
             return Err(Failure::Definite);
         }
         let Some(record) = world.store.owner.clone() else {
-            if (Self::has_data(world) || world.store.marker.is_some())
+            let legacy_blind = self.cfg.mutant == ShellMutant::LegacyIgnoresMarker
+                && world.procs[node].as_ref().expect("proc").legacy;
+            if (Self::has_data(world) || (world.store.marker.is_some() && !legacy_blind))
                 && self.cfg.mutant != ShellMutant::AbsentIsNew
             {
                 labels.push("record_loss_refused");
@@ -912,10 +951,12 @@ impl Ownership {
                 ..
             } => {
                 let saw_rows = Self::has_data(world);
+                let saw_marker = world.store.marker.is_some();
                 let proc = world.procs[node].as_mut().expect("proc");
                 if matches!(guard, CasGuard::Absent) {
                     proc.claim_saw_rows = saw_rows;
                     proc.claim_over_gap = false;
+                    proc.claim_saw_marker = saw_marker;
                 }
                 let (generation, lineage) = (proc.generation, proc.lineage);
                 let planned = self.plan_claim(world, node, &guard, epoch, takeover, labels);
@@ -1421,6 +1462,7 @@ impl Ownership {
                     takeover,
                     claim,
                     marked,
+                    legacy,
                 } = write;
                 let allowed = self.cfg.mutant == ShellMutant::IgnoreGuard
                     || match guard {
@@ -1434,7 +1476,7 @@ impl Ownership {
                 if allowed {
                     let writer = (wr.node, wr.lineage);
                     let earlier = world.ghost.claimed.get(epoch).copied();
-                    let mut gap = false;
+                    let gap;
                     if matches!(guard, CasGuard::Absent) {
                         if world.store.owner.is_some() {
                             world.ghost.violations.push(Violation::new(
@@ -1446,11 +1488,19 @@ impl Ownership {
                         // when it activates, not now: a record that the marker
                         // then refuses never does.
                         gap = Self::has_data(world) || !world.ghost.activated.is_empty();
-                    } else if let Some(other) = earlier.filter(|other| *other != writer) {
-                        world.ghost.violations.push(Violation::new(
-                            "epoch_two_claims",
-                            format!("epoch {epoch} claimed by {other:?} and {writer:?}"),
-                        ));
+                    } else {
+                        // A claim over a record that is over a gap is over it too.
+                        gap = world
+                            .store
+                            .owner
+                            .as_ref()
+                            .is_some_and(|r| r.gap && !r.legacy);
+                        if let Some(other) = earlier.filter(|other| *other != writer) {
+                            world.ghost.violations.push(Violation::new(
+                                "epoch_two_claims",
+                                format!("epoch {epoch} claimed by {other:?} and {writer:?}"),
+                            ));
+                        }
                     }
                     world.ghost.claimed.insert(*epoch, writer);
                     if *takeover {
@@ -1465,6 +1515,7 @@ impl Ownership {
                         claim: *claim,
                         marked: *marked,
                         gap,
+                        legacy: *legacy,
                     });
                     landed_gap = gap;
                     CasOutcome::Applied
@@ -1510,13 +1561,16 @@ impl Ownership {
                         .as_deref()
                         .map(|text| text[1..].parse().expect("nonce"));
                     let token = self.token(&mut world.store, None, *epoch, (claim, written.marked));
+                    let gap = world.store.owner.as_ref().is_some_and(|r| r.gap);
+                    let author = world.store.owner.as_ref().is_some_and(|r| r.legacy);
                     world.store.owner = Some(Record {
                         node: None,
                         epoch: *epoch,
                         token,
                         claim,
                         marked: written.marked,
-                        gap: false,
+                        gap,
+                        legacy: author || *legacy,
                     });
                     labels.push("released");
                     CasOutcome::Applied
@@ -2102,7 +2156,7 @@ impl Model for Ownership {
                         .store
                         .owner
                         .as_ref()
-                        .is_some_and(|record| record.claim.is_none() && !record.marked)
+                        .is_some_and(|r| r.legacy && r.claim.is_none() && !r.marked)
                 {
                     world.ghost.exposed = true;
                 }
@@ -2137,6 +2191,23 @@ impl Model for Ownership {
 
     fn check(&self, world: &World) -> Vec<Violation> {
         let mut found = world.ghost.violations.clone();
+        // A record that this build wrote names a claim or says that proof exists. The
+        // mutant that writes no marker at all is judged by what it allows instead.
+        if self.cfg.mutant != ShellMutant::NoMarker
+            && world
+                .store
+                .owner
+                .as_ref()
+                .is_some_and(|r| !r.legacy && r.claim.is_none() && !r.marked)
+        {
+            found.push(Violation::new(
+                "record_without_trace",
+                format!(
+                    "a record of this build names neither field: {:?}",
+                    world.store.owner
+                ),
+            ));
+        }
         if world.store.marker.is_none() && world.store.owner.as_ref().is_some_and(|r| r.marked) {
             found.push(Violation::new(
                 "marked_without_proof",

@@ -33,6 +33,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.salsa20]
 opt-level = 3
+# The ownership model explores millions of states in the logic tests, which take
+# several times longer unoptimised. Debug assertions and overflow checks stay on.
+[profile.dev.package.celld-logic]
+opt-level = 2
 
 # Every direct dependency lives here so the crates can never drift onto two
 # versions of the same crate; members add their own features.
