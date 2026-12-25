@@ -417,6 +417,12 @@ impl Ownership {
         if bucket.lost_record_held(cell, crate::asyncrt::mono_ms()) {
             return Err(Failure::Definite);
         }
+        // An id drawn here moments ago, claimed for the first time while every live
+        // lease writes the marker: no record to read and nothing to list. The
+        // create-only write that follows is the check.
+        if bucket.skips_reads_of_fresh_id(cell) {
+            return Ok(None);
+        }
         // A grant whose request gave up before its fleet proof is pending: the
         // cell does not activate, and every request for it fails the same way
         // and may be retried.

@@ -5209,6 +5209,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         (now_ms, Vec::new())
                     }
                 };
+                // The claim marker: every live lease in the sample writes it, or the
+                // sample could not be read and the claim path reads and lists.
+                let markers_everywhere =
+                    celld_logic::claim_marker::fleet_writes_markers(&peers, view_ms);
+                if ownership.set_marker_fleet(view_ms, markers_everywhere) != markers_everywhere {
+                    tracing::info!(
+                        event = "claim_marker_fleet",
+                        open = markers_everywhere,
+                        live_leases = peers.iter().filter(|p| p.expires_ms > view_ms).count(),
+                        view_age_ms = now_ms.saturating_sub(view_ms),
+                        "every live lease writes the claim marker, or one does not"
+                    );
+                }
                 if let Some(registry) = celld::registry::global() {
                     registry.set_fleet(
                         peers
