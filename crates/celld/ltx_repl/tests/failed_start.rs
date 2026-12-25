@@ -284,6 +284,22 @@ mod damaged_log {
                 .is_some(),
             "{error:#}"
         );
+        // The background worker captures the same open handle until the stop
+        // that follows removes it, and its capture must not take the door the
+        // proof was refused at.
+        let background = rig.ltx.sync_wait(CELL, 1, Duration::from_secs(5)).await;
+        assert!(
+            matches!(background, SyncWait::Failed),
+            "a capture of the handle restarted from a snapshot"
+        );
+        assert_eq!(rig.store.puts.load(Ordering::SeqCst), puts);
+        // The stop goes on as a discard, once the proof has given up.
+        rig.ltx
+            .stop_after_failed_start(CELL, 1, false)
+            .await
+            .expect("the discard");
+        assert_eq!(rig.store.puts.load(Ordering::SeqCst), puts);
+        assert_eq!(left_over(&rig), []);
         // Nothing was lost: the bucket still holds every row that was
         // captured, and a restore at the next epoch reads them.
         let next = rig

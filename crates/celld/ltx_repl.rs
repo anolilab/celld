@@ -963,6 +963,11 @@ struct Cell {
     /// no longer continues it. Retrying cannot change that, so the stop that
     /// asked gives up (`ProofRefused`).
     continuity_broken: AtomicBool,
+    /// The stop of a failed start has taken this cell: every capture of it,
+    /// the background worker's too, may only extend the captured position.
+    /// Otherwise a log damaged in place would be snapshotted through a capture
+    /// that runs between the failed start and the removal of the handle.
+    continuing_only: AtomicBool,
     /// The highest `req_seq` a capture of this cell has begun for, and the
     /// monotonic ms when that capture began. A waiter reads them to learn
     /// whether the upload covering its ticket is in flight (the fixed proof
@@ -3126,6 +3131,7 @@ impl LtxRepl {
             submitted_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_sync_ms: AtomicU64::new(asyncrt::wall_ms().max(0) as u64),
             continuity_broken: AtomicBool::new(false),
+            continuing_only: AtomicBool::new(false),
             capture_seq: AtomicU64::new(0),
             capture_started_ms: AtomicU64::new(0),
             node_proof_ms: self.node_proof_ms.clone(),
@@ -3649,6 +3655,9 @@ impl LtxRepl {
         epoch: u64,
         prove: bool,
     ) -> anyhow::Result<()> {
+        if let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)) {
+            handle.continuing_only.store(true, Ordering::SeqCst);
+        }
         if prove {
             // A log that no longer matches the last captured file would make
             // the capture restart from a snapshot of what SQLite reads of it,
@@ -5479,6 +5488,11 @@ async fn sync_cell(handle: CellHandle, capture: Capture) -> Option<bool> {
         let db = replica.as_mut()?.db_mut()?;
         let handoff_pending = handle_.handoff_ticket.load(Ordering::SeqCst)
             > handle_.synced_seq.load(Ordering::SeqCst);
+        let capture = if handle_.continuing_only.load(Ordering::SeqCst) {
+            Capture::ContinuingOnly
+        } else {
+            capture
+        };
         let synced = match (capture, handoff_pending) {
             (Capture::ContinuingOnly, _) => db.sync_continuing(),
             (Capture::Ordinary, true) => db.sync_before_close(),

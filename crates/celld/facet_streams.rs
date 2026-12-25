@@ -956,8 +956,9 @@ mod tests {
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let deadline = crate::asyncrt::mono_ms() + 300;
 
-        let stopped = streams
-            .stop_root(
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            streams.stop_root(
                 "root",
                 1,
                 false,
@@ -967,8 +968,10 @@ mod tests {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     async { Err(anyhow!("the bucket is down")) }
                 },
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("the stop was retried past its deadline");
 
         let error = stopped.expect_err("the stop gave up");
         assert!(format!("{error:#}").contains("deadline"), "{error:#}");
