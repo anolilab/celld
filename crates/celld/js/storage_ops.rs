@@ -904,12 +904,181 @@ pub(super) fn op_storage_sync_list_next(
     }
 }
 
+/// The private symbol under which the harness records, on the prototype of a
+/// class the runtime owns, the refusal for its instances. A private symbol is
+/// not a property a script can list, read, write or reach through a proxy, so
+/// the mark cannot be moved to another prototype, removed, or forged.
+fn host_type_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, "celld#hostType").unwrap();
+    v8::Private::for_api(scope, Some(name))
+}
+
+/// `__host_type(prototype, mark)`: with a message for `mark`, instances of the
+/// class whose prototype this is, and of its subclasses, are refused by the
+/// storage serializer with a `DataCloneError` that says it. With `false` the
+/// prototype ends the search: nothing above it is a class the runtime owns,
+/// which keeps a plain object to one step. Called by the harness while it
+/// loads, before any script runs.
+pub(super) fn op_host_type(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let mark = args.get(1);
+    let (Ok(prototype), true) = (
+        args.get(0).try_cast::<v8::Object>(),
+        mark.is_string() || mark.is_false(),
+    ) else {
+        let message =
+            v8::String::new(scope, "__host_type expects a prototype and a message").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    let key = host_type_key(scope);
+    prototype.set_private(scope, key, mark);
+}
+
+/// The refusal that applies to `object`, found by walking its prototype chain
+/// for the mark. An instance carries no mark of its own, and a proxy is never
+/// asked: it would run the script's trap, and it ends the walk.
+fn host_type_refusal<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: v8::Local<v8::Private>,
+    object: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::String>> {
+    if object.is_proxy() {
+        return None;
+    }
+    let mut current = object.get_prototype(scope)?;
+    while let Ok(candidate) = v8::Local::<v8::Object>::try_from(current) {
+        if candidate.is_proxy() {
+            return None;
+        }
+        if let Some(mark) = candidate.get_private(scope, key) {
+            if let Ok(message) = v8::Local::<v8::String>::try_from(mark) {
+                return Some(message);
+            }
+            if mark.is_false() {
+                return None;
+            }
+        }
+        current = candidate.get_prototype(scope)?;
+    }
+    None
+}
+
+/// The private symbol under which the harness records, on the prototype of a
+/// class `structuredClone` knows, how its instances are written: a function
+/// that returns what to write, or `null` for a class that cannot be cloned.
+/// Like [`host_type_key`], it is out of reach of a script, so no script can
+/// make another class look like one of these or take a serializer out.
+fn clone_host_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, "celld#cloneHost").unwrap();
+    v8::Private::for_api(scope, Some(name))
+}
+
+/// `__clone_host(prototype, mark)`: `mark` is the serializer function of the
+/// class, `null` if its instances cannot be cloned, or `false` for a prototype
+/// that ends the search. Called by the harness while it loads.
+pub(super) fn op_clone_host(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let mark = args.get(1);
+    let (Ok(prototype), true) = (
+        args.get(0).try_cast::<v8::Object>(),
+        mark.is_function() || mark.is_null() || mark.is_false(),
+    ) else {
+        let message =
+            v8::String::new(scope, "__clone_host expects a prototype and a mark").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    let key = clone_host_key(scope);
+    prototype.set_private(scope, key, mark);
+}
+
+/// The mark of the class `object` is an instance of: a function, or `null`.
+/// None for any other object, and for a proxy, which is never asked.
+fn clone_host_mark<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: v8::Local<v8::Private>,
+    object: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if object.is_proxy() {
+        return None;
+    }
+    let mut current = object.get_prototype(scope)?;
+    while let Ok(candidate) = v8::Local::<v8::Object>::try_from(current) {
+        if candidate.is_proxy() {
+            return None;
+        }
+        if let Some(mark) = candidate.get_private(scope, key) {
+            if mark.is_function() || mark.is_null() {
+                return Some(mark);
+            }
+            if mark.is_false() {
+                return None;
+            }
+        }
+        current = candidate.get_prototype(scope)?;
+    }
+    None
+}
+
+/// Throws the `DataCloneError` the realm's `DOMException` makes, as workerd
+/// does for what it cannot store. The constructor is the harness's own, read
+/// through `internal_value`: a Worker that replaces `globalThis.DOMException`
+/// must not get a call inside the serializer.
+fn throw_data_clone_error(scope: &mut v8::PinScope, message: v8::Local<v8::String>) {
+    let exception = super::internal_value(scope, "__primDOMException")
+        .and_then(|constructor| v8::Local::<v8::Function>::try_from(constructor).ok())
+        .and_then(|constructor| {
+            let name = v8::String::new(scope, "DataCloneError")?;
+            constructor
+                .new_instance(scope, &[message.into(), name.into()])
+                .map(Into::into)
+        })
+        .unwrap_or_else(|| v8::Exception::type_error(scope, message));
+    scope.throw_exception(exception);
+}
+
 struct StorageValueDelegate;
 
-impl v8::ValueSerializerImpl for StorageValueDelegate {
+/// The serializer's side: a refused class is found through `key`, which is
+/// looked up once per value, not once per object.
+struct StorageSerializer<'a> {
+    key: v8::Local<'a, v8::Private>,
+}
+
+impl v8::ValueSerializerImpl for StorageSerializer<'_> {
     fn throw_data_clone_error(&self, scope: &mut v8::PinScope, message: v8::Local<v8::String>) {
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
+    }
+
+    fn has_custom_host_object(&self, _isolate: &v8::Isolate) -> bool {
+        true
+    }
+
+    /// An object the runtime owns keeps its state out of reach of the
+    /// serializer, which would write it as an empty object. It is refused
+    /// instead, and nothing else is: any other object is serialized as it was.
+    fn is_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Option<bool> {
+        match host_type_refusal(scope, self.key, object) {
+            Some(message) => {
+                throw_data_clone_error(scope, message);
+                None
+            }
+            None => Some(false),
+        }
     }
 }
 
@@ -919,7 +1088,7 @@ impl v8::ValueDeserializerImpl for StorageValueDelegate {}
 struct TransientCloneDelegate<'a> {
     wasm_modules: std::rc::Rc<RefCell<Vec<v8::CompiledWasmModule>>>,
     shared_buffers: std::rc::Rc<RefCell<Vec<v8::SharedRef<v8::BackingStore>>>>,
-    host_object_brand: v8::Local<'a, v8::Symbol>,
+    clone_host_key: v8::Local<'a, v8::Private>,
     deserializers: Option<v8::Local<'a, v8::Object>>,
 }
 
@@ -960,7 +1129,7 @@ impl v8::ValueSerializerImpl for TransientCloneDelegate<'_> {
         scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
-        object.has(scope, self.host_object_brand.into())
+        Some(clone_host_mark(scope, self.clone_host_key, object).is_some())
     }
 
     fn write_host_object<'s>(
@@ -969,7 +1138,7 @@ impl v8::ValueSerializerImpl for TransientCloneDelegate<'_> {
         object: v8::Local<'s, v8::Object>,
         serializer: &dyn v8::ValueSerializerHelper,
     ) -> Option<bool> {
-        let value = object.get(scope, self.host_object_brand.into())?;
+        let value = clone_host_mark(scope, self.clone_host_key, object)?;
         let Ok(serialize) = value.try_cast::<v8::Function>() else {
             let message = v8::String::new(scope, "Unsupported object type").unwrap();
             self.throw_data_clone_error(scope, message);
@@ -1035,7 +1204,8 @@ fn serialize_storage_value(
     value: v8::Local<v8::Value>,
 ) -> Option<Vec<u8>> {
     let context = scope.get_current_context();
-    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageValueDelegate));
+    let key = host_type_key(scope);
+    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageSerializer { key }));
     serializer.write_header();
     if !serializer.write_value(context, value).unwrap_or(false) {
         return None;
@@ -1154,12 +1324,7 @@ pub(super) fn op_structured_clone(
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let scope = &mut tc.init();
     let context = scope.get_current_context();
-    let Ok(host_object_brand) = args.get(1).try_cast::<v8::Symbol>() else {
-        let message = v8::String::new(scope, "structured clone host brand is invalid").unwrap();
-        scope.throw_exception(v8::Exception::type_error(scope, message));
-        return;
-    };
-    let Ok(deserializers) = args.get(2).try_cast::<v8::Object>() else {
+    let Ok(deserializers) = args.get(1).try_cast::<v8::Object>() else {
         let message = v8::String::new(scope, "structured clone deserializers are invalid").unwrap();
         scope.throw_exception(v8::Exception::type_error(scope, message));
         return;
@@ -1167,7 +1332,7 @@ pub(super) fn op_structured_clone(
     let delegate = TransientCloneDelegate {
         wasm_modules: Default::default(),
         shared_buffers: Default::default(),
-        host_object_brand,
+        clone_host_key: clone_host_key(scope),
         deserializers: None,
     };
     let bytes = {

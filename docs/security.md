@@ -733,3 +733,38 @@ now gets a `RangeError`; each limit is above what the corresponding API needs
 for ordinary use. A cell that renames a vec0 table in a migration must create
 the new table and copy its rows. Nothing crosses nodes, so a rolling
 upgrade has no mixed-version window.
+
+## What a cell takes from a caller, and what a value may carry
+
+A cell does not trust what reaches it over RPC, from a stub or from a script
+that holds a binding:
+
+- A Queue checks every entry it is handed, whoever built it. A size is the
+  length of the body, the content type is `text`, `bytes`, `json` or `v8`, and
+  the bounds of a message, a batch and a delay hold. An entry that breaks one is
+  refused with a `QUEUE_ERROR`, and so is the whole batch it came in. A
+  dead-letter transfer is checked the same way.
+- Storage, a Queue message of content type `v8`, an RPC call to another isolate
+  and a WebSocket attachment refuse an object that celld owns (a `CryptoKey`, a
+  stream, a `Request`, a `Response`, `Headers`, `FormData`, a `Blob`, an
+  `AbortSignal`) with a `DataCloneError` that names the type. The object is not
+  written as an empty one, and nothing is stored. workerd stores a `Blob`,
+  `Headers` and a body-less `Request`; celld does not store them yet.
+- A key that spells one of the markers celld writes into a value it sends
+  (any key that begins `__celld$`) is refused with a `DataCloneError` when the
+  value has to be rewritten on its way: it holds a function, a stub, or
+  another object of celld's own. A value that is plain data all through is
+  copied as it is and keeps every key. workerd has no such keys, so this is
+  the one place where celld refuses data that workerd takes.
+- A stub names the isolate that made it by sixteen random bytes that the node
+  drew from the operating system once, and a count. A script cannot work the name
+  out, so it cannot write a marker for a stub it was not given.
+
+### Upgrading: what a value may carry
+
+The next release (placeholder: the version that ships this note) enforces these
+rules inside each node. A script that stored a `CryptoKey` or a `FormData`
+(it came back as an empty object) or sent one in a Queue message of content type
+`v8` now gets a `DataCloneError`; so does one that sent an object with a
+`__celld$` key together with a function or a stub. Nothing crosses nodes, so a
+rolling upgrade has no mixed-version window for these rules.

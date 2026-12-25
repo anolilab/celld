@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Isolate bootstrap: what a fresh context needs before user code runs.
 //!
@@ -261,6 +262,7 @@ pub(super) fn install_harness<'s>(
 /// Resolve the per-event harness hooks once and hold them for the isolate.
 /// See [`EventHooks`] for why all four resolve together.
 fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
+    set_stub_isolate(scope)?;
     let hooks = EventHooks {
         begin_event: internal_global(scope, "__beginEvent")?,
         end_event: internal_global(scope, "__endEvent")?,
@@ -271,6 +273,32 @@ fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
         .event_hooks
         .set(hooks)
         .map_err(|_| anyhow!("event hooks were already installed"))
+}
+
+/// The name an isolate's stubs carry in the markers they cross in: sixteen
+/// random bytes the process drew from the operating system once, then a count
+/// of the isolates it has started. A marker that names another isolate's stub
+/// is refused on that name, so a script must not be able to work it out.
+fn stub_isolate_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static PROCESS_PREFIX: OnceLock<String> = OnceLock::new();
+    static ISOLATES: AtomicU64 = AtomicU64::new(1);
+    let prefix = PROCESS_PREFIX.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("OS random source unavailable");
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    });
+    format!("{prefix}-i{}", ISOLATES.fetch_add(1, Ordering::Relaxed))
+}
+
+fn set_stub_isolate(scope: &mut v8::PinScope) -> Result<()> {
+    let set = internal_function(scope, "__setStubIsolate")?;
+    let id = v8::String::new(scope, &stub_isolate_id()).unwrap();
+    let receiver = v8::undefined(scope).into();
+    set.call(scope, receiver, &[id.into()])
+        .ok_or_else(|| anyhow!("__setStubIsolate threw"))?;
+    Ok(())
 }
 
 fn internal_global(scope: &mut v8::PinScope, name: &str) -> Result<v8::Global<v8::Function>> {

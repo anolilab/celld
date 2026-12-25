@@ -199,6 +199,16 @@
     get [Symbol.toStringTag]() { return "CryptoKey"; }
   }
 
+  // A key is never written out: a copy would be a second handle to the same
+  // material, and storage would keep an empty object in its place.
+  const _KEY_NOT_CLONED =
+    'Could not serialize object of type "CryptoKey". This type does not support serialization.';
+  __host_type(CryptoKey.prototype, _KEY_NOT_CLONED);
+  // `structuredClone` refuses a key in the same words.
+  __clone_host(CryptoKey.prototype, function () {
+    throw new DOMException(_KEY_NOT_CLONED, "DataCloneError");
+  });
+
   function _makeKey(type, algorithm, extractable, usages, material) {
     return new CryptoKey(
       _KEY_CONSTRUCTION, type, algorithm, extractable, usages, material);

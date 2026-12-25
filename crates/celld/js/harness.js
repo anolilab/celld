@@ -82,6 +82,9 @@ const __wsetAdd = (set, value) => {
   return set;
 };
 const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
+const __primStartsWith = String.prototype.startsWith;
+const __startsWith = (text, prefix) =>
+  __primReflectApply(__primStartsWith, text, [prefix]);
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -5294,7 +5297,22 @@ const __stubMeta = new WeakMap();
 // reject its unsupported prototype.
 const __doStubMeta = new WeakMap();
 let __nextStubId = 1;
-const __stubIsolate = Math.random().toString(36).slice(2);
+// What a marker carries to say which isolate minted the stub it names: sixteen
+// random bytes the node drew from the operating system once, and a count of
+// isolates. `Math.random()` would not do: a script can read enough of its
+// output to compute the next, and so write a marker that names a stub it was
+// never given. Set once by the host as the harness installs.
+let __stubIsolate = "";
+__celld.__setStubIsolate = (id) => { __stubIsolate = id; };
+// The prefix of the keys the runtime writes into a value it sends: a script's
+// own key that spells one would be read back as the runtime's.
+const __RESERVED_KEY_PREFIX = "__celld$";
+const __refuseReservedKey = (key) => {
+  if (__startsWith(key, __RESERVED_KEY_PREFIX))
+    throw new DOMException(
+      'Could not serialize object with reserved key "' + key + '".',
+      "DataCloneError");
+};
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find
@@ -5732,7 +5750,13 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     }
     const out = Array.isArray(v) ? [] : {};
     seen.set(v, out);
-    for (const key of Object.keys(v)) out[key] = lift(v[key]);
+    // A key of the script's own that spells one of the runtime's markers would
+    // be revived as a live handle on the other side. Only the markers built
+    // here ever cross.
+    for (const key of Object.keys(v)) {
+      __refuseReservedKey(key);
+      out[key] = lift(v[key]);
+    }
     const disposerSource = originals?.get(v) ?? v;
     const disposer = disposerSource[Symbol.dispose];
     // The shared no-op on a plain RPC result releases nothing, so it is not
@@ -6344,6 +6368,9 @@ const __storedLift = (value) => {
     if (Array.isArray(v)) {
       const out = [];
       seen.set(v, out);
+      // The elements are copied below and any other property is dropped, but
+      // a property that spells a marker is refused, not silently left behind.
+      for (const key of Object.keys(v)) __refuseReservedKey(key);
       for (let i = 0; i < v.length; i++) out[i] = lift(v[i]);
       return out;
     }
@@ -6352,7 +6379,10 @@ const __storedLift = (value) => {
       return v; // host/other: leave to the clone
     const out = {};
     seen.set(v, out);
-    for (const key of Object.keys(v)) out[key] = lift(v[key]);
+    for (const key of Object.keys(v)) {
+      __refuseReservedKey(key);
+      out[key] = lift(v[key]);
+    }
     return out;
   };
   const tree = lift(value);
@@ -7836,6 +7866,9 @@ const __queueEncode = (body, requestedType) => {
       try {
         bytes = __sc_encode(body);
       } catch (error) {
+        // An object the runtime owns is refused by name, as storage refuses
+        // it; anything else the clone cannot take is a queue error.
+        if (error instanceof __celld.__primDOMException) throw error;
         throw __queueError("the message body cannot be cloned", error);
       }
       break;
@@ -7850,6 +7883,50 @@ const __queueEncode = (body, requestedType) => {
     );
   }
   return { body: bytes, contentType, size: bytes.byteLength };
+};
+
+// The cell checks every entry it is handed, whoever built it. The binding
+// encodes entries correctly, but whoever holds the queue's stub calls
+// `__queueSend` with entries of their own, so a size, a content type or a body
+// that came over RPC is never taken on trust: the size is the length of the
+// body, the content type is one the queue knows, and the bounds hold.
+const __QUEUE_CONTENT_TYPES = new Set(["text", "bytes", "json", "v8"]);
+
+const __queueEntryBody = (body) => {
+  if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(
+      body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+    );
+  }
+  throw __queueError("a message body must be an ArrayBuffer or a typed array");
+};
+
+// An entry as the cell keeps it: the body copied, the size read off the copy.
+// `entry.size`, when it is there, must say the same.
+const __queueCheckEntry = (entry) => {
+  if (entry === null || typeof entry !== "object") {
+    throw __queueError("each batch entry needs a body");
+  }
+  const { contentType } = entry;
+  if (typeof contentType !== "string" || !__setHas(__QUEUE_CONTENT_TYPES, contentType)) {
+    throw __queueError(
+      `contentType must be "text", "bytes", "json", or "v8", got ${JSON.stringify(contentType)}`,
+    );
+  }
+  const body = __queueEntryBody(entry.body);
+  const size = body.byteLength;
+  if (size > __queueLimits().maxMessageBytes) {
+    throw __queueError(
+      `a message is at most ${__queueLimits().maxMessageBytes} bytes, got ${size}`,
+    );
+  }
+  if (entry.size !== undefined && entry.size !== size) {
+    throw __queueError(
+      `a message size must equal its body byte length, got ${entry.size} for ${size} bytes`,
+    );
+  }
+  return { body, contentType, size };
 };
 
 // A lease-scoped read must seek, not walk the backlog. The plan is the only
@@ -8370,8 +8447,28 @@ class __QueueCell {
     }
   }
 
-  __queueSend({ entries }) {
-    const bytes = entries.reduce((total, entry) => total + entry.size, 0);
+  __queueSend({ entries: sent }) {
+    if (!Array.isArray(sent) || sent.length === 0) {
+      throw __queueError("sendBatch() needs at least one message");
+    }
+    if (sent.length > __queueLimits().maxBatchMessages) {
+      throw __queueError(
+        `a batch has at most ${__queueLimits().maxBatchMessages} messages`,
+      );
+    }
+    const entries = [];
+    let bytes = 0;
+    for (let i = 0; i < sent.length; i++) {
+      const entry = __queueCheckEntry(sent[i]);
+      entry.delaySeconds = __queueDelay(sent[i].delaySeconds, 0);
+      bytes += entry.size;
+      __append(entries, entry);
+    }
+    if (bytes > __queueLimits().maxBatchBytes) {
+      throw __queueError(
+        `a batch is at most ${__queueLimits().maxBatchBytes} bytes, got ${bytes}`,
+      );
+    }
     return new Promise((resolve, reject) => {
       let group = this._producerGroup;
       if (group !== null &&
@@ -8675,16 +8772,37 @@ class __QueueCell {
         transfers.length > __queueLimits().maxBatchMessages) {
       throw __queueError("a Queue transfer batch has an invalid size");
     }
-    for (const transfer of transfers) {
-      if (transfer.deadLetterSource !== null &&
-          typeof transfer.deadLetterSource !== "string") {
+    // The transfer arrives over the stub's RPC, like a send, so what it says
+    // about an entry is checked against the entry: the body is copied and the
+    // size is its length, as in `__queueSend`.
+    const checked = [];
+    for (let i = 0; i < transfers.length; i++) {
+      const transfer = transfers[i];
+      if (transfer === null || typeof transfer !== "object") {
+        throw __queueError("a Queue transfer is malformed");
+      }
+      const { transferId, entry, deadLetterSource } = transfer;
+      if (typeof transferId !== "string" || transferId.length === 0) {
+        throw __queueError("a Queue transfer has an invalid identity");
+      }
+      if (deadLetterSource !== null && typeof deadLetterSource !== "string") {
         throw __queueError("a Queue transfer has an invalid dead-letter source");
       }
+      if (entry === null || typeof entry !== "object" ||
+          typeof entry.id !== "string" || entry.id.length === 0) {
+        throw __queueError("a Queue transfer has an invalid entry");
+      }
+      __append(checked, {
+        transferId,
+        deadLetterSource,
+        entry: { id: entry.id, ...__queueCheckEntry(entry) },
+      });
     }
     const now = Date.now();
     const sql = this._open();
     this.ctx.storage.transactionSync(() => {
-      for (const { transferId, entry, deadLetterSource } of transfers) {
+      for (let i = 0; i < checked.length; i++) {
+        const { transferId, entry, deadLetterSource } = checked[i];
         const accepted = sql.exec(
           `SELECT message_id, dead_letter_source
              FROM ${__QUEUE_TRANSFER_RECEIPTS}
@@ -12671,7 +12789,6 @@ if (!globalThis.scheduler)
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
   };
 if (!globalThis.structuredClone) {
-  const hostBrand = Symbol("Cells.structuredCloneHost");
   const deserializers = {
     Blob: (data) => new Blob([data.bytes], { type: data.mimeType }),
     File: (data) => new File([data.bytes], data.name, {
@@ -12687,34 +12804,34 @@ if (!globalThis.structuredClone) {
       return exception;
     },
   };
-  const defineHostType = (prototype, serialize) => {
-    if (!Object.prototype.hasOwnProperty.call(prototype, hostBrand))
-      Object.defineProperty(prototype, hostBrand, { value: serialize });
-  };
-  const defineUnsupportedType = (constructor) => {
-    if (typeof constructor === "function")
-      defineHostType(constructor.prototype, null);
-  };
-
-  defineHostType(Blob.prototype, function() {
+  // How each class that `structuredClone` knows is written, marked on its
+  // prototype where no script can reach it: a function that returns what to
+  // write, or `null` for a class that cannot be cloned. `CryptoKey` and
+  // `MessagePort` are marked where they are defined, later in the bootstrap.
+  __clone_host(Blob.prototype, function() {
     return {
       type: "Blob", bytes: this._bytes,
       mimeType: this.type,
     };
   });
-  defineHostType(File.prototype, function() {
+  __clone_host(File.prototype, function() {
     return {
       type: "File", bytes: this._bytes,
       mimeType: this.type, name: this.name,
       lastModified: this.lastModified,
     };
   });
-  defineHostType(DOMException.prototype, function() {
+  __clone_host(DOMException.prototype, function() {
     return {
       type: "DOMException", message: this.message,
       name: this.name, stack: this.stack,
     };
   });
+  for (const constructor of [
+    URL, URLSearchParams, Headers, FormData, Request, Response,
+  ]) __clone_host(constructor.prototype, null);
+  // Where the search stops: no class above this one is a host class.
+  __clone_host(Object.prototype, false);
 
   globalThis.structuredClone = function(value, options) {
     if (arguments.length < 1)
@@ -12738,26 +12855,9 @@ if (!globalThis.structuredClone) {
       seen.add(item);
     }
 
-    // Crypto loads after this harness, and MessagePort is also installed by a
-    // later bootstrap script. Register every late type before V8 traverses the
-    // graph. The delegate then sees host objects at any depth without a second
-    // JavaScript traversal, which follows Deno's structured-clone design.
-    // A key is never cloned: a copy would be a second handle to the same
-    // material. Workerd words the refusal the same way.
-    if (typeof CryptoKey === "function")
-      defineHostType(CryptoKey.prototype, function() {
-        throw new DOMException(
-          'Could not serialize object of type "CryptoKey". This type does ' +
-            "not support serialization.", "DataCloneError");
-      });
-    for (const constructor of [
-      URL, URLSearchParams, Headers, FormData, Request, Response,
-      typeof MessagePort === "function" ? MessagePort : undefined,
-    ]) defineUnsupportedType(constructor);
-
     let result;
     try {
-      result = __structured_clone(value, hostBrand, deserializers);
+      result = __structured_clone(value, deserializers);
     } catch (error) {
       if (error instanceof TypeError)
         throw new DOMException(error.message, "DataCloneError");
@@ -12769,6 +12869,32 @@ if (!globalThis.structuredClone) {
     for (const item of transfer) item.transfer();
     return result;
   };
+}
+// What the serializer behind storage, queue `v8` bodies and RPC does with an
+// object the runtime owns. Its state is not in the object's own properties, so
+// writing the object out would store an empty one, or fail on a function it
+// holds, with the text of that function. It is refused instead, with workerd's
+// words, and nothing is written. A class is marked on its prototype, out of
+// reach of a script, before any script runs; `CryptoKey` is marked where it is
+// defined.
+{
+  const unsupported = (name) =>
+    `Could not serialize object of type "${name}". This type does not support serialization.`;
+  __celld.__primDOMException = DOMException;
+  const marks = [
+    [Request, unsupported("Request")],
+    [Response, unsupported("Response")],
+    [Headers, unsupported("Headers")],
+    [FormData, unsupported("FormData")],
+    [Blob, unsupported("Blob")],
+    [AbortSignal, "AbortSignal serialization is not enabled."],
+    [ReadableStream, "ReadableStream can only be serialized for RPC."],
+    [WritableStream, "WritableStream can only be serialized for RPC."],
+    [TransformStream, unsupported("TransformStream")],
+  ];
+  for (let i = 0; i < marks.length; i++) __host_type(marks[i][0].prototype, marks[i][1]);
+  // Where the search for a marked class stops: no class above this is one.
+  __host_type(Object.prototype, false);
 }
 // Web Crypto is installed after the rest of the harness so it can use
 // DOMException, structuredClone, and Buffer.

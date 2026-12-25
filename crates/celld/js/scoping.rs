@@ -452,6 +452,8 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__sc_encode",
     "__sc_decode",
     "__structured_clone",
+    "__host_type",
+    "__clone_host",
     "__op_fetch",
     "__ai_run",
     "__ai_redact",

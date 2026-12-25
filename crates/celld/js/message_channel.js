@@ -106,6 +106,8 @@
     get [Symbol.toStringTag]() { return "MessageChannel"; }
   }
 
+  // `structuredClone` cannot clone a port; the mark is out of reach of a script.
+  __clone_host(MessagePort.prototype, null);
   globalThis.MessagePort = MessagePort;
   globalThis.MessageChannel = MessageChannel;
 })();
