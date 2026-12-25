@@ -903,6 +903,11 @@ pub enum Event {
     RuntimeBroken {
         cell: CellId,
         now_mono_ms: u64,
+        /// The restart counts toward the cell's back-off, so a second report
+        /// inside it waits. False for a cell that restarts because its
+        /// isolate was reset for another cell's sake: it did nothing, so it
+        /// neither waits nor makes its own next restart wait.
+        backoff: bool,
     },
     Published {
         op: OpId,

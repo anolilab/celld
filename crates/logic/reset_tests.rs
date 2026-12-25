@@ -203,6 +203,17 @@ fn broken(shell: &mut Shell, cell: &str) -> Vec<Effect> {
     shell.send(Event::RuntimeBroken {
         cell: cell.into(),
         now_mono_ms,
+        backoff: true,
+    })
+}
+
+/// A report for a cell that restarts for another cell's sake.
+fn broken_for_another(shell: &mut Shell, cell: &str) -> Vec<Effect> {
+    let now_mono_ms = shell.now;
+    shell.send(Event::RuntimeBroken {
+        cell: cell.into(),
+        now_mono_ms,
+        backoff: false,
     })
 }
 
@@ -585,4 +596,31 @@ fn a_report_survives_an_eviction_whose_stop_fails() {
     shell.tick(RECYCLE_BACKOFF_MS + 1);
     broken_pump(&mut shell);
     assert!(shell.state.swapping() > 0, "the report was dropped");
+}
+
+#[test]
+fn a_cell_that_restarts_for_another_cells_sake_waits_for_no_back_off() {
+    let mut shell = Shell::new(config());
+    let busy = shell.request("a");
+    shell.finish(busy);
+    // `a` restarts, then restarts again for another cell's sake inside the
+    // window: it goes at once, though a second report that counts would wait.
+    broken(&mut shell, "a");
+    let stop = shell.expect("the first stop", |effect| match effect {
+        Effect::StopRuntime { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::RuntimeStopped { op: stop });
+    shell.settle();
+    broken_for_another(&mut shell, "a");
+    shell.settle();
+    assert!(
+        shell
+            .take(|effect| match effect {
+                Effect::StopRuntime { cell, .. } if cell == "a" => Some(()),
+                _ => None,
+            })
+            .is_some(),
+        "the report that does not count waited for the back-off"
+    );
 }

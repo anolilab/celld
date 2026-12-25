@@ -300,7 +300,7 @@ fn latch_sql_critical_error(scope: &str, error: String) {
         let root =
             cells(|c| c.roots.borrow().get(scope).cloned()).unwrap_or_else(|| scope.to_string());
         let instance = instance_token(&root).unwrap_or(0);
-        crate::host_channels::report_runtime_broken(root, instance);
+        crate::host_channels::report_runtime_broken(root, instance, true);
     }
 }
 
@@ -1340,6 +1340,87 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
             .get_mut(scope)
             .map(|cell| f(&mut cell.connection))
     })
+}
+
+/// Roll back what one scope has open on its connection, savepoints included.
+///
+/// The rollback goes through [`transaction_control`], so a dirty alarm is
+/// published as it is for any other rollback.
+pub(crate) fn roll_back_open_transaction(scope: &str) {
+    let open = with(scope, |connection| !connection.is_autocommit()).unwrap_or(false);
+    if open {
+        if let Err(error) = transaction_control(scope, "rollback", false, "") {
+            tracing::warn!(
+                scope,
+                error,
+                "a transaction left open by a script that was stopped did not roll back"
+            );
+        }
+    }
+}
+
+/// What a scope answers once the script that was using it was stopped, until its
+/// connection is gone: the events that held it can still reach it, and a write
+/// of theirs must not commit without the ones that were rolled back.
+const STOPPED_SCRIPT_ERROR: &str =
+    "the transaction was rolled back because a script in the isolate was stopped";
+
+/// Latch `scope` as [`latch_sql_critical_error`] does, without telling the
+/// actor: the caller reports the cells it means to restart.
+fn latch_without_report(scope: &str) {
+    sql_critical_errors(|errors| {
+        errors
+            .borrow_mut()
+            .entry(scope.to_string())
+            .or_insert_with(|| STOPPED_SCRIPT_ERROR.to_string());
+    });
+}
+
+/// The root cell a scope belongs to: itself, or the cell that owns the facet.
+pub(crate) fn root_of(scope: &str) -> String {
+    cells(|c| c.roots.borrow().get(scope).cloned()).unwrap_or_else(|| scope.to_string())
+}
+
+/// End what every cell of this isolate has open, for an isolate that is being
+/// reset because its heap was full: roll back every open transaction, then
+/// latch every scope so that an event that is still running in it cannot write
+/// after the rollback. Answers the root cells that held a connection and the
+/// instance of each, for the actor to restart.
+pub(crate) fn reset_open_cells() -> Vec<(String, u64)> {
+    let scopes: Vec<String> = dbs(|d| d.borrow().keys().cloned().collect());
+    let mut roots = std::collections::BTreeSet::new();
+    for scope in scopes {
+        roll_back_open_transaction(&scope);
+        latch_without_report(&scope);
+        roots.insert(root_of(&scope));
+    }
+    roots
+        .into_iter()
+        .filter_map(|root| instance_token(&root).map(|instance| (root, instance)))
+        .collect()
+}
+
+/// The scopes of this isolate with a transaction open on their connection.
+pub(crate) fn scopes_in_a_transaction() -> Vec<String> {
+    let scopes: Vec<String> = dbs(|d| d.borrow().keys().cloned().collect());
+    scopes
+        .into_iter()
+        .filter(|scope| with(scope, |connection| !connection.is_autocommit()).unwrap_or(false))
+        .collect()
+}
+
+/// End what one cell and the facets under it have open, when the script of its
+/// event was stopped and the harness could not discard its instance: roll back,
+/// latch, and answer the root cell and its instance for the actor to restart.
+pub(crate) fn reset_cell(cell: &str) -> Option<(String, u64)> {
+    let mut scopes = embedded_facets(cell);
+    scopes.push(cell.to_string());
+    for scope in &scopes {
+        roll_back_open_transaction(scope);
+        latch_without_report(scope);
+    }
+    let root = root_of(cell);
+    instance_token(&root).map(|instance| (root, instance))
 }
 
 /// Return the epoch installed with the active cell database.
@@ -4788,8 +4869,8 @@ mod recycle_tests {
     /// The reports the actor would receive, shared by every test of the
     /// process (the channel is installed once). Tests use distinct scopes.
     type Reports = (
-        tokio::sync::mpsc::UnboundedReceiver<(String, u64)>,
-        Vec<(String, u64)>,
+        tokio::sync::mpsc::UnboundedReceiver<(String, u64, bool)>,
+        Vec<(String, u64, bool)>,
     );
 
     fn reports() -> &'static std::sync::Mutex<Reports> {
@@ -4811,10 +4892,10 @@ mod recycle_tests {
         }
         let taken = held
             .iter()
-            .filter(|(reported, _)| reported == cell)
-            .map(|(_, instance)| *instance)
+            .filter(|(reported, _, _)| reported == cell)
+            .map(|(_, instance, _)| *instance)
             .collect();
-        held.retain(|(reported, _)| reported != cell);
+        held.retain(|(reported, _, _)| reported != cell);
         taken
     }
 

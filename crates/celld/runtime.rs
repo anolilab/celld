@@ -87,6 +87,8 @@ fn remove_drained(
 
 /// How long a reclaim waits before it retries when admission holds the pool.
 const RECLAIM_RETRY: Duration = Duration::from_millis(10);
+/// How many times a swap-out asks to free the condemned isolate it emptied.
+const RECLAIM_ATTEMPTS: usize = 100;
 
 /// How often a suspended request re-reads its cancellation flag. Matches the
 /// blocking run loop's own cap, which exists for the same reason: a client
@@ -1298,7 +1300,9 @@ impl RuntimeManager {
                 .map(|handle| (handle.residency.slot().clone(), handle.generation))
                 .collect()
         };
+        let mut leaving_condemned = false;
         for (slot, generation) in slots {
+            leaving_condemned |= slot.is_retiring();
             // Taking the isolate for this turn is the barrier: an event of
             // this cell either finished its turn before it or has not
             // started one, so closing its SQLite cannot land mid-handler.
@@ -1323,17 +1327,31 @@ impl RuntimeManager {
         // Released, so the placements can go back. Dropping each handle drops
         // its residency, which is what lets the isolate be reclaimed once its
         // last cell has left.
-        let mut cells = self.cells.lock().expect("cell registry poisoned");
-        let CellRegistry {
-            starting,
-            published,
-        } = &mut *cells;
-        for residents in [starting, published] {
-            if residents
-                .get(cell)
-                .is_some_and(|handle| handle.epoch == epoch)
-            {
-                residents.remove(cell);
+        {
+            let mut cells = self.cells.lock().expect("cell registry poisoned");
+            let CellRegistry {
+                starting,
+                published,
+            } = &mut *cells;
+            for residents in [starting, published] {
+                if residents
+                    .get(cell)
+                    .is_some_and(|handle| handle.epoch == epoch)
+                {
+                    residents.remove(cell);
+                }
+            }
+        }
+        // A condemned isolate goes when its last cell has left it, not at the
+        // next maintenance pass: a heap that was reset for its memory limit
+        // is the heap this is for. A cell start holds the pool for a moment,
+        // so ask again.
+        if leaving_condemned {
+            for _ in 0..RECLAIM_ATTEMPTS {
+                if self.generation().free_drained_cell_pools() {
+                    break;
+                }
+                crate::asyncrt::sleep(RECLAIM_RETRY).await;
             }
         }
         Ok(())
@@ -2463,7 +2481,10 @@ async fn drive_worker(
                     Vec::new()
                 }
                 Wake::Cancelled { cause } => {
-                    if cause == js::CancelCause::Superseded {
+                    if matches!(
+                        cause,
+                        js::CancelCause::Superseded | js::CancelCause::MemoryReset
+                    ) {
                         retire = None;
                     }
                     let started = slot
@@ -2618,11 +2639,14 @@ fn take_cancellation_wake(
 /// samples its own cancellation. `retire` is `None` for an event that began
 /// after the deadline, and once the event has been ended.
 fn retire_wake(retire: Option<&crate::pool::Slot>) -> Option<Wake> {
-    retire
-        .is_some_and(crate::pool::Slot::deadline_forced)
-        .then_some(Wake::Cancelled {
-            cause: js::CancelCause::Superseded,
-        })
+    let slot = retire.filter(|slot| slot.deadline_forced())?;
+    Some(Wake::Cancelled {
+        cause: if slot.memory_reset() {
+            js::CancelCause::MemoryReset
+        } else {
+            js::CancelCause::Superseded
+        },
+    })
 }
 
 /// Arm the retire bell for a wait that nothing else bounds, or hand back the
@@ -2740,7 +2764,8 @@ fn lifecycle_before_budget(
                     js::CancelCause::Moved
                     | js::CancelCause::Restarted
                     | js::CancelCause::Shutdown
-                    | js::CancelCause::Superseded,
+                    | js::CancelCause::Superseded
+                    | js::CancelCause::MemoryReset,
             },
         ) => lifecycle,
         _ => Wake::BackgroundExpired,
@@ -3977,7 +4002,10 @@ async fn drive_cell_inner(
                     (Vec::new(), Vec::new())
                 }
                 Wake::Cancelled { cause } => {
-                    if cause == js::CancelCause::Superseded {
+                    if matches!(
+                        cause,
+                        js::CancelCause::Superseded | js::CancelCause::MemoryReset
+                    ) {
                         retire = None;
                     }
                     let cancelled = slot
