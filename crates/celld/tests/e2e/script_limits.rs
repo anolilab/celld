@@ -307,12 +307,7 @@ fn rows_of(body: &str) -> Vec<String> {
 /// that shared the isolate goes on with its data.
 async fn assert_overrun_in_write_loses_nothing_acknowledged(op: &str, committed: &[&str]) {
     let mut server = start(SMALL_HEAP).await;
-    for value in ["before"] {
-        assert_eq!(
-            server.get_text(&format!("/do/a/insert?v={value}")).await,
-            "inserted"
-        );
-    }
+    assert_eq!(server.get_text("/do/a/insert?v=before").await, "inserted");
     assert_eq!(server.get_text("/do/other/put?v=theirs").await, "stored");
 
     let (status, body) = ask(&server, &format!("/do/a/{op}")).await;
@@ -423,7 +418,7 @@ async fn a_cpu_stop_inside_a_transaction_leaves_no_open_transaction() {
     assert_eq!(status, 200);
     let (status, body) = ask(&server, "/spin-tx").await;
     assert!(status >= 500, "status {status}: {body}");
-    let acknowledged = super::harness::wait_until(
+    super::harness::wait_until(
         "a write acknowledged after the stop",
         std::time::Duration::from_secs(30),
         || async {
@@ -432,15 +427,9 @@ async fn a_cpu_stop_inside_a_transaction_leaves_no_open_transaction() {
         },
     )
     .await;
-    let _ = acknowledged;
-    let rows = |body: String| -> Vec<String> {
-        rows_of(&body)
-            .into_iter()
-            .filter(|row| row == "IN_TX")
-            .collect()
-    };
-    assert!(rows(wait_for_text(&server, "/rows").await).is_empty());
+    let left_open = |body: String| rows_of(&body).contains(&"IN_TX".to_string());
+    assert!(!left_open(wait_for_text(&server, "/rows").await));
     server.kill9();
     server.restart().await;
-    assert!(rows(wait_for_text(&server, "/rows").await).is_empty());
+    assert!(!left_open(wait_for_text(&server, "/rows").await));
 }

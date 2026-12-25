@@ -5208,7 +5208,7 @@ impl Worker {
         };
         let (mut locker, _cells) = inner.lock();
         if inner.script_refusal(&mut locker).is_some() {
-            return ();
+            return;
         }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);

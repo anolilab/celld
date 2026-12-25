@@ -584,10 +584,11 @@ impl Generation {
     /// Free the condemned isolates of the cell pools that have drained, and
     /// retire nothing else. `false` while a cell start holds a pool.
     pub(crate) fn free_drained_cell_pools(&self) -> bool {
-        self.cell_isolates
-            .values()
-            .map(|pool| pool.free_drained())
-            .fold(true, |all, freed| all && freed)
+        let mut all = true;
+        for pool in self.cell_isolates.values() {
+            all &= pool.free_drained();
+        }
+        all
     }
 
     /// The isolates this generation holds right now, for `/state`.
