@@ -27,10 +27,11 @@ pub(super) struct Declared {
     /// key is the same for the whole fleet, so a class check would admit every
     /// database, namespace and queue in it.
     shared: HashSet<String>,
-    /// The scripts its `[[services]]` bindings target.
-    services: HashSet<String>,
-    /// The scripts a Worker Loader delegated to this isolate through its `env`.
-    loader_routes: HashSet<String>,
+    /// What its `[[services]]` bindings target: the script and the entrypoint.
+    services: Vec<(String, Option<String>)>,
+    /// The routes a Worker Loader delegated to this isolate through its `env`:
+    /// the script, the entrypoint and the props, each exactly as delegated.
+    loader_routes: Vec<(String, Option<String>, Vec<u8>)>,
     /// The bucket identities its `r2_buckets` bindings resolve to.
     r2_buckets: HashSet<String>,
     /// The `send_email` bindings: their restrictions are the deployment's, so
@@ -63,12 +64,20 @@ impl Declared {
             services: config
                 .services
                 .iter()
-                .map(|(_, target, _)| target.clone())
+                .map(|(_, target, entrypoint)| (target.clone(), entrypoint.clone()))
                 .collect(),
             loader_routes: config
                 .loader_env
                 .iter()
-                .flat_map(|env| env.routes.iter().map(|route| route.script.clone()))
+                .flat_map(|env| {
+                    env.routes.iter().map(|route| {
+                        (
+                            route.script.clone(),
+                            route.entrypoint.clone(),
+                            route.props.clone(),
+                        )
+                    })
+                })
                 .collect(),
             r2_buckets: config
                 .r2_bindings
@@ -99,13 +108,33 @@ impl Declared {
             .cloned()
     }
 
-    /// Whether the script may call the script `target` as a service: its own
-    /// (the `ctx.exports` loopback), one of its `[[services]]` targets, or one
-    /// a Worker Loader delegated to it.
-    pub(super) fn allows_service(&self, target: &str) -> bool {
+    /// Whether the script may call `entrypoint` of the script `target`, with
+    /// `props`, as a service. Its own script takes any entrypoint and props
+    /// (the `ctx.exports` loopback). Another script takes only what a binding
+    /// names: a `[[services]]` binding's entrypoint with no props, or a route a
+    /// Worker Loader delegated, exactly. An omitted entrypoint is the default
+    /// one.
+    pub(super) fn allows_service(
+        &self,
+        target: &str,
+        entrypoint: Option<&str>,
+        props: &[u8],
+    ) -> bool {
+        let same = |declared: &Option<String>| {
+            declared.as_deref().unwrap_or("default") == entrypoint.unwrap_or("default")
+        };
         target == self.script
-            || self.services.contains(target)
-            || self.loader_routes.contains(target)
+            || (props.is_empty()
+                && self
+                    .services
+                    .iter()
+                    .any(|(script, declared)| script == target && same(declared)))
+            || self
+                .loader_routes
+                .iter()
+                .any(|(script, declared, declared_props)| {
+                    script == target && same(declared) && declared_props == props
+                })
     }
 
     /// Whether the script may use the R2 bucket `bucket`: an identity one of
@@ -160,8 +189,16 @@ pub(super) fn may_address(scope: &mut v8::PinScope, target: &str) -> bool {
 }
 
 /// Refuse a service the script did not declare. Throws and returns `false`.
-pub(super) fn may_call_service(scope: &mut v8::PinScope, target: &str) -> bool {
-    if actor_runtime_state(scope).declared.allows_service(target) {
+pub(super) fn may_call_service(
+    scope: &mut v8::PinScope,
+    target: &str,
+    entrypoint: Option<&str>,
+    props: &[u8],
+) -> bool {
+    if actor_runtime_state(scope)
+        .declared
+        .allows_service(target, entrypoint, props)
+    {
         return true;
     }
     loader_throw(
@@ -491,7 +528,14 @@ mod tests {
                 compat: Compat::default(),
                 ..Default::default()
             })
-            .with_services(vec![("FRIEND".to_string(), "friend".to_string(), None)])
+            .with_services(vec![
+                ("FRIEND".to_string(), "friend".to_string(), None),
+                (
+                    "PUBLIC".to_string(),
+                    "friend".to_string(),
+                    Some("Public".to_string()),
+                ),
+            ])
         }
 
         fn load() -> Worker {
@@ -605,19 +649,103 @@ mod tests {
         #[test]
         fn what_a_script_declared_is_allowed() {
             let declared = Declared::of(&config());
-            assert!(declared.allows_service("friend"));
+            assert!(declared.allows_service("friend", None, &[]));
+            assert!(declared.allows_service("friend", Some("default"), &[]));
+            assert!(declared.allows_service("friend", Some("Public"), &[]));
             assert!(
-                declared.allows_service("caller"),
+                !declared.allows_service("friend", Some("Admin"), &[]),
+                "a binding does not reach another entrypoint of its target"
+            );
+            assert!(
+                !declared.allows_service("friend", None, &[1]),
+                "a binding carries no props of its own"
+            );
+            assert!(!declared.allows_service("Friend", None, &[]));
+            assert!(!declared.allows_service("", None, &[]));
+            assert!(
+                declared.allows_service("caller", Some("Anything"), &[1]),
                 "the ctx.exports loopback"
             );
-            assert!(!declared.allows_service("Friend"));
-            assert!(!declared.allows_service(""));
             assert!(declared.allows_bucket("caller-bucket"));
             assert!(
                 !declared.allows_bucket("MINE"),
                 "a binding name is not an identity"
             );
             assert!(!declared.allows_bucket("other"));
+        }
+
+        #[test]
+        fn a_route_a_loader_delegated_is_allowed_exactly() {
+            use crate::js::{LoaderEnv, LoaderEnvRoute};
+            let config = config().with_loader_env(Some(LoaderEnv {
+                bytes: Vec::new(),
+                routes: vec![LoaderEnvRoute {
+                    script: "delegated".to_string(),
+                    entrypoint: Some("Handler".to_string()),
+                    props: vec![7],
+                }],
+            }));
+            let declared = Declared::of(&config);
+            assert!(declared.allows_service("delegated", Some("Handler"), &[7]));
+            assert!(!declared.allows_service("delegated", Some("Handler"), &[8]));
+            assert!(!declared.allows_service("delegated", Some("Handler"), &[]));
+            assert!(!declared.allows_service("delegated", Some("Other"), &[7]));
+            assert!(!declared.allows_service("delegated", None, &[7]));
+        }
+
+        #[test]
+        fn a_declared_service_is_called_only_at_the_entrypoint_its_binding_names() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                let out = worker.eval_internal_for_test(
+                    r#"
+                    try {
+                      __celld.__svc_rpc("friend", "Admin", "[]", null, undefined);
+                      return "reached";
+                    } catch (error) {
+                      return String(error.message ?? error);
+                    }
+                    "#,
+                );
+                assert!(out.contains("is not bound in this Worker"), "{out}");
+            });
+        }
+
+        #[test]
+        fn a_write_or_upload_of_another_bucket_is_not_continued() {
+            on_engine_thread(|| {
+                let mut worker = load();
+                crate::js::r2_ops::own_for_test(9_001, "theirs");
+                crate::js::r2_ops::own_for_test(9_002, "caller-bucket");
+                let out = worker.eval_internal_for_test(
+                    r#"
+                    const out = [];
+                    const ops = {
+                      putChunk: (id) => __celld.__r2_put_chunk(id, new Uint8Array(0)),
+                      putEnd: (id) => __celld.__r2_put_end(id, false),
+                      mpPart: (id) => __celld.__r2_mp_part(id, 1, new Uint8Array(0)),
+                      mpComplete: (id) => __celld.__r2_mp_complete(id, "[]"),
+                      mpAbort: (id) => __celld.__r2_mp_abort(id),
+                    };
+                    for (const [name, run] of Object.entries(ops)) {
+                      for (const id of [9001, 9002]) {
+                        try { run(id); out.push(name + id + ": continued"); }
+                        catch (error) { out.push(name + id + ": " + String(error.message ?? error)); }
+                      }
+                    }
+                    return out.join("\n");
+                    "#,
+                );
+                for op in ["putChunk", "putEnd", "mpPart", "mpComplete", "mpAbort"] {
+                    assert!(
+                        out.contains(&format!(
+                            "{op}9001: R2 bucket \"theirs\" is not bound in this Worker"
+                        )),
+                        "{out}"
+                    );
+                    assert!(out.contains(&format!("{op}9002: continued")), "{out}");
+                }
+            });
         }
 
         #[test]

@@ -7407,10 +7407,11 @@ fn op_svc_rpc(
         return loader_throw(scope, &error);
     }
     let script = args.get(0).to_rust_string_lossy(scope);
-    if !scoping::may_call_service(scope, &script) {
+    let entrypoint = args.get(1).to_rust_string_lossy(scope);
+    let props = view_bytes(args.get(4)).unwrap_or_default();
+    if !scoping::may_call_service(scope, &script, Some(&entrypoint), &props) {
         return;
     }
-    let entrypoint = args.get(1).to_rust_string_lossy(scope);
     let path = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(path) => path,
         Err(error) => return loader_throw(scope, &format!("service RPC path is invalid: {error}")),
@@ -7424,7 +7425,6 @@ fn op_svc_rpc(
             args: view_bytes(call_args).unwrap_or_default(),
         }
     };
-    let props = view_bytes(args.get(4)).unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let request = SvcRpcReq {
@@ -7476,9 +7476,6 @@ fn op_svc_call_impl(
         return loader_throw(scope, &error);
     }
     let script = args.get(0).to_rust_string_lossy(scope);
-    if !scoping::may_call_service(scope, &script) {
-        return;
-    }
     let url = args.get(1).to_rust_string_lossy(scope);
     let method = args.get(2).to_rust_string_lossy(scope);
     let stream_arg = args.get(5);
@@ -7490,6 +7487,18 @@ fn op_svc_call_impl(
             name: entrypoint_arg.to_rust_string_lossy(scope),
             props,
         });
+    if !scoping::may_call_service(
+        scope,
+        &script,
+        entrypoint
+            .as_ref()
+            .map(|entrypoint| entrypoint.name.as_str()),
+        entrypoint
+            .as_ref()
+            .map_or(&[], |entrypoint| &entrypoint.props),
+    ) {
+        return;
+    }
     let body = if stream_arg.is_number() {
         RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
     } else {
@@ -7924,7 +7933,7 @@ fn op_loader_load(
             // from application code: only a service the loading Worker may call
             // can be handed on to the loaded one.
             let route_script = script_value.to_rust_string_lossy(scope);
-            if !scoping::may_call_service(scope, &route_script) {
+            if !scoping::may_call_service(scope, &route_script, entrypoint.as_deref(), &props) {
                 return;
             }
             total_size = total_size.saturating_add(props.len());
@@ -7969,9 +7978,6 @@ fn op_loader_load(
                 )
             }
         };
-        if !scoping::may_call_service(scope, &route.script) {
-            return;
-        }
         let props = match view_bytes(outbound_props) {
             Some(props) => props,
             None => {
@@ -7991,6 +7997,18 @@ fn op_loader_load(
                 )
             }
         };
+        if !scoping::may_call_service(
+            scope,
+            &route.script,
+            entrypoint
+                .as_ref()
+                .map(|entrypoint| entrypoint.name.as_str()),
+            entrypoint
+                .as_ref()
+                .map_or(&[], |entrypoint| &entrypoint.props),
+        ) {
+            return;
+        }
         EgressPolicy::Broker(OutboundBroker {
             generation,
             script: route.script,

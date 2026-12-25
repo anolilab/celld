@@ -252,9 +252,12 @@ pub(super) fn op_r2_put_begin(
     let key = args.get(1).to_rust_string_lossy(scope);
     let request_json = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
+        let owner = bucket_name.clone();
         let put = open_put(bucket_name, key, &request_json)?;
         reap_puts();
+        forget_closed_owners();
         let put_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        owners().lock().unwrap().insert(put_id, owner);
         puts()
             .lock()
             .unwrap()
@@ -273,6 +276,9 @@ pub(super) fn op_r2_put_chunk(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let put_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, put_id) {
+        return;
+    }
     let chunk = view_bytes(args.get(1));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
@@ -303,6 +309,9 @@ pub(super) fn op_r2_put_end(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let put_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, put_id) {
+        return;
+    }
     let abort = args.get(1).boolean_value(scope);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
@@ -381,6 +390,37 @@ static UPLOADS: OnceLock<Open<UploadEntry>> = OnceLock::new();
 /// one deployment-global id space across that node's isolates.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The bucket each open streaming write and multipart upload belongs to, by
+/// host id. The ids count up and one registry serves every script on the node,
+/// so an op that continues one checks its bucket against what the caller
+/// declared before it touches the entry.
+fn owners() -> &'static std::sync::Mutex<HashMap<u64, String>> {
+    static OWNERS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, String>>> =
+        std::sync::OnceLock::new();
+    OWNERS.get_or_init(Default::default)
+}
+
+/// Record `bucket` as the owner of `id`, as an open write or upload does.
+#[cfg(test)]
+pub(crate) fn own_for_test(id: u64, bucket: &str) {
+    owners().lock().unwrap().insert(id, bucket.to_string());
+}
+
+/// Whether the caller may continue the write or upload `id`. An id nothing
+/// holds is left to the op, which answers that it is not open.
+fn may_continue(scope: &mut v8::PinScope, id: u64) -> bool {
+    let bucket = owners().lock().unwrap().get(&id).cloned();
+    bucket.is_none_or(|bucket| super::scoping::may_use_bucket(scope, &bucket))
+}
+
+/// Forget the owner of every id no registry holds any more.
+fn forget_closed_owners() {
+    let open = |id: &u64| {
+        puts().lock().unwrap().contains_key(id) || uploads().lock().unwrap().contains_key(id)
+    };
+    owners().lock().unwrap().retain(|id, _| open(id));
+}
+
 fn uploads() -> &'static Open<UploadEntry> {
     UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -445,7 +485,12 @@ pub(super) fn op_r2_mp_begin(
             .begin_multipart(&blob_key(&bucket_name, &key), &envelope.write())
             .await
             .map_err(|error| error.to_string())?;
+        forget_closed_owners();
         let upload_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        owners()
+            .lock()
+            .unwrap()
+            .insert(upload_id, bucket_name.clone());
         uploads().lock().unwrap().insert(
             upload_id,
             Arc::new(tokio::sync::Mutex::new(UploadEntry {
@@ -517,6 +562,9 @@ pub(super) fn op_r2_mp_part(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, upload_id) {
+        return;
+    }
     let part_number = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u32;
     let bytes = view_bytes(args.get(2));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -582,6 +630,9 @@ pub(super) fn op_r2_mp_complete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, upload_id) {
+        return;
+    }
     let claimed = serde_json::from_str::<Vec<u32>>(&args.get(1).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 multipart part list: {error}"));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -662,6 +713,9 @@ pub(super) fn op_r2_mp_abort(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, upload_id) {
+        return;
+    }
     let gate = uploads()
         .lock()
         .unwrap()
