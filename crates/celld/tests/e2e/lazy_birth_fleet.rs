@@ -1508,11 +1508,14 @@ async fn s10_a_bucket_that_refuses_for_a_minute_loses_no_acknowledged_grant() {
         let cut_at = Instant::now();
         assert_eq!(acknowledged.len(), 5);
         tokio::time::sleep(Duration::from_secs(60).saturating_sub(cut_at.elapsed())).await;
-        // No object of a cell was written while the bucket refused, and no
-        // record was released.
+        // No LTX of a cell was written while the bucket refused, and no record was
+        // released. The claim marker of a `shadow` claim is under `ltx/` and was
+        // written with its record, before the cut.
         let cells = fleet.keys("cells/").await;
         assert!(
-            cells.iter().all(|key| !key.contains("/ltx/")),
+            cells
+                .iter()
+                .all(|key| !key.contains("/ltx/") || key.ends_with("/ltx/claim.json")),
             "an object of a cell was written: {cells:?}"
         );
         for key in cells.iter().filter(|key| key.ends_with("/own.json")) {
@@ -2777,4 +2780,550 @@ async fn a_birth_form_record_without_a_grant_is_refused_over_a_lost_claim() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// P3 over a claim whose writes are only in a node bundle.
+///
+/// The fleet claims the id of a session S that never granted it (epoch 2). The
+/// claiming node Z acknowledges writes that no drain has put under the cell yet
+/// (a healthy ensemble tiers them in a node bundle, so `cells/<id>/ltx/` is
+/// empty). Z's record is lost and S's late birth-form write applies over the
+/// hole. Nothing evicts, restarts or recovers. A reader Y then asks for the cell
+/// while Z still serves it. The test reports who ran the cell, at which epoch,
+/// what each node answered, and for how long.
+/// How long the watch of a lost claim goes on after the event that ends it: longer
+/// than the hold of a refused cell (10 s), so a second node that refuses is seen
+/// asking again after the hold, not only inside it.
+const WATCH_PAST_HOLD_MS: u128 = 15_000;
+
+struct Arm {
+    /// The mode of S, the reader and the spare node.
+    others: &'static str,
+    /// The mode of Z, the node that claims the id.
+    z: &'static str,
+    /// Ids carry a session tag (`CELLD_TEST_TAGGED_IDS`).
+    tagged: bool,
+    /// S's late birth-form write follows the loss of Z's record.
+    late: bool,
+    /// An object is put under `cells/<id>/ltx/e2/` before the loss: the control
+    /// that shows P3 refuses when it can see LTX.
+    plant_ltx: bool,
+}
+
+impl Arm {
+    fn label(&self) -> String {
+        format!(
+            "others={} z={} tagged={} late={} plant={}",
+            self.others, self.z, self.tagged, self.late, self.plant_ltx
+        )
+    }
+}
+
+struct LostClaim {
+    /// The counter after Z's acknowledged writes.
+    acknowledged: u64,
+    /// `(ms after the loss, node, answer)` for Z (node 1) and the reader (node 2).
+    answers: Vec<(u128, usize, Result<u64, String>)>,
+    first_ltx_ms: Option<u128>,
+    /// The first moment a node that had answered stopped answering.
+    stopped: Option<(usize, u128)>,
+    record: Value,
+    ltx_at_late_write: usize,
+    /// Objects under the cell's LTX prefix at the end, by epoch directory.
+    ltx_at_end: std::collections::BTreeMap<String, usize>,
+    /// `(node, epoch)` of every `cell runtime published` line for the cell.
+    activations: Vec<(usize, String)>,
+    p3_refusals: u64,
+    /// Lines of each node's log about the cell that are not routing noise.
+    logs: Vec<(usize, Vec<String>)>,
+}
+
+fn watch_limit() -> Duration {
+    Duration::from_secs(
+        std::env::var("LAZY_FLEET_P3_WATCH_S")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(120),
+    )
+}
+
+async fn lost_claim_run(arm: &Arm) -> Option<LostClaim> {
+    let env_of = |mode: &'static str| -> &'static [(&'static str, &'static str)] {
+        let env: Vec<(&str, &str)> = [
+            Some(("CELLD_LAZY_BIRTH", mode)),
+            arm.tagged.then_some(("CELLD_TEST_TAGGED_IDS", "1")),
+            Some(("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Box::leak(env.into_boxed_slice())
+    };
+    // Node 0 is S, node 1 is Z, node 2 is the reader Y, node 3 is spare for the
+    // ensembles.
+    let (others, z) = (env_of(arm.others), env_of(arm.z));
+    let mut fleet = Fleet::start_each("do-ids", &[others, z, others, others]).await?;
+    let label = arm.label();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result = out.clone();
+    let body = async {
+        wait_until("an ensemble", Duration::from_secs(90), || async {
+            let lease = fleet.object("nodes/lazy-0.json").await?;
+            (lease["log"]["state"] == "open"
+                && !lease["log"]["ensemble"].as_array()?.is_empty()
+                && (arm.others == "off" || !lease["session"].is_null()))
+            .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let ids = mint(&fleet, 3).await;
+        let tag = ids[0][..16].to_string();
+        let claimed = ids[0].clone();
+        // S is gone before it decides anything.
+        fleet.nodes[0].kill();
+        let record_key = format!("cells/Cell:{claimed}/own.json");
+        let ltx_prefix = format!("cells/Cell:{claimed}/ltx/");
+        // The survivors serve a cell each. Their first appends fail against the
+        // dead member, which degrades the ensemble (acks through the bucket); the
+        // maintenance pass then recruits the live peers. The id is asked for only
+        // after that repair: with a healthy, active ensemble the claim's writes are
+        // acknowledged through the followers and tiered in a bundle, and nothing
+        // goes under the cell until a drain.
+        for node in [1, 2, 3] {
+            fleet.get_json(node, "/spawn?n=2").await.expect("warm up");
+        }
+        wait_until(
+            "the survivors' ensembles to drop the dead node and repair",
+            Duration::from_secs(120),
+            || async {
+                for node in [1, 2, 3] {
+                    let lease = fleet.object(&format!("nodes/lazy-{node}.json")).await?;
+                    let ensemble = lease["log"]["ensemble"].as_array()?;
+                    if ensemble.is_empty()
+                        || ensemble.iter().any(|member| member == "lazy-0")
+                        || lease["log"]["state"] != "open"
+                    {
+                        return None;
+                    }
+                    if lease["log"]["active"] != true {
+                        // A write after the repair activates the new ensemble.
+                        let _ = fleet.get_json(node, "/spawn?n=1").await;
+                        return None;
+                    }
+                }
+                Some(())
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Z claims the id; it is asked alone, so that it is the claiming node.
+        wait_until("Z to claim the id", Duration::from_secs(180), || async {
+            fleet.get_json(1, &format!("/bump?id={claimed}")).await?["n"].as_u64()
+        })
+        .await;
+        let claim = fleet.object(&record_key).await.expect("the claim's record");
+        assert_eq!(claim["node"], "lazy-1", "{claim}");
+        eprintln!("[{label}] the claim: {claim}");
+        let mut acknowledged = 0;
+        for _ in 0..4 {
+            let out = fleet
+                .get_json(1, &format!("/bump?id={claimed}"))
+                .await
+                .expect("Z acknowledges");
+            acknowledged = out["n"].as_u64().unwrap();
+        }
+        // The marker is under `ltx/` from the claim on: it is no LTX, and the claim
+        // of a node in `read` has none, because the chunk is its trace.
+        let early = fleet.keys(&ltx_prefix).await;
+        let (markers, ltx): (Vec<_>, Vec<_>) = early
+            .iter()
+            .partition(|key| key.ends_with("/ltx/claim.json"));
+        assert!(
+            ltx.is_empty(),
+            "a drain already put LTX under the cell, so the sequence did not start: {early:?}"
+        );
+        assert_eq!(
+            markers.len(),
+            usize::from(arm.z != "read"),
+            "[{label}] the claim marker: {early:?}"
+        );
+        if arm.plant_ltx {
+            fleet
+                .bucket
+                .put(
+                    &format!("{ltx_prefix}e2/0000/0000000000000001-0000000000000001.ltx"),
+                    b"x".to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        // The record of the claim is lost; S's late birth-form write applies.
+        let began = Instant::now();
+        delete_records(&fleet, std::slice::from_ref(&claimed)).await;
+        if arm.late {
+            let late = serde_json::json!({
+                "node": "lazy-0", "epoch": 1, "by": tag, "birth": true,
+            });
+            fleet
+                .bucket
+                .put_cas(&record_key, serde_json::to_vec(&late).unwrap(), None)
+                .await
+                .unwrap()
+                .expect("the late create-only write applies");
+        }
+        // The claim marker is under the prefix from the claim on, and is no LTX.
+        let ltx_keys = |keys: Vec<String>| -> Vec<String> {
+            keys.into_iter()
+                .filter(|key| !key.ends_with("/ltx/claim.json"))
+                .collect()
+        };
+        let ltx_at_late_write = ltx_keys(fleet.keys(&ltx_prefix).await).len();
+        // Nothing respawns. Z and the reader are asked every half second and every
+        // answer is kept, errors too. The watch ends `WATCH_PAST_HOLD_MS` after the
+        // first LTX appears under the cell (the marker is not LTX), or after a node
+        // that answered stops, or at the limit.
+        let mut answers = Vec::new();
+        let mut first_ltx_ms = None;
+        let mut stopped: Option<(usize, u128)> = None;
+        let mut errors = [0usize; 3];
+        let mut answered = [false; 3];
+        let mut end_at: Option<u128> = None;
+        while began.elapsed() < watch_limit() {
+            for node in [1usize, 2] {
+                let response = fleet
+                    .client
+                    .get(format!("{}/bump?id={claimed}", fleet.nodes[node].public))
+                    .send()
+                    .await;
+                let answer = match response {
+                    Ok(response) if response.status().is_success() => {
+                        Ok(response.json::<Value>().await.unwrap()["n"]
+                            .as_u64()
+                            .unwrap())
+                    }
+                    Ok(response) => Err(format!("status {}", response.status().as_u16())),
+                    Err(error) => Err(format!("transport {error}")),
+                };
+                if answer.is_ok() {
+                    answered[node] = true;
+                    errors[node] = 0;
+                } else {
+                    errors[node] += 1;
+                }
+                if answered[node] && errors[node] == 6 && stopped.is_none() {
+                    stopped = Some((node, began.elapsed().as_millis()));
+                    end_at = Some(began.elapsed().as_millis() + WATCH_PAST_HOLD_MS);
+                }
+                answers.push((began.elapsed().as_millis(), node, answer));
+            }
+            if first_ltx_ms.is_none() && !ltx_keys(fleet.keys(&ltx_prefix).await).is_empty() {
+                first_ltx_ms = Some(began.elapsed().as_millis());
+                end_at.get_or_insert(began.elapsed().as_millis() + WATCH_PAST_HOLD_MS);
+            }
+            if end_at.is_some_and(|end| began.elapsed().as_millis() > end) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let record = fleet.object(&record_key).await.unwrap_or(Value::Null);
+        let mut ltx_at_end = std::collections::BTreeMap::new();
+        for key in ltx_keys(fleet.keys(&ltx_prefix).await) {
+            let dir = key[ltx_prefix.len()..]
+                .split('/')
+                .next()
+                .unwrap_or("?")
+                .to_string();
+            *ltx_at_end.entry(dir).or_insert(0) += 1;
+        }
+        let mut logs = Vec::new();
+        let mut activations = Vec::new();
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let lines: Vec<String> = node
+                .log()
+                .lines()
+                .filter(|line| line.contains(&claimed))
+                .map(str::to_string)
+                .collect();
+            for line in lines
+                .iter()
+                .filter(|line| line.contains("cell runtime published"))
+            {
+                let epoch = line
+                    .split("epoch=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .unwrap_or("?");
+                activations.push((index, epoch.to_string()));
+            }
+            let quiet = lines
+                .into_iter()
+                .filter(|line| !line.contains("unreachable") && !line.contains("remote_route"))
+                .map(|line| line.chars().take(300).collect())
+                .collect();
+            logs.push((index, quiet));
+        }
+        let mut p3_refusals = 0;
+        for node in &fleet.nodes {
+            if let Some(state) = node.try_state(&fleet.client).await {
+                p3_refusals += state["storage_counters"]["lazy_birth_session"]["p3_refusals"]
+                    .as_u64()
+                    .unwrap_or(0);
+            }
+        }
+        *result.lock().unwrap() = Some(LostClaim {
+            acknowledged,
+            answers,
+            first_ltx_ms,
+            stopped,
+            record,
+            ltx_at_late_write,
+            ltx_at_end,
+            activations,
+            p3_refusals,
+            logs,
+        });
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    if let Ok(dir) = std::env::var("LAZY_FLEET_KEEP_LOGS") {
+        let name = label.replace([' ', '='], "_");
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let _ = std::fs::write(format!("{dir}/p3-{name}-node-{index}.log"), node.log());
+        }
+    }
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    let value = out.lock().unwrap().take();
+    value
+}
+
+fn report_lost_claim(label: &str, run: &LostClaim) {
+    eprintln!(
+        "[{label}] Z acknowledged n={}; LTX at the late write {}; first LTX at {:?} ms; a node stopped answering: {:?}",
+        run.acknowledged, run.ltx_at_late_write, run.first_ltx_ms, run.stopped
+    );
+    eprintln!("[{label}] record at the end: {}", run.record);
+    eprintln!(
+        "[{label}] LTX under the cell at the end, by directory: {:?}",
+        run.ltx_at_end
+    );
+    eprintln!(
+        "[{label}] nodes that ran the cell (node, epoch): {:?}; P3 refusals counted: {}",
+        run.activations, run.p3_refusals
+    );
+    // The timeline per node, in runs of the same kind of answer.
+    for node in [1usize, 2] {
+        let mut runs: Vec<(u128, u128, usize, String, String, String)> = Vec::new();
+        for (ms, _, answer) in run.answers.iter().filter(|(_, who, _)| *who == node) {
+            let text = match answer {
+                Ok(n) => format!("n={n}"),
+                Err(error) => error.chars().take(60).collect(),
+            };
+            let kind = if answer.is_ok() { "ok" } else { text.as_str() };
+            match runs.last_mut() {
+                Some(last) if last.3 == kind => {
+                    last.1 = *ms;
+                    last.2 += 1;
+                    last.4 = text;
+                }
+                _ => runs.push((*ms, *ms, 1, kind.to_string(), text.clone(), text)),
+            }
+        }
+        for (from, to, count, kind, last, first) in runs {
+            eprintln!(
+                "[{label}]   node {node}: +{from}..{to} ms {count}x {kind} (first {first}, last {last})"
+            );
+        }
+    }
+    for (index, lines) in &run.logs {
+        for line in lines.iter().take(4) {
+            eprintln!("[{label}] log node {index}: {line}");
+        }
+    }
+}
+
+/// One writer: every answer continues the acknowledged counter, and only Z ran
+/// the cell.
+fn assert_one_writer(label: &str, run: &LostClaim) {
+    let mut expect = run.acknowledged;
+    for (ms, node, answer) in &run.answers {
+        let Ok(n) = answer else { continue };
+        expect += 1;
+        assert_eq!(
+            *n, expect,
+            "[{label}] +{ms} ms: node {node} answered {n}; a single writer would give {expect}"
+        );
+    }
+    let runners: std::collections::BTreeSet<usize> =
+        run.activations.iter().map(|(node, _)| *node).collect();
+    assert_eq!(
+        runners,
+        std::collections::BTreeSet::from([1]),
+        "[{label}] the cell ran on {:?}",
+        run.activations
+    );
+}
+
+async fn lost_claim_test(arm: Arm) {
+    let Some(run) = lost_claim_run(&arm).await else {
+        return;
+    };
+    let label = arm.label();
+    report_lost_claim(&label, &run);
+    assert_one_writer(&label, &run);
+}
+
+/// Every node in `read`. Z's claim writes its mark in the chunk of S's session
+/// before it acts, so the reader refuses by the chunk (`session_take.rs`, "a record
+/// of the session over a taken cell") whatever LTX says.
+#[tokio::test]
+async fn a_claim_in_a_bundle_is_not_taken_again_over_a_late_birth_record() {
+    lost_claim_test(Arm {
+        others: "read",
+        z: "read",
+        tagged: true,
+        late: true,
+        plant_ltx: false,
+    })
+    .await;
+}
+
+/// Z has the flag off: it claims on the standard path with no mark in the chunk
+/// (a lease without the capability turns every first-form claim into a standard
+/// one). It writes the claim marker, so the reader, which is in `read`, refuses
+/// the cell although nothing is under `ltx/e<N>`.
+#[tokio::test]
+async fn a_claim_by_a_node_without_the_flag_is_not_taken_again_over_a_late_birth_record() {
+    lost_claim_test(Arm {
+        others: "read",
+        z: "off",
+        tagged: true,
+        late: true,
+        plant_ltx: false,
+    })
+    .await;
+}
+
+/// The same as above with an object under the cell's LTX prefix: P3 sees it and
+/// refuses. This isolates the missing LTX as the cause of the take-over.
+#[tokio::test]
+async fn a_claim_by_a_node_without_the_flag_is_refused_when_its_ltx_is_listed() {
+    lost_claim_test(Arm {
+        others: "read",
+        z: "off",
+        tagged: true,
+        late: true,
+        plant_ltx: true,
+    })
+    .await;
+}
+
+/// The standard path in every node, ids without a tag: the record of the claim is
+/// lost and nobody writes a late one. The marker is the trace that the second node
+/// finds, so it refuses the cell and only Z runs it (#180).
+#[tokio::test]
+async fn the_standard_path_over_a_lost_record_of_a_claim_in_a_bundle() {
+    lost_claim_test(Arm {
+        others: "off",
+        z: "off",
+        tagged: false,
+        late: false,
+        plant_ltx: false,
+    })
+    .await;
+}
+
+// ---- the claim marker of a later claim ----
+
+/// Whether the claim marker of the cell is in the bucket.
+async fn has_claim_marker(fleet: &Fleet, id: &str) -> bool {
+    fleet
+        .keys(&format!("cells/Cell:{id}/ltx/"))
+        .await
+        .iter()
+        .any(|key| key.ends_with("/ltx/claim.json"))
+}
+
+/// A cell that a `read` session granted has no marker at its first claim, because
+/// the chunk is its trace; a first claim that is entered in the taken table has
+/// none either. The claim of such a cell by another node after its owner died or
+/// stopped can write one, and a node does not serve a granted cell while it
+/// cannot.
+#[tokio::test]
+async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_kill() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let granted = spawn_agents(&fleet, 1).await.remove(0);
+        let unborn = mint(&fleet, 1).await.remove(0);
+        assert!(
+            !has_claim_marker(&fleet, &granted).await,
+            "a granted first claim wrote a marker"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fleet.nodes[0].kill();
+        answer_through_peers(&fleet, &granted, Duration::from_secs(180)).await;
+        assert!(
+            has_claim_marker(&fleet, &granted).await,
+            "the takeover of a granted cell after a kill wrote no marker"
+        );
+        // The taken table: a peer claims the id that the session never used.
+        answer_through_peers(&fleet, &unborn, Duration::from_secs(180)).await;
+        assert!(
+            !has_claim_marker(&fleet, &unborn).await,
+            "a first claim entered in the taken table wrote a marker"
+        );
+        let record = fleet
+            .object(&format!("cells/Cell:{unborn}/own.json"))
+            .await
+            .expect("the record");
+        assert!(record["nonce"].is_string(), "{record}");
+        let owner = record["node"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("lazy-")
+            .parse::<usize>()
+            .unwrap();
+        fleet.nodes[owner].stop();
+        let other = 3 - owner;
+        wait_until(
+            "the other peer to claim it",
+            Duration::from_secs(120),
+            || async { fleet.get_json(other, &format!("/bump?id={unborn}")).await },
+        )
+        .await;
+        assert!(
+            has_claim_marker(&fleet, &unborn).await,
+            "the claim of a taken-table cell after its owner stopped wrote no marker"
+        );
+        fleet
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_stop() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let granted = spawn_agents(&fleet, 1).await.remove(0);
+        assert!(
+            !has_claim_marker(&fleet, &granted).await,
+            "a granted first claim wrote a marker"
+        );
+        fleet.nodes[0].stop();
+        answer_through_peers(&fleet, &granted, Duration::from_secs(180)).await;
+        assert!(
+            has_claim_marker(&fleet, &granted).await,
+            "the claim of a granted cell after its minter stopped wrote no marker"
+        );
+        fleet
+    })
+    .await;
 }

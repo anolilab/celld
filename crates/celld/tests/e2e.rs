@@ -6,6 +6,7 @@ mod e2e {
     pub mod assets_binding;
     pub mod body_clone;
     pub mod boot_recovery_kill;
+    pub mod boot_stack;
     pub mod burst_lease;
     pub mod claim_provenance;
     pub mod client_streams;

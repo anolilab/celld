@@ -1,11 +1,11 @@
 //! The ownership protocol with the claim marker, explored exhaustively.
 //!
-//! This model describes the target protocol: a first claim writes the record,
-//! then the marker `cells/<cell>/ltx/claim.json` with the same nonce, and the
-//! cell acts only after the marker. The shipped code implements the reader side
-//! of it (the checks, the three answers of the listing, the two record fields);
-//! the writer that originates `claim` and backfills the marker follows, and the
-//! model is what that work is checked against.
+//! This model describes the protocol of the code: a first claim writes the
+//! record, then the marker `cells/<cell>/ltx/claim.json` with the same nonce, and
+//! the cell acts only after the marker. The shell implements it (the writer, the
+//! checks, the three answers of the listing, the two record fields), and takes the
+//! decisions of `claim_marker` that this model takes. The claims of a session's
+//! ids, whose trace is its chunk, are in `lazy_birth_model`.
 //!
 //! Each node is the real decision core: a [`State`] fed through [`on_event`]
 //! with no change to what it decides. This module models only the effects the
@@ -108,8 +108,9 @@
 //!   lifecycle rule and a partial copy are outside it: `losses` loses the record
 //!   only, the case the marker is for.
 //! - The session chunk, the birth-form record and the guard that reads it have
-//!   their own model (`lazy_birth_model`), which does not carry the marker.
-//!   Those claims write no marker, and are not driven here.
+//!   their own model (`lazy_birth_model`), which carries the marker for the takers
+//!   that claim on the standard path. The claims whose trace is the chunk write no
+//!   marker, and are not driven here.
 
 use crate::claim_marker::{self as marker, Confirm, MarkerRead, Marks, Need};
 use crate::explorer::{Model, Step, Violation};
@@ -672,6 +673,9 @@ impl Ownership {
                 marker::finished(nonce, applied, &Self::marker_read(world)) == Confirm::Proven
             }
             Confirm::Refuse => self.cfg.mutant == ShellMutant::MarkerNotCompared,
+            // Never read from a marker that exists or does not: only a rejected
+            // write that left nothing behind, which this store does not do.
+            Confirm::Unsettled => false,
         };
         if proven {
             Ok(())
@@ -742,13 +746,13 @@ impl Ownership {
                             self.check_marker(world, node, &nonce, labels)?;
                             marker::promoted(&marks, true)
                         }
-                        Need::Nothing if marks.marked => marker::promoted(&marks, false),
+                        Need::Nothing => marker::promoted(&marks, false),
                         // A record that names neither field: this build writes
                         // the marker if it is absent, and then says so.
-                        Need::Nothing if self.cfg.mutant == ShellMutant::SkipBackfill => {
+                        Need::Backfill if self.cfg.mutant == ShellMutant::SkipBackfill => {
                             Marks::default()
                         }
-                        Need::Nothing => {
+                        Need::Backfill => {
                             if world.store.marker.is_none() {
                                 world.store.marker = Some(world.ghost.next_nonce);
                                 world.ghost.next_nonce += 1;

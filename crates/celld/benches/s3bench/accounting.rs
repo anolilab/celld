@@ -133,7 +133,9 @@ pub fn family(key: &str) -> String {
     }
     match top {
         "cells" => match rest.get(1) {
-            // cells/<cell>/<what>/...: the cell id is skipped.
+            // cells/<cell>/<what>/...: the cell id is skipped. The claim marker sits
+            // under `ltx/` and is no LTX, so its requests are a family of their own.
+            Some(&"ltx") if rest.get(2) == Some(&"claim.json") => "cells/*/claim".to_owned(),
             Some(&"ltx") => "cells/*/ltx".to_owned(),
             Some(what) => format!("cells/*/{what}"),
             None => "cells/".to_owned(),
@@ -1101,6 +1103,7 @@ mod tests {
         for (key, want) in [
             ("", "bucket/"),
             ("cells/a/ltx/1", "cells/*/ltx"),
+            ("cells/a/ltx/claim.json", "cells/*/claim"),
             ("cells/b/own.json", "cells/*/own.json"),
             ("cells/c", "cells/"),
             ("log/n0/bundle/e1.ltxb", "log/*/bundle"),

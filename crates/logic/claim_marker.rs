@@ -80,18 +80,21 @@ pub struct Marks {
 /// What a claim over a record must do before its compare-and-swap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// Nothing: the record says that proof exists, or it is a record of an
-    /// older binary that names neither field.
+    /// Nothing: the record says that proof exists.
     Nothing,
     /// Read the marker and compare it with this nonce.
     Marker(String),
+    /// The record names neither field: an older binary wrote it, or a claim whose
+    /// proof is in a session's chunk. Write the marker create-only, whatever is
+    /// there already, unless the chunk is the proof; the claim then says `marked`.
+    Backfill,
 }
 
 pub fn need(marks: &Marks) -> Need {
     match (&marks.claim, marks.marked) {
         (_, true) => Need::Nothing,
         (Some(nonce), false) => Need::Marker(nonce.clone()),
-        (None, false) => Need::Nothing,
+        (None, false) => Need::Backfill,
     }
 }
 
@@ -112,6 +115,10 @@ pub enum Confirm {
     /// The marker holds another nonce: the record is not the claim that the
     /// marker proves, so the cell is refused.
     Refuse,
+    /// The create-only write was rejected and the marker is not there: a
+    /// rejection that says nothing (a conflict that is not "exists"). Nothing is
+    /// proven and nothing is lost, so the step is tried again.
+    Unsettled,
 }
 
 pub fn confirm(nonce: &str, read: &MarkerRead) -> Confirm {
@@ -124,14 +131,15 @@ pub fn confirm(nonce: &str, read: &MarkerRead) -> Confirm {
 
 /// The create-only write of the marker finished. Applied, it holds the nonce.
 /// Rejected, the object exists, and the read that follows says whose it is.
-/// An absent object after a rejection says nothing, and is no proof.
+/// An absent object after a rejection says nothing: it is no proof and no loss.
 pub fn finished(nonce: &str, applied: bool, read_after: &MarkerRead) -> Confirm {
     if applied {
         return Confirm::Proven;
     }
     match read_after {
         MarkerRead::Holds(held) if held == nonce => Confirm::Proven,
-        MarkerRead::Holds(_) | MarkerRead::Absent => Confirm::Refuse,
+        MarkerRead::Holds(_) => Confirm::Refuse,
+        MarkerRead::Absent => Confirm::Unsettled,
     }
 }
 
@@ -191,7 +199,7 @@ mod tests {
                 marked,
             })
         };
-        assert_eq!(nothing(None, false), Need::Nothing, "an older binary");
+        assert_eq!(nothing(None, false), Need::Backfill, "an older binary");
         assert_eq!(nothing(None, true), Need::Nothing);
         assert_eq!(nothing(Some("n"), true), Need::Nothing);
         assert_eq!(nothing(Some("n"), false), Need::Marker("n".into()));
@@ -218,7 +226,11 @@ mod tests {
             finished("n", false, &MarkerRead::Holds("m".into())),
             Confirm::Refuse
         );
-        assert_eq!(finished("n", false, &MarkerRead::Absent), Confirm::Refuse);
+        assert_eq!(
+            finished("n", false, &MarkerRead::Absent),
+            Confirm::Unsettled,
+            "a rejection that left nothing behind is not a loss"
+        );
     }
 
     #[test]

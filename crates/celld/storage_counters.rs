@@ -13,6 +13,29 @@ static CLAIMS: AtomicU64 = AtomicU64::new(0);
 static FIRST_CLAIMS: AtomicU64 = AtomicU64::new(0);
 static EVICTIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static CAPTURES_REFUSED: AtomicU64 = AtomicU64::new(0);
+static MARKERS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// What the claim marker's writer did, by what it found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkerEvent {
+    /// The marker of a first claim was written after its record.
+    Written,
+    /// A claim over a record that carries `claim` wrote the marker that its
+    /// claimer had not.
+    Finished,
+    /// A claim over a record that names neither field wrote the marker.
+    Backfilled,
+    /// A claim read the marker of a record that carries `claim`.
+    Read,
+    /// The marker held another claim, and the cell was refused.
+    Refused,
+    /// A backfill failed, and the claim went on without `marked`.
+    BackfillFailed,
+}
+
+pub(crate) fn marker_event(event: MarkerEvent) {
+    MARKERS[event as usize].fetch_add(1, Ordering::Relaxed);
+}
 
 /// How an eviction that passed its durability barrier left the cell's restore
 /// artifact.
@@ -80,6 +103,14 @@ pub(crate) fn to_json() -> serde_json::Value {
         "claims": CLAIMS.load(Ordering::Relaxed),
         "first_claims": FIRST_CLAIMS.load(Ordering::Relaxed),
         "captures_refused": CAPTURES_REFUSED.load(Ordering::Relaxed),
+        "claim_marker": {
+            "written": MARKERS[MarkerEvent::Written as usize].load(Ordering::Relaxed),
+            "finished": MARKERS[MarkerEvent::Finished as usize].load(Ordering::Relaxed),
+            "backfilled": MARKERS[MarkerEvent::Backfilled as usize].load(Ordering::Relaxed),
+            "read": MARKERS[MarkerEvent::Read as usize].load(Ordering::Relaxed),
+            "refused": MARKERS[MarkerEvent::Refused as usize].load(Ordering::Relaxed),
+            "backfill_failed": MARKERS[MarkerEvent::BackfillFailed as usize].load(Ordering::Relaxed),
+        },
         "evictions": {
             "snapshot": count(EvictionOutcome::Snapshot.slot()),
             "paged": count(EvictionOutcome::Paged.slot()),
