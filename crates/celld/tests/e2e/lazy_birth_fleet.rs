@@ -1620,17 +1620,33 @@ fn requests_on(tally: &support::Tally, kind: &str, needle: &str) -> u64 {
         .sum()
 }
 
+/// What a minted agent costs at the bucket, from [`requests_per_minted_agent`].
+#[derive(Clone, Copy, Default)]
+struct MintedCost {
+    /// Class A and class B requests per agent, the window of the run minus an
+    /// idle window of the same length. The class B figure includes the leases
+    /// that the nodes read in the background while grants are asked, which
+    /// cost per second, not per agent, so it follows how fast agents are
+    /// minted.
+    a: f64,
+    b: f64,
+    /// Class B requests per agent on keys that belong to one agent.
+    agent_b: f64,
+    /// Requests on `own.json`: all of them, and the GETs.
+    own_all: u64,
+    own_get: u64,
+}
+
 /// The requests a minted agent costs, measured at the bucket through the counting
 /// proxy: the window of the run minus an idle window of the same length, divided
-/// by the agents. Returns the class A and class B per agent, and the requests on
-/// `own.json` (all, and the GETs).
-async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
+/// by the agents.
+async fn requests_per_minted_agent(mode: &'static str) -> MintedCost {
     // The checkpoint interval is the default of 30 s, as in production.
     let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", mode), ("CELLD_TEST_TAGGED_IDS", "1")];
     let Some(fleet) = Fleet::start_counted("do-ids", 3, env).await else {
-        return (0.0, 0.0, 0, 0);
+        return MintedCost::default();
     };
-    let result = std::sync::Arc::new(std::sync::Mutex::new((0.0, 0.0, 0, 0)));
+    let result = std::sync::Arc::new(std::sync::Mutex::new(MintedCost::default()));
     let out = result.clone();
     with_fleet(fleet, |fleet| async move {
         if mode == "off" {
@@ -1657,6 +1673,7 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
         let before = proxy.take();
         let started = Instant::now();
         assert_eq!(spawn_agents(&fleet, n).await.len(), n);
+        let spawned = started.elapsed().as_secs_f64();
         // The run ends after a checkpoint of the session has fallen in the window.
         tokio::time::sleep(Duration::from_secs(35)).await;
         let after = proxy.take();
@@ -1667,15 +1684,24 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
         let scale = secs / idle_secs;
         let net_a = a as f64 - idle_a as f64 * scale;
         let net_b = b as f64 - idle_b as f64 * scale;
+        let agent_b: u64 = load
+            .iter()
+            .filter(|((kind, _, part), _)| {
+                *part == support::Part::Agent && support::class_of(kind) == support::Class::B
+            })
+            .map(|(_, count)| count)
+            .sum();
         let own_get = requests_on(&load, "GET", "/own.json");
         let own_all = requests_on(&load, "", "/own.json");
         eprintln!(
-            "S4 mode={mode} agents={n} window={secs:.0}s: all-in A={a} B={b}; idle-scaled A={:.1} B={:.1}; \
-             net per agent A={:.3} B={:.3}; own.json requests={own_all} (GET {own_get})",
+            "S4 mode={mode} agents={n} spawned in {spawned:.1}s, window={secs:.0}s: all-in A={a} B={b}; \
+             idle-scaled A={:.1} B={:.1}; net per agent A={:.3} B={:.3}, B on agent keys {:.3}; \
+             own.json requests={own_all} (GET {own_get})",
             idle_a as f64 * scale,
             idle_b as f64 * scale,
             net_a / n as f64,
             net_b / n as f64,
+            agent_b as f64 / n as f64,
         );
         for ((kind, shape, part), count) in &load {
             eprintln!("  {kind} {shape} {part:?} {count}");
@@ -1684,7 +1710,13 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
         for ((kind, shape, part), count) in &idle {
             eprintln!("  {kind} {shape} {part:?} {count}");
         }
-        *out.lock().unwrap() = (net_a / n as f64, net_b / n as f64, own_all, own_get);
+        *out.lock().unwrap() = MintedCost {
+            a: net_a / n as f64,
+            b: net_b / n as f64,
+            agent_b: agent_b as f64 / n as f64,
+            own_all,
+            own_get,
+        };
         fleet
     })
     .await;
@@ -1694,29 +1726,57 @@ async fn requests_per_minted_agent(mode: &'static str) -> (f64, f64, u64, u64) {
 
 /// S4: requests per minted agent, `read` against the same run with the flag off
 /// (random ids). `read` skips the read and the listing of the cell: at most 2.05
-/// class A and 1.05 class B per agent, and no GET of `own.json`.
+/// class A per agent and fewer than off, and no class B request on the keys of an
+/// agent, where the flag off makes one per agent (the GET of `own.json`), at most
+/// 1.05.
+///
+/// The class B total is reported and not asserted. `read` also reads the nodes'
+/// leases in the background (the members' capability, twice a second, whether or
+/// not an agent is minted, and the grant gate, a few times a second while grants
+/// are asked), which cost per second. Per agent they come to about as much as the
+/// GET that `read` saves when agents are minted slowly, as on a loaded runner, so
+/// the total per agent of the two modes cannot be ordered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
-    let (off_a, off_b, off_own, off_get) = requests_per_minted_agent("off").await;
+    let off = requests_per_minted_agent("off").await;
     // `LAZY_FLEET_S4_OFF_ONLY=1`: only the run with the flag off, to compare builds.
     if std::env::var("LAZY_FLEET_S4_OFF_ONLY").is_ok() {
-        eprintln!("S4 off-only: A {off_a:.3} B {off_b:.3}, own.json {off_own} (GET {off_get})");
+        eprintln!(
+            "S4 off-only: A {:.3} B {:.3}, own.json {} (GET {})",
+            off.a, off.b, off.own_all, off.own_get
+        );
         return;
     }
-    let (a, b, own_all, own_get) = requests_per_minted_agent("read").await;
-    if a == 0.0 && b == 0.0 {
+    let read = requests_per_minted_agent("read").await;
+    if read.a == 0.0 && read.b == 0.0 {
         return;
     }
     let n = agents() as u64;
-    eprintln!("S4 off:  A {off_a:.3} B {off_b:.3}, own.json {off_own} (GET {off_get})");
-    eprintln!("S4 read: A {a:.3} B {b:.3}, own.json {own_all} (GET {own_get})");
-    assert_eq!(own_get, 0, "read skips the read of own.json");
+    eprintln!(
+        "S4 off:  A {:.3} B {:.3} (agent keys {:.3}), own.json {} (GET {})",
+        off.a, off.b, off.agent_b, off.own_all, off.own_get
+    );
+    eprintln!(
+        "S4 read: A {:.3} B {:.3} (agent keys {:.3}), own.json {} (GET {})",
+        read.a, read.b, read.agent_b, read.own_all, read.own_get
+    );
+    assert_eq!(read.own_get, 0, "read skips the read of own.json");
     assert_eq!(
-        own_all, n,
+        read.own_all, n,
         "one create-only write of own.json for each agent"
     );
-    assert!(a <= 2.05 && b <= 1.05, "per agent A {a:.3} B {b:.3}");
-    assert!(a < off_a && b < off_b, "read costs less than off");
+    assert!(read.a <= 2.05, "per agent A {:.3}", read.a);
+    assert!(read.a < off.a, "read costs less class A than off");
+    assert!(
+        read.agent_b == 0.0,
+        "read makes no class B request on the keys of an agent: {:.3} per agent",
+        read.agent_b
+    );
+    assert!(
+        (0.95..=1.05).contains(&off.agent_b),
+        "the flag off makes one class B request per agent on its keys: {:.3}",
+        off.agent_b
+    );
 }
 
 const READ: &[(&str, &str)] = &[
