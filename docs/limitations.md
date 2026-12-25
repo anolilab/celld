@@ -38,21 +38,27 @@ APIs, and Wrangler configuration.
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
   rejects, not waits for ever. A `setTimeout` or `setInterval` callback of the
-  ended event never runs before its deadline. The timer waits, and the next
-  turn of a live event of the same cell (any stateless request, for stateless
-  code) arms it again for the time it has left, so a promise built on it
-  settles at its deadline for whoever else awaits it. It runs for that event, as
-  that event's work, but it does not keep that event open: if the event ends
-  first, even as the timer fires, the next live event arms it again, and a
-  cell with no live event runs none. A cell keeps at most 1024 such timers, and
-  an isolate 16384; past that the oldest are dropped and the node logs
-  `orphaned_timers_dropped`. A timer that a Durable Object event's own
+  ended event never runs before its deadline. The timer waits, and a live
+  event of the same cell (any stateless request, for stateless code) arms it
+  again for the time it has left from the first turn it takes while it still
+  has work to do, so a promise built on it settles for whoever else awaits it.
+  The callback runs in the async context it was made in, as that event's
+  work, but it does not keep that event open: if the event ends first, even as
+  the timer fires, the next live event arms it again. A request that has done
+  its work does not take them, and a cell with no running event runs none, so a
+  timer can settle after its deadline, when every live event of the cell is
+  parked on an operation of its own. A stateless callback runs with the
+  budgets of the request that takes it. A cell keeps at most 1024 such timers,
+  and an isolate 16384; past that the oldest are dropped and the node logs
+  `orphaned_timers_dropped`. A timer of an object that was evicted never runs
+  after the object wakes. A timer that a Durable Object event's own
   continuation starts after that event ended never fires. A stateless Worker's
   code has no such continuation to check, so a timer it starts under an ended
   request is held like the others and runs for the next live request. An
-  operation that cannot keep an event alive, such as a retained container read,
-  is dropped with the event and not rejected, since its holder subscribes
-  again in a later event. A write the ended event had not committed is not
+  operation that cannot keep an event alive, such as a retained container exec
+  read, is dropped with the event and not rejected, since its holder
+  subscribes again in a later event; `container.monitor()` is rejected, as
+  every other operation is. A write the ended event had not committed is not
   acknowledged. The handlers that rejection runs cannot write: a storage
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing

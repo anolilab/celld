@@ -587,6 +587,20 @@ pub(crate) fn enqueue_unrefed_settled<T: Into<OpOut>>(
     enqueue_with_lifetime(future, OpLifetime::UnrefedSettled)
 }
 
+/// Whether an op this turn enqueued for `owner` (or for the running event)
+/// can keep its event alive.
+pub(crate) fn spawns_keep_alive(owner: Option<u64>) -> bool {
+    SPAWNS.with(|spawns| {
+        spawns.borrow().iter().any(|spawn| {
+            spawn.owner.is_none_or(|own| Some(own) == owner)
+                && !matches!(
+                    spawn.lifetime,
+                    OpLifetime::Unrefed | OpLifetime::UnrefedSettled
+                )
+        })
+    })
+}
+
 pub fn drain_spawns() -> Vec<(u64, OpFuture, OpLifetime, Option<u64>)> {
     SPAWNS.with(|spawns| {
         spawns

@@ -203,44 +203,39 @@ fn a_timer_armed_again_for_a_request_that_ends_first_is_armed_for_the_next() {
     });
 }
 
-const RESCHEDULING_TIMER: &str = r#"
-let ticks = 0;
-let stopped = false;
-const nap = () => new Promise((resolve) => setTimeout(resolve, 10));
-
-export default {
-  async fetch(request) {
-    const url = new URL(request.url);
-    if (url.pathname === "/loop") {
-      while (!stopped) {
-        await nap();
-        ticks++;
-      }
-      return new Response("stopped");
-    }
-    if (url.pathname === "/ticks") return Response.json({ ticks });
-    return new Response("not found", { status: 404 });
-  },
-};
-"#;
-
-/// A loop that sleeps on a timer ends with its event. Firing the timer of an
-/// ended event would let each wake arm the next one, and the loop would run on
-/// for as long as the isolate lives.
+/// A loop that sleeps on a timer does not outlive the events that drive it.
+/// Stateless code has no token to tell a dead continuation by, so its timer is
+/// held for the next live request, and the loop turns for as long as one runs.
+/// Firing the timer of an ended event at once would instead let each wake arm
+/// the next, and the loop would run on for as long as the isolate lives.
 #[test]
-fn a_loop_that_sleeps_on_a_timer_ends_with_its_event() {
+fn a_loop_that_sleeps_on_a_timer_stops_when_the_events_driving_it_end() {
     on_engine_thread(|| {
-        let mut worker = load(RESCHEDULING_TIMER, "ended-timer-loop");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "ended-timer-loop");
         let (mut entry, _reply, _) = begin(&mut worker, "http://test/loop", 7111);
         hang_up(&mut worker, &mut entry);
         drop(entry);
-        let after_end = fetch(&mut worker, "/ticks")["ticks"].as_u64().unwrap();
-        // Later turns of the isolate must not advance the dead loop.
-        for _ in 0..5 {
-            fetch(&mut worker, "/ticks");
+        // A live event that runs for many turns drives it.
+        let (mut live, _reply_live, mut ops) = begin_ops(&mut worker, "http://test/hold", 7112);
+        for _ in 0..25 {
+            ops = settle_all(&mut worker, &mut live, ops, &runtime);
         }
-        let later = fetch(&mut worker, "/ticks")["ticks"].as_u64().unwrap();
-        assert_eq!(later, after_end, "the ended loop kept running");
+        let driven = fetch(&mut worker, "/fired")["ticks"].as_u64().unwrap();
+        assert!(driven > 1, "the loop never ran for the live event");
+        hang_up(&mut worker, &mut live);
+        drop(live);
+        drop(ops);
+        // Nothing drives it now: later turns of the isolate do not advance it.
+        let stopped = fetch(&mut worker, "/fired")["ticks"].as_u64().unwrap();
+        for _ in 0..5 {
+            fetch(&mut worker, "/fired");
+        }
+        let later = fetch(&mut worker, "/fired")["ticks"].as_u64().unwrap();
+        assert_eq!(later, stopped, "the ended loop kept running");
     });
 }
 
@@ -264,6 +259,28 @@ export default {
       for (let n = 0; n < 3000; n++) setTimeout(() => {}, 3600000);
       await new Promise(() => {});
     }
+    // A timer whose id the page keeps, and which the request never answers.
+    if (path === "/arm-id") {
+      globalThis.armedId = setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 150);
+      await new Promise(() => {});
+    }
+    // The same, cleared at once by the request that made it.
+    if (path === "/arm-clear") {
+      const id = setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 150);
+      clearTimeout(id);
+      await new Promise(() => {});
+    }
+    if (path === "/clear") {
+      clearTimeout(globalThis.armedId);
+      return Response.json({ cleared: true });
+    }
+    // Runs on, and clears a timer armed for it by the host while it does.
+    if (path === "/clear-later") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      clearTimeout(globalThis.armedId);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return Response.json({ fired: globalThis.fired ?? 0 });
+    }
     if (path === "/hold") await new Promise(() => {});
     if (path === "/interval") {
       setInterval(() => { globalThis.ticks = (globalThis.ticks ?? 0) + 1; }, 50);
@@ -272,6 +289,12 @@ export default {
     if (path === "/interval100") {
       setInterval(() => { globalThis.ticks = (globalThis.ticks ?? 0) + 1; }, 100);
       await new Promise(() => {});
+    }
+    if (path === "/loop") {
+      while (!globalThis.stopped) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        globalThis.ticks = (globalThis.ticks ?? 0) + 1;
+      }
     }
     if (path === "/fired") return Response.json({ fired: globalThis.fired ?? 0, ticks: globalThis.ticks ?? 0 });
     if (path === "/conversions") {
@@ -321,6 +344,11 @@ fn the_timers_that_ended_events_leave_stay_bounded() {
         assert!(
             table_after <= table_before + 16 + 300,
             "the cancel table grew from {table_before} to {table_after}"
+        );
+        assert_eq!(
+            worker.rehomed_timer_ops_for_test(),
+            0,
+            "the host still tracks timers armed again after their events ended"
         );
         let (first, last) = (elapsed[0], elapsed[9]);
         assert!(
@@ -519,6 +547,156 @@ fn a_timer_that_completed_as_its_event_ended_is_armed_for_the_next() {
             "the round that completed as B ended is armed again for C"
         );
     });
+}
+
+/// An event that finishes normally leaves nothing of the timers armed again
+/// for it in the host's table, whether their sleep finished or not.
+#[test]
+fn an_event_that_finishes_leaves_no_record_of_the_timers_armed_for_it() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "rehomed-record");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-many", 9_400);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        // B arms them again, holds on, and answers; its end drops the ops.
+        let (mut b, _reply_b, ops) = begin_ops(&mut worker, "http://test/hold", 9_401);
+        assert_eq!(ops.len(), 16, "every timer is armed again for B");
+        assert_eq!(worker.rehomed_timer_ops_for_test(), 16);
+        hang_up(&mut worker, &mut b);
+        drop(b);
+        drop(ops);
+        assert_eq!(
+            worker.rehomed_timer_ops_for_test(),
+            0,
+            "the table keeps the ops of an event that ended"
+        );
+    });
+}
+
+/// A request that has done its work does not take the waiting timers only to
+/// drop them again: they wait for an event that is still running.
+#[test]
+fn a_request_that_is_done_does_not_take_the_waiting_timers() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "short-request");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-many", 9_500);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        assert_eq!(waiting_timers(&mut worker), 16);
+        drop(fetch(&mut worker, "/fired"));
+        assert_eq!(
+            waiting_timers(&mut worker),
+            16,
+            "a short request armed and dropped the waiting timers"
+        );
+        let (_b, _reply_b, ops) = begin_ops(&mut worker, "http://test/hold", 9_501);
+        assert_eq!(ops.len(), 16, "a running event takes them");
+    });
+}
+
+/// `clearTimeout` ends a timer wherever it is: waiting for an event, armed for
+/// one, and from the event that runs it or another.
+#[test]
+fn a_timer_cleared_while_it_waits_never_runs() {
+    on_engine_thread(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "clear-waiting");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-id", 9_600);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        assert_eq!(waiting_timers(&mut worker), 1);
+        // Another event clears it while it waits.
+        drop(fetch(&mut worker, "/clear"));
+        assert_eq!(waiting_timers(&mut worker), 0, "the cleared timer waits");
+        let (mut b, _reply_b, ops) = begin_ops(&mut worker, "http://test/hold", 9_601);
+        assert!(ops.is_empty(), "a cleared timer was armed again");
+        drop(settle_all(&mut worker, &mut b, ops, &runtime));
+        drop(b);
+        assert_eq!(fetch(&mut worker, "/fired")["fired"], 0);
+    });
+}
+
+#[test]
+fn a_timer_cleared_by_its_own_event_never_waits_or_runs() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "clear-own");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-clear", 9_650);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        assert_eq!(waiting_timers(&mut worker), 0);
+        let (_b, _reply_b, ops) = begin_ops(&mut worker, "http://test/hold", 9_651);
+        assert!(ops.is_empty());
+        assert_eq!(fetch(&mut worker, "/fired")["fired"], 0);
+    });
+}
+
+#[test]
+fn a_timer_armed_again_and_cleared_by_another_event_never_runs() {
+    on_engine_thread(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "clear-rearmed-other");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-id", 9_700);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        let (mut b, _reply_b, ops) = begin_ops(&mut worker, "http://test/hold", 9_701);
+        assert_eq!(ops.len(), 1, "the timer is armed again for B");
+        // Another event clears it while B runs it.
+        drop(fetch(&mut worker, "/clear"));
+        drop(settle_all(&mut worker, &mut b, ops, &runtime));
+        drop(b);
+        assert_eq!(
+            fetch(&mut worker, "/fired")["fired"],
+            0,
+            "a cleared timer ran"
+        );
+    });
+}
+
+#[test]
+fn a_timer_armed_again_and_cleared_by_the_event_that_runs_it_never_runs() {
+    on_engine_thread(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "clear-rearmed-own");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/arm-id", 9_800);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        let (mut b, _reply_b, mut ops) = begin_ops(&mut worker, "http://test/clear-later", 9_801);
+        assert_eq!(
+            ops.len(),
+            2,
+            "B's own timer, and the one armed again for it"
+        );
+        // B's own 5 ms timer ends first, and B clears the one armed for it.
+        let own = ops.remove(0);
+        let mut next = finish_op(&mut worker, &mut b, own);
+        ops.append(&mut next);
+        drop(settle_all(&mut worker, &mut b, ops, &runtime));
+        drop(b);
+        assert_eq!(
+            fetch(&mut worker, "/fired")["fired"],
+            0,
+            "a cleared timer ran"
+        );
+    });
+}
+
+/// A timer's time left is rounded up: it never fires before its deadline.
+#[test]
+fn the_time_a_timer_has_left_is_rounded_up() {
+    assert_eq!(timer_delay_ms(2.2), 3);
+    assert_eq!(timer_delay_ms(0.4), 1);
+    assert_eq!(timer_delay_ms(7.0), 7);
+    assert_eq!(timer_delay_ms(-3.0), 0);
+    assert_eq!(timer_delay_ms(f64::NAN), 0);
 }
 
 /// A round of an interval that a live event armed again must not keep that

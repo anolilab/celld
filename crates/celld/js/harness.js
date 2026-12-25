@@ -1373,7 +1373,35 @@ const __reportOrphans = (origin) => {
     __orphanedOrigins.clear();
   });
 };
+// How many times each cell has been released from this isolate. A timer
+// belongs to the residency it was made in, and one of an earlier residency never
+// runs in a later one, whose state it would overwrite.
+const __cellGeneration = new Map();
+const __generationOf = (origin) => __cellGeneration.get(origin) ?? 0;
+const __stale = (timer) => timer.generation !== __generationOf(timer.origin);
+// Runs a timer callback in the async context it was made in, with the I/O
+// context of the event that runs it: a callback armed again by the host is
+// called from that event, and its `AsyncLocalStorage` stores are its own.
+const __runInTimerFrame = (captured, fn) => {
+  const current = __als_get();
+  if (captured === undefined && current === undefined) return fn();
+  const frame = new Map(captured);
+  const ctx = current === undefined ? undefined : current.get(__ctxKey);
+  if (ctx === undefined) frame.delete(__ctxKey);
+  else frame.set(__ctxKey, ctx);
+  __als_set(frame);
+  try {
+    return fn();
+  } finally {
+    __als_set(current);
+  }
+};
 const __orphanTimer = (timer) => {
+  if (__stale(timer)) {
+    __armedAgain.delete(timer.op);
+    __timers.delete(timer.id);
+    return;
+  }
   __armedAgain.delete(timer.op);
   __addWaiting(timer);
   __enforceOrphanCaps(timer.origin);
@@ -1391,6 +1419,10 @@ __celld.__rehomeTimers = (origin, lostOps) => {
     const timer = __armedAgain.get(op);
     if (timer === undefined || __timers.get(timer.id) !== op) continue;
     __armedAgain.delete(op);
+    if (__stale(timer)) {
+      __timers.delete(timer.id);
+      continue;
+    }
     __addWaiting(timer);
   }
   __enforceOrphanCaps(origin);
@@ -1408,9 +1440,11 @@ globalThis.setTimeout = (cb, ms, ...a) => {
   const origin = __timer_origin();
   const delay = ms | 0;
   const deadline = __timer_now() + delay;
+  const frame = __als_get();
   const timer = {
     id,
     origin,
+    generation: __generationOf(origin),
     op: id,
     rearm: (at) => arm(__timer_alloc(), Math.max(0, deadline - __timer_now()), at),
   };
@@ -1424,7 +1458,7 @@ globalThis.setTimeout = (cb, ms, ...a) => {
       if (__timers.get(id) !== op) return;
       __forgetTimer(id);
       __timers.delete(id);
-      cb(...a);
+      __runInTimerFrame(frame, () => cb(...a));
     }, () => {
       // The op died with its event, not at its deadline.
       if (__timers.get(id) !== op) return;
@@ -1439,9 +1473,11 @@ globalThis.setInterval = (cb, ms, ...a) => {
   const origin = __timer_origin();
   const delay = ms | 0;
   let deadline = __timer_now() + delay;
+  const frame = __als_get();
   const timer = {
     id,
     origin,
+    generation: __generationOf(origin),
     op: id,
     // Whether the rounds are armed again for a live event, and for which cell.
     at: undefined,
@@ -1466,7 +1502,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // event open; its deadline is this round's, not the first.
       deadline = __timer_now() + delay;
       arm(__timer_alloc(), delay, timer.at);
-      cb(...a);
+      __runInTimerFrame(frame, () => cb(...a));
     }, () => {
       // The op died with its event: a live one arms the round again for the
       // time it has left.
@@ -4443,6 +4479,19 @@ const __actorBreak = (scope, reason) => {
 // Storage is not here -- `stop_cell` closes it host-side -- and sockets
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
+  // The timers this residency left behind never run in the next one.
+  __cellGeneration.set(scope, __generationOf(scope) + 1);
+  for (const timer of [...(__waiting.get(scope)?.values() ?? [])]) {
+    __removeWaiting(timer);
+    __timers.delete(timer.id);
+  }
+  for (const [op, timer] of [...__armedAgain]) {
+    if (timer.origin !== scope) continue;
+    __armedAgain.delete(op);
+    __timers.delete(timer.id);
+    __timer_cancel(op);
+  }
+  __timers_forget(scope);
   __cell.instances[scope]?.ctx?.facets?._release();
   delete __cell.instances[scope];
   delete __cell.idNames[scope];

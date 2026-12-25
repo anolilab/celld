@@ -138,7 +138,9 @@ pub(super) fn op_container_start(
 /// run ends. Unrefed: a handler can await it, but once the handler has
 /// answered it cannot keep the event, and so the cell, alive. A drain
 /// would otherwise wait on a promise that settles only when the container
-/// exits. After the event, `running` reports the host's state.
+/// exits. After the event, `running` reports the host's state. Ending the event
+/// rejects it, as for any other operation: nothing subscribes to it again, so
+/// dropping it would leave the caller waiting for ever.
 pub(super) fn op_container_monitor(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -148,7 +150,7 @@ pub(super) fn op_container_monitor(
     let run = container::engine_if_ready()
         .and_then(|engine| engine.cell(&cell))
         .map_or(0, |cell| cell.current_run());
-    let async_id = asyncrt::enqueue_unrefed(async move {
+    let async_id = asyncrt::enqueue_unrefed_settled(async move {
         let (engine, cell) = cell_for(&cell).await?;
         let code = engine.monitor(&cell, run).await?;
         Ok::<String, String>(code.to_string())

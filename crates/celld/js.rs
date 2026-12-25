@@ -1291,6 +1291,9 @@ fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseRes
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
+    // However an op's promise ends (delivered, rejected, refused), its record
+    // of a timer armed again goes with it.
+    actor_runtime_state(tc).forget_rehomed_timer_op(id);
     let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
         Some(g) => g,
         None => return,
@@ -2454,6 +2457,9 @@ struct ActorRuntimeState {
     /// the cell and the id the harness knows them by. An event that ends
     /// without delivering one hands it back, finished or not.
     rehomed_timer_ops: std::sync::Mutex<HashMap<u64, (String, u64)>>,
+    /// How many entries `rehomed_timer_ops` holds, so the common case of none
+    /// costs no lock when an op ends.
+    rehomed_timer_count: AtomicUsize,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2566,6 +2572,43 @@ impl ActorRuntimeState {
             .into_iter()
             .flatten()
             .find_map(|id| self.ended_reason(id))
+    }
+
+    /// Drops the record of a timer op armed again, once its op has ended.
+    fn forget_rehomed_timer_op(&self, id: u64) {
+        if self.rehomed_timer_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if self.rehomed_timer_ops.lock().unwrap().remove(&id).is_some() {
+            self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An event that ends hands back the timers armed again whose ops it
+    /// drops without delivering them, finished or not: the callback is still
+    /// owed.
+    fn hand_back_rehomed_timer_ops(&self, ids: impl Iterator<Item = u64>) {
+        if self.rehomed_timer_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
+        let mut lost = self.orphaned_timers.lock().unwrap();
+        for id in ids {
+            if let Some((origin, timer_id)) = rehomed.remove(&id) {
+                self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
+                lost.entry(origin).or_default().push(timer_id);
+            }
+        }
+    }
+
+    /// A cell's residency ended: nothing of its timers outlives it.
+    fn forget_cell_timers(&self, origin: &str) {
+        self.orphaned_timers.lock().unwrap().remove(origin);
+        let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
+        let before = rehomed.len();
+        rehomed.retain(|_, (cell, _)| cell != origin);
+        self.rehomed_timer_count
+            .fetch_sub(before - rehomed.len(), Ordering::Relaxed);
     }
 
     fn io_context(&self, id: u64) -> Option<Arc<IoContext>> {
@@ -3969,7 +4012,8 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
-        self.retained_ops.clear();
+        self.runtime_state
+            .hand_back_rehomed_timer_ops(self.retained_ops.drain());
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4024,15 +4068,8 @@ impl InFlight {
         if !dropped.is_empty() {
             // A timer armed again whose sleep finished as its event ended has
             // told nobody it was lost, and its callback is still owed.
-            {
-                let mut rehomed = self.runtime_state.rehomed_timer_ops.lock().unwrap();
-                let mut lost = self.runtime_state.orphaned_timers.lock().unwrap();
-                for id in &dropped {
-                    if let Some((origin, timer_id)) = rehomed.remove(id) {
-                        lost.entry(origin).or_default().push(timer_id);
-                    }
-                }
-            }
+            self.runtime_state
+                .hand_back_rehomed_timer_ops(dropped.iter().copied());
             let mut promises = self.runtime_state.promises.lock().unwrap();
             for id in dropped {
                 promises.remove(&id);
@@ -4305,6 +4342,18 @@ fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::V
 fn current_reaction_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     let id = reaction_continuation_id(scope)?;
     actor_runtime_state(scope).io_context(id)
+}
+
+/// Whether the code running here belongs to an event that is gone: its token
+/// names a context that has ended, or that no longer resolves at all. Code that
+/// carries no token (a stateless request) belongs to none.
+fn running_event_ended(scope: &mut v8::PinScope) -> bool {
+    match reaction_continuation_id(scope) {
+        Some(id) => actor_runtime_state(scope)
+            .io_context(id)
+            .is_none_or(|context| context.ended().is_some()),
+        None => false,
+    }
 }
 
 /// The `IoContext` id of the code running at this exact point, read from CPED.
@@ -6644,6 +6693,14 @@ impl Worker {
         }
     }
 
+    /// How many timer ops armed again the host still tracks, for a test.
+    #[cfg(test)]
+    pub(crate) fn rehomed_timer_ops_for_test(&self) -> usize {
+        self.inner.as_ref().map_or(0, |inner| {
+            inner.runtime_state.rehomed_timer_ops.lock().unwrap().len()
+        })
+    }
+
     /// Call a function of the harness's internals with numbers, for a test.
     #[cfg(test)]
     pub(crate) fn call_internal_for_test(&mut self, name: &str, numbers: &[f64]) -> f64 {
@@ -7306,6 +7363,7 @@ ops! { OP_NAMES, install_op_functions,
         "__timer_origin" => op_timer_origin,
         "__timer_now" => op_timer_now,
         "__timers_orphaned" => op_timers_orphaned,
+        "__timers_forget" => op_timers_forget,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -10121,14 +10179,14 @@ fn op_timer(
     // Only a tracked continuation says so: untracked code runs under whichever
     // entry's turn it is, which may be an ended one, and a live request
     // resumed there must still get its timer.
-    if current_reaction_io_context(scope).is_some_and(|context| context.ended().is_some()) {
+    if running_event_ended(scope) {
         if let Some(resolver) = v8::PromiseResolver::new(scope) {
             rv.set(resolver.get_promise(scope).into());
         }
         return;
     }
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let ms = timer_delay_ms(args.get(1).number_value(scope).unwrap_or(0.0));
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     {
         let mut table = timer_cancels().lock().unwrap();
@@ -10167,17 +10225,28 @@ fn op_timer(
     };
     let id = if let Some(origin) = origin {
         let id = asyncrt::enqueue_unrefed(wait);
-        actor_runtime_state(scope)
+        let state = actor_runtime_state(scope);
+        if state
             .rehomed_timer_ops
             .lock()
             .unwrap()
-            .insert(id, (origin, timer_id));
+            .insert(id, (origin, timer_id))
+            .is_none()
+        {
+            state.rehomed_timer_count.fetch_add(1, Ordering::Relaxed);
+        }
         id
     } else {
         asyncrt::enqueue(wait)
     };
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// The milliseconds a timer sleeps for the time it has left. The time left is
+/// fractional, and a timer must never fire before its deadline, so it rounds up.
+fn timer_delay_ms(left: f64) -> u64 {
+    left.max(0.0).ceil() as u64
 }
 
 /// What the end of a timer op leaves to do. Its cancel entry is not removed
@@ -10234,6 +10303,17 @@ fn op_timer_origin(
     rv.set(origin.into());
 }
 
+/// `__timers_forget(origin)`: a cell's residency ended, and none of the timers
+/// it left behind may outlive it.
+fn op_timers_forget(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = args.get(0).to_rust_string_lossy(scope);
+    actor_runtime_state(scope).forget_cell_timers(&origin);
+}
+
 /// `__timers_orphaned(origin, dropped, waiting)`: a timer lost its event before its deadline.
 /// The next turn of a live event of that cell arms it again.
 fn op_timers_orphaned(
@@ -10266,6 +10346,15 @@ fn op_timers_orphaned(
 /// at once only if that has passed, never early.
 fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
     if entry.context.ended().is_some() {
+        return;
+    }
+    // An event that has done its work (answered, nothing left to wait for)
+    // would arm the timers only to drop them, up to a cell's whole cap in one
+    // short request. They wait for one that is still running.
+    if entry.retired()
+        && !entry.has_refed_ops()
+        && !asyncrt::spawns_keep_alive(entry.context.continuation_id())
+    {
         return;
     }
     let origin = current_cell_event(&entry.context)
