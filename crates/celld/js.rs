@@ -435,11 +435,22 @@ impl Drop for DoCallCancelGuard {
     }
 }
 
+/// The cancel table is swept for dead entries when it reaches this many.
+const TIMER_SWEEP_MIN: usize = 256;
+
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
     OnceLock::new();
 fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
+    #[cfg(test)]
+    TIMER_CANCEL_LOCKS.with(|count| count.set(count.get() + 1));
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked for the cancel table, for a test.
+    static TIMER_CANCEL_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
@@ -2439,6 +2450,10 @@ struct ActorRuntimeState {
     /// with their event. The next turn of a live event of the same cell arms
     /// them again for the time they have left.
     orphaned_timers: std::sync::Mutex<HashMap<String, Vec<u64>>>,
+    /// The timer ops armed again for a live event, by the op the host runs, with
+    /// the cell and the id the harness knows them by. An event that ends
+    /// without delivering one hands it back, finished or not.
+    rehomed_timer_ops: std::sync::Mutex<HashMap<u64, (String, u64)>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -4007,6 +4022,17 @@ impl InFlight {
             resolve_res(tc, id, Err(message.to_string()));
         }
         if !dropped.is_empty() {
+            // A timer armed again whose sleep finished as its event ended has
+            // told nobody it was lost, and its callback is still owed.
+            {
+                let mut rehomed = self.runtime_state.rehomed_timer_ops.lock().unwrap();
+                let mut lost = self.runtime_state.orphaned_timers.lock().unwrap();
+                for id in &dropped {
+                    if let Some((origin, timer_id)) = rehomed.remove(id) {
+                        lost.entry(origin).or_default().push(timer_id);
+                    }
+                }
+            }
             let mut promises = self.runtime_state.promises.lock().unwrap();
             for id in dropped {
                 promises.remove(&id);
@@ -5955,6 +5981,12 @@ fn deliver(
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
     entry.retained_ops.remove(&op);
+    entry
+        .runtime_state
+        .rehomed_timer_ops
+        .lock()
+        .unwrap()
+        .remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -10098,20 +10130,30 @@ fn op_timer(
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-    timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
+    {
+        let mut table = timer_cancels().lock().unwrap();
+        // An op that ended leaves its entry behind: the entry's sender is closed
+        // once the op's receiver is gone, and a sweep of what has grown takes
+        // those out in one pass, so ending an event costs no lock per timer.
+        // The threshold doubles with what is live, so a sweep costs O(1) per op.
+        static SWEEP_AT: AtomicUsize = AtomicUsize::new(TIMER_SWEEP_MIN);
+        if table.len() >= SWEEP_AT.load(Ordering::Relaxed) {
+            table.retain(|_, cancel| !cancel.is_closed());
+            SWEEP_AT.store((table.len() * 2).max(TIMER_SWEEP_MIN), Ordering::Relaxed);
+        }
+        table.insert(timer_id, cancel_tx);
+    }
     // A timer armed again after its first event ended (the third argument)
     // runs for whichever event is live, and must not hold that event open
     // until its deadline. If that event ends first, the timer is lost with it,
     // so the guard says so and the next live event of the cell arms it again.
     let rehomed = args.get(2).boolean_value(scope);
+    let origin = rehomed.then(|| args.get(3).to_rust_string_lossy(scope));
     let guard = TimerGuard {
         timer_id,
-        rehomed: rehomed.then(|| {
-            (
-                args.get(3).to_rust_string_lossy(scope),
-                actor_runtime_state(scope),
-            )
-        }),
+        rehomed: origin
+            .clone()
+            .map(|origin| (origin, actor_runtime_state(scope))),
         done: false,
     };
     let wait = async move {
@@ -10123,8 +10165,14 @@ fn op_timer(
         guard.done = true;
         Ok(String::new())
     };
-    let id = if rehomed {
-        asyncrt::enqueue_unrefed(wait)
+    let id = if let Some(origin) = origin {
+        let id = asyncrt::enqueue_unrefed(wait);
+        actor_runtime_state(scope)
+            .rehomed_timer_ops
+            .lock()
+            .unwrap()
+            .insert(id, (origin, timer_id));
+        id
     } else {
         asyncrt::enqueue(wait)
     };
@@ -10132,9 +10180,9 @@ fn op_timer(
     rv.set(p);
 }
 
-/// The cancel entry of a timer op, and what its end leaves to do. However the
-/// op ends, the entry goes with it: a timer op dropped with its event would
-/// otherwise leave its entry in the process-wide table for ever. One armed
+/// What the end of a timer op leaves to do. Its cancel entry is not removed
+/// here, which would take the process-wide table once per timer when an event
+/// ends: the table sweeps closed entries as it grows. One armed
 /// again for a live event also reports, if it is dropped before it fired, that
 /// its op was lost, and to which cell's next live event it goes.
 struct TimerGuard {
@@ -10145,7 +10193,6 @@ struct TimerGuard {
 
 impl Drop for TimerGuard {
     fn drop(&mut self) {
-        timer_cancels().lock().unwrap().remove(&self.timer_id);
         if let (Some((origin, state)), false) = (self.rehomed.take(), self.done) {
             state
                 .orphaned_timers
@@ -10187,7 +10234,7 @@ fn op_timer_origin(
     rv.set(origin.into());
 }
 
-/// `__timers_orphaned(origin)`: a timer lost its event before its deadline.
+/// `__timers_orphaned(origin, dropped, waiting)`: a timer lost its event before its deadline.
 /// The next turn of a live event of that cell arms it again.
 fn op_timers_orphaned(
     scope: &mut v8::PinScope,
@@ -10203,12 +10250,15 @@ fn op_timers_orphaned(
             "a cell kept more timers from ended events than it may; the oldest were dropped"
         );
     }
-    actor_runtime_state(scope)
-        .orphaned_timers
-        .lock()
-        .unwrap()
-        .entry(origin)
-        .or_default();
+    // Nothing waits in a cell whose timers were all dropped, so it has no entry.
+    if args.get(2).integer_value(scope).unwrap_or(0) > 0 {
+        actor_runtime_state(scope)
+            .orphaned_timers
+            .lock()
+            .unwrap()
+            .entry(origin)
+            .or_default();
+    }
 }
 
 /// Arm the timers an ended event left behind, from the first turn of a live

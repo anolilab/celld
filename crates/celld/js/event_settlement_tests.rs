@@ -259,6 +259,11 @@ export default {
       for (let n = 0; n < 16; n++) setTimeout(() => { globalThis.fired = (globalThis.fired ?? 0) + 1; }, 100);
       await new Promise(() => {});
     }
+    // Starts thousands of timers and never answers.
+    if (path === "/arm-thousands") {
+      for (let n = 0; n < 3000; n++) setTimeout(() => {}, 3600000);
+      await new Promise(() => {});
+    }
     if (path === "/hold") await new Promise(() => {});
     if (path === "/interval") {
       setInterval(() => { globalThis.ticks = (globalThis.ticks ?? 0) + 1; }, 50);
@@ -463,6 +468,56 @@ fn a_timer_that_completed_is_not_armed_again() {
         drop(b);
         let body = fetch(&mut worker, "/fired");
         assert_eq!(body["ticks"], 1, "{body}");
+    });
+}
+
+/// Ending an event that holds thousands of timers does not take the
+/// process-wide cancel table once per timer: the table is swept for what has
+/// died, in one pass, when it has grown.
+#[test]
+fn ending_an_event_with_thousands_of_timers_does_not_lock_the_cancel_table_per_timer() {
+    on_engine_thread(|| {
+        let mut worker = load(MANY_TIMERS, "thousands");
+        let (mut entry, _reply, _) = begin(&mut worker, "http://test/arm-thousands", 9_300);
+        let before = TIMER_CANCEL_LOCKS.with(|count| count.get());
+        hang_up(&mut worker, &mut entry);
+        drop(entry);
+        let locks = TIMER_CANCEL_LOCKS.with(|count| count.get()) - before;
+        assert!(
+            locks < 100,
+            "ending the event asked for the table {locks} times"
+        );
+    });
+}
+
+/// A timer whose sleep finished, but whose result its event ended before it
+/// could deliver, is not lost: the callback is still owed, so the next live
+/// event of the cell arms it again for the time it has left.
+#[test]
+fn a_timer_that_completed_as_its_event_ended_is_armed_for_the_next() {
+    on_engine_thread(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("op runtime");
+        let mut worker = load(MANY_TIMERS, "completed-then-ended");
+        let (mut a, _reply, _) = begin(&mut worker, "http://test/interval100", 9_200);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        // B arms the interval again, and its round completes. B ends before
+        // the result is delivered.
+        let (mut b, _reply_b, mut ops) = begin_ops(&mut worker, "http://test/hold", 9_201);
+        assert_eq!(ops.len(), 1);
+        let (_, future) = ops.remove(0);
+        let _undelivered = runtime.block_on(future);
+        hang_up(&mut worker, &mut b);
+        drop(b);
+        let (_c, _reply_c, armed) = begin_ops(&mut worker, "http://test/hold", 9_202);
+        assert_eq!(
+            armed.len(),
+            1,
+            "the round that completed as B ended is armed again for C"
+        );
     });
 }
 

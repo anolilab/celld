@@ -1339,9 +1339,8 @@ let __droppedTimers = 0;
 const __dropTimer = (timer) => {
   __removeWaiting(timer);
   __armedAgain.delete(timer.op);
-  const op = __timers.get(timer.id);
+  // A waiting timer's op died with its event, so there is nothing to cancel.
   __timers.delete(timer.id);
-  if (op !== undefined) __timer_cancel(op);
   __droppedTimers++;
 };
 // Past a cap the oldest waiting timer is dropped, and its callback never runs.
@@ -1363,9 +1362,14 @@ const __reportOrphans = (origin) => {
   __orphanReportQueued = true;
   Promise.resolve().then(() => {
     __orphanReportQueued = false;
-    const dropped = __droppedTimers;
+    // The drop count goes with the first cell only, so it is logged once. A
+    // cell with nothing left waiting needs no entry on the host.
+    let dropped = __droppedTimers;
     __droppedTimers = 0;
-    for (const reported of __orphanedOrigins) __timers_orphaned(reported, dropped);
+    for (const reported of __orphanedOrigins) {
+      __timers_orphaned(reported, dropped, __waiting.get(reported)?.size ?? 0);
+      dropped = 0;
+    }
     __orphanedOrigins.clear();
   });
 };
