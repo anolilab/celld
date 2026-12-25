@@ -310,6 +310,80 @@ export class Order extends DurableObject {
   }
 }
 
+
+// What the events of the `Line` object did, in order, kept where the object's
+// reset cannot clear it. Every request runs in the one isolate.
+const lineLog = [];
+
+// Events inside the object while another holds its gate by a block. Each takes
+// a place in the line by a transaction, and the log says which of them ran.
+export class Line extends DurableObject {
+  tx(name, fail = false) {
+    return this.ctx.storage
+      .transaction(async (t) => {
+        lineLog.push(`${name} ran`);
+        await t.put(name, 1);
+        if (fail) throw new Error("rolled back");
+      })
+      .then(
+        () => lineLog.push(`${name} ok`),
+        () => lineLog.push(`${name} rejected`),
+      );
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const name = url.searchParams.get("name") ?? "";
+    switch (url.pathname) {
+      case "/line/state":
+        return Response.json({ parked: this.parked ?? 0, log: lineLog });
+      case "/line/reset":
+        lineLog.length = 0;
+        return new Response("reset");
+      case "/line/park": {
+        // Inside the object until the holder lets go, then takes a place.
+        this.parked = (this.parked ?? 0) + 1;
+        while (!this.go) await sleep(10);
+        await sleep(Number(url.searchParams.get("after") ?? 0));
+        const mode = url.searchParams.get("mode");
+        if (mode === "await") {
+          await this.tx(name);
+          return new Response(`${name} done`);
+        }
+        const queued = this.tx(name);
+        // Answers at once with the transaction still queued.
+        if (mode === "wait-until") this.ctx.waitUntil(queued);
+        return new Response(`${name} answered`);
+      }
+      case "/line/hold": {
+        // Holds the gate by a block and answers, the block still running.
+        this.go = true;
+        const ms = Number(url.searchParams.get("ms") ?? 3000);
+        const block = this.ctx.blockConcurrencyWhile(async () => {
+          lineLog.push("hold start");
+          await sleep(ms);
+          lineLog.push("hold end");
+        });
+        // The holder is the event a budget retires while it holds the gate.
+        if (url.searchParams.get("mode") === "wait-until") this.ctx.waitUntil(block);
+        return new Response("held");
+      }
+      case "/line/tx":
+        await this.tx(name);
+        return new Response(`${name} done`);
+      case "/line/throw": {
+        // A callback that throws gives its place to the next transaction.
+        const first = this.tx("first", true);
+        const second = this.tx("second");
+        await Promise.all([first, second]);
+        return Response.json(lineLog);
+      }
+      default:
+        return new Response("unknown", { status: 404 });
+    }
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -332,6 +406,8 @@ export default {
       if (path === "/late/rpc-hold") return new Response(await stub.rpcHold());
       return stub.fetch(request);
     }
+    if (path.startsWith("/line/"))
+      return env.LINE.get(env.LINE.idFromName("line")).fetch(request);
     if (path.startsWith("/holder/"))
       return env.HOLDER.get(env.HOLDER.idFromName("holder")).fetch(request);
     if (new URL(request.url).pathname === "/__ready") {

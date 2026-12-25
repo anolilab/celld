@@ -252,3 +252,149 @@ async fn a_transaction_called_after_a_block_runs_after_it() {
         "the block's write survives D's rollback: {body}"
     );
 }
+
+/// A server whose one isolate runs every request, with a handler budget short
+/// enough for a test to wait out. The `Line` object keeps its log in a module
+/// global, and a Durable Object event's `waitUntil` limit is the handler budget.
+async fn start_line() -> Server {
+    Server::start(
+        "transaction-overlap",
+        &[
+            ("CELLD_MAX_STATELESS_ISOLATES", "1"),
+            ("CELLD_HANDLER_BUDGET_S", "2"),
+        ],
+    )
+    .await
+}
+
+/// Sends a request in the background and returns what it answered, which a
+/// test of the line does not read: it reads the log.
+fn send(server: &Server, path: &str) -> tokio::task::JoinHandle<()> {
+    let (client, url) = (reqwest::Client::new(), server.url(path));
+    tokio::spawn(async move {
+        let _ = client.get(url).send().await;
+    })
+}
+
+async fn line_state(server: &Server) -> Value {
+    server.get_json("/line/state").await
+}
+
+async fn line_log(server: &Server) -> Vec<String> {
+    log_lines(&line_state(server).await)
+}
+
+fn log_lines(state: &Value) -> Vec<String> {
+    state["log"]
+        .as_array()
+        .expect("log")
+        .iter()
+        .map(|line| line.as_str().expect("line").to_owned())
+        .collect()
+}
+
+/// The log, or nothing while the gate is shut: a request waits for it, and one
+/// that waits out the handler budget is answered with an error.
+async fn line_log_when_open(server: &Server) -> Option<Vec<String>> {
+    let response = reqwest::get(server.url("/line/state")).await.ok()?;
+    let state: Value = response.json().await.ok()?;
+    Some(log_lines(&state))
+}
+
+async fn wait_for_parked(server: &Server, count: u64) {
+    wait_until("the events to park", Duration::from_secs(10), || async {
+        (line_state(server).await["parked"] == count).then_some(())
+    })
+    .await;
+}
+
+/// Three events queue behind a block that holds the gate for 3 s: `b`, then `a`
+/// which answers at once and has no `waitUntil` clock but the queued call it
+/// holds (or `waitUntil` work), then `c`. The budget is 2 s from `a`'s answer,
+/// so `a` ends while it is queued. Its place is given up: `b` and `c` still run
+/// in order once the block ends, and `a`'s callback never runs.
+async fn assert_a_queued_event_ends_at_its_budget(mode: &str) {
+    let server = start_line().await;
+    let parked = [
+        send(&server, "/line/park?name=b&mode=await"),
+        send(&server, &format!("/line/park?name=a&after=200&mode={mode}")),
+        send(&server, "/line/park?name=c&after=400&mode=await"),
+    ];
+    wait_for_parked(&server, 3).await;
+    assert_eq!(server.get_text("/line/hold?ms=3000").await, "held");
+    wait_until("c to commit", Duration::from_secs(20), || async {
+        line_log_when_open(&server)
+            .await
+            .is_some_and(|log| log.contains(&"c ok".to_owned()))
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        line_log(&server).await,
+        ["hold start", "hold end", "b ran", "b ok", "c ran", "c ok"],
+        "{mode}: the retired event's callback must not run, the others in order"
+    );
+    // The object still serves, and its readiness gate was not left rejected.
+    let after = tokio::time::timeout(
+        Duration::from_secs(10),
+        server.get_text("/line/tx?name=after"),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{mode}: the object stalled after the event ended"));
+    assert_eq!(after, "after done", "{mode}");
+    for request in parked {
+        let _ = request.await;
+    }
+}
+
+#[tokio::test]
+async fn an_answered_event_queued_for_its_place_ends_at_its_budget() {
+    assert_a_queued_event_ends_at_its_budget("").await;
+}
+
+#[tokio::test]
+async fn a_wait_until_event_queued_for_its_place_ends_at_its_budget() {
+    assert_a_queued_event_ends_at_its_budget("wait-until").await;
+}
+
+/// The event that holds the gate by a block ends at its budget while `c` is
+/// queued behind it. The object resets: `c`, which was sent to the old object,
+/// is refused and never runs, and an event that arrives afterwards runs on the
+/// fresh one at once, not when the block's own limit would have ended it.
+#[tokio::test]
+async fn an_event_that_ends_while_it_holds_the_gate_leaves_the_line_open() {
+    let server = start_line().await;
+    let parked = send(&server, "/line/park?name=c&after=100&mode=await");
+    wait_for_parked(&server, 1).await;
+    assert_eq!(
+        server.get_text("/line/hold?ms=20000&mode=wait-until").await,
+        "held"
+    );
+    // A request that waits for the shut gate past the handler budget is
+    // answered with an error, so it is asked again until the gate is open.
+    wait_until(
+        "the object to serve after the holder ended",
+        Duration::from_secs(15),
+        || async {
+            let response = reqwest::get(server.url("/line/tx?name=after")).await.ok()?;
+            (response.status().is_success() && response.text().await.ok()? == "after done")
+                .then_some(())
+        },
+    )
+    .await;
+    let log = line_log(&server).await;
+    assert!(
+        !log.contains(&"c ran".to_owned()) && log.contains(&"after ok".to_owned()),
+        "{log:?}"
+    );
+    let _ = parked.await;
+}
+
+/// A transaction whose callback throws gives its place to the next.
+#[tokio::test]
+async fn a_transaction_that_throws_gives_up_its_place() {
+    let server = start_line().await;
+    let log: Vec<String> = server.get_json("/line/throw").await;
+    assert!(log.contains(&"first rejected".to_owned()), "{log:?}");
+    assert!(log.contains(&"second ok".to_owned()), "{log:?}");
+}
