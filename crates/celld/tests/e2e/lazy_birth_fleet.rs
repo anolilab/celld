@@ -1730,8 +1730,8 @@ async fn requests_per_minted_agent(mode: &'static str) -> MintedCost {
 /// S4: requests per minted agent, `read` against the same run with the flag off
 /// (random ids). `read` skips the read and the listing of the cell: at most 2.05
 /// class A per agent and fewer than off, and no class B request on the keys of an
-/// agent, where the flag off makes one per agent (the GET of `own.json`), at most
-/// 1.05.
+/// agent. The flag off makes none either, once the fleet sample shows the claim
+/// marker on every lease: it skips the read of an id it drew moments ago.
 ///
 /// The class B total is reported and not asserted. `read` also reads the nodes'
 /// leases in the background (the members' capability, twice a second, whether or
@@ -1775,9 +1775,11 @@ async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
         "read makes no class B request on the keys of an agent: {:.3} per agent",
         read.agent_b
     );
-    assert!(
-        (0.95..=1.05).contains(&off.agent_b),
-        "the flag off makes one class B request per agent on its keys: {:.3}",
+    // The flag off claims a minted id with the record and the marker and no read, once
+    // the fleet sample shows the marker on every lease: two writes, no GET.
+    assert_eq!(
+        off.agent_b, 0.0,
+        "the flag off makes no class B request on the keys of an agent: {:.3}",
         off.agent_b
     );
 }
