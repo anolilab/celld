@@ -1,0 +1,138 @@
+// Scripts that ask for more than the host allows, next to requests that must
+// keep working after them.
+import { DurableObject } from "cloudflare:workers";
+
+// Kept across requests, so a script can hold what it allocates.
+const kept = [];
+
+// What a script does when it asks for more than it may.
+const growth = {
+  // Many small objects, never stopping on its own.
+  objects() {
+    for (const a = []; ; ) a.push({});
+  },
+  // The same, but held by the module, so the heap stays full afterwards.
+  retained() {
+    for (;;) kept.push({});
+  },
+  buffer: (n) => new ArrayBuffer(n).byteLength,
+};
+
+function describe(error) {
+  return { name: error?.name, message: String(error?.message ?? error) };
+}
+
+async function grow(kind, n) {
+  try {
+    return Response.json({ result: growth[kind](n) });
+  } catch (error) {
+    return Response.json({ error: describe(error) });
+  }
+}
+
+export class Cell extends DurableObject {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const op = url.pathname.split("/")[3];
+    if (op === "put") {
+      await this.ctx.storage.put("k", url.searchParams.get("v"));
+      return new Response("stored");
+    }
+    if (op === "get") return new Response(String((await this.ctx.storage.get("k")) ?? "missing"));
+    if (op === "grow") return grow(url.searchParams.get("kind"), Number(url.searchParams.get("n")));
+    return new Response("unknown", { status: 404 });
+  }
+}
+
+// What a loaded Worker does when asked to grow.
+const LOADED = `
+  const kept = [];
+  export default {
+    async fetch(request) {
+      const kind = new URL(request.url).searchParams.get("kind");
+      if (kind === "retained") for (;;) kept.push({});
+      for (const a = []; ; ) a.push({});
+    },
+  };
+`;
+
+// Reports whether a call threw, and what.
+function attempt(call) {
+  try {
+    return { result: call() };
+  } catch (error) {
+    return { error: describe(error) };
+  }
+}
+
+const probes = {
+  decoder: (q) => {
+    const decoder = new TextDecoder(q.get("label"));
+    return [decoder.encoding, decoder.decode(new Uint8Array([97]))];
+  },
+  decoderStream: (q) => {
+    const decoder = new TextDecoder(q.get("label"));
+    return decoder.decode(new Uint8Array([97]), { stream: true });
+  },
+  decoderLatin1Huge: () =>
+    new TextDecoder("latin1").decode(new Uint8Array(2e8).fill(0x80)).length,
+  urlHuge: () => new URL("http://a/?" + "é".repeat(9.5e7)).href.length,
+  base64Huge: () => Buffer.alloc(4.2e8).toString("base64").length,
+  patternHuge: () => new URLPattern({ pathname: "/" + "é".repeat(6e7) }).pathname.length,
+  // A prototype that serializes to something other than the fields.
+  patternPolluted: (q) => {
+    const saved = Object.getOwnPropertyDescriptor(Object.prototype, "toJSON");
+    Object.prototype.toJSON = () => 5;
+    try {
+      const pattern = new URLPattern({ pathname: "/a/:id" });
+      const test = pattern.test({ pathname: "/a/1" });
+      const exec = pattern.exec({ pathname: "/a/1" });
+      return { pathname: pattern.pathname, test, id: exec?.pathname.groups.id };
+    } finally {
+      delete Object.prototype.toJSON;
+      if (saved) Object.defineProperty(Object.prototype, "toJSON", saved);
+    }
+  },
+  patternReplacedStringify: () => {
+    const saved = JSON.stringify;
+    JSON.stringify = () => "nonsense";
+    try {
+      const pattern = new URLPattern({ pathname: "/b" });
+      return { pathname: pattern.pathname, test: pattern.test({ pathname: "/b" }) };
+    } finally {
+      JSON.stringify = saved;
+    }
+  },
+};
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const q = url.searchParams;
+    if (url.pathname === "/__ready") return new Response("ready");
+    if (url.pathname === "/ping") return new Response("pong");
+    if (url.pathname === "/grow") return grow(q.get("kind"), Number(q.get("n")));
+    if (url.pathname === "/probe") {
+      const probe = probes[q.get("name")];
+      return probe ? Response.json(attempt(() => probe(q))) : new Response("no such probe", { status: 404 });
+    }
+    if (url.pathname.startsWith("/loaded/")) {
+      const stub = env.LOADER.get("grower", () => ({
+        compatibilityDate: "2025-01-01",
+        mainModule: "grower.js",
+        modules: { "grower.js": LOADED },
+      })).getEntrypoint();
+      try {
+        const response = await stub.fetch(`http://grower/?kind=${q.get("kind") ?? "objects"}`);
+        return new Response(await response.text(), { status: response.status });
+      } catch (error) {
+        return Response.json({ error: describe(error) }, { status: 500 });
+      }
+    }
+    if (url.pathname.startsWith("/do/")) {
+      const name = url.pathname.split("/")[2];
+      return env.OBJ.get(env.OBJ.idFromName(name)).fetch(request);
+    }
+    return new Response("not found", { status: 404 });
+  },
+};

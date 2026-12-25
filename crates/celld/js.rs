@@ -1328,10 +1328,15 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
     };
     let r = v8::Local::new(tc, g);
     match res {
-        Ok(asyncrt::OpOut::Str(v)) => {
-            let s = v8::String::new(tc, &v).unwrap();
-            r.resolve(tc, s.into());
-        }
+        Ok(asyncrt::OpOut::Str(v)) => match v8::String::new(tc, &v) {
+            Some(s) => {
+                r.resolve(tc, s.into());
+            }
+            None => {
+                let exception = string_length_error(tc);
+                r.reject(tc, exception);
+            }
+        },
         Ok(asyncrt::OpOut::Bytes(b)) => match bytes_value(tc, b) {
             Ok(v) => {
                 r.resolve(tc, v);
@@ -1345,8 +1350,10 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             }
         },
         Err(e) => {
-            let s = v8::String::new(tc, &e).unwrap();
-            let ex = v8::Exception::error(tc, s);
+            let ex = match v8::String::new(tc, &e) {
+                Some(s) => v8::Exception::error(tc, s),
+                None => string_length_error(tc),
+            };
             r.reject(tc, ex);
         }
     }
@@ -1397,7 +1404,7 @@ fn host_backing_store(
 /// raises for a refused allocation, naming the budget.
 fn host_store_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    refusal: &array_buffer_budget::HostStoreRefusal,
+    refusal: &impl std::fmt::Display,
 ) -> v8::Local<'s, v8::Value> {
     let message = v8::String::new(scope, &refusal.to_string()).unwrap();
     v8::Exception::range_error(scope, message)
@@ -1405,10 +1412,7 @@ fn host_store_error<'s>(
 
 /// Schedule the refusal's `RangeError`; the caller must return without running
 /// further JavaScript.
-fn throw_host_store_refusal(
-    scope: &mut v8::PinScope,
-    refusal: &array_buffer_budget::HostStoreRefusal,
-) {
+fn throw_host_store_refusal(scope: &mut v8::PinScope, refusal: &impl std::fmt::Display) {
     let exception = host_store_error(scope, refusal);
     scope.throw_exception(exception);
 }
@@ -1425,7 +1429,7 @@ fn throw_host_store_refusal(
 /// callback, that transaction rolls them back.
 fn throw_host_store_refusal_after_write(
     scope: &mut v8::PinScope,
-    refusal: &array_buffer_budget::HostStoreRefusal,
+    refusal: &impl std::fmt::Display,
 ) {
     let message = v8::String::new(
         scope,
@@ -2302,9 +2306,14 @@ impl WorkerIsolate {
     ///
     /// Removing the callback with the original limit puts back the limit
     /// `near_heap_limit` raised; re-adding it re-arms the guard.
-    fn recover_heap(&self, locker: &mut v8::Locker<'_>) {
+    ///
+    /// Answers whether the turn about to begin must be refused: the script's
+    /// own state holds the heap over its line, and another turn would be given
+    /// more room each time it overran. The caller fails the job with
+    /// [`HEAP_LIMIT_ERROR`] instead of running it.
+    fn recover_heap(&self, locker: &mut v8::Locker<'_>) -> bool {
         let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
-            return;
+            return false;
         };
         // A host store has no V8 collect-and-retry behind it, so buffers the
         // guest dropped but the collector has not freed would refuse the next
@@ -2330,17 +2339,45 @@ impl WorkerIsolate {
             backoff.drained();
         }
         if !state.excessively_exceeded.load(Ordering::Relaxed) {
-            return;
+            return false;
+        }
+        // The stop `near_heap_limit` raised belongs to the script that was
+        // running then. One raised during host work, after that turn's last
+        // script, is still pending now and would end this turn's script.
+        let stale = self.runtime_state.termination.lock().is_ok_and(|mut held| {
+            let ours = held
+                .as_ref()
+                .is_some_and(|held| held.error == HEAP_LIMIT_ERROR);
+            if ours {
+                *held = None;
+            }
+            ours
+        });
+        if stale {
+            locker.cancel_terminate_execution();
         }
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if !state.due_for_gc_nudge() {
-                return;
+            if state.due_for_gc_nudge() {
+                locker.low_memory_notification();
+                if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                    // The script's state itself fills the heap, so stopping the
+                    // request that grew it did not help. Replace the isolate
+                    // where the pool can.
+                    if !state.refuse_turns.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            event = "isolate_heap_full",
+                            limit_bytes = state.limit,
+                            "isolate heap stayed over its limit after a collection, so its turns end at once"
+                        );
+                    }
+                    if let Some(slot) = crate::pool::current_slot() {
+                        slot.condemn("the heap stayed over its limit after the script was stopped");
+                    }
+                }
             }
-            locker.low_memory_notification();
-            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                return;
-            }
+            return state.refuse_turns.load(Ordering::Relaxed);
         }
+        state.refuse_turns.store(false, Ordering::Relaxed);
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
         locker.remove_near_heap_limit_callback(near_heap_limit, state.limit);
@@ -2350,6 +2387,7 @@ impl WorkerIsolate {
             limit_bytes = state.limit,
             "isolate heap fell back under its limit, so it serves again"
         );
+        false
     }
 
     /// Localise the realm for one turn.
@@ -2428,7 +2466,26 @@ struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// What `near_heap_limit` stops the running script with. Set once, right
+    /// after the isolate's runtime state exists and before any script runs.
+    stop: OnceLock<HeapStop>,
+    /// The heap stayed over its line after the script was stopped and a
+    /// collection, so the script's own state holds it. Every turn this
+    /// isolate begins is ended at once: another overrun would raise the limit
+    /// again, and a heap that is never replaced would grow without bound.
+    /// Cleared when the heap drains.
+    refuse_turns: AtomicBool,
 }
+
+/// The two things `near_heap_limit` needs to end the script that filled the
+/// heap: where a termination is recorded, and a handle that raises it.
+struct HeapStop {
+    isolate: v8::IsolateHandle,
+    runtime_state: Arc<ActorRuntimeState>,
+}
+
+/// The error a script gets when its isolate's heap reached its limit.
+const HEAP_LIMIT_ERROR: &str = "Worker exceeded memory limit";
 
 impl HeapLimitState {
     /// Whether a condemned isolate can pay for another forced collection.
@@ -2565,8 +2622,10 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
         .expect("the isolate clock hook is installed");
     let timestamp = v8::Number::new(scope, timestamp_ms as f64);
     let recv = v8::undefined(scope).into();
-    hook.call(scope, recv, &[timestamp.into()])
-        .expect("the isolate clock hook cannot throw");
+    // The hook itself cannot throw. It returns nothing only when the script is
+    // being stopped (the heap limit, the CPU limit), and the turn's own first
+    // call then fails the same way and reports the stop.
+    let _ = hook.call(scope, recv, &[timestamp.into()]);
     timestamp_ms
 }
 
@@ -2933,6 +2992,12 @@ fn take_execution_termination_in_context(
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
+    if termination
+        .as_ref()
+        .is_some_and(|termination| termination.error == HEAP_LIMIT_ERROR)
+    {
+        settle_heap_after_stop(scope);
+    }
     if let Some(termination) = termination {
         if termination.actor_scope.is_some() {
             if let Some(context_id) = termination.context_id {
@@ -2953,6 +3018,32 @@ fn take_execution_termination_in_context(
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
 }
 
+/// What a script's stop for the heap limit leaves behind: a heap that a
+/// collection frees is the script's garbage and costs nothing more, and one
+/// that stays over its line is held by the script's own state. Then the
+/// isolate takes no more turns (see `HeapLimitState::refuse_turns`) and the
+/// pool is asked to replace it, in this turn, so the next request is placed
+/// elsewhere rather than refused.
+fn settle_heap_after_stop(scope: &mut v8::PinScope) {
+    let Some(heap) = scope.get_slot::<Arc<HeapLimitState>>().cloned() else {
+        return;
+    };
+    scope.low_memory_notification();
+    if heap_share(scope, heap.limit) < HEAP_RECOVERY_SHARE {
+        return;
+    }
+    if !heap.refuse_turns.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            event = "isolate_heap_full",
+            limit_bytes = heap.limit,
+            "isolate heap stayed over its limit after a collection, so its turns end at once"
+        );
+    }
+    if let Some(slot) = crate::pool::current_slot() {
+        slot.condemn("the heap stayed over its limit after the script was stopped");
+    }
+}
+
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
     take_execution_termination_in_context(scope, None)
 }
@@ -2966,6 +3057,16 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // End the script that is filling the heap, the way the CPU limit ends one.
+    // The extension below is the room it has to unwind in. Whether the heap
+    // is what is full is decided by the script's own thread at its next check
+    // (`stop_script_over_heap_limit`): V8 also asks this callback while it
+    // collects after a refused backing store, and that allocation must fail
+    // with the catchable error it always did.
+    if let Some(stop) = state.stop.get() {
+        stop.isolate
+            .request_interrupt(stop_script_over_heap_limit, data);
+    }
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -2979,6 +3080,36 @@ extern "C" fn near_heap_limit(
     current_heap_limit
         .saturating_add(V8_HEAP_EMERGENCY_BYTES)
         .max(state.limit.saturating_mul(2))
+}
+
+/// Run on the isolate's thread, at the next point its script checks for
+/// interrupts, after `near_heap_limit` asked for it. Ends the script if the heap
+/// is still full, recording why the way the CPU limit does.
+///
+/// A termination already recorded (the CPU limit, an abort) is kept, because it
+/// names the first cause.
+unsafe extern "C" fn stop_script_over_heap_limit(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: `data` points into the Arc stored in the isolate slot, which
+    // lives as long as the isolate this interrupt runs in.
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    // SAFETY: V8 runs an interrupt on the thread that owns the isolate.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    if heap_share(isolate, state.limit) < HEAP_ADMISSION_SHARE {
+        return;
+    }
+    if let Some(stop) = state.stop.get() {
+        if let Ok(mut termination) = stop.runtime_state.termination.lock() {
+            termination.get_or_insert_with(|| ExecutionTermination {
+                error: HEAP_LIMIT_ERROR.to_string(),
+                actor_scope: None,
+                context_id: None,
+            });
+        }
+    }
+    isolate.terminate_execution();
 }
 
 /// Live heap use, as a share of `limit`.
@@ -4740,7 +4871,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
+        if inner.recover_heap(&mut locker) {
+            job.fail(anyhow!(HEAP_LIMIT_ERROR));
+            return (None, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5292,15 +5426,15 @@ fn begin_entrypoint_rpc(
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
-        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let entrypoint = string_or_err(tc, entrypoint)?;
         let (path, args) = match operation {
             crate::WorkerRpcOperation::Get { path } => (path, v8::null(tc).into()),
             crate::WorkerRpcOperation::Call { path, args } => (path, bytes_value(tc, args)?),
         };
         let path = path
             .iter()
-            .map(|part| v8::String::new(tc, part).unwrap().into())
-            .collect::<Vec<v8::Local<v8::Value>>>();
+            .map(|part| string_or_err(tc, part).map(Into::into))
+            .collect::<Result<Vec<v8::Local<v8::Value>>>>()?;
         let path = v8::Array::new_with_elements(tc, &path);
         // The caller's props, structured-clone bytes like `args`. `local` stays
         // false: the call crossed an isolate boundary.
@@ -5580,13 +5714,13 @@ fn queue_batch_value<'s>(
     let mut message_values = Vec::with_capacity(messages.len());
     for message in messages {
         let object = v8::Object::new(scope);
-        let id = v8::String::new(scope, &message.id).unwrap();
+        let id = string_or_err(scope, &message.id)?;
         set_queue_property(scope, object, "id", id.into())?;
         let timestamp = v8::Number::new(scope, message.timestamp_ms as f64);
         set_queue_property(scope, object, "timestamp", timestamp.into())?;
         let body = bytes_value(scope, message.body)?;
         set_queue_property(scope, object, "body", body)?;
-        let content_type = v8::String::new(scope, message.content_type.as_str()).unwrap();
+        let content_type = string_or_err(scope, message.content_type.as_str())?;
         set_queue_property(scope, object, "contentType", content_type.into())?;
         let attempts = v8::Integer::new_from_unsigned(scope, u32::from(message.attempts));
         set_queue_property(scope, object, "attempts", attempts.into())?;
@@ -5605,7 +5739,7 @@ fn queue_batch_value<'s>(
     set_queue_property(scope, metrics_value, "oldestMessageTimestamp", oldest)?;
 
     let value = v8::Object::new(scope);
-    let queue = v8::String::new(scope, &queue).unwrap();
+    let queue = string_or_err(scope, &queue)?;
     set_queue_property(scope, value, "queue", queue.into())?;
     let messages = v8::Array::new_with_elements(scope, &message_values);
     set_queue_property(scope, value, "messages", messages.into())?;
@@ -5657,9 +5791,9 @@ fn begin_queue(
 fn rpc_data_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: RpcData,
-) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
+) -> Result<v8::Local<'s, v8::Value>> {
     Ok(match data {
-        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+        RpcData::Json(json) => string_or_err(scope, &json)?.into(),
         RpcData::V8(bytes) => bytes_value(scope, bytes.into())?,
     })
 }
@@ -5977,13 +6111,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                         ),
                     };
                     let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &url).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
+                        string_or_err(tc, &scope)?.into(),
+                        string_or_err(tc, &url)?.into(),
+                        string_or_err(tc, &method)?.into(),
                         body_value,
-                        v8::String::new(tc, &serde_json::to_string(&headers)?)
-                            .unwrap()
-                            .into(),
+                        string_or_err(tc, &serde_json::to_string(&headers)?)?.into(),
                         match request_id {
                             Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
                             None => v8::null(tc).into(),
@@ -6026,8 +6158,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 |tc| {
                     let f = internal_function(tc, "__dispatchRpc")?;
                     let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
+                        string_or_err(tc, &scope)?.into(),
+                        string_or_err(tc, &method)?.into(),
                         rpc_data_value(tc, args)?,
                     ];
                     let recv = v8::undefined(tc).into();
@@ -6082,9 +6214,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 true,
                 |tc| {
                     let (name, data) = match data {
-                        WsIn::Text(text) => {
-                            ("__wsMessage", v8::String::new(tc, &text).unwrap().into())
-                        }
+                        WsIn::Text(text) => ("__wsMessage", string_or_err(tc, &text)?.into()),
                         WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)?),
                     };
                     let f = internal_function(tc, name)?;
@@ -6600,6 +6730,8 @@ impl Worker {
             tee: Arc::new(TeeSkewBudget::new()),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
+            stop: OnceLock::new(),
+            refuse_turns: AtomicBool::new(false),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -6615,6 +6747,10 @@ impl Worker {
             script_name: script_name.to_string(),
             declared: scoping::Declared::of(&config),
             ..Default::default()
+        });
+        let _ = heap_limit_state.stop.set(HeapStop {
+            isolate: isolate.thread_safe_handle(),
+            runtime_state: runtime_state.clone(),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
@@ -7116,7 +7252,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
+        if inner.recover_heap(&mut locker) {
+            job.fail(anyhow!(HEAP_LIMIT_ERROR));
+            return (None, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7710,8 +7849,15 @@ fn op_kv_blob(
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
+///
+/// V8 gives no resolver when it cannot make one, and the script that reached
+/// this op is then past help. The op returns a plain object in the promise's
+/// place and stores nothing: its completion finds no promise to settle, and
+/// whatever is pending reaches the script as it would have anyway.
 fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::Object::new(scope).into();
+    };
     let promise = resolver.get_promise(scope);
     promise_store(scope, id, v8::Global::new(scope, resolver));
     promise.into()
@@ -7721,9 +7867,11 @@ fn rejected_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     message: &str,
 ) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::Object::new(scope).into();
+    };
     let promise = resolver.get_promise(scope);
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::error(scope, message);
     resolver.reject(scope, exception);
     promise.into()
@@ -8163,13 +8311,13 @@ fn admit_loaded_worker(
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
 fn throw_range_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::range_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -10398,7 +10546,7 @@ fn op_http_stream_tee(
     let ids = match tee_http_stream(&service, budget.clone(), source) {
         Ok(ids) => ids,
         Err(error) => {
-            let message = v8::String::new(scope, error).unwrap();
+            let message = v8_strings::message_string(scope, error);
             let exception = v8::Exception::type_error(scope, message);
             scope.throw_exception(exception);
             return;
@@ -10416,7 +10564,7 @@ fn op_http_stream_tee(
         }
     }
     let json = serde_json::to_string(&ids).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    return_string(scope, &mut rv, &json);
 }
 
 fn op_http_stream_cancel(
@@ -10644,7 +10792,7 @@ fn op_io_context_id(
         current_reaction_io_context(scope).and_then(|context| context.continuation_id())
     };
     let id = id.map(|id| id.to_string()).unwrap_or_default();
-    rv.set(v8::String::new(scope, &id).unwrap().into());
+    return_string(scope, &mut rv, &id);
 }
 
 fn return_gate_acquisition(
@@ -10911,7 +11059,7 @@ fn op_timer_cancel(
 }
 
 fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -11370,12 +11518,7 @@ fn op_url_parse(
     };
     let u = match parsed {
         Ok(u) => u,
-        Err(e) => {
-            let msg = v8::String::new(scope, &format!("Invalid URL: {e}")).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &format!("Invalid URL: {e}")),
     };
     let o = v8::Object::new(scope);
     // The nine keys are fixed, so they come from the constant table rather
@@ -11398,7 +11541,9 @@ fn op_url_parse(
     ];
     for (k, v) in fields {
         let key = static_key(scope, k);
-        let val = v8::String::new(scope, v).unwrap();
+        let Some(val) = string_or_throw(scope, v) else {
+            return;
+        };
         match o.set(scope, key.into(), val.into()) {
             Some(true) => {}
             // The setter threw. Its exception is already pending, and it names
@@ -11429,9 +11574,46 @@ fn op_url_parse(
 // execution stays in JS `RegExp` (src/js/url_pattern.js). JSON is the
 // boundary — both ops run at construct/match-canonicalize time only.
 
-/// `$$urlPatternParse(inputJson, baseURL?, ignoreCase)` -> json. Input is a
-/// pattern string or an init object of string components. Returns
-/// per-component `{ patternString, regexpString, groupNameList }` plus
+/// The pattern or match input a script gave a URLPattern op: a string, or an
+/// array of the nine init members (`protocol` .. `hash`, `baseURL`), a member
+/// that is not a string counting as absent. Anything else is `None`.
+fn url_pattern_input(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<urlpattern::quirks::StringOrInit> {
+    use urlpattern::quirks;
+    if value.is_string() {
+        return Some(quirks::StringOrInit::String(
+            value.to_rust_string_lossy(scope),
+        ));
+    }
+    let members: v8::Local<v8::Array> = value.try_into().ok()?;
+    let member = |scope: &mut v8::PinScope, index: u32| {
+        let value = members.get_index(scope, index)?;
+        value.is_string().then(|| value.to_rust_string_lossy(scope))
+    };
+    Some(quirks::StringOrInit::Init(quirks::UrlPatternInit {
+        protocol: member(scope, 0),
+        username: member(scope, 1),
+        password: member(scope, 2),
+        hostname: member(scope, 3),
+        port: member(scope, 4),
+        pathname: member(scope, 5),
+        search: member(scope, 6),
+        hash: member(scope, 7),
+        base_url: member(scope, 8),
+    }))
+}
+
+fn throw_type_error(scope: &mut v8::PinScope, text: &str) {
+    let message = v8::String::new(scope, text).unwrap_or_else(|| v8::String::empty(scope));
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// `$$urlPatternParse(input, baseURL?, ignoreCase)` -> json. Input is a
+/// pattern string or the nine init members (see [`url_pattern_input`]).
+/// Returns per-component `{ patternString, regexpString, groupNameList }` plus
 /// `hasRegexpGroups`. Throws TypeError on an invalid pattern.
 fn op_urlpattern_parse(
     scope: &mut v8::PinScope,
@@ -11439,8 +11621,12 @@ fn op_urlpattern_parse(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
-    let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = url_pattern_input(scope, args.get(0)) else {
+        return throw_type_error(
+            scope,
+            "URLPattern: the input is neither a string nor a dictionary",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let options = urlpattern::UrlPatternOptions {
@@ -11450,12 +11636,7 @@ fn op_urlpattern_parse(
         .and_then(|init| quirks::parse_pattern(init, options));
     let p = match pattern {
         Ok(p) => p,
-        Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &e.to_string()),
     };
     let component = |c: &quirks::UrlPatternComponent| {
         serde_json::json!({
@@ -11475,7 +11656,7 @@ fn op_urlpattern_parse(
         "hash": component(&p.hash),
         "hasRegexpGroups": p.has_regexp_groups,
     });
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 
 /// `$$urlPatternMatchInput(inputJson, baseURL?)` -> json `[8 strings]` in
@@ -11487,8 +11668,12 @@ fn op_urlpattern_match_input(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
-    let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = url_pattern_input(scope, args.get(0)) else {
+        return throw_type_error(
+            scope,
+            "URLPattern: the input is neither a string nor a dictionary",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let null = v8::null(scope).into();
@@ -11498,17 +11683,12 @@ fn op_urlpattern_match_input(
             None => return rv.set(null),
         },
         Ok(None) => return rv.set(null),
-        Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &e.to_string()),
     };
     let out = serde_json::json!([
         m.protocol, m.username, m.password, m.hostname, m.port, m.pathname, m.search, m.hash,
     ]);
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 
 fn op_atob(
@@ -11562,7 +11742,7 @@ fn op_atob(
             }
             // atob returns a binary string (latin1)
             let s: String = bytes.iter().map(|&b| b as char).collect();
-            rv.set(v8::String::new(scope, &s).unwrap().into());
+            return_string(scope, &mut rv, &s);
         }
         Err(_) => {
             let msg = v8::String::new(scope, "Invalid base64").unwrap();
@@ -13210,7 +13390,7 @@ fn op_btoa(
             .collect()
     });
     let s = base64::engine::general_purpose::STANDARD.encode(bytes);
-    rv.set(v8::String::new(scope, &s).unwrap().into());
+    return_string(scope, &mut rv, &s);
 }
 
 // ---- WHATWG text decoders (encoding_rs) ----
@@ -13278,7 +13458,7 @@ fn op_text_decoder_label(
     let label = args.get(0).to_rust_string_lossy(scope);
     if let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
         let name = enc.name().to_ascii_lowercase();
-        rv.set(v8::String::new(scope, &name).unwrap().into());
+        return_string(scope, &mut rv, &name);
     }
 }
 
@@ -13290,7 +13470,10 @@ fn op_text_decoder_new(
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let ignore_bom = args.get(1).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else {
+        throw_invalid_encoding_label(scope, &name);
+        return;
+    };
     let dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
@@ -13321,17 +13504,27 @@ fn op_text_decoder_decode(
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = text_decoders(scope)
-        .remove(&id)
-        .expect("JS holds the only live id");
-    let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
-        throw_invalid_encoded_data(scope);
+    let Some(mut dec) = text_decoders(scope).remove(&id) else {
+        let message = v8::String::new(scope, "The decoder is no longer open.").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
         return;
+    };
+    let out = match run_decoder(&mut dec, &bytes, fatal, last) {
+        Ok(out) => out,
+        Err(DecodeFailure::Malformed) => {
+            throw_invalid_encoded_data(scope);
+            return;
+        }
+        Err(DecodeFailure::TooLarge) => {
+            throw_range_error(scope, "Invalid string length");
+            return;
+        }
     };
     if !last {
         text_decoders(scope).insert(id, dec);
     }
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    return_string(scope, &mut rv, &out);
 }
 
 /// `$$textDecoderDecodeOnce(name, view, fatal, ignoreBOM)` -> string, for
@@ -13354,41 +13547,61 @@ fn op_text_decoder_decode_once(
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
     let fatal = args.get(2).boolean_value(scope);
     let ignore_bom = args.get(3).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else {
+        throw_invalid_encoding_label(scope, &name);
+        return;
+    };
     let mut dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
         enc.new_decoder_with_bom_removal()
     };
     match run_decoder(&mut dec, &bytes, fatal, true) {
-        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
-        Err(()) => throw_invalid_encoded_data(scope),
+        Ok(out) => return_string(scope, &mut rv, &out),
+        Err(DecodeFailure::Malformed) => throw_invalid_encoded_data(scope),
+        Err(DecodeFailure::TooLarge) => throw_range_error(scope, "Invalid string length"),
     }
 }
 
-/// Feeds `bytes` to `dec` and answers the text. `Err` means `fatal` was
-/// set and the input was malformed.
+/// Why [`run_decoder`] gave no text.
+enum DecodeFailure {
+    /// `fatal` was set and the input was malformed.
+    Malformed,
+    /// The output would not fit in memory.
+    TooLarge,
+}
+
+/// A label the script gave that names no encoding, as `new TextDecoder` throws
+/// it for an unknown one.
+fn throw_invalid_encoding_label(scope: &mut v8::PinScope, label: &str) {
+    let label: String = label.chars().take(64).collect();
+    throw_range_error(scope, &format!("The encoding label '{label}' is invalid."));
+}
+
+/// Feeds `bytes` to `dec` and answers the text.
 fn run_decoder(
     dec: &mut encoding_rs::Decoder,
     bytes: &[u8],
     fatal: bool,
     last: bool,
-) -> Result<String, ()> {
+) -> Result<String, DecodeFailure> {
     let mut out = String::new();
     if fatal {
         let cap = dec
             .max_utf8_buffer_length_without_replacement(bytes.len())
-            .unwrap();
-        out.reserve(cap);
+            .ok_or(DecodeFailure::TooLarge)?;
+        out.try_reserve(cap).map_err(|_| DecodeFailure::TooLarge)?;
         if !matches!(
             dec.decode_to_string_without_replacement(bytes, &mut out, last),
             (encoding_rs::DecoderResult::InputEmpty, _),
         ) {
-            return Err(());
+            return Err(DecodeFailure::Malformed);
         }
     } else {
-        let cap = dec.max_utf8_buffer_length(bytes.len()).unwrap();
-        out.reserve(cap);
+        let cap = dec
+            .max_utf8_buffer_length(bytes.len())
+            .ok_or(DecodeFailure::TooLarge)?;
+        out.try_reserve(cap).map_err(|_| DecodeFailure::TooLarge)?;
         let _ = dec.decode_to_string(bytes, &mut out, last);
     }
     Ok(out)
@@ -13435,6 +13648,7 @@ use modules::{
     ModuleRegistry,
 };
 use v8_strings::key as static_key;
+use v8_strings::{return_string, string_length_error, string_or_err, string_or_throw};
 /// Like `make_request`, but marks the request as incoming. Its signal is
 /// registered only if the handler actually suspends, preserving the
 /// synchronous request path.
@@ -13446,13 +13660,12 @@ fn make_incoming_request<'s>(
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeIncomingRequest")?;
-    let url = v8::String::new(tc, url).unwrap();
-    let method = v8::String::new(tc, method).unwrap();
-    let headers = v8::String::new(
+    let url = string_or_err(tc, url)?;
+    let method = string_or_err(tc, method)?;
+    let headers = string_or_err(
         tc,
         &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into()),
-    )
-    .unwrap();
+    )?;
     // A streamed body passes its id, and the harness builds the body
     // stream around that id. A held body passes the bytes.
     let stream_id = body.stream_id();
@@ -13506,11 +13719,11 @@ fn make_request<'s>(
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeRequest")?;
-    let u = v8::String::new(tc, url).unwrap();
-    let m = v8::String::new(tc, method).unwrap();
+    let u = string_or_err(tc, url)?;
+    let m = string_or_err(tc, method)?;
     let bytes = body.into_held_bytes().unwrap_or_default();
     let b = bytes_value(tc, bytes)?;
-    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+    let h = string_or_err(tc, &serde_json::to_string(headers)?)?;
     let recv = v8::undefined(tc).into();
     f.call(tc, recv, &[u.into(), m.into(), b, h.into()])
         .ok_or_else(|| anyhow!("makeRequest threw"))

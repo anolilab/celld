@@ -6,6 +6,10 @@
 //! the way the storage ops do, and an exec process is addressed by the id
 //! `__container_exec` returned.
 
+// An op takes what a script passed it, so none of them may panic on it.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+use super::v8_strings::return_string;
 use super::*;
 use crate::container::{self, CellContainer, ContainerEngine, ExecParams, StartParams};
 use std::time::Duration;
@@ -72,7 +76,7 @@ pub(super) fn op_container_address(
         .ok_or_else(|| "this Durable Object has no container".to_string())
         .and_then(|cell| cell.address(port));
     match address {
-        Ok(address) => rv.set(v8::String::new(scope, &address).unwrap().into()),
+        Ok(address) => return_string(scope, &mut rv, &address),
         Err(message) => loader_throw(scope, &message),
     }
 }
