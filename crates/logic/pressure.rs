@@ -105,13 +105,13 @@ pub struct Load {
 
 impl Load {
     /// The ordinary pressure measurement. A cgroup working set contains active
-    /// kernel charges that process RSS omits, while `/proc/self/statm` RSS can
-    /// overstate memory when the kernel keeps uncharged `MADV_FREE` or
-    /// transparent huge pages in `VmRSS`. When a working set is readable it
-    /// therefore bounds the process measurement. The measured allocator slack
-    /// is still subtracted from it, or retained pages would recreate the
-    /// admission wedge through the cgroup path. Without a cgroup the process
-    /// measurement decides.
+    /// kernel charges that process RSS omits, while `/proc/self/statm` RSS
+    /// counts pages that `MADV_FREE` released: the kernel still charges them
+    /// to the group but lists them as `inactive_file`, which the working set
+    /// subtracts. When a working set is readable it therefore bounds the
+    /// process measurement. The measured allocator slack is still subtracted
+    /// from it, or retained pages would recreate the admission wedge through
+    /// the cgroup path. Without a cgroup the process measurement decides.
     pub fn memory_bytes(self) -> u64 {
         let allocator_slack = self.rss_bytes.saturating_sub(self.in_use_bytes);
         let measured = match self.cgroup_working_set_bytes {
@@ -321,12 +321,13 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
-    /// Under a 256 MiB cgroup, `MADV_FREE` and transparent huge pages can keep
-    /// `/proc/self/statm` RSS above 200 MiB while the kernel charges the group
-    /// about 26 MiB. The phantom RSS must not override the working set, or the
-    /// node reads as having no headroom and readiness stays at 503.
+    /// Under a 256 MiB cgroup, pages that `MADV_FREE` released can keep
+    /// `/proc/self/statm` RSS above 200 MiB while the working set, which
+    /// subtracts them as `inactive_file`, reads about 26 MiB. The RSS must not
+    /// override the working set, or the node reads as having no headroom and
+    /// readiness stays at 503.
     #[test]
-    fn the_cgroup_working_set_bounds_phantom_rss() {
+    fn the_cgroup_working_set_bounds_released_pages_that_rss_counts() {
         let config = PressureConfig::from_limits(Some(256 * MIB), None);
         let sample = Load {
             resident_cells: 1,
@@ -345,9 +346,9 @@ mod tests {
     }
 
     /// Reclaimable inactive file pages raise `memory.current` but not the
-    /// working set, so they do not bring the phantom RSS back.
+    /// working set, so they do not bring the released pages back.
     #[test]
-    fn inactive_file_cache_does_not_bring_back_phantom_rss() {
+    fn inactive_file_cache_does_not_bring_back_released_pages() {
         let sample = Load {
             resident_cells: 1,
             rss_bytes: 213 * MIB,
