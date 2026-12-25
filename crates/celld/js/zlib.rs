@@ -17,12 +17,12 @@
 //! is refused instead of growing the process.
 use super::*;
 
-/// The most decompressed output one call may buffer: the 32 MiB that
-/// [`array_buffer_budget::EXTERNAL_LIMIT_HEAP_MULTIPLE`] leaves room for, and no
-/// more than the isolate has left of its backing-store budget. Past it the call
-/// throws a `RangeError` instead of growing the process, which neither V8 nor
-/// the budget sees until the bytes are handed to JS.
-const MAX_DECOMPRESSED_BYTES: usize = 32 << 20;
+/// The most decompressed output one call may buffer: 128 MiB, workerd's default
+/// for one call (`Z_MAX_CHUNK` in its `zlib-util.h`), and no more than the
+/// isolate has left of its backing-store budget. Past it the call throws a
+/// `RangeError` instead of growing the process, which neither V8 nor the budget
+/// sees until the bytes are handed to JS.
+const MAX_DECOMPRESSED_BYTES: usize = 128 << 20;
 
 /// Input fed to a decoding stream at a time, so its output is checked between
 /// slices. Deflate expands at most about 1000 to 1, so a slice cannot take the
@@ -613,26 +613,39 @@ export default {
         worker.eval_internal_for_test(body)
     }
 
+    /// [`eval`] in an isolate whose backing-store budget is `cap` bytes.
+    fn eval_with_budget(cap: usize, body: &str) -> String {
+        let mut worker = load();
+        worker.set_external_limit_for_test(cap);
+        worker.eval_internal_for_test(body)
+    }
+
+    /// 70 MiB of zeros under a 100 MiB budget: its own buffer and the 30 MiB or
+    /// so the budget leaves are all a decompression has to grow into.
+    const BUDGET: usize = 100 << 20;
     const BOMB: &str = r#"
-        const plain = new Uint8Array(40 << 20);
+        const plain = new Uint8Array(70 << 20);
         const gzipped = __celld.__zlib("gzip", plain);
         const deflated = __celld.__zlib("deflate", plain);
         const raw = __celld.__zlib("deflateRaw", plain);
     "#;
 
     #[test]
-    fn a_one_shot_decompression_past_the_ceiling_throws_a_range_error() {
+    fn a_one_shot_decompression_past_what_the_budget_leaves_throws_a_range_error() {
         on_engine_thread(|| {
             for (mode, input) in [
                 ("gunzip", "gzipped"),
                 ("inflate", "deflated"),
                 ("inflateRaw", "raw"),
             ] {
-                let out = eval(&format!(
-                    r#"{BOMB}
+                let out = eval_with_budget(
+                    BUDGET,
+                    &format!(
+                        r#"{BOMB}
                     try {{ __celld.__zlib("{mode}", {input}); return "decoded"; }}
                     catch (error) {{ return error.name + ": " + error.message; }}"#
-                ));
+                    ),
+                );
                 assert!(
                     out.starts_with("RangeError: zlib: decompressed output"),
                     "{mode}: {out}"
@@ -642,17 +655,20 @@ export default {
     }
 
     #[test]
-    fn a_stream_push_past_the_ceiling_throws_a_range_error_and_ends_the_stream() {
+    fn a_stream_push_past_what_the_budget_leaves_throws_a_range_error_and_ends_the_stream() {
         on_engine_thread(|| {
-            let out = eval(&format!(
-                r#"{BOMB}
+            let out = eval_with_budget(
+                BUDGET,
+                &format!(
+                    r#"{BOMB}
                 const id = __celld.__zlib_stream_new("gzip", true);
                 const attempt = () => {{
                   try {{ __celld.__zlib_stream_push(id, gzipped); return "pushed"; }}
                   catch (error) {{ return error.name + ": " + error.message; }}
                 }};
                 return attempt() + "\n" + attempt();"#
-            ));
+                ),
+            );
             let mut lines = out.lines();
             assert!(
                 lines
@@ -666,6 +682,47 @@ export default {
                 "{out}"
             );
         });
+    }
+
+    /// `gunzipSync` of tens of megabytes is ordinary use, and is under the
+    /// 128 MiB that one call may produce.
+    #[test]
+    fn a_50_mib_output_decodes_in_one_call() {
+        on_engine_thread(|| {
+            let out = eval(
+                r#"
+                const plain = new Uint8Array(50 << 20).fill(3);
+                const results = [];
+                for (const [pack, unpack] of [
+                  ["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"],
+                ]) {
+                  const back = __celld.__zlib(unpack, __celld.__zlib(pack, plain));
+                  results.push(back.length === plain.length && back[back.length - 1] === 3);
+                }
+                return results.join();"#,
+            );
+            assert_eq!(out, "true,true,true");
+        });
+    }
+
+    /// The ceiling itself, without an isolate to hold the bytes.
+    #[test]
+    fn the_ceiling_of_one_call_is_128_mib() {
+        use std::io::Write;
+        let zeros = vec![0u8; 1 << 20];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..129 {
+            encoder.write_all(&zeros).unwrap();
+        }
+        let gzipped = encoder.finish().unwrap();
+        let decode = |limit| read_capped(&mut flate2::read::GzDecoder::new(&gzipped[..]), limit);
+        assert_eq!(MAX_DECOMPRESSED_BYTES, 128 << 20);
+        assert!(decode(MAX_DECOMPRESSED_BYTES)
+            .is_err_and(|e| e.downcast_ref::<OutputLimit>().is_some()));
+        assert_eq!(
+            decode(MAX_DECOMPRESSED_BYTES + (1 << 20)).unwrap().len(),
+            129 << 20
+        );
     }
 
     #[test]
