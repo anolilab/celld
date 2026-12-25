@@ -2047,7 +2047,7 @@ impl WorkerConfig {
         self
     }
 
-    fn with_tail_reporting(mut self, enabled: bool) -> Self {
+    pub(crate) fn with_tail_reporting(mut self, enabled: bool) -> Self {
         self.tail_reporting = enabled;
         self
     }
@@ -2981,12 +2981,13 @@ pub enum Answer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackgroundLimit {
     /// `CELLD_BACKGROUND_BUDGET_S` from the moment the client's reply is
-    /// released: an HTTP fetch, a Durable Object fetch or RPC call, and a
-    /// Worker entrypoint RPC call, which the Workers runtime limits the same
-    /// way.
+    /// released: an HTTP fetch to a plain Worker and a Worker entrypoint RPC
+    /// call, which the Workers runtime limits to 30 s. A Durable Object may
+    /// run far longer, so its events are `Handler`.
     Fetch,
-    /// The handler budget from the same moment: a queue batch, an inbound
-    /// email, a WebSocket message or other cell event, an alarm. A tail
+    /// The handler budget from the same moment: a Durable Object fetch or RPC
+    /// call, a queue batch, an inbound email, a WebSocket message or other
+    /// cell event, an alarm. A tail
     /// delivery is bounded to the handler budget from its start instead
     /// (`lingering_left`).
     Handler,
@@ -2996,14 +2997,11 @@ pub(crate) enum BackgroundLimit {
     Unbounded,
 }
 
-impl BackgroundLimit {
-    /// The limit a cell event starts with, by the shape of its answer.
-    fn of_cell_answer(answer: &Answer) -> Self {
-        match answer {
-            Answer::Fetch(_) | Answer::CellRpc(_) => Self::Fetch,
-            _ => Self::Handler,
-        }
-    }
+/// Whether a Durable Object RPC reply carries live capabilities (tag 1: a
+/// stream, a stub, a function), which `waitUntil` work can be feeding after
+/// the reply, as it can a streamed body.
+fn rpc_reply_carries_capabilities(reply: &RpcData) -> bool {
+    matches!(reply, RpcData::V8(bytes) if bytes.first() == Some(&1))
 }
 
 /// The invocation data that becomes one Tail Worker event after all referenced
@@ -3593,6 +3591,12 @@ impl InFlight {
                         write_position,
                         observed_position,
                     });
+                if outcome
+                    .as_ref()
+                    .is_ok_and(|outcome| rpc_reply_carries_capabilities(&outcome.data))
+                {
+                    self.background_limit = BackgroundLimit::Unbounded;
+                }
                 send_and_end(tc, &self.context, reply, outcome)
             }
             Answer::WsMessage(reply) => {
@@ -5662,7 +5666,7 @@ fn start_cell_event<'s>(
     capture_frames: bool,
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
-    let cell_limit = BackgroundLimit::of_cell_answer(&answer);
+    let cell_limit = BackgroundLimit::Handler;
     let runtime_state = actor_runtime_state(tc);
     let context = IoContext::tracked(&runtime_state);
     if let Some(stream_id) = body_stream_id {
@@ -5766,7 +5770,7 @@ fn start_cell_event<'s>(
                 let undefined = v8::undefined(tc).into();
                 let promise = resolved_promise(tc, undefined)
                     .expect("a finishing cell event can create a resolved promise");
-                Begun::Running(Box::new(InFlight {
+                let entry = InFlight {
                     runtime_state,
                     promise: v8::Global::new(tc, promise),
                     context,
@@ -5791,7 +5795,9 @@ fn start_cell_event<'s>(
                     answered_at: None,
                     background_limit: cell_limit,
                     upgrade_requested: false,
-                }))
+                };
+                entry.ring_when_background_settles(tc);
+                Begun::Running(Box::new(entry))
             };
             restore_io_context(tc, previous_io_context);
             drop(guard);
@@ -6260,6 +6266,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     }
     let background = end_event_context(tc).ok().flatten();
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
+    entry.ring_when_background_settles(tc);
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
     }
@@ -6268,7 +6275,15 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     // reads the cell's storage, which only a turn installs.
     let error = cancel_error(cause);
     let message = error.to_string();
+    // The cut is not the answer's outcome: the client got its reply, and a
+    // tail consumer is told that. The cut is logged where it is made.
+    let answered_report = (cause == CancelCause::BackgroundBudget)
+        .then(|| entry.tail_report.take())
+        .flatten();
     entry.fail_cancelled(error);
+    if let Some(report) = answered_report {
+        entry.tail_report = Some(report);
+    }
     if shutdown {
         // A lifecycle cancellation can be consumed either between turns or
         // during an operation turn. Keep the background cleanup here so both
@@ -11974,11 +11989,6 @@ impl IoContext {
         handed.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Close the mailbox and return whatever no driver took.
-    ///
-    /// Called when the event retires. The caller drops the resolvers of the
-    /// ops that come back, and every later hand-off is refused at the source,
-    /// so no op can sit here waiting for a driver that will never run again.
     /// Close the mailbox if nothing waits in it, deciding under its lock.
     /// Reports whether it is now closed. A hand-off cannot slip between a
     /// check and the close, which is what a separate `has_handed_ops` read
@@ -11994,6 +12004,11 @@ impl IoContext {
         true
     }
 
+    /// Close the mailbox and return whatever no driver took.
+    ///
+    /// Called when the event retires. The caller drops the resolvers of the
+    /// ops that come back, and every later hand-off is refused at the source,
+    /// so no op can sit here waiting for a driver that will never run again.
     #[must_use]
     fn close_handed_ops(&self) -> Vec<HandedOp> {
         let mut handed = self.handed.lock().unwrap();
@@ -13905,28 +13920,15 @@ mod trailing_handoff_tests {
 mod background_limit_tests {
     use super::*;
 
-    /// What bounds an answered event's `waitUntil` work is decided by the shape
-    /// of its answer, when the event starts.
+    /// A Durable Object RPC reply with live capabilities (reply tag 1) is
+    /// treated like a streamed body; a plain value, a signal (tag 2) and the
+    /// JSON flavor are not.
     #[test]
-    fn only_fetch_style_cell_answers_take_the_background_budget() {
-        let fetch = Answer::Fetch(tokio::sync::oneshot::channel().0);
-        let rpc = Answer::CellRpc(tokio::sync::oneshot::channel().0);
-        let message = Answer::WsMessage(tokio::sync::oneshot::channel().0);
-        let ack = Answer::Ack(tokio::sync::oneshot::channel().0);
-        let alarm = Answer::Alarm(tokio::sync::oneshot::channel().0);
-        assert_eq!(
-            BackgroundLimit::of_cell_answer(&fetch),
-            BackgroundLimit::Fetch
-        );
-        assert_eq!(
-            BackgroundLimit::of_cell_answer(&rpc),
-            BackgroundLimit::Fetch
-        );
-        for answer in [&message, &ack, &alarm] {
-            assert_eq!(
-                BackgroundLimit::of_cell_answer(answer),
-                BackgroundLimit::Handler
-            );
-        }
+    fn only_a_reply_with_capabilities_is_exempt_from_the_limit() {
+        let reply = |bytes: &[u8]| RpcData::V8(bytes::Bytes::copy_from_slice(bytes));
+        assert!(rpc_reply_carries_capabilities(&reply(&[1, 0xFF, 0x0F])));
+        assert!(!rpc_reply_carries_capabilities(&reply(&[2, 0xFF, 0x0F])));
+        assert!(!rpc_reply_carries_capabilities(&reply(&[0xFF, 0x0F])));
+        assert!(!rpc_reply_carries_capabilities(&RpcData::Json("1".into())));
     }
 }

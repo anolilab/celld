@@ -4040,6 +4040,12 @@ export default {
       ctx.waitUntil(released);
       return new Response("held");
     }
+    if (path === "/gone") {
+      // Never answers; its `waitUntil` work settles when another request
+      // releases it.
+      ctx.waitUntil(released);
+      await new Promise(() => {});
+    }
     if (path === "/release") {
       release();
       return new Response("released");
@@ -4477,6 +4483,56 @@ export default {
                 holding.abort();
             });
         }
+    }
+
+    /// A client that hangs up before the answer leaves `waitUntil` work that
+    /// another request can still settle. The bell is registered on that path
+    /// too, so the event retires when the work settles, not at its limit.
+    #[test]
+    fn a_disconnected_event_retires_when_its_wait_until_work_settles() {
+        run_on_engine_thread(|| async {
+            let pool = crate::pool::tests::pool_running(WAIT_UNTIL_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+            let (job, _reply) = fetch_job("http://test/gone", Some(9_341));
+            let gone = tokio::spawn(drive(slot.clone(), job, None));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            js::abort_request(9_341);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!gone.is_finished(), "ended with its work pending");
+
+            let (job, reply) = fetch_job("http://test/release", Some(9_342));
+            drive(slot.clone(), job, None).await;
+            reply.await.expect("answered").expect("ok");
+            tokio::time::timeout(Duration::from_secs(5), gone)
+                .await
+                .expect("retires once the work settled, not at the 30 s limit")
+                .expect("driver task");
+        });
+    }
+
+    /// A tail consumer is told the outcome of the answer. Work cut at the
+    /// limit after a delivered 200 does not turn it into an exception.
+    #[test]
+    fn a_cut_after_a_delivered_answer_does_not_make_the_tail_report_an_exception() {
+        run_on_engine_thread(|| async {
+            js::TEST_BACKGROUND_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(400))));
+            let pool = crate::pool::tests::pool_with_tails(WAIT_UNTIL_SCRIPT, true);
+            let slot = crate::pool::tests::grown(&pool);
+            let (mut job, reply) = fetch_job("http://test/hold", Some(9_351));
+            let (tail, report) = tokio::sync::oneshot::channel();
+            if let crate::WorkerJob::Fetch { tail_report, .. } = &mut job {
+                *tail_report = Some(tail);
+            }
+            let driving = tokio::spawn(drive(slot.clone(), job, None));
+            assert_eq!(reply.await.expect("answered").expect("ok").body, b"held");
+            tokio::time::timeout(Duration::from_secs(10), driving)
+                .await
+                .expect("the budget ends the event")
+                .expect("driver task");
+            let items: serde_json::Value =
+                serde_json::from_str(&report.await.expect("a report")).expect("json");
+            assert_eq!(items[0]["outcome"], "ok", "{items}");
+        });
     }
 
     #[test]

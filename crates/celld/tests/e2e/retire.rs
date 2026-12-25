@@ -320,6 +320,7 @@ async fn wait_until_work_that_never_ends_is_ended_at_the_background_budget() {
         &[
             ("CELLD_OPERATOR_TOKEN", TOKEN),
             ("CELLD_BACKGROUND_BUDGET_S", "1"),
+            ("CELLD_HANDLER_BUDGET_S", "1"),
         ],
     )
     .await;
@@ -342,6 +343,40 @@ async fn wait_until_work_that_never_ends_is_ended_at_the_background_budget() {
     assert_eq!(body, "napped");
 }
 
+/// An object's `waitUntil` work is not cut at the background budget, which
+/// is the plain Workers limit: it runs to the handler budget.
+#[tokio::test]
+async fn an_objects_wait_until_work_outlives_the_background_budget_and_ends_at_the_handler_budget()
+{
+    let server = Server::start(
+        "retire",
+        &[
+            ("CELLD_OPERATOR_TOKEN", TOKEN),
+            ("CELLD_BACKGROUND_BUDGET_S", "1"),
+            ("CELLD_HANDLER_BUDGET_S", "6"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/do-hang?n=handler").await, "hung");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !server.log_text().contains("background_budget_forced"),
+        "the object's work was cut at the background budget: {}",
+        server.log_text()
+    );
+    wait_until(
+        "the handler budget to end the work",
+        Duration::from_secs(20),
+        || async {
+            server
+                .log_text()
+                .contains("background_budget_forced")
+                .then_some(())
+        },
+    )
+    .await;
+}
+
 /// `waitUntil` work an object event holds open a transaction for is ended
 /// with the event: the transaction rolls back, and the object keeps serving.
 #[tokio::test]
@@ -351,6 +386,7 @@ async fn a_wait_until_transaction_open_at_the_budget_rolls_back() {
         &[
             ("CELLD_OPERATOR_TOKEN", TOKEN),
             ("CELLD_BACKGROUND_BUDGET_S", "1"),
+            ("CELLD_HANDLER_BUDGET_S", "1"),
         ],
     )
     .await;
@@ -382,6 +418,7 @@ async fn an_object_event_with_a_pending_timer_retires_when_its_wait_until_work_s
         &[
             ("CELLD_OPERATOR_TOKEN", TOKEN),
             ("CELLD_BACKGROUND_BUDGET_S", "2"),
+            ("CELLD_HANDLER_BUDGET_S", "2"),
         ],
     )
     .await;

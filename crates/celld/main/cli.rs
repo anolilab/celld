@@ -429,9 +429,10 @@ TUNING:
                                   (default: 4 x the heap limit)
   CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
-  CELLD_BACKGROUND_BUDGET_S       How long waitUntil work may run after a fetch,
-                                  Durable Object fetch or RPC, or entrypoint RPC
-                                  reply was released (default: 30)
+  CELLD_BACKGROUND_BUDGET_S       How long waitUntil work may run after a Worker
+                                  fetch or entrypoint RPC reply was released
+                                  (default: 30). Durable Object events keep
+                                  CELLD_HANDLER_BUDGET_S
   CELLD_RETIRE_DEADLINE_S         Lifetime of a superseded deployment's isolates
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
   CELLD_DURABILITY                `fleet` acks when every follower holds the
