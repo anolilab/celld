@@ -21,11 +21,10 @@ fn node(bucket: &Bucket, name: &str) -> Ownership {
 ///   as `Effect::CasOwner` for a cell without a record;
 /// - the loss is `Bucket::delete` of `cells/c/own.json`;
 /// - node B's claim read is `Ownership::read_owner_for_claim`, the call behind
-///   `Effect::ReadOwner`, which returns `Ok(None)` for no record and no LTX;
+///   `Effect::ReadOwner`, which refuses the cell: no record beside the marker;
 /// - the core answers `Ok(None)` with `CasGuard::Absent` at epoch one
 ///   (`crates/logic/lib.rs`, `Event::OwnerRead`), simulated here by calling
 ///   `cas_owner(Absent, 1)` directly instead of running the actor.
-#[ignore = "reproduces the lost-record first-claim window; see #180"]
 #[tokio::test]
 async fn a_lost_record_without_ltx_does_not_admit_a_second_first_claim() {
     crate::asyncrt::install_test_host_runtime();
@@ -43,7 +42,14 @@ async fn a_lost_record_without_ltx_does_not_admit_a_second_first_claim() {
         .is_some());
 
     bucket.delete("cells/c/own.json").await.unwrap();
-    assert!(!bucket.list_any("cells/c/ltx").await.unwrap());
+    // The claim left no LTX, only its marker, and the marker is what B finds.
+    assert_eq!(
+        bucket
+            .list_names("cells/c/ltx", 2, |_| false)
+            .await
+            .unwrap(),
+        ["claim.json"]
+    );
 
     // Refused is either a failed read or a rejected create.
     let refused = match b.read_owner_for_claim("c").await {
