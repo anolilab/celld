@@ -1,0 +1,55 @@
+{
+  "description": "A request body that is a stream goes out as it is read: framed by its stated length or chunked, cut at or lost short of that length, a fetched response body can be sent on, and a redirect that needs a one-time body again is an error.",
+  "requests": [
+    {
+      "name": "fixed-length",
+      "method": "GET",
+      "path": "/fixed-length"
+    },
+    {
+      "name": "unknown-length",
+      "method": "GET",
+      "path": "/unknown-length"
+    },
+    {
+      "name": "passthrough",
+      "method": "GET",
+      "path": "/passthrough"
+    },
+    {
+      "name": "short-length",
+      "method": "GET",
+      "path": "/short-length"
+    },
+    {
+      "name": "long-length",
+      "method": "GET",
+      "path": "/long-length"
+    },
+    {
+      "name": "string-chunks",
+      "method": "GET",
+      "path": "/string-chunks"
+    },
+    {
+      "name": "failing-producer",
+      "method": "GET",
+      "path": "/failing-producer"
+    },
+    {
+      "name": "redirect-307-stream",
+      "method": "GET",
+      "path": "/redirect?status=307&body=stream"
+    },
+    {
+      "name": "redirect-307-buffer",
+      "method": "GET",
+      "path": "/redirect?status=307&body=buffer"
+    },
+    {
+      "name": "redirect-303-stream",
+      "method": "GET",
+      "path": "/redirect?status=303&body=stream"
+    }
+  ]
+}

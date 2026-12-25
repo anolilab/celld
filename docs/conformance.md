@@ -7,7 +7,7 @@ are original programs, not copies of workerd's own tests.
 
 This is a first slice. It compares status, a set of response headers, and the
 body, for HTTP requests. WebSocket frame order, alarm firing and storage state
-are not compared yet, and the corpus is five fixtures, not the projects under
+are not compared yet, and the corpus is six fixtures, not the projects under
 `examples/`. See [#5](https://github.com/anolilab/celld/issues/5).
 
 ## Run it
@@ -56,7 +56,9 @@ with it. It must be a single ES module file, because workerd is given it
 without a bundler (`"no_bundle": true`). The runner turns the wrangler config
 into a workerd config: compatibility date and flags, string and JSON `vars`,
 Durable Object classes from the migrations (with in-memory storage), and one
-HTTP socket on a free port.
+HTTP socket on a free port. Its outbound `fetch()` may reach local
+addresses in both runtimes, so a fixture can call its own server (`new URL("/sink",
+request.url)`) and report what arrived.
 
 `script.json`:
 
@@ -118,7 +120,7 @@ does not fail the run. Every entry that matches a difference counts as used, so
 overlapping entries are not stale; the report shows the reason of the first. An
 entry without a reason is rejected, and an entry that matches no difference is
 reported as stale and fails the run, so the file only holds differences that
-still exist. It is empty today: the five seed fixtures match.
+still exist. It is empty today: the six fixtures match.
 
 An entry with no `request` and `field` set to `error` covers the fixture
 failing as a whole (a runtime that does not start). The fixture is then

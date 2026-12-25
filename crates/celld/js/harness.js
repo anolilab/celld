@@ -708,24 +708,197 @@ globalThis.console = {
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // Move one request body through a host subrequest seam. A body that already
-// names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// names a host stream keeps that stream incremental: the request adopts it,
+// so a fetched response's body can be sent on. An ordinary JavaScript stream
+// has no host owner: with `upload` it is sent as it is produced, through a
+// host stream the pump below feeds; without it the seam uses the byte fallback.
+//
+// `expectedLength` is the length the stream advertises, `cancelUpload` ends a
+// body whose dispatch was refused, and `oneTime` says that the body can be read
+// once only, so a redirect that asks for it again cannot be followed.
+const __subrequestBody = async (req, absent = false, upload = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
   const streamId = __hostStreamId(req.body);
-  if (streamId === undefined) {
+  if (streamId !== undefined) {
+    // Adopt the host source first: the op transfers only streams this request
+    // owns, and a fetched response's body is not one until now. The host adopts
+    // a stream only where this isolate and request may use it. The receiver
+    // then owns the one source. Lock the wrapper so a later read fails instead
+    // of racing the receiver, and expose the transfer through the standard Body
+    // flag.
+    __request_stream_own(streamId);
     req.bodyUsed = true;
-    return { body: await req._consume(), streamId: undefined };
+    req.body.getReader();
+    return {
+      body: new Uint8Array(),
+      streamId,
+      expectedLength: __streamExpectedLength(req.body),
+      oneTime: true,
+      // A refused dispatch leaves this source unread; cancel it, or its
+      // upstream connection waits for the sweeper.
+      cancelUpload: () => { __http_stream_cancel(streamId); },
+    };
   }
-  // The receiver now owns the one host source. Lock the wrapper so a later
-  // read fails instead of racing the receiver, and expose the transfer through
-  // the standard Body flag.
+  if (upload) return __streamingUpload(req);
   req.bodyUsed = true;
-  req.body.getReader();
-  return { body: new Uint8Array(), streamId };
+  return { body: await req._consume(), streamId: undefined };
 };
+// The length a stream advertises: a FixedLengthStream's readable, a
+// `new ReadableStream` with the `expectedLength` source extension, or a body
+// that was buffered. Anything else uploads chunked, as workerd does.
+const __streamExpectedLength = (stream) => {
+  const length = stream._expectedLength;
+  return Number.isSafeInteger(length) && length >= 0 ? length : undefined;
+};
+// What a chunk of a request body is as bytes, as workerd takes it: a string is
+// UTF-8, a buffer or a view is its bytes, and anything else adds none.
+const __uploadChunk = (chunk) => {
+  if (typeof chunk === "string") return new TextEncoder().encode(chunk);
+  if (chunk instanceof Uint8Array) return chunk;
+  if (ArrayBuffer.isView(chunk))
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  return new Uint8Array();
+};
+// Upload one JavaScript request body as it is read, with backpressure from the
+// receiver. `__subrequestBody` calls this for every stream with no host owner
+// and returns before the pump finishes, so the send starts while the source
+// still produces; the op transfers the host stream the pump feeds.
+const __streamingUpload = (req) => {
+  const body = req.body;
+  const expectedLength = __streamExpectedLength(body);
+  // Lock the body before anything is registered: a body that is locked or
+  // already used is refused here, and leaves no host stream behind.
+  req.bodyUsed = true;
+  // The body's own `getReader`: a FixedLengthStream's readable reads through
+  // its own reader. The pump hands these calls nothing but an `Error` it made.
+  const reader = body.getReader();
+  const streamId = __request_stream_create();
+  // Bytes handed to the host so far, against the advertised length when the
+  // stream carries one.
+  let sentBytes = 0;
+  // Whether the loop is parked in `read()`, and whether the receiver went away:
+  // one watch for the whole upload, not a race per read. If the receiver goes
+  // away while a read is parked on a stalled source, the watch cancels the
+  // reader so the parked read fails and the loop releases the producer instead
+  // of parking on a stream nobody reads.
+  let reading = false;
+  let gone = false;
+  // Why the upload ended badly, for the fetch that was waiting on it.
+  const upload = { __proto__: null, failure: undefined };
+  // Cancel the producer without waiting on it. The stream's cancel algorithm
+  // is application code: a `cancel()` that returns a promise which never
+  // settles must not keep a refused or aborted upload pending, so the caller
+  // settles now and the producer's own cleanup runs detached, its rejection
+  // observed here so it is never unhandled. The producer is cancelled once,
+  // however many paths reach here, and the reader stays locked, as workerd
+  // leaves a body that was cancelled: a later `getReader()` on it is a
+  // TypeError, not a fresh reader.
+  let producerCancelled = false;
+  const cancelProducer = () => {
+    if (producerCancelled) return;
+    producerCancelled = true;
+    try {
+      const cancelled = reader.cancel(new Error("The client has disconnected"));
+      (async () => { try { await cancelled; } catch { /* observed */ } })();
+    } catch { /* the stream refused; nothing is left to cancel */ }
+  };
+  (async () => {
+    let status;
+    try { status = await __response_stream_closed(streamId); } catch { status = "cancelled"; }
+    if (status !== "cancelled") return;
+    gone = true;
+    if (reading) cancelProducer();
+  })();
+  const endBody = async (error) => {
+    try { await __response_stream_close(streamId, error ?? ""); } catch { /* gone */ }
+    // A cancelled producer stays locked, so a refused upload whose parked read
+    // resumes `{done}` settles into here without unlocking the application's
+    // body. Only a producer that was never cancelled is released.
+    try { if (!producerCancelled) reader.releaseLock(); } catch { /* released */ }
+  };
+  (async () => {
+    try {
+      for (;;) {
+        // The watch is one-shot: a receiver that went away while the pump was
+        // writing may have let that write succeed, so check again before a
+        // read parks on a producer nobody will consume.
+        if (gone) { cancelProducer(); return; }
+        let value;
+        reading = true;
+        try {
+          const read = await reader.read();
+          reading = false;
+          if (gone) { cancelProducer(); return; }
+          if (read.done) {
+            if (expectedLength !== undefined && sentBytes < expectedLength) {
+              // The connection is cut short of the length it announced, which
+              // is what workerd reports.
+              upload.failure = new Error("Network connection lost.");
+              await endBody("the request body ended before its advertised length");
+            } else {
+              await endBody();
+            }
+            return;
+          }
+          value = read.value;
+        } catch {
+          // A producer that fails ends the body where it stood; workerd sends
+          // what it had and finishes the request without an error.
+          reading = false;
+          if (gone) { cancelProducer(); return; }
+          await endBody();
+          return;
+        }
+        const bytes = __uploadChunk(value);
+        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+          // Cap the wire bytes at the advertised length: no layer enforces
+          // Content-Length over HTTP/2, so the pump keeps to the same prefix
+          // on every protocol. The rest stays unread.
+          let piece = bytes.subarray(offset, offset + 64 * 1024);
+          if (expectedLength !== undefined) {
+            const remaining = expectedLength - sentBytes;
+            if (remaining <= 0) break;
+            if (piece.byteLength > remaining) piece = piece.subarray(0, remaining);
+          }
+          try {
+            await __request_stream_write(streamId, piece);
+          } catch {
+            cancelProducer();
+            return;
+          }
+          sentBytes += piece.byteLength;
+        }
+      }
+    } catch {
+      await endBody("the request body could not be read");
+    }
+  })();
+  // Ends a dispatch that never took the receiver: a refused dispatch leaves the
+  // pump parked on a write nobody reads, so fail the parked write by closing
+  // the host stream, then cancel the producer. Only the pump's own stream
+  // carries this; an adopted host body stays the caller's to use.
+  const cancelUpload = async () => {
+    try { await __response_stream_close(streamId, "the request body was never sent"); } catch { /* gone */ }
+    cancelProducer();
+  };
+  return {
+    body: new Uint8Array(), streamId, expectedLength, oneTime: true,
+    cancelUpload, upload,
+  };
+};
+// The redirect statuses that send the body again: a 303 never does, and a 301
+// or 302 only drops it for a POST.
+const __redirectResendsBody = (status, method) =>
+  status === 307 || status === 308 ||
+  ((status === 301 || status === 302) && method !== "POST");
+const __ONE_TIME_BODY_MESSAGE =
+  "A request with a one-time-use body (it was initialized from a stream, not " +
+  "a buffer) encountered a redirect requiring the body to be retransmitted. " +
+  "To avoid this error in the future, construct this request from a " +
+  "buffer-like body initializer.";
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
 // survives to the consumer (HTMLRewriter's own suite depends on it).
@@ -789,8 +962,8 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
+  const { body, streamId, expectedLength, oneTime, cancelUpload, upload } =
+    await __subrequestBody(req, ["GET", "HEAD"].includes(req.method), true);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -802,6 +975,7 @@ globalThis.fetch = async (input, init) => {
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
+      expectedLength,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -815,9 +989,17 @@ globalThis.fetch = async (input, init) => {
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
+    // A dispatch that never answered leaves the pump parked on a write nobody
+    // reads: close its stream and cancel the producer, so neither waits for
+    // expiry. Past this point the upload already went out, and ending it would
+    // corrupt the send.
+    if (raw === undefined && cancelUpload !== undefined) await cancelUpload();
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below.
     if (signal?.aborted && error === signal.reason) throw error;
+    // The body failed while it was sent: the fetch fails with what failed it,
+    // not with the transport's account of a connection that was cut.
+    if (upload?.failure !== undefined) throw upload.failure;
     // The Fetch API represents a redirect refusal as a network error, which
     // rejects with TypeError. Keep the host message for diagnostics.
     if (req.redirect === "error") {
@@ -842,6 +1024,15 @@ globalThis.fetch = async (input, init) => {
     { status: r.status, headers: r.headers },
   );
   response.url = req.url;
+  // The HTTP client sends a stream only once, so it hands back a redirect
+  // that needs the body again unfollowed. Following it would send an empty
+  // body in place of the one the Worker supplied: fetch treats it as an error.
+  if (oneTime === true && req.redirect === "follow" &&
+      __redirectResendsBody(r.status, req.method) &&
+      response.headers.has("location")) {
+    try { await response.body?.cancel(); } catch { /* the redirect still wins */ }
+    throw new TypeError(__ONE_TIME_BODY_MESSAGE);
+  }
   return response;
 };
 const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
