@@ -12253,6 +12253,8 @@ mod array_buffer_budget;
 #[cfg(test)]
 mod event_settlement_tests;
 pub(crate) mod r2_ops;
+#[cfg(test)]
+mod stateless_attribution_tests;
 mod storage_ops;
 mod vfs;
 use storage_ops::{actor_runtime_state, throw_storage_error};

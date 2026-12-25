@@ -64,6 +64,7 @@ mod e2e {
     pub mod secrets;
     pub mod secrets_store;
     pub mod send_email;
+    pub mod shared_waiter;
     pub mod sockets;
     pub mod stream_ownership;
     pub mod stub_tables;
