@@ -40,9 +40,21 @@ const MAX_THREADS_PER_PROCESS: usize = 512;
 
 static PROCESS_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The parser threads of one isolate, an isolate slot.
+/// The parser threads of one isolate, an isolate slot. Retiring the isolate
+/// frees the rewriters it still holds, which ends their threads: a rewriter
+/// belongs to a request, but a request that never retires would otherwise keep
+/// its thread, and its share of the node's limit, for good.
 #[derive(Default)]
 struct IsolateThreads(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for IsolateThreads {
+    fn drop(&mut self) {
+        registry()
+            .lock()
+            .unwrap()
+            .retain(|_, rewriter| !Arc::ptr_eq(&rewriter.isolate, &self.0));
+    }
+}
 
 /// One parser thread, counted against its isolate and the node until the thread
 /// ends and drops it.
@@ -126,6 +138,8 @@ struct Rewriter {
     cmd_resp_rx: Arc<Mutex<mpsc::Receiver<String>>>,
     event_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     output: Arc<Mutex<VecDeque<u8>>>,
+    /// The thread counter of the isolate that made it, which names the isolate.
+    isolate: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
@@ -633,6 +647,7 @@ pub(super) fn op_hr_create(
             cmd_resp_rx: Arc::new(Mutex::new(cmd_resp_rx)),
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             output,
+            isolate,
         },
     );
     rv.set(v8::Number::new(scope, id as f64).into());
@@ -762,4 +777,10 @@ pub(super) fn op_hr_free(
     // Dropping the senders unblocks the thread: a parked closure's
     // `recv` fails and the input loop's `recv` fails, so it exits.
     free(id);
+}
+
+/// Whether the registry still holds the rewriter `id`.
+#[cfg(test)]
+pub(super) fn is_registered(id: u64) -> bool {
+    registry().lock().unwrap().contains_key(&id)
 }

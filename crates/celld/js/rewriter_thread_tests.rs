@@ -67,3 +67,26 @@ fn a_freed_rewriter_gives_its_thread_back() {
         panic!("the freed threads were never given back: {again}");
     });
 }
+
+#[test]
+fn retiring_an_isolate_frees_the_rewriters_it_still_holds() {
+    on_engine_thread(|| {
+        let mut worker = load();
+        let ids = worker.eval_internal_for_test(
+            r#"
+            const ids = [];
+            for (let i = 0; i < 4; i++) ids.push(__celld.__hr_create('{"selectors":[]}'));
+            return ids.join();"#,
+        );
+        let ids: Vec<u64> = ids
+            .split(',')
+            .map(|id| id.parse().expect("an id"))
+            .collect();
+        assert!(ids.iter().all(|id| html_rewriter::is_registered(*id)));
+        drop(worker);
+        assert!(
+            ids.iter().all(|id| !html_rewriter::is_registered(*id)),
+            "the retired isolate's rewriters outlived it"
+        );
+    });
+}
