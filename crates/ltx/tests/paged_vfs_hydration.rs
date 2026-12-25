@@ -272,3 +272,39 @@ fn hydrator_fill_is_linear_in_the_cut() {
     assert_eq!(reader.faults(), u64::from(total), "each page faulted once");
     unregister_paged_vfs(name).expect("unregister");
 }
+
+/// A cell can close at any moment of its background fill: while the hydrator
+/// opens the file, between two pages of a step, and while another thread reads
+/// the count. Each of them uses the registration that the close ends, so its
+/// memory lives until the last of them is done, and is freed then.
+#[test]
+fn a_registration_can_end_while_its_hydrator_opens_and_steps() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for round in 0..3_000_u32 {
+        let path = dir.path().join(format!("{round}.sqlite"));
+        let name = format!("test-paged-close-{round}");
+        let reader = register(&name, &path, TestReader::new(1024, 64, 1));
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                let Ok(mut hydrator) = Hydrator::open(&name, &path) else {
+                    return;
+                };
+                while hydrator.step(1).is_ok_and(|held| !held.complete()) {}
+            });
+            scope.spawn(|| {
+                start.wait();
+                while hydration(&name).is_some_and(|held| !held.complete()) {}
+            });
+            start.wait();
+            for _ in 0..(round % 100) * 20 {
+                std::hint::spin_loop();
+            }
+            unregister_paged_vfs(&name).expect("unregister");
+        });
+        assert!(hydration(&name).is_none(), "the name is gone");
+        assert_eq!(Arc::strong_count(&reader), 1, "the registration is freed");
+        std::fs::remove_file(&path).expect("remove the file");
+    }
+}
