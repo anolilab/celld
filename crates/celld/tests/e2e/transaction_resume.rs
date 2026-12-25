@@ -1,7 +1,6 @@
 //! An event that resumes while another event's `storage.transaction()` is open
-//! waits for its end. The events of an object share one connection: a write of
-//! an event that resumed inside the transaction became part of it, was answered,
-//! and was lost with its rollback.
+//! waits for its end. The events of an object share one connection, and a
+//! transaction holds the work of one event.
 
 // A black-box test bounding a wait from the outside is not inside the
 // execution boundary that the disallowed-methods policy protects.
@@ -86,7 +85,7 @@ async fn a_put_survives_the_rollback_of_another_event() {
     assert_eq!(result, (waited(), "rolled back".into(), json!(["kv"])));
 }
 
-/// It failed with "cannot start a transaction within a transaction".
+/// The object has one connection, on which only one transaction can be open.
 #[tokio::test]
 async fn a_synchronous_transaction_starts_after_the_transaction_of_another_event() {
     let result = beside("/late?write=sync", "/hold?end=commit").await;

@@ -5477,8 +5477,7 @@ impl Worker {
 
     /// One op finished: resume the event, unless another event holds a
     /// transaction open on the cell that the op resumes. The events of a cell
-    /// share one connection, so what this one wrote would be part of that
-    /// transaction, and would end with its rollback after it was answered.
+    /// share one connection, and a transaction holds the work of one event.
     pub(crate) fn turn_resume(
         &mut self,
         entry: &mut InFlight,
