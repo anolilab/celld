@@ -3932,6 +3932,13 @@ const DEFAULT_REBALANCE_BATCH_CELLS: usize = 32;
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
+    // Before anything else is read or started: a process that serves holds
+    // credentials in its environment, which a process of the same user could
+    // otherwise open under /proc. An invocation that does not parse is reported
+    // by `async_main`.
+    if action_from_process().is_ok_and(|action| action.serves()) {
+        celld::hardening::harden_serving_process();
+    }
     celld::env_vars::validate()?;
     // Parse the telemetry group once, before any command or runtime work.
     // Its specialized values share the strict scalar parsers in env_vars.

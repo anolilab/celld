@@ -2825,7 +2825,9 @@ fn machine_hostname() -> String {
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .or_else(|| {
-            std::process::Command::new("hostname")
+            let mut command = std::process::Command::new("hostname");
+            crate::hardening::minimal_child_environment(&mut command);
+            command
                 .output()
                 .ok()
                 .filter(|output| output.status.success())

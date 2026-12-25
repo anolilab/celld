@@ -5000,6 +5000,21 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
   return binding;
 };
 
+// What `process.env` holds of a loaded Worker's environment, under the
+// compatibility settings that give a Worker's text bindings to `process.env`:
+// each own property of the environment that is text. Everything else (a
+// number, an object, a service) stays on `env` alone, as in workerd.
+__celld.__populateLoaderProcessEnv = (bytes) => {
+  const env = __sc_decode(bytes);
+  if (env === null || typeof env !== "object" || env instanceof Map) return;
+  for (const name of Object.keys(env)) {
+    if (typeof env[name] !== "string") continue;
+    Object.defineProperty(globalThis.process.env, name, {
+      value: env[name], enumerable: true, writable: true, configurable: true,
+    });
+  }
+};
+
 __celld.__installLoaderEnv = (bytes, routes) => {
   const env = __sc_decode(bytes);
   const seen = new Set();

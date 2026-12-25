@@ -324,6 +324,9 @@ execution.
   `nodejs_compat`, so such a Worker fills `process.env` with its vars and
   secrets unless it sets `no_nodejs_compat`. It is filled before the main module
   evaluates, so module scope reads it. `node:process` and `process` are the global `process`.
+  A Worker loaded through a Worker Loader follows the same rules, with the text
+  values of the `env` its loader gave it: a number, an object or a service stays
+  on `env` alone.
 - The global `process` matches workerd for each field that it defines, such
   as `process.execPath`, `process.argv`, and `process.title`. Other fields,
   such as `process.kill` and `process.features`, are undefined.

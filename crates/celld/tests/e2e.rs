@@ -46,6 +46,7 @@ mod e2e {
     pub mod js_tee_budget;
     pub mod lazy_birth;
     pub mod lazy_birth_fleet;
+    pub mod loader_abort_env;
     pub mod loader_defects;
     pub mod loader_isolation;
     pub mod node_compat;
@@ -54,6 +55,7 @@ mod e2e {
     pub mod operator_branches;
     pub mod operator_token;
     pub mod ownership;
+    pub mod process_hardening;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod retire;
