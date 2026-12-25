@@ -143,6 +143,15 @@ pub fn finished(nonce: &str, applied: bool, read_after: &MarkerRead) -> Confirm 
     }
 }
 
+/// Whether the birth registry made an error when its audit's listing found `listing`
+/// and the record was still absent after a second read: it called a cell new that has
+/// LTX. A claim marker alone is none: a registration follows the claim by seconds,
+/// and may never come for a cell that never writes. The same rule keeps a marker out
+/// of `registry_mismatch`, `registry_incomplete` and the directory's comparison.
+pub fn registry_missed(audited: bool, listing: Listing) -> bool {
+    audited && listing.ltx()
+}
+
 /// Whether every live lease of the fleet writes the claim marker at a first
 /// claim, judged at the instant of the sample. No live lease at all is `false`: a
 /// node that has not seen the fleet does not know who is in it, and the checks
@@ -270,9 +279,21 @@ mod tests {
             rebalance_paused: false,
             draining: false,
             ingress_only: false,
+            registry_enforced: false,
             claim_marker,
             generation: String::new(),
         }
+    }
+
+    #[test]
+    fn a_marker_alone_is_no_error_of_the_registry() {
+        assert!(registry_missed(true, Listing::Ltx));
+        assert!(!registry_missed(true, Listing::MarkerOnly));
+        assert!(!registry_missed(true, Listing::Empty));
+        assert!(
+            !registry_missed(false, Listing::Ltx),
+            "no audit, no verdict"
+        );
     }
 
     #[test]

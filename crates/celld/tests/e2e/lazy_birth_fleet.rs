@@ -31,7 +31,7 @@ use super::harness::{
 // the bucket through it, and its tally is the requests that each key got.
 #[path = "../../benches/support/mod.rs"]
 #[allow(clippy::pedantic)]
-mod support;
+pub(super) mod support;
 
 /// The binary under test. `LAZY_FLEET_CELLD` names another build, so a run can be
 /// compared with one of an older commit by the same harness.

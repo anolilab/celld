@@ -605,7 +605,7 @@ impl Ownership {
         // a key that the registry should hold: a claim marker comes at a claim and
         // the registration follows it by seconds, and may never come for a cell
         // that never writes, so a marker alone is no error of the registry.
-        if audited && ltx {
+        if celld_logic::claim_marker::registry_missed(audited, listing) {
             bucket.record_registry_mismatch();
             tracing::error!(
                 event = "registry_mismatch",
