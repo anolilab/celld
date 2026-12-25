@@ -7397,6 +7397,14 @@ fn current_generation(scope: &mut v8::PinScope) -> crate::generation::Generation
         .unwrap_or(0)
 }
 
+/// The entrypoint name and props a service route carries, as the declared-route
+/// check reads them. A route with no entrypoint carries no props.
+fn entrypoint_route(entrypoint: &Option<crate::WorkerFetchEntrypoint>) -> (Option<&str>, &[u8]) {
+    entrypoint.as_ref().map_or((None, &[]), |entrypoint| {
+        (Some(entrypoint.name.as_str()), entrypoint.props.as_slice())
+    })
+}
+
 fn op_svc_rpc(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -7487,16 +7495,8 @@ fn op_svc_call_impl(
             name: entrypoint_arg.to_rust_string_lossy(scope),
             props,
         });
-    if !scoping::may_call_service(
-        scope,
-        &script,
-        entrypoint
-            .as_ref()
-            .map(|entrypoint| entrypoint.name.as_str()),
-        entrypoint
-            .as_ref()
-            .map_or(&[], |entrypoint| &entrypoint.props),
-    ) {
+    let (name, props) = entrypoint_route(&entrypoint);
+    if !scoping::may_call_service(scope, &script, name, props) {
         return;
     }
     let body = if stream_arg.is_number() {
@@ -7997,16 +7997,8 @@ fn op_loader_load(
                 )
             }
         };
-        if !scoping::may_call_service(
-            scope,
-            &route.script,
-            entrypoint
-                .as_ref()
-                .map(|entrypoint| entrypoint.name.as_str()),
-            entrypoint
-                .as_ref()
-                .map_or(&[], |entrypoint| &entrypoint.props),
-        ) {
+        let (name, props) = entrypoint_route(&entrypoint);
+        if !scoping::may_call_service(scope, &route.script, name, props) {
             return;
         }
         EgressPolicy::Broker(OutboundBroker {
