@@ -1200,6 +1200,9 @@ pub(super) fn begin_job_event(
                 response_status: None,
                 tail_report,
                 ends_at_budget,
+                answered_at: None,
+                background_limit: BackgroundLimit::Handler,
+                upgrade_requested: false,
             };
             drop(guard);
             Begun::Running(Box::new(entry))

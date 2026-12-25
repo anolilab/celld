@@ -278,8 +278,10 @@ Authorization: Bearer <inbound token or operator token>
   handler that is cancelled at the deadline or whose relay hung up ends, and
   gives its place back, as soon as it unwinds. After the handler returns,
   `forward()` and `reply()` throw, so `waitUntil` work cannot send. A handler
-  that leaves work that never ends keeps its message's place: four of them make
-  the route answer 503 until the node restarts, and the relay keeps the mail.
+  that leaves work that never ends keeps its message's place until the handler
+  budget (`CELLD_HANDLER_BUDGET_S`, default 300 s) counted from its answer ends
+  the event; the relay keeps the mail meanwhile, and four such handlers at once
+  make the route answer 503 until then.
 - `forward()` and `reply()` need `CELLD_SMTP_HOST`; without a relay they
   reject, and a handler that does not catch it answers 500 and is retried.
 - Each message is held in memory twice while it is handled: the host's copy,

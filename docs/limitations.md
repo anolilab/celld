@@ -63,7 +63,21 @@ APIs, and Wrangler configuration.
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing
   a cursor stay allowed, so the unwinding leaves nothing open. Work a client
-  hang-up leaves in `waitUntil` is not ended, so it keeps its access.
+  hang-up leaves in `waitUntil` is not ended, so it keeps its access. It is ended
+  by a time limit instead, counted from the moment celld released the reply
+  to the client, with a `background_budget_forced` log line. An HTTP fetch to a
+  Worker and a Worker entrypoint RPC call get `CELLD_BACKGROUND_BUDGET_S`
+  (default 30, the Workers limit). A Durable Object may run far longer, so a
+  Durable Object fetch or RPC call, a queue batch, an inbound email, a
+  WebSocket message and an alarm get `CELLD_HANDLER_BUDGET_S`; a tail delivery
+  ends after 30 s from its start, or at that budget if it is shorter. An answer that carries a streamed body, a
+  WebSocket the request asked for, or a Durable Object RPC reply with a stream
+  or stub has no limit but the work itself, and that exemption is not withdrawn
+  when the stream ends, the client leaves or the host refuses the upgrade. A
+  method's own `waitUntil` work that a plain RPC reply waits for is not covered.
+  An answered event whose `waitUntil` work
+  waits only on a promise another request resolves stays alive until that
+  request settles it or its limit runs out.
   An isolate remembers the ids of the last 262144 events it ended; a
   continuation of an event that completed normally is never refused. Past that
   many in one isolate, the continuations of older events are refused as well,
