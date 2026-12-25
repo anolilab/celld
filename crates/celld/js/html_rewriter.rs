@@ -22,12 +22,11 @@ use lol_html::Selector;
 use lol_html::Settings;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::time::Duration;
 
 #[derive(serde::Deserialize)]
@@ -71,6 +70,11 @@ struct Rewriter {
     cmd_resp_rx: Arc<Mutex<mpsc::Receiver<String>>>,
     event_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     output: Arc<Mutex<VecDeque<u8>>>,
+    /// The request that created this rewriter. The registry is process-wide,
+    /// so every op answers only its owner: another request's id behaves like
+    /// a missing one. A dead owner matches nothing, as retirement removes the
+    /// entry.
+    owner: Weak<IoContext>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
@@ -78,9 +82,34 @@ fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
     REWRITERS.get_or_init(Default::default)
 }
 
+/// A random id no request can guess. The harness carries ids as JavaScript
+/// Numbers, which are exact only below 2^53; a wider id would come back as a
+/// different integer and orphan the rewriter.
 fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("secure random generation");
+        let id = u64::from_le_bytes(bytes) & MAX_SAFE_INTEGER;
+        if id != 0 && !registry().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// Whether `id` names a rewriter the calling request created. Another
+/// request's id answers as a missing one, so a probe learns nothing and takes
+/// nothing.
+fn owned(id: u64, scope: &mut v8::PinScope) -> bool {
+    let Some(current) = reaction_or_current_context(scope) else {
+        return false;
+    };
+    registry().lock().unwrap().get(&id).is_some_and(|rewriter| {
+        rewriter
+            .owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &current))
+    })
 }
 
 /// The channel ends every handler closure shares. Events go out, and
@@ -525,6 +554,9 @@ pub(super) fn op_hr_create(
         }
     }
 
+    let Some(owner) = reaction_or_current_context(scope) else {
+        return loader_throw(scope, "HTMLRewriter is gone");
+    };
     let (input_tx, input_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (cmd_resp_tx, cmd_resp_rx) = mpsc::channel();
@@ -546,7 +578,7 @@ pub(super) fn op_hr_create(
     let id = next_id();
     // Account the rewriter to the request, the way a Worker socket is:
     // request retirement frees an abandoned transform's parser thread.
-    current_context().rewriters.lock().unwrap().push(id);
+    owner.rewriters.lock().unwrap().push(id);
     registry().lock().unwrap().insert(
         id,
         Rewriter {
@@ -555,6 +587,7 @@ pub(super) fn op_hr_create(
             cmd_resp_rx: Arc::new(Mutex::new(cmd_resp_rx)),
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             output,
+            owner: Arc::downgrade(&owner),
         },
     );
     rv.set(v8::Number::new(scope, id as f64).into());
@@ -569,6 +602,9 @@ pub(super) fn op_hr_write(
     let Some(bytes) = view_bytes(args.get(1)) else {
         return;
     };
+    if !owned(id, scope) {
+        return;
+    }
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::Chunk(bytes.to_vec()));
     }
@@ -580,6 +616,9 @@ pub(super) fn op_hr_end(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if !owned(id, scope) {
+        return;
+    }
     if let Some(rewriter) = registry().lock().unwrap().get(&id) {
         let _ = rewriter.input_tx.send(Input::End);
     }
@@ -599,6 +638,9 @@ pub(super) fn op_hr_cmd(
     let expects_reply = serde_json::from_str::<serde_json::Value>(&cmd)
         .map(|value| value["op"] != "done" && value["op"] != "abort")
         .unwrap_or(true);
+    if !owned(id, scope) {
+        return loader_throw(scope, "HTMLRewriter is gone");
+    }
     // Take what the wait needs, then drop the registry guard: the reply
     // wait must not block another isolate's rewriter ops.
     let receiver = {
@@ -633,11 +675,15 @@ pub(super) fn op_hr_event(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let receiver = registry()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map(|rewriter| rewriter.event_rx.clone());
+    let receiver = if owned(id, scope) {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|rewriter| rewriter.event_rx.clone())
+    } else {
+        None
+    };
     let async_id = asyncrt::enqueue(async move {
         let Some(receiver) = receiver else {
             return Err("HTMLRewriter is gone".to_string());
@@ -657,6 +703,10 @@ pub(super) fn op_hr_take(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    if !owned(id, scope) {
+        webcrypto_return_bytes(scope, rv, &[]);
+        return;
+    }
     let bytes = registry()
         .lock()
         .unwrap()
@@ -681,7 +731,96 @@ pub(super) fn op_hr_free(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    // A request frees only its own rewriters: freeing another's would end its
+    // parser thread mid-transform.
+    if !owned(id, scope) {
+        return;
+    }
     // Dropping the senders unblocks the thread: a parked closure's
     // `recv` fails and the input loop's `recv` fails, so it exits.
     free(id);
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::js::{Compat, CurrentGuard, IoContext, Worker, WorkerConfig, WorkerConfigOptions};
+
+    fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+        crate::runtime::init_v8();
+        crate::asyncrt::install_test_host_runtime();
+        std::thread::spawn(test).join().expect("engine thread");
+    }
+
+    fn load() -> Worker {
+        let config = WorkerConfig::new(WorkerConfigOptions {
+            src: "export default { fetch() { return new Response('ok'); } };".to_string(),
+            script_name: "rewriters".to_string(),
+            compat: Compat::default(),
+            ..Default::default()
+        });
+        Worker::load_config(Arc::new(config)).expect("load worker")
+    }
+
+    #[test]
+    fn ids_are_distinct_unpredictable_and_exact_as_numbers() {
+        let ids: Vec<u64> = (0..1024).map(|_| next_id()).collect();
+        let distinct: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "ids collided");
+        assert!(
+            ids.windows(2)
+                .all(|pair| pair[1] != pair[0].wrapping_add(1)),
+            "ids count up"
+        );
+        assert!(ids.iter().all(|id| *id != 0 && *id < 1 << 53));
+    }
+
+    #[test]
+    fn another_request_cannot_drive_read_or_free_a_rewriter() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            let owner = IoContext::new();
+            let other = IoContext::new();
+            let id = {
+                let _request = CurrentGuard::enter(owner.clone());
+                worker
+                    .eval_internal_for_test(r#"return __celld.__hr_create('{"selectors":[]}');"#)
+                    .parse::<u64>()
+                    .expect("a rewriter id")
+            };
+            let probe = format!(
+                r#"
+                const out = [];
+                const attempt = (name, run) => {{
+                  try {{ run(); out.push(name + ": answered"); }}
+                  catch (error) {{ out.push(name + ": " + String(error.message ?? error)); }}
+                }};
+                attempt("cmd", () => __celld.__hr_cmd({id}, '{{"op":"x"}}'));
+                attempt("take", () => {{
+                  if (__celld.__hr_take({id}).byteLength !== 0) throw new Error("took bytes");
+                }});
+                __celld.__hr_write({id}, new TextEncoder().encode("<p>"));
+                __celld.__hr_end({id});
+                __celld.__hr_free({id});
+                return out.join("\n");
+                "#
+            );
+            let out = {
+                let _request = CurrentGuard::enter(other);
+                worker.eval_internal_for_test(&probe)
+            };
+            assert!(out.contains("cmd: HTMLRewriter is gone"), "{out}");
+            assert!(out.contains("take: answered"), "{out}");
+            assert!(
+                registry().lock().unwrap().contains_key(&id),
+                "another request freed the rewriter"
+            );
+            let _request = CurrentGuard::enter(owner);
+            worker.eval_internal_for_test(&format!("__celld.__hr_free({id}); return '';"));
+            assert!(
+                !registry().lock().unwrap().contains_key(&id),
+                "the owner could not free its own rewriter"
+            );
+        });
+    }
 }
