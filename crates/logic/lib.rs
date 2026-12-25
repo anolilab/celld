@@ -5963,17 +5963,17 @@ impl State {
         };
         if matches!(cause, StopCause::StartFailed { after_swap: true }) {
             // The swap's restart failed and its database could not be proven
-            // within the deadline. Closing it without a proof would drop what
-            // it holds beyond the bucket, and retrying for ever would hold the
-            // cell's slot, so it parks dormant with the database left open, as
-            // a failed restart did before it was stopped, and the record stays
-            // with this node (`restore_failed`). The next activation claims a
-            // new epoch.
+            // within the deadline: the bucket is down, or the log no longer
+            // continues what was captured. Retrying for ever would hold the
+            // cell's slot, and leaving the database open would let its
+            // background capture publish what a damaged log makes of it. So
+            // the stop goes on as a discard. What was acknowledged and is not
+            // in the bucket stays recorded as an undrained tail, and the next
+            // activation restores from the bucket after folding it. The record
+            // stays with this node (`restore_failed`) until that restore.
             cell.isolate = None;
-            set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
-            self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
+            self.begin_failed_start_stop(&id, &mut cell, epoch, false, effects);
             self.cells.insert(id, cell);
-            self.pump_capacity(effects);
             return;
         }
         assert!(

@@ -402,6 +402,10 @@ fn mutant_config(mutant: ShellMutant) -> ModelConfig {
             writes: 0,
             ..base
         },
+        ShellMutant::FailedStartUploads | ShellMutant::FailedStartLeavesOpen => ModelConfig {
+            start_failures: 1,
+            ..base
+        },
         _ => base,
     }
 }
@@ -425,6 +429,14 @@ fn each_shell_mutant_breaks_an_invariant_its_control_keeps() {
         (ShellMutant::MarkerNotCompared, STALLED_CREATE),
         (ShellMutant::SkipBackfill, "record_without_trace"),
         (ShellMutant::LegacyIgnoresMarker, STALLED_CREATE),
+        (
+            ShellMutant::FailedStartUploads,
+            "uploaded_unopened_database",
+        ),
+        (
+            ShellMutant::FailedStartLeavesOpen,
+            "open_database_in_parked_cell",
+        ),
     ];
     let mut survivors = Vec::new();
     for (mutant, expected) in cases {

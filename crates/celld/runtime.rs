@@ -1617,7 +1617,7 @@ impl RuntimeManager {
                         .await
                         .map(|_| ()),
                     StopMode::Rebase => replication.release(cell, epoch).await,
-                    StopMode::FailedStart { prove } => {
+                    StopMode::FailedStart { prove, .. } => {
                         replication
                             .stop_after_failed_start(cell, epoch, *prove)
                             .await
@@ -1649,7 +1649,7 @@ impl RuntimeManager {
                         .await
                         .map(|_| ()),
                     StopMode::Rebase => replication.release(&facet, epoch).await,
-                    StopMode::FailedStart { prove } => {
+                    StopMode::FailedStart { prove, .. } => {
                         replication
                             .stop_after_failed_start(&facet, epoch, *prove)
                             .await
@@ -1667,6 +1667,12 @@ impl RuntimeManager {
                 cell,
                 epoch,
                 replication.ltx().is_resident(cell, epoch),
+                match &mode {
+                    StopMode::FailedStart {
+                        deadline_mono_ms, ..
+                    } => *deadline_mono_ms,
+                    _ => None,
+                },
                 stop_root,
                 stop_facet,
             )
@@ -4020,11 +4026,17 @@ mod tests {
     #[test]
     fn a_failed_start_keeps_the_container_that_the_idle_sweep_owns() {
         assert_eq!(
-            container_release(&StopMode::FailedStart { prove: false }),
+            container_release(&StopMode::FailedStart {
+                prove: false,
+                deadline_mono_ms: None
+            }),
             Release::Keep
         );
         assert_eq!(
-            container_release(&StopMode::FailedStart { prove: true }),
+            container_release(&StopMode::FailedStart {
+                prove: true,
+                deadline_mono_ms: Some(1)
+            }),
             Release::Keep
         );
         assert_eq!(container_release(&StopMode::Rebase), Release::Destroy);

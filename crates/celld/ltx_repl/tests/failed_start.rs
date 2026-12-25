@@ -212,3 +212,185 @@ fn a_swap_restart_proves_its_database_and_keeps_nothing() {
         assert_eq!(rows(&next.path), [1, 2]);
     });
 }
+
+/// The write-ahead log of the open database, damaged in place while the
+/// replica holds it, after every row was captured. The proof of a swap restart
+/// must neither upload what SQLite makes of it nor pass: its snapshot would
+/// replace the acknowledged rows.
+mod damaged_log {
+    use super::*;
+    use std::os::unix::fs::FileExt as _;
+
+    const FRAME: u64 = 24 + 4096;
+    const HEADER: u64 = 32;
+
+    /// Where in the log to damage, as a frame counted from the first.
+    enum Damage {
+        /// Everything from the last frame on.
+        LastFrameOn,
+        /// Everything from the middle frame on.
+        MiddleOn,
+        /// Everything from the first frame on.
+        FirstOn,
+        /// The header of the last frame alone.
+        LastFrameHeader,
+    }
+
+    async fn proving_a_damaged_log(damage: Damage) {
+        let rig = rig();
+        let path = first_lifetime(&rig).await;
+        synced(&rig).await;
+        for value in 2..=6 {
+            write(&path, &format!("INSERT INTO t VALUES ({value});"));
+            synced(&rig).await;
+        }
+        let log = Db::wal_path_for_path(&path);
+        let length = std::fs::metadata(&log).expect("the log").len();
+        let frames = (length - HEADER) / FRAME;
+        assert!(frames >= 4, "the log holds {frames} frames");
+        let frame_at = |frame: u64| HEADER + frame * FRAME;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .expect("open the log");
+        match damage {
+            Damage::LastFrameOn => {
+                let at = frame_at(frames - 1);
+                file.write_all_at(&vec![0; (length - at) as usize], at)
+            }
+            Damage::MiddleOn => {
+                let at = frame_at(frames / 2);
+                file.write_all_at(&vec![0; (length - at) as usize], at)
+            }
+            Damage::FirstOn => file.write_all_at(&vec![0; (length - HEADER) as usize], HEADER),
+            Damage::LastFrameHeader => file.write_all_at(&[0; 24], frame_at(frames - 1)),
+        }
+        .expect("damage the log");
+        drop(file);
+        let puts = rig.store.puts.load(Ordering::SeqCst);
+
+        let proved = rig.ltx.stop_after_failed_start(CELL, 1, true).await;
+
+        assert_eq!(
+            rig.store.puts.load(Ordering::SeqCst),
+            puts,
+            "the proof uploaded what a damaged log makes of the database"
+        );
+        let error = proved.expect_err("the proof passed over a log it could not continue");
+        // Retrying cannot change the answer, so the stop is told to give up.
+        assert!(
+            error
+                .downcast_ref::<crate::replication::ProofRefused>()
+                .is_some(),
+            "{error:#}"
+        );
+        // Nothing was lost: the bucket still holds every row that was
+        // captured, and a restore at the next epoch reads them.
+        let next = rig
+            .ltx
+            .activate(ActivationOptions {
+                took_over: true,
+                ..options(2, false, false)
+            })
+            .await
+            .expect("the next epoch restores from the bucket");
+        assert_eq!(rows(&next.path), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_log_damaged_from_its_last_frame_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::LastFrameOn));
+    }
+
+    #[test]
+    fn a_log_damaged_from_its_middle_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::MiddleOn));
+    }
+
+    #[test]
+    fn a_log_damaged_from_its_first_frame_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::FirstOn));
+    }
+
+    #[test]
+    fn a_log_whose_last_frame_header_is_damaged_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::LastFrameHeader));
+    }
+
+    /// A frame committed after the last capture was never acknowledged. Its
+    /// damage costs that row, and nothing that the bucket holds.
+    #[test]
+    fn a_damaged_frame_past_the_last_capture_costs_only_its_own_row() {
+        run(async {
+            let rig = rig();
+            let path = first_lifetime(&rig).await;
+            synced(&rig).await;
+            write(&path, "INSERT INTO t VALUES (2);");
+            synced(&rig).await;
+            write(&path, "INSERT INTO t VALUES (3);");
+            let log = Db::wal_path_for_path(&path);
+            let length = std::fs::metadata(&log).expect("the log").len();
+            let at = HEADER + ((length - HEADER) / FRAME - 1) * FRAME;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&log)
+                .expect("open the log")
+                .write_all_at(&vec![0; (length - at) as usize], at)
+                .expect("damage the log");
+
+            rig.ltx
+                .stop_after_failed_start(CELL, 1, true)
+                .await
+                .expect("a log that still continues the captured position proves");
+
+            let next = rig
+                .ltx
+                .activate(ActivationOptions {
+                    took_over: true,
+                    ..options(2, false, false)
+                })
+                .await
+                .expect("the next epoch restores from the bucket");
+            assert_eq!(rows(&next.path), [1, 2]);
+        });
+    }
+}
+
+/// A proof that cannot reach the bucket is retried until its deadline and then
+/// given up. The stop that goes on without it must leave what the fleet
+/// acknowledged and the bucket lacks as an undrained tail: the next activation
+/// folds it before it restores, and without the entry those rows are gone.
+#[test]
+fn a_proof_that_gave_up_leaves_what_was_acknowledged_as_an_undrained_tail() {
+    run(async {
+        let rig = rig();
+        let path = first_lifetime(&rig).await;
+        synced(&rig).await;
+        write(&path, "INSERT INTO t VALUES (2);");
+        let position = position(&rig, 1);
+        resident(&rig, 1)
+            .shipped_txid
+            .fetch_max(position, Ordering::SeqCst);
+        rig.store.down.store(true, Ordering::SeqCst);
+
+        let proved = rig.ltx.stop_after_failed_start(CELL, 1, true).await;
+
+        assert!(proved.is_err(), "the bucket is down");
+        assert!(
+            rig.ltx.is_resident(CELL, 1),
+            "a failed proof keeps the database for the retry"
+        );
+        assert!(!rig.ltx.dirty_tails.lock().unwrap().contains_key(CELL));
+
+        rig.ltx
+            .stop_after_failed_start(CELL, 1, false)
+            .await
+            .expect("the discard that follows the deadline");
+
+        assert!(
+            rig.ltx.dirty_tails.lock().unwrap().contains_key(CELL),
+            "what the fleet acknowledged is no longer recorded anywhere"
+        );
+        assert_eq!(left_over(&rig), []);
+    });
+}

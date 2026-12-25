@@ -176,6 +176,11 @@ pub(crate) enum ShellMutant {
     /// A node of an older binary does not refuse a missing record next to the
     /// marker, which real older code does: its listing finds the key.
     LegacyIgnoresMarker,
+    /// The stop of a failed start proves the file that did not open, as a
+    /// cleanup does, instead of removing it.
+    FailedStartUploads,
+    /// The stop of a failed start leaves its database open.
+    FailedStartLeavesOpen,
 }
 
 #[derive(Clone, Debug)]
@@ -1059,6 +1064,17 @@ impl Ownership {
             Effect::StopRuntime {
                 op, epoch, cause, ..
             } => {
+                if self.cfg.mutant == ShellMutant::FailedStartLeavesOpen
+                    && matches!(cause, StopCause::StartFailed { .. })
+                {
+                    // The database stays open: the stop reports without
+                    // closing it, and the file is not removed.
+                    if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                        local.open = true;
+                    }
+                    queue.push(Event::RuntimeStopped { op });
+                    return;
+                }
                 match cause {
                     // A stop that proves the database durable before it closes it.
                     StopCause::Cleanup | StopCause::StartFailed { after_swap: true } => {
@@ -1067,6 +1083,9 @@ impl Ownership {
                     // The application never ran at this epoch: the file is
                     // removed, and nothing is captured from it.
                     StopCause::StartFailed { after_swap: false } => {
+                        if self.cfg.mutant == ShellMutant::FailedStartUploads {
+                            self.upload_local(world, node, epoch);
+                        }
                         if let Some(proc) = world.procs[node].as_mut() {
                             proc.local = None;
                         }

@@ -1402,8 +1402,10 @@ pub enum StopCause {
     ///
     /// After a generation swap (`after_swap`) the application did run at this
     /// epoch and its last writes may be unproven, so the stop proves the
-    /// database before it removes it, and gives up at its deadline rather than
-    /// retrying for ever (`runtime_stop_failed`).
+    /// database before it removes it. The stop has a deadline
+    /// (`runtime_stop_failed`): when the proof still fails at it, the stop goes
+    /// on as a discard, with what was acknowledged and is not in the bucket
+    /// recorded as an undrained tail.
     StartFailed {
         after_swap: bool,
     },
