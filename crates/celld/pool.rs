@@ -215,6 +215,10 @@ pub struct Slot {
     /// drivers register on the bell below; a serving one reads this flag
     /// and nothing else.
     superseded: AtomicBool,
+    /// Set once, by the isolate itself, when its script was stopped for the
+    /// heap limit and it was reset. Read with `deadline_forced`, which it sets,
+    /// to say why the events it still holds are ended.
+    memory_reset: AtomicBool,
     /// Rung by the pool when the deadline passes, for the events that wait
     /// with nothing to sample a flag. See [`Pool::force_retired`].
     retire_bell: Arc<tokio::sync::Notify>,
@@ -346,6 +350,7 @@ impl Slot {
             retiring: AtomicBool::new(false),
             deadline_forced: AtomicBool::new(false),
             superseded: AtomicBool::new(false),
+            memory_reset: AtomicBool::new(false),
             retire_bell: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -417,6 +422,28 @@ impl Slot {
         }
         reclaim.notify_one();
         true
+    }
+
+    /// Whether [`Slot::condemn`] applies: a pool can replace this isolate.
+    pub(crate) fn condemnable(&self) -> bool {
+        self.reclaim.is_some()
+    }
+
+    /// End the events this isolate still holds: its script was stopped for the
+    /// heap limit and it takes no script again. The drivers read the flags
+    /// where they read their own cancellation and sample it every tick, and the
+    /// bell wakes the ones that wait on it at once.
+    pub(crate) fn reset_events(&self) {
+        self.memory_reset.store(true, Ordering::Relaxed);
+        self.deadline_forced.store(true, Ordering::Relaxed);
+        self.superseded.store(true, Ordering::Relaxed);
+        self.retire_bell.notify_waiters();
+    }
+
+    /// Whether the isolate was reset for its heap, so its events end with that
+    /// reason rather than a deployment's.
+    pub(crate) fn memory_reset(&self) -> bool {
+        self.memory_reset.load(Ordering::Relaxed)
     }
 
     /// The node-wide identity of this slot's currently installed V8 heap.
@@ -624,6 +651,7 @@ impl Pool {
             // An isolate grown after the deadline is past it from the start.
             deadline_forced: AtomicBool::new(self.deadline_forced.load(Ordering::Relaxed)),
             superseded: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
+            memory_reset: AtomicBool::new(false),
             retire_bell: self.retire_bell.clone(),
         });
         if let Some(id) = reusable {

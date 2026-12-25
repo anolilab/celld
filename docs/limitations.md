@@ -158,6 +158,16 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
+  with "Worker exceeded memory limit", and the isolate is reset: it runs no
+  script again, the Durable Objects in it restart on a fresh isolate with what
+  they had committed, and the events it still held are ended with "Durable
+  Object's isolate exceeded its memory limit and was reset". An isolate that
+  has no pool to replace it (a Worker Loader's) serves again once a collection
+  frees its heap.
+- The heap limit is raised by about one more limit while the script is ended. A
+  single heap allocation larger than that room is not covered: V8 refuses it
+  itself, and the node process stops.
 
 ## WebSockets
 

@@ -1342,6 +1342,36 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     })
 }
 
+/// End what the cells of this isolate have open on their connections, for an
+/// isolate that is being reset: roll back every transaction that is still open,
+/// savepoints included, and say which root cells held a connection and which
+/// instance of each, for the actor to restart them.
+///
+/// The rollback goes through [`transaction_control`], so a dirty alarm is
+/// published as it is for any other rollback. A scope with a critical error
+/// latched already has nothing to roll back that its restart will not discard.
+pub(crate) fn reset_open_cells() -> Vec<(String, u64)> {
+    let scopes: Vec<String> = dbs(|d| d.borrow().keys().cloned().collect());
+    let mut roots = std::collections::BTreeSet::new();
+    for scope in scopes {
+        let open = with(&scope, |connection| !connection.is_autocommit()).unwrap_or(false);
+        if open {
+            if let Err(error) = transaction_control(&scope, "rollback", false, "") {
+                tracing::warn!(
+                    scope,
+                    error,
+                    "a transaction left open by a reset isolate did not roll back"
+                );
+            }
+        }
+        roots.insert(cells(|c| c.roots.borrow().get(&scope).cloned()).unwrap_or(scope));
+    }
+    roots
+        .into_iter()
+        .filter_map(|root| instance_token(&root).map(|instance| (root, instance)))
+        .collect()
+}
+
 /// Return the epoch installed with the active cell database.
 pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))

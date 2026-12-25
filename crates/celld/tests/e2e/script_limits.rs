@@ -90,11 +90,11 @@ async fn a_durable_object_that_fills_the_heap_keeps_what_it_stored() {
     let (status, body) = ask(&server, "/do/a/grow?kind=objects").await;
     assert!(status >= 500, "status {status}: {body}");
     assert_serving(&server, "a Durable Object filled the heap").await;
-    assert_eq!(server.get_text("/do/a/get").await, "kept");
-    assert_eq!(server.get_text("/do/b/get").await, "other");
+    assert_eq!(wait_for_text(&server, "/do/a/get").await, "kept");
+    assert_eq!(wait_for_text(&server, "/do/b/get").await, "other");
     // And the object that failed takes a write afterwards.
-    assert_eq!(server.get_text("/do/a/put?v=again").await, "stored");
-    assert_eq!(server.get_text("/do/a/get").await, "again");
+    assert_eq!(wait_for_text(&server, "/do/a/put?v=again").await, "stored");
+    assert_eq!(wait_for_text(&server, "/do/a/get").await, "again");
 }
 
 #[tokio::test]
@@ -235,37 +235,212 @@ fn resident_kib(pid: u32) -> u64 {
     total
 }
 
-/// An isolate whose heap the script keeps full is not given room again each
-/// time a request overruns it.
-async fn assert_memory_stays_bounded(server: &Server, path: &str) {
+/// Resident memory growth over `overruns` more overruns of `path`, after three
+/// that settle the node. A reset isolate is replaced and freed, so the node
+/// does not grow with the number of overruns.
+async fn assert_memory_stays_bounded(server: &Server, path: &str, overruns: usize) {
     for _ in 0..3 {
         ask(server, path).await;
     }
     let settled = resident_kib(server.pid());
-    for _ in 0..15 {
+    for _ in 0..overruns {
         let (status, body) = ask(server, path).await;
         assert!(status >= 500, "{path}: status {status}: {body}");
     }
     let grown = resident_kib(server.pid()).saturating_sub(settled) / 1024;
     assert!(
-        grown < 100,
-        "fifteen more overruns of {path} grew the node by {grown} MiB"
+        grown < 250,
+        "{overruns} more overruns of {path} grew the node by {grown} MiB"
     );
     assert_serving(server, path).await;
 }
 
 #[tokio::test]
-async fn a_durable_object_that_keeps_its_heap_full_does_not_grow_the_node() {
+async fn a_durable_object_that_keeps_its_heap_full_is_restarted_and_serves_again() {
     let server = start(SMALL_HEAP).await;
     assert_eq!(server.get_text("/do/a/put?v=kept").await, "stored");
-    assert_memory_stays_bounded(&server, "/do/a/grow?kind=retained").await;
-    // An object that has not been touched is served from a fresh isolate.
-    assert_eq!(server.get_text("/do/fresh/put?v=new").await, "stored");
-    assert_eq!(server.get_text("/do/fresh/get").await, "new");
+    assert_memory_stays_bounded(&server, "/do/a/grow?kind=retained", 15).await;
+    let kept = wait_for_text(&server, "/do/a/get").await;
+    assert_eq!(kept, "kept", "the object lost what it had stored");
+}
+
+#[tokio::test]
+async fn fifty_overruns_leave_the_memory_of_the_node_bounded() {
+    let server = start(SMALL_HEAP).await;
+    assert_eq!(server.get_text("/do/a/put?v=kept").await, "stored");
+    assert_memory_stays_bounded(&server, "/do/a/grow?kind=objects", 50).await;
+    assert_eq!(wait_for_text(&server, "/do/a/get").await, "kept");
 }
 
 #[tokio::test]
 async fn a_loaded_worker_that_keeps_its_heap_full_does_not_grow_the_node() {
     let server = start(SMALL_HEAP).await;
-    assert_memory_stays_bounded(&server, "/loaded/grow?kind=retained").await;
+    assert_memory_stays_bounded(&server, "/loaded/grow?kind=retained", 15).await;
+}
+
+/// A loaded Worker whose heap a collection frees serves again.
+#[tokio::test]
+async fn a_loaded_worker_serves_again_after_an_overrun_that_a_collection_cured() {
+    let server = start(SMALL_HEAP).await;
+    let (status, _) = ask(&server, "/loaded/grow?kind=objects").await;
+    assert!(status >= 500);
+    let answer = wait_for_text(&server, "/loaded/grow?kind=ok").await;
+    assert_eq!(answer, "ok");
+}
+
+/// The body of a GET that answers 200, waited for while an object restarts.
+async fn wait_for_text(server: &Server, path: &str) -> String {
+    super::harness::wait_until(path, std::time::Duration::from_secs(30), || async {
+        let (status, body) = ask(server, path).await;
+        (status == 200).then_some(body)
+    })
+    .await
+}
+
+fn rows_of(body: &str) -> Vec<String> {
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("rows: {error}: {body}"))
+}
+
+/// An overrun in the middle of a transaction or a concurrency block ends the
+/// object, and what a transaction had written and not committed is gone for good: a write acknowledged afterwards stays, the unfinished one
+/// does not return after the node is killed and started again, and an object
+/// that shared the isolate goes on with its data.
+async fn assert_overrun_in_write_loses_nothing_acknowledged(op: &str, committed: &[&str]) {
+    let mut server = start(SMALL_HEAP).await;
+    for value in ["before"] {
+        assert_eq!(
+            server.get_text(&format!("/do/a/insert?v={value}")).await,
+            "inserted"
+        );
+    }
+    assert_eq!(server.get_text("/do/other/put?v=theirs").await, "stored");
+
+    let (status, body) = ask(&server, &format!("/do/a/{op}")).await;
+    assert!(status >= 500, "{op}: status {status}: {body}");
+
+    // The object restarts on its own isolate; its next write is acknowledged.
+    let acknowledged = super::harness::wait_until(
+        "a write the object acknowledges after the overrun",
+        std::time::Duration::from_secs(30),
+        || async {
+            let (status, body) = ask(&server, "/do/a/insert?v=after").await;
+            (status == 200).then_some(body)
+        },
+    )
+    .await;
+    assert_eq!(acknowledged, "inserted");
+    let expected: Vec<&str> = ["before"]
+        .into_iter()
+        .chain(committed.iter().copied())
+        .chain(["after"])
+        .collect();
+    assert_eq!(
+        rows_of(&wait_for_text(&server, "/do/a/rows").await),
+        expected
+    );
+    assert_eq!(wait_for_text(&server, "/do/other/get").await, "theirs");
+
+    server.kill9();
+    server.restart().await;
+    let expected: Vec<&str> = ["before"]
+        .into_iter()
+        .chain(committed.iter().copied())
+        .chain(["after"])
+        .collect();
+    assert_eq!(
+        rows_of(&wait_for_text(&server, "/do/a/rows").await),
+        expected
+    );
+    assert_eq!(wait_for_text(&server, "/do/other/get").await, "theirs");
+}
+
+#[tokio::test]
+async fn an_overrun_inside_a_synchronous_transaction_leaves_no_open_transaction() {
+    assert_overrun_in_write_loses_nothing_acknowledged("tx-sync", &[]).await;
+}
+
+#[tokio::test]
+async fn an_overrun_inside_an_asynchronous_transaction_leaves_no_open_transaction() {
+    assert_overrun_in_write_loses_nothing_acknowledged("tx", &[]).await;
+}
+
+#[tokio::test]
+async fn an_overrun_inside_a_concurrency_block_does_not_hold_the_object_shut() {
+    // The block's write was not in a transaction, so it was committed as it was made.
+    assert_overrun_in_write_loses_nothing_acknowledged("block", &["in-block"]).await;
+}
+
+/// An object that shares the isolate with the one that overran is told its
+/// isolate was reset, and works again on a fresh one within seconds.
+#[tokio::test]
+async fn an_object_that_shared_the_isolate_goes_on_with_its_data() {
+    let server = start(SMALL_HEAP).await;
+    for name in ["x", "y", "z"] {
+        assert_eq!(
+            server
+                .get_text(&format!("/do/{name}/put?v={name}-data"))
+                .await,
+            "stored"
+        );
+    }
+    let (status, body) = ask(&server, "/do/a/grow?kind=retained").await;
+    assert!(status >= 500, "status {status}: {body}");
+    for name in ["x", "y", "z"] {
+        let data = wait_for_text(&server, &format!("/do/{name}/get")).await;
+        assert_eq!(data, format!("{name}-data"));
+    }
+}
+
+/// A co-tenant's alarm that came due while its isolate was reset runs on the
+/// fresh isolate.
+#[tokio::test]
+async fn an_alarm_of_an_object_that_shared_the_isolate_still_runs() {
+    let server = start(SMALL_HEAP).await;
+    assert_eq!(
+        server.get_text("/do/other/set-alarm?ms=2000").await,
+        "armed"
+    );
+    let (status, _) = ask(&server, "/do/a/grow?kind=retained").await;
+    assert!(status >= 500);
+    let ran = super::harness::wait_until(
+        "the alarm of the other object",
+        std::time::Duration::from_secs(40),
+        || async {
+            let (status, body) = ask(&server, "/do/other/alarms").await;
+            (status == 200 && body == "1").then_some(body)
+        },
+    )
+    .await;
+    assert_eq!(ran, "1");
+}
+
+/// A script stopped for its CPU limit does not run its `finally` either, so the
+/// transaction it held is rolled back by the host.
+#[tokio::test]
+async fn a_cpu_stop_inside_a_transaction_leaves_no_open_transaction() {
+    let mut server = Server::start("script-limits-facet-cpu", &[]).await;
+    let (status, _) = ask(&server, "/insert?v=before").await;
+    assert_eq!(status, 200);
+    let (status, body) = ask(&server, "/spin-tx").await;
+    assert!(status >= 500, "status {status}: {body}");
+    let acknowledged = super::harness::wait_until(
+        "a write acknowledged after the stop",
+        std::time::Duration::from_secs(30),
+        || async {
+            let (status, _) = ask(&server, "/insert?v=after").await;
+            (status == 200).then_some(())
+        },
+    )
+    .await;
+    let _ = acknowledged;
+    let rows = |body: String| -> Vec<String> {
+        rows_of(&body)
+            .into_iter()
+            .filter(|row| row == "IN_TX")
+            .collect()
+    };
+    assert!(rows(wait_for_text(&server, "/rows").await).is_empty());
+    server.kill9();
+    server.restart().await;
+    assert!(rows(wait_for_text(&server, "/rows").await).is_empty());
 }

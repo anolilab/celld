@@ -2307,14 +2307,12 @@ impl WorkerIsolate {
     /// Removing the callback with the original limit puts back the limit
     /// `near_heap_limit` raised; re-adding it re-arms the guard.
     ///
-    /// Answers whether the turn about to begin must be refused: the script's
-    /// own state holds the heap over its line, and another turn would be given
-    /// more room each time it overran. The caller fails the job with
-    /// [`HEAP_LIMIT_ERROR`] instead of running it.
-    fn recover_heap(&self, locker: &mut v8::Locker<'_>) -> bool {
-        let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
-            return false;
-        };
+    /// Answers why the turn about to begin must be refused, if it must: the
+    /// isolate was reset, or its own script state holds the heap over its line
+    /// and another turn would be given more room each time it overran. The
+    /// caller fails the job with that error instead of running it.
+    fn recover_heap(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
+        let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
         // A host store has no V8 collect-and-retry behind it, so buffers the
         // guest dropped but the collector has not freed would refuse the next
         // request body. Collect before the turn when the budget is past its
@@ -2338,8 +2336,14 @@ impl WorkerIsolate {
         } else if let Ok(mut backoff) = state.external_nudge.lock() {
             backoff.drained();
         }
+        if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
+            reset_isolate(locker, &self.runtime_state, &state);
+        }
+        if state.reset.load(Ordering::Relaxed) {
+            return Some(refusal_error(&state));
+        }
         if !state.excessively_exceeded.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
         // The stop `near_heap_limit` raised belongs to the script that was
         // running then. One raised during host work, after that turn's last
@@ -2358,24 +2362,11 @@ impl WorkerIsolate {
         }
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
             if state.due_for_gc_nudge() {
-                locker.low_memory_notification();
-                if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                    // The script's state itself fills the heap, so stopping the
-                    // request that grew it did not help. Replace the isolate
-                    // where the pool can.
-                    if !state.refuse_turns.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(
-                            event = "isolate_heap_full",
-                            limit_bytes = state.limit,
-                            "isolate heap stayed over its limit after a collection, so its turns end at once"
-                        );
-                    }
-                    if let Some(slot) = crate::pool::current_slot() {
-                        slot.condemn("the heap stayed over its limit after the script was stopped");
-                    }
-                }
+                reset_isolate(locker, &self.runtime_state, &state);
             }
-            return state.refuse_turns.load(Ordering::Relaxed);
+            return (state.reset.load(Ordering::Relaxed)
+                || state.refuse_turns.load(Ordering::Relaxed))
+            .then(|| refusal_error(&state));
         }
         state.refuse_turns.store(false, Ordering::Relaxed);
         state.excessively_exceeded.store(false, Ordering::Relaxed);
@@ -2387,7 +2378,18 @@ impl WorkerIsolate {
             limit_bytes = state.limit,
             "isolate heap fell back under its limit, so it serves again"
         );
-        false
+        None
+    }
+
+    /// Why this isolate runs no script now, if it does not. A stop that no turn
+    /// has acted on yet is acted on here, so no turn runs after it.
+    fn script_refusal(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
+        let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
+        if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
+            reset_isolate(locker, &self.runtime_state, &state);
+        }
+        (state.reset.load(Ordering::Relaxed) || state.refuse_turns.load(Ordering::Relaxed))
+            .then(|| refusal_error(&state))
     }
 
     /// Localise the realm for one turn.
@@ -2469,10 +2471,20 @@ struct HeapLimitState {
     /// What `near_heap_limit` stops the running script with. Set once, right
     /// after the isolate's runtime state exists and before any script runs.
     stop: OnceLock<HeapStop>,
-    /// The heap stayed over its line after the script was stopped and a
-    /// collection, so the script's own state holds it. Every turn this
-    /// isolate begins is ended at once: another overrun would raise the limit
-    /// again, and a heap that is never replaced would grow without bound.
+    /// The interrupt ended a script because the heap was full. Read at the
+    /// next point the isolate is entered, which resets it (`reset_isolate`),
+    /// wherever the stop was taken.
+    stopped: AtomicBool,
+    /// The isolate was reset and is condemned: it runs no script again, and the
+    /// pool and the actor move what it holds to a fresh one. Never cleared.
+    reset: AtomicBool,
+    /// Durable Objects were open in the isolate when it was reset, so what
+    /// the events it ended are told is the objects' text.
+    hosted_cells: AtomicBool,
+    /// An isolate with no pool to replace it (a Worker Loader's) that stayed
+    /// over its line after a stop: its turns end at once while its own state
+    /// holds the heap, because another overrun would raise the limit again
+    /// and an isolate that is never replaced would grow without bound.
     /// Cleared when the heap drains.
     refuse_turns: AtomicBool,
 }
@@ -2486,6 +2498,49 @@ struct HeapStop {
 
 /// The error a script gets when its isolate's heap reached its limit.
 const HEAP_LIMIT_ERROR: &str = "Worker exceeded memory limit";
+
+/// Whether this isolate was reset for its heap, and so runs no script.
+fn isolate_is_reset(scope: &v8::Isolate) -> bool {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .is_some_and(|state| state.reset.load(Ordering::Relaxed))
+}
+
+/// What a turn that an isolate refuses is told.
+fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
+    anyhow!(if state.hosted_cells.load(Ordering::Relaxed) {
+        OBJECT_RESET_ERROR
+    } else {
+        HEAP_LIMIT_ERROR
+    })
+}
+
+/// End an event of a reset isolate without entering it: its script runs no
+/// more, so its client is answered and its gates and operations are let go
+/// from the host.
+fn end_event_without_script(entry: &mut InFlight, error: anyhow::Error) {
+    entry.context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(&entry.context);
+    entry.fail_cancelled(error);
+    entry.abandon();
+}
+
+/// The error of the script that was stopped for the heap limit, kept apart from
+/// the same text given to the events that were ended with it.
+#[derive(Debug)]
+struct MemoryStop(String);
+
+impl std::fmt::Display for MemoryStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MemoryStop {}
+
+/// What the Durable Objects in an isolate that was reset for its heap are told,
+/// as Workers words it.
+const OBJECT_RESET_ERROR: &str = "Durable Object's isolate exceeded its memory limit and was reset";
 
 impl HeapLimitState {
     /// Whether a condemned isolate can pay for another forced collection.
@@ -2992,11 +3047,30 @@ fn take_execution_termination_in_context(
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
-    if termination
-        .as_ref()
-        .is_some_and(|termination| termination.error == HEAP_LIMIT_ERROR)
-    {
-        settle_heap_after_stop(scope);
+    let mut termination = termination;
+    if let (Some(state), true) = (
+        state.as_deref(),
+        termination
+            .as_ref()
+            .is_some_and(|termination| termination.error.starts_with("Worker exceeded CPU limit")),
+    ) {
+        end_cells_after_cpu_stop(state);
+    }
+    if let (Some(state), Some(heap)) = (
+        state.as_deref(),
+        scope.get_slot::<Arc<HeapLimitState>>().cloned(),
+    ) {
+        if heap.stopped.load(Ordering::Relaxed) {
+            reset_isolate(scope, state, &heap);
+        }
+        if heap.hosted_cells.load(Ordering::Relaxed) {
+            if let Some(termination) = termination
+                .as_mut()
+                .filter(|termination| termination.error == HEAP_LIMIT_ERROR)
+            {
+                termination.error = OBJECT_RESET_ERROR.to_string();
+            }
+        }
     }
     if let Some(termination) = termination {
         if termination.actor_scope.is_some() {
@@ -3013,34 +3087,112 @@ fn take_execution_termination_in_context(
                 finish_terminated_actor_event(scope, &current_context());
             }
         }
-        return Some(anyhow!(termination.error));
+        let memory =
+            termination.error == HEAP_LIMIT_ERROR || termination.error == OBJECT_RESET_ERROR;
+        return Some(if memory {
+            anyhow::Error::new(MemoryStop(termination.error))
+        } else {
+            anyhow!(termination.error)
+        });
     }
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
 }
 
-/// What a script's stop for the heap limit leaves behind: a heap that a
-/// collection frees is the script's garbage and costs nothing more, and one
-/// that stays over its line is held by the script's own state. Then the
-/// isolate takes no more turns (see `HeapLimitState::refuse_turns`) and the
-/// pool is asked to replace it, in this turn, so the next request is placed
-/// elsewhere rather than refused.
-fn settle_heap_after_stop(scope: &mut v8::PinScope) {
-    let Some(heap) = scope.get_slot::<Arc<HeapLimitState>>().cloned() else {
-        return;
-    };
-    scope.low_memory_notification();
-    if heap_share(scope, heap.limit) < HEAP_RECOVERY_SHARE {
+/// End what the cells of this isolate have open, from the host, for a script
+/// that was stopped and will not run its own cleanup: a termination skips the
+/// `catch` and `finally` that roll a transaction back and release a gate.
+///
+/// The open transactions roll back, the queued puts are dropped and the input
+/// gates of the live events are retired, so no write is acknowledged from a
+/// transaction the stop left open. Answers the root cells that held a
+/// connection and the instance of each, for the actor to restart.
+fn end_open_work(runtime_state: &ActorRuntimeState) -> Vec<(String, u64)> {
+    let roots = storage::reset_open_cells();
+    runtime_state
+        .pending_puts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let contexts: Vec<Arc<IoContext>> = runtime_state
+        .io_contexts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for context in &contexts {
+        context.force_retire_cross_entry_gates();
+        let _ = abandon_context_input_gates(context);
+    }
+    roots
+}
+
+/// A script that was stopped for the CPU limit inside a Durable Object, or a
+/// facet, leaves its transaction open and its gates held as a stopped script
+/// for the heap limit does. The objects restart, as an object whose SQL latched
+/// an error does, and their isolate goes on.
+fn end_cells_after_cpu_stop(runtime_state: &ActorRuntimeState) {
+    for (cell, instance) in end_open_work(runtime_state) {
+        crate::host_channels::report_runtime_broken(cell, instance);
+    }
+}
+
+/// Reset an isolate whose script was stopped for the heap limit, or whose heap
+/// stays over its line: it runs no script again, and what it held is moved.
+///
+/// The reset is the host's, inside the turn that found the stop, with the
+/// cells installed, because the script's own cleanup (`finally`, the harness's
+/// `_endStorage`) does not run after a termination and must not run in a full
+/// heap. It ends what each Durable Object left open on its connection, so no
+/// later write is acknowledged from a transaction the stop left open: the
+/// transactions roll back, the queued puts are dropped, and the input gates
+/// of the live events are retired. The pool is asked to replace the isolate
+/// (placement skips a condemned one), the events it still holds are ended by
+/// the retire bell, and the actor restarts each object on a fresh isolate,
+/// as it does when an object's SQL latches an error.
+///
+/// An isolate with no pool (a Worker Loader's) cannot be replaced. It serves
+/// again once a collection frees its heap, and ends its turns while its own
+/// state holds it.
+fn reset_isolate(
+    isolate: &mut v8::Isolate,
+    runtime_state: &ActorRuntimeState,
+    heap: &HeapLimitState,
+) {
+    if heap.reset.load(Ordering::Relaxed) {
         return;
     }
-    if !heap.refuse_turns.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            event = "isolate_heap_full",
-            limit_bytes = heap.limit,
-            "isolate heap stayed over its limit after a collection, so its turns end at once"
-        );
+    let roots = end_open_work(runtime_state);
+    let slot = crate::pool::current_slot();
+    if !slot.as_ref().is_some_and(|slot| slot.condemnable()) {
+        heap.stopped.store(false, Ordering::Relaxed);
+        isolate.low_memory_notification();
+        if heap_share(isolate, heap.limit) >= HEAP_RECOVERY_SHARE
+            && !heap.refuse_turns.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                event = "isolate_heap_full",
+                limit_bytes = heap.limit,
+                "isolate heap stayed over its limit after a collection, so its turns end at once"
+            );
+        }
+        return;
     }
-    if let Some(slot) = crate::pool::current_slot() {
-        slot.condemn("the heap stayed over its limit after the script was stopped");
+    heap.hosted_cells
+        .store(!roots.is_empty(), Ordering::Relaxed);
+    heap.reset.store(true, Ordering::Relaxed);
+    tracing::warn!(
+        event = "isolate_reset",
+        limit_bytes = heap.limit,
+        cells = roots.len(),
+        "isolate reached its heap limit and was reset: it is replaced and its objects restart"
+    );
+    if let Some(slot) = slot {
+        slot.condemn("the heap reached its limit");
+        slot.reset_events();
+    }
+    for (cell, instance) in roots {
+        crate::host_channels::report_runtime_broken(cell, instance);
     }
 }
 
@@ -3097,9 +3249,12 @@ unsafe extern "C" fn stop_script_over_heap_limit(
     let state = unsafe { &*(data as *const HeapLimitState) };
     // SAFETY: V8 runs an interrupt on the thread that owns the isolate.
     let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
-    if heap_share(isolate, state.limit) < HEAP_ADMISSION_SHARE {
+    if state.reset.load(Ordering::Relaxed)
+        || heap_share(isolate, state.limit) < HEAP_ADMISSION_SHARE
+    {
         return;
     }
+    state.stopped.store(true, Ordering::Relaxed);
     if let Some(stop) = state.stop.get() {
         if let Ok(mut termination) = stop.runtime_state.termination.lock() {
             termination.get_or_insert_with(|| ExecutionTermination {
@@ -3648,6 +3803,10 @@ pub struct InFlight {
     /// so the output gate sees a write this event made and ignores celld's
     /// own activation writes (the actor name, alarm bookkeeping).
     writes_before: Option<u64>,
+    /// The handler's own script was stopped for the heap limit. An alarm that
+    /// ended so counts against its retry limit, as one that threw does: it is
+    /// the handler's fault, unlike an event ended from outside.
+    memory_stopped: bool,
     request_id: Option<RequestId>,
     active_request_id: Option<RequestId>,
     reply: Option<Answer>,
@@ -3902,6 +4061,7 @@ impl InFlight {
     /// it. A write a handler made before it ran out of budget is therefore
     /// still an unproven commit with no barrier of its own.
     fn fail(&mut self, error: anyhow::Error) {
+        self.memory_stopped |= error.downcast_ref::<MemoryStop>().is_some();
         if let Some(report) = &mut self.tail_report {
             report.record_failure(format!("{error:#}"));
         }
@@ -4871,8 +5031,8 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        if inner.recover_heap(&mut locker) {
-            job.fail(anyhow!(HEAP_LIMIT_ERROR));
+        if let Some(error) = inner.recover_heap(&mut locker) {
+            job.fail(error);
             return (None, Vec::new());
         }
         v8::scope!(let hs, &mut *locker);
@@ -4963,6 +5123,9 @@ impl Worker {
             return (false, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.script_refusal(&mut locker).is_some() {
+            return (false, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4990,6 +5153,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5040,6 +5207,9 @@ impl Worker {
             return;
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.script_refusal(&mut locker).is_some() {
+            return ();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5060,6 +5230,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5364,6 +5538,7 @@ fn begin<'s>(
                 context,
                 scope: None,
                 writes_before: None,
+                memory_stopped: false,
                 request_id,
                 active_request_id,
                 reply: Some(Answer::Fetch(reply)),
@@ -5464,6 +5639,7 @@ fn begin_entrypoint_rpc(
                 context,
                 scope: None,
                 writes_before: None,
+                memory_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5536,6 +5712,7 @@ fn begin_tail(
                 context,
                 scope: None,
                 writes_before: None,
+                memory_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5951,6 +6128,7 @@ fn start_cell_event<'s>(
                 context,
                 scope: Some(scope.to_string()),
                 writes_before,
+                memory_stopped: false,
                 request_id,
                 // A cell's dispatcher registers the incoming request itself,
                 // so there is nothing for the shell to finish; `cancel`
@@ -6014,6 +6192,7 @@ fn start_cell_event<'s>(
                     context,
                     scope: Some(scope.to_string()),
                     writes_before,
+                    memory_stopped: false,
                     request_id,
                     active_request_id: None,
                     reply: None,
@@ -6402,6 +6581,9 @@ pub enum CancelCause {
     /// Its deployment outlived `CELLD_RETIRE_DEADLINE_S`. Ended as a shutdown
     /// ends it, and the client that still waits is told why.
     Superseded,
+    /// Its isolate reached its heap limit and was reset. Ended without running
+    /// the script, and the client is told its object was reset.
+    MemoryReset,
     /// Its `waitUntil` work ran past its limit after the handler answered:
     /// `CELLD_BACKGROUND_BUDGET_S` for a fetch-style event, the handler budget
     /// for any other. Ended as a shutdown ends it; nobody is left to tell.
@@ -6444,6 +6626,7 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
             "this deployment was superseded and its isolate was retired after {}s",
             crate::generation::retire_deadline().as_secs()
         ),
+        CancelCause::MemoryReset => anyhow!(OBJECT_RESET_ERROR),
         CancelCause::Moved => anyhow!(
             "{} ({})",
             crate::engine_api::CANCEL_MOVED_TEXT,
@@ -6731,6 +6914,9 @@ impl Worker {
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
             stop: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
+            hosted_cells: AtomicBool::new(false),
             refuse_turns: AtomicBool::new(false),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
@@ -7231,6 +7417,10 @@ impl Worker {
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let (mut locker, _cells) = self.lock();
+        anyhow::ensure!(
+            !isolate_is_reset(&locker),
+            "the isolate of this cell reached its memory limit and was reset"
+        );
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
@@ -7252,8 +7442,8 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        if inner.recover_heap(&mut locker) {
-            job.fail(anyhow!(HEAP_LIMIT_ERROR));
+        if let Some(error) = inner.recover_heap(&mut locker) {
+            job.fail(error);
             return (None, Vec::new());
         }
         v8::scope!(let hs, &mut *locker);
@@ -7311,6 +7501,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7337,6 +7531,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7392,7 +7590,7 @@ impl Worker {
             return Ok(None);
         };
         let (_locker, _cells) = inner.lock();
-        entry.settle_alarm(false, false);
+        entry.settle_alarm(false, entry.memory_stopped);
         entry.write_delta()
     }
 }

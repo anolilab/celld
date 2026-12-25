@@ -31,15 +31,62 @@ async function grow(kind, n) {
 }
 
 export class Cell extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS rows (v TEXT)");
+  }
+
+  insert(value) {
+    this.ctx.storage.sql.exec("INSERT INTO rows (v) VALUES (?)", value);
+  }
+
+  async alarm() {
+    const count = (await this.ctx.storage.get("alarms")) ?? 0;
+    await this.ctx.storage.put("alarms", count + 1);
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     const op = url.pathname.split("/")[3];
+    const q = url.searchParams;
     if (op === "put") {
-      await this.ctx.storage.put("k", url.searchParams.get("v"));
+      await this.ctx.storage.put("k", q.get("v"));
       return new Response("stored");
     }
     if (op === "get") return new Response(String((await this.ctx.storage.get("k")) ?? "missing"));
-    if (op === "grow") return grow(url.searchParams.get("kind"), Number(url.searchParams.get("n")));
+    if (op === "insert") {
+      this.insert(q.get("v"));
+      return new Response("inserted");
+    }
+    if (op === "rows") {
+      const rows = [...this.ctx.storage.sql.exec("SELECT v FROM rows ORDER BY rowid")];
+      return Response.json(rows.map((row) => row.v));
+    }
+    if (op === "grow") return grow(q.get("kind"), Number(q.get("n")));
+    // Each of these writes a row and then fills the heap before it finishes.
+    if (op === "tx-sync") {
+      this.ctx.storage.transactionSync(() => {
+        this.insert("in-transaction");
+        growth.retained();
+      });
+    }
+    if (op === "tx") {
+      await this.ctx.storage.transaction(async () => {
+        this.insert("in-transaction");
+        growth.retained();
+      });
+    }
+    if (op === "block") {
+      await this.ctx.blockConcurrencyWhile(async () => {
+        this.insert("in-block");
+        growth.retained();
+      });
+    }
+    if (op === "set-alarm") {
+      await this.ctx.storage.setAlarm(Date.now() + Number(q.get("ms")));
+      return new Response("armed");
+    }
+    if (op === "alarms") return new Response(String((await this.ctx.storage.get("alarms")) ?? 0));
     return new Response("unknown", { status: 404 });
   }
 }
@@ -50,6 +97,7 @@ const LOADED = `
   export default {
     async fetch(request) {
       const kind = new URL(request.url).searchParams.get("kind");
+      if (kind === "ok") return new Response("ok");
       if (kind === "retained") for (;;) kept.push({});
       for (const a = []; ; ) a.push({});
     },

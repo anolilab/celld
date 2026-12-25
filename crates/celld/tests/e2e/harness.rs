@@ -441,6 +441,19 @@ impl Server {
         }
     }
 
+    /// Ends the supervisor and its node at once with SIGKILL, as a crash or an
+    /// out-of-memory kill does, so nothing that was not on disk is saved.
+    #[allow(dead_code)]
+    pub fn kill9(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let nodes = child_pids(child.id());
+        signal_group(child.id(), "KILL");
+        kill_groups(child.id(), &nodes);
+        let _ = child.wait();
+    }
+
     /// Asks the whole process group to stop gracefully, so it can hand its
     /// state to disk, and kills the group when it does not exit in time.
     /// Returns only after the supervisor has exited.
