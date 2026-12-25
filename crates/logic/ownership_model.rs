@@ -108,8 +108,9 @@
 //!   lifecycle rule and a partial copy are outside it: `losses` loses the record
 //!   only, the case the marker is for.
 //! - The session chunk, the birth-form record and the guard that reads it have
-//!   their own model (`lazy_birth_model`), which does not carry the marker.
-//!   Those claims write no marker, and are not driven here.
+//!   their own model (`lazy_birth_model`), which carries the marker for the takers
+//!   that claim on the standard path. The claims whose trace is the chunk write no
+//!   marker, and are not driven here.
 
 use crate::claim_marker::{self as marker, Confirm, MarkerRead, Marks, Need};
 use crate::explorer::{Model, Step, Violation};
