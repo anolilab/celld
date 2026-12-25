@@ -6574,6 +6574,27 @@ impl Worker {
     /// Collect objects left by cell adoption after an isolate becomes full.
     /// The pool calls this when completed adoptions reach the resident limit,
     /// because collecting after every adoption slows activation.
+    /// Run a snippet in this isolate with the internals bound as `__celld`
+    /// and the host ops as parameters, the position of code that holds them.
+    /// Answers what it returned, or the exception it threw, as text.
+    #[cfg(test)]
+    pub(crate) fn eval_internal_for_test(&mut self, body: &str) -> String {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        match run_internal_snippet(tc, body) {
+            Some(value) => value.to_rust_string_lossy(tc),
+            None => tc
+                .exception()
+                .map(|error| error.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "the snippet did not compile".to_string()),
+        }
+    }
+
     pub(crate) fn settle_heap(&mut self) {
         let (mut locker, _cells) = self.lock();
         settle_isolate_heap(&mut locker);
