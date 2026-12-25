@@ -198,7 +198,7 @@ impl AssetResolver {
     }
 
     pub fn should_run_worker_first(&self, encoded_path: &str) -> bool {
-        let Some(path) = decode_path(encoded_path) else {
+        let Some(path) = decode_request_path(encoded_path) else {
             return false;
         };
         match &self.inner.index.config.run_worker_first {
@@ -250,7 +250,7 @@ impl AssetResolver {
         request_headers: &HeaderMap,
         include_not_found: bool,
     ) -> anyhow::Result<Option<Response>> {
-        let Some(path) = decode_path(encoded_path) else {
+        let Some(path) = decode_request_path(encoded_path) else {
             return Ok(None);
         };
         let mut selected = None;
@@ -259,6 +259,9 @@ impl AssetResolver {
                 continue;
             };
             let destination = substitute(&rule.destination, &captures);
+            if leaves_origin(&rule.destination, &destination) {
+                continue;
+            }
             if rule.status == 200 {
                 let boundary = destination.find(['?', '#']).unwrap_or(destination.len());
                 let destination_path = &destination[..boundary];
@@ -1425,6 +1428,32 @@ fn decode_path(path: &str) -> Option<String> {
     Some(decoded)
 }
 
+/// The path of a request: [`decode_path`], and no ASCII control byte. A
+/// control byte never names an asset, and a capture that carried one into a
+/// redirect's `Location` could turn it into a redirect off the origin: browsers
+/// delete tab, CR and LF before they parse a URL.
+///
+/// Stored paths go through [`decode_path`] alone, so an index that is already
+/// deployed still loads on every node.
+fn decode_request_path(path: &str) -> Option<String> {
+    decode_path(path).filter(|decoded| !decoded.chars().any(|c| c.is_ascii_control()))
+}
+
+/// Whether `destination`, a rule's destination with its captures put in, leaves
+/// the origin although the rule's own destination does not: it reads as
+/// `//host` or `/\host` once the bytes a browser deletes are gone. A rule that
+/// its owner wrote as an off-site destination is theirs to write.
+fn leaves_origin(template: &str, destination: &str) -> bool {
+    fn protocol_relative(url: &str) -> bool {
+        let stripped: String = url
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+            .collect();
+        stripped.starts_with("//") || stripped.starts_with("/\\")
+    }
+    protocol_relative(destination) && !protocol_relative(template)
+}
+
 /// A stored path must survive request-path decoding unchanged. The deployer
 /// uses this same predicate because publishing an index with a second decoded
 /// spelling would make every node reject the complete deployment.
@@ -1443,4 +1472,89 @@ fn route_pattern_matches(pattern: &str, path: &str) -> bool {
         expression.push('$');
     }
     regex::Regex::new(&expression).is_ok_and(|pattern| pattern.is_match(path))
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    /// What a request for `encoded` is redirected to by `rules`, if a rule takes it.
+    fn location(rules: &str, host: Option<&str>, encoded: &str) -> Option<String> {
+        let path = decode_request_path(encoded)?;
+        for rule in parse_redirect_rules(rules).unwrap() {
+            let Some(captures) = rule.pattern.matches(host, &path) else {
+                continue;
+            };
+            let destination = substitute(&rule.destination, &captures);
+            if leaves_origin(&rule.destination, &destination) {
+                continue;
+            }
+            return Some(destination);
+        }
+        None
+    }
+
+    #[test]
+    fn a_control_byte_in_a_splat_capture_cannot_make_an_off_site_redirect() {
+        for encoded in [
+            "/en/%09/evil.example/x",
+            "/en/%0d%0a/evil.example/x",
+            "/en/%0A/evil.example/x",
+            "/en/%7F/evil.example/x",
+            "/en/%00/evil.example/x",
+            "/en/%1f/evil.example/x",
+        ] {
+            assert_eq!(
+                location("/en/* /:splat 301", None, encoded),
+                None,
+                "{encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_splat_redirect_still_redirects() {
+        assert_eq!(
+            location("/en/* /:splat 301", None, "/en/docs/a.html").as_deref(),
+            Some("/docs/a.html")
+        );
+        assert_eq!(
+            location("/old /new 301", None, "/old").as_deref(),
+            Some("/new")
+        );
+    }
+
+    #[test]
+    fn a_destination_the_owner_wrote_off_site_is_kept() {
+        assert_eq!(
+            location("/out //cdn.example.com/x 302", None, "/out").as_deref(),
+            Some("//cdn.example.com/x")
+        );
+        assert_eq!(
+            location("/out https://example.com/x 302", None, "/out").as_deref(),
+            Some("https://example.com/x")
+        );
+    }
+
+    #[test]
+    fn a_capture_that_adds_a_second_slash_up_front_leaves_the_origin() {
+        assert!(leaves_origin("/:splat", "//evil.example/x"));
+        assert!(leaves_origin("/:splat", "/\\evil.example/x"));
+        assert!(leaves_origin("/:splat", "/\\/evil.example/x"));
+        assert!(leaves_origin("/:splat", "/\t/evil.example/x"));
+        assert!(leaves_origin("/:splat", "/\r\n/evil.example/x"));
+        assert!(!leaves_origin("/:splat", "/docs/a.html"));
+        assert!(!leaves_origin("/:splat", "/a\tb"));
+        assert!(!leaves_origin(
+            "//cdn.example.com/:splat",
+            "//cdn.example.com/a"
+        ));
+    }
+
+    /// A stored path keeps the rule it was published under: an index already
+    /// deployed must still load on every node.
+    #[test]
+    fn a_stored_path_is_judged_as_it_was_before() {
+        assert!(is_canonical_asset_path("/a\u{1}b"));
+    }
 }
