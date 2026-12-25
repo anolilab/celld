@@ -4827,16 +4827,6 @@ impl Worker {
     }
 
     fn turn_retire_input_gate_context(&mut self, entry: &InFlight) {
-        self.turn_input_gate_context(entry, retire_input_gate_js_context);
-    }
-
-    /// An event that ended at its handler budget refuses the calls of its own
-    /// that wait for their place. It keeps whatever gate it holds.
-    pub(crate) fn turn_end_place_waits(&mut self, entry: &InFlight) {
-        self.turn_input_gate_context(entry, end_place_waits_js_context);
-    }
-
-    fn turn_input_gate_context(&mut self, entry: &InFlight, call: fn(&mut v8::PinScope, u64)) {
         let Some(inner) = self.inner.as_mut() else {
             return;
         };
@@ -4846,7 +4836,7 @@ impl Worker {
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let context_id = entry.context.continuation_id().unwrap_or_default();
-        call(cs, context_id);
+        retire_input_gate_js_context(cs, context_id);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -6308,10 +6298,11 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     entry.ring_when_background_settles(tc);
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
-    } else if entry.has_keep_alive() {
+    } else if entry.background.is_none() && entry.has_keep_alive() {
         // The client is gone, and a call of the event that has not started must
-        // not run later, for a client that retries would write twice. A gate the
-        // event holds is its own to finish.
+        // not run later, for a client that retries would write twice. A call
+        // given to `waitUntil` is work the event was asked to finish, and a gate
+        // the event holds is its own to finish.
         end_place_waits_js_context(tc, entry.context.continuation_id().unwrap_or_default());
     }
     drop(guard);

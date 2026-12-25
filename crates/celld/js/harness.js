@@ -2936,11 +2936,9 @@ class DurableObjectState {
   // cannot be read has ended, which the nested path refuses.
   _nests() {
     if (this._blockDepth === 0) return false;
-    const origin = String(__io_context_id());
     const block = __cellBlocks.get(this._scope);
-    const holder = block?.events.get(block.holder);
-    return origin === "" || holder === undefined || holder.reaction === origin ||
-      __sectionNow() === block.holder;
+    return block?.events.get(block.holder) === undefined ||
+      String(__io_context_id()) === "" || __belongsToBlock(this._scope);
   }
   // A block nests under an open one only when its caller is the event that holds
   // the gate. Every other block and transaction takes its place in one line, in
@@ -2975,6 +2973,8 @@ class DurableObjectState {
       return nested;
     }
     const place = this._takePlace();
+    // A block taken in the constructor is to initialise the object.
+    place.initial = this._constructing === true;
     if (place.previous === null) return this._holdGate(f, place, null);
     // Places are ahead. The call is on the readiness gate now, so a constructor's
     // event is held back from the call, and not from when its turn comes.
@@ -3016,13 +3016,11 @@ class DurableObjectState {
         throw error;
       },
     );
-    // An ended event leaves the object as it was, and what it queued for is not
-    // a failure the next event is to find on the readiness gate. A reset does
-    // fail it: the next event is sent to a fresh object.
     queued.then(settleReady, (error) =>
-      wait.ended || wait.record?.retired || wait.record?.refused
-        ? settleReady()
-        : rejectReady(error));
+      this._settleEnded(
+        place.initial,
+        wait.ended || wait.record?.retired || wait.record?.refused,
+        error, settleReady, rejectReady));
     return queued;
   }
   // The next place in line. `previous` is the place to wait for, or null when
@@ -3191,10 +3189,26 @@ class DurableObjectState {
       this._gate.catch(() => {});
     }
     next.then(record.settleReady, (error) =>
-      record.retired || record.refused
-        ? record.settleReady()
-        : record.rejectReady(error));
+      this._settleEnded(
+        place.initial, record.retired || record.refused,
+        error, record.settleReady, record.rejectReady));
     return next;
+  }
+  // The readiness gate of a call that failed. An ended event leaves the object
+  // as it was, and what it waited for is not a failure the next event is to find
+  // on the gate; a reset does fail it, since the next event is sent to a fresh
+  // object. A block taken in the constructor was to initialise the object: it
+  // did not run, so the object is discarded for the next event to build anew,
+  // and whoever waits for it fails with it.
+  _settleEnded(initial, ended, error, settle, reject) {
+    if (!ended) return reject(error);
+    if (!initial) return settle();
+    this._aborted = true;
+    this._rejectResetWaiters();
+    const instance = __cell.instances[this._scope];
+    if (instance && instance.__celldState === this)
+      delete __cell.instances[this._scope];
+    return reject(error);
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
@@ -3373,7 +3387,12 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    inst = new cls(state, __cell.env);
+    state._constructing = true;
+    try {
+      inst = new cls(state, __cell.env);
+    } finally {
+      state._constructing = false;
+    }
     Object.defineProperty(inst, "__celldState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
     // DurableObject` unless the js_rpc compat flag is on. Decided
@@ -3437,13 +3456,15 @@ __celld.__registerIncomingRequest = (requestId, request) => {
 __celld.__finishIncomingRequest = (requestId) => {
   __incomingRequestSignals.delete(String(requestId));
 };
-// Ends the calls of an event that wait for their place and have not started.
-// An event that ends at its budget, and one that is retired, refuses them: a
-// client that has been told the event failed may retry it.
-__celld.__endPlaceWaits = (context) => {
+// Ends the calls of an event that wait for their place and have not started: a
+// client that has been told the event failed may retry it. The calls the event
+// made are its own; those it only drives for another event end with it only
+// when it is retired, which no driver survives.
+__celld.__endPlaceWaits = (context, byDriver) => {
   for (const waits of [...__cellWaits.values()]) {
     for (const wait of [...waits]) {
-      if (wait.owner !== context && wait.reaction !== context) continue;
+      if (wait.reaction !== context && !(byDriver && wait.owner === context))
+        continue;
       waits.delete(wait);
       wait.end?.(new Error(
         "the event ended while its call waited for its place",
@@ -3452,7 +3473,7 @@ __celld.__endPlaceWaits = (context) => {
   }
 };
 __celld.__retireInputGateContext = (context) => {
-  __celld.__endPlaceWaits(context);
+  __celld.__endPlaceWaits(context, true);
   for (const [scope, block] of __cellBlocks) {
     const retired = [...block.events].filter(([, record]) =>
       record.owner === context || record.reaction === context
@@ -4388,6 +4409,16 @@ const __withSection = (section, fn) => {
     __als_set(prior);
   }
 };
+// Does the code running now belong to the block that holds the gate of
+// `scope`? It does when it runs for the event whose caller opened the block, or
+// under the token of a stub the block minted.
+const __belongsToBlock = (scope) => {
+  const block = __cellBlocks.get(scope);
+  const holder = block?.events.get(block.holder);
+  return holder !== undefined &&
+    (holder.reaction === String(__io_context_id()) ||
+      __sectionNow() === block.holder);
+};
 const __ctxError = (kind) => new Error(
   "Cannot perform I/O on behalf of a different request. I/O " +
   "objects (such as streams, request/response bodies, and others) " +
@@ -4499,7 +4530,7 @@ const __newEntry = (target) => {
   const scope = __currentActorScope() || undefined;
   const entry = {
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
-    section: __cellBlocks.get(scope)?.holder ?? null,
+    section: __belongsToBlock(scope) ? __cellBlocks.get(scope).holder : null,
   };
   __stubEntries.set(entry.id, entry);
   return entry;

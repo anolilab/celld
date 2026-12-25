@@ -181,8 +181,10 @@ stopped.
   waits for its turn, so a block that awaits a transaction another event starts
   after the block began never sees it run. The block ends at the 30-second limit
   and the object resets. A call that waits for its turn is refused when its
-  event is aborted, retired or disconnected, or when the event runs past its
-  handler budget, so a client that retries does not run it twice.
+  event is aborted or retired, or when its client has gone before the event
+  answered, so a client that retries does not run it twice. A call given to
+  `waitUntil` is not refused for a disconnect; it ends with the event at its
+  budget.
 - A failed handler still waits for the durability of any value or write that it
   can expose. A celld-generated failure that exposes no object value returns
   immediately.

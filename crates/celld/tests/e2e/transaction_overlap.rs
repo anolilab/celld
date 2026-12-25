@@ -307,16 +307,16 @@ async fn wait_for_parked(server: &Server, count: u64) {
     .await;
 }
 
-/// Three events queue behind a block that holds the gate for 4.2 s, each
-/// answering at once with its transaction queued: `a` at 0.2 s, `b` at 2.5 s
-/// and `c` at 2.8 s. The handler budget is 3 s from an answer, so `a` ends at
-/// 3.2 s while its call waits for the block, and the others end after it. The
+/// Three events queue behind a block that holds the gate for 5.5 s, each
+/// answering at once with its transaction queued: `a` at 0.2 s, `b` at 3.0 s
+/// and `c` at 3.3 s. The handler budget is 4 s from an answer, so `a` ends at
+/// 4.2 s while its call waits for the block, and the others end after it. The
 /// call of `a` is refused then, and its place is given up: `b` and `c` still
 /// run in order once the block ends, and `a`'s callback never runs.
 async fn assert_a_queued_event_ends_at_its_budget(mode: &str, resumed_by_holder: bool) {
-    let server = start_line("3").await;
+    let server = start_line("4").await;
     let parked = [
-        send(&server, "/line/park?name=b&after=2500&mode=wait-until"),
+        send(&server, "/line/park?name=b&after=3000&mode=wait-until"),
         send(
             &server,
             &if resumed_by_holder {
@@ -325,10 +325,10 @@ async fn assert_a_queued_event_ends_at_its_budget(mode: &str, resumed_by_holder:
                 format!("/line/park?name=a&after=200&mode={mode}")
             },
         ),
-        send(&server, "/line/park?name=c&after=2800&mode=wait-until"),
+        send(&server, "/line/park?name=c&after=3300&mode=wait-until"),
     ];
     wait_for_parked(&server, 3).await;
-    assert_eq!(server.get_text("/line/hold?ms=4200").await, "held");
+    assert_eq!(server.get_text("/line/hold?ms=5500").await, "held");
     wait_until("c to commit", Duration::from_secs(30), || async {
         line_log_when_open(&server)
             .await
@@ -387,7 +387,7 @@ async fn a_wait_until_event_queued_for_its_place_ends_at_its_budget() {
 /// fresh one at once, not when the block's own limit would have ended it.
 #[tokio::test]
 async fn an_event_that_ends_while_it_holds_the_gate_leaves_the_line_open() {
-    let server = start_line("3").await;
+    let server = start_line("4").await;
     let parked = send(&server, "/line/park?name=c&after=100&mode=await");
     wait_for_parked(&server, 1).await;
     assert_eq!(
@@ -417,7 +417,7 @@ async fn an_event_that_ends_while_it_holds_the_gate_leaves_the_line_open() {
 /// A transaction whose callback throws gives its place to the next.
 #[tokio::test]
 async fn a_transaction_that_throws_gives_up_its_place() {
-    let server = start_line("3").await;
+    let server = start_line("4").await;
     let log: Vec<String> = server.get_json("/line/throw").await;
     assert!(log.contains(&"first rejected".to_owned()), "{log:?}");
     assert!(log.contains(&"second ok".to_owned()), "{log:?}");
@@ -570,15 +570,18 @@ async fn a_block_that_waits_for_a_transaction_queued_behind_it_ends_at_its_limit
     let _ = other.await;
 }
 
-/// An event that has not answered when its budget ends is told so, and a call of
-/// it that has not started is refused with it, so a client that retries does not
-/// write twice.
-#[tokio::test]
-async fn an_unanswered_event_that_outlasts_its_budget_does_not_run_its_queued_transaction() {
-    let server = start_line("2").await;
-    let waiting = fetch_text(&server, "/line/park?name=late&mode=await");
+/// A client that has gone from an event that has not answered, for the budget
+/// of the request that carried it or a hang-up, leaves a call of the event that
+/// has not started refused, so a client that retries does not write twice. A
+/// call given to `waitUntil` is work the event was asked to finish: it runs, and
+/// is bounded by that budget again from the disconnect, 3 s, which the block
+/// that holds the gate for 4.5 s ends first.
+async fn assert_a_queued_call_of_a_disconnected_event(mode: &str, runs: bool) {
+    let server = start_line("3").await;
+    let waiting = fetch_text(&server, &format!("/line/park?name=late&mode={mode}"));
     wait_for_parked(&server, 1).await;
-    assert_eq!(server.get_text("/line/hold?ms=3000").await, "held");
+    assert_eq!(server.get_text("/line/hold?ms=4500").await, "held");
+    // The request that carried the event ends at the budget of 3 s.
     let answer = within(10, "the waiting event", async {
         waiting.await.expect("waiting")
     })
@@ -591,9 +594,60 @@ async fn an_unanswered_event_that_outlasts_its_budget_does_not_run_its_queued_tr
             .then_some(())
     })
     .await;
+    // Let a call that was going to run take its turn.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let log = line_log(&server).await;
-    assert!(
-        !log.contains(&"late ran".to_owned()),
-        "the transaction of an event that ended ran later: {log:?}"
+    assert_eq!(
+        log.contains(&"late ran".to_owned()),
+        runs,
+        "{mode}: {log:?}"
     );
+}
+
+#[tokio::test]
+async fn a_queued_call_of_an_event_that_outlasts_its_budget_is_refused() {
+    assert_a_queued_call_of_a_disconnected_event("await", false).await;
+}
+
+#[tokio::test]
+async fn a_queued_call_given_to_wait_until_runs_though_its_client_has_gone() {
+    assert_a_queued_call_of_a_disconnected_event("await-wait-until", true).await;
+}
+
+/// A stub another event mints while a block runs does not belong to that block:
+/// what its target starts takes its place behind the block, and does not run
+/// inside it.
+#[tokio::test]
+async fn a_stub_another_event_minted_during_a_block_queues_behind_it() {
+    let server = start_nest().await;
+    let y = fetch_text(&server, "/nest/y-callback");
+    nest_parked(&server, 1).await;
+    assert_eq!(server.get_text("/nest/x-hold").await, "x ok");
+    assert_eq!(within(15, "y", async { y.await.expect("y") }).await, "y ok");
+    assert_eq!(
+        nest_log(&server).await,
+        ["x start", "x end", "callback ran"]
+    );
+}
+
+/// The event that builds the object goes away while the block that initialises
+/// it still waits for its place. The block did not run, so the object is
+/// discarded and the next event builds it anew and finds it initialised.
+#[tokio::test]
+async fn an_object_whose_initialising_block_was_refused_is_built_again() {
+    let server = start_nest().await;
+    let first = tokio::spawn({
+        let url = server.url("/init/first");
+        async move {
+            let _ = reqwest::Client::new().get(url).send().await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    first.abort();
+    let state = within(30, "the next event", async {
+        server.get_text("/init/state").await
+    })
+    .await;
+    let state: Value = serde_json::from_str(&state).expect("state");
+    assert_eq!(state, serde_json::json!({"init": 1, "initialized": true}));
 }

@@ -356,6 +356,12 @@ export class Line extends DurableObject {
           await this.tx(name);
           return new Response(`${name} done`);
         }
+        if (mode === "await-wait-until") {
+          const queued = this.tx(name);
+          this.ctx.waitUntil(queued);
+          await queued;
+          return new Response(`${name} done`);
+        }
         const queued = this.tx(name);
         // Answers at once with the transaction still queued.
         if (mode === "wait-until") this.ctx.waitUntil(queued);
@@ -403,6 +409,7 @@ class Callback extends RpcTarget {
 
   async run() {
     await this.ctx.storage.transaction(async (t) => {
+      nestLog.push("callback ran");
       await t.put("callback", 1);
     });
     return "ran";
@@ -539,6 +546,20 @@ export class Nest extends DurableObject {
           await sleep(10_000);
         });
         return new Response("held");
+      // A stub another event mints during this block does not belong to it.
+      case "/nest/x-hold":
+        this.go = true;
+        await this.ctx.blockConcurrencyWhile(async () => {
+          nestLog.push("x start");
+          await sleep(600);
+          nestLog.push("x end");
+        });
+        return new Response("x ok");
+      case "/nest/y-callback":
+        await this.parkUntilGo();
+        await sleep(100);
+        await far().invoke(new Callback(this.ctx));
+        return new Response("y ok");
       case "/nest/hold":
         this.go = true;
         this.ctx.blockConcurrencyWhile(() => sleep(8000));
@@ -566,6 +587,31 @@ export class Nest extends DurableObject {
   }
 }
 
+// An object whose constructor starts a transaction and then takes a block that
+// initialises it, which waits for its place behind the transaction.
+export class Init extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    this.ctx.storage
+      .transaction(async (t) => {
+        await sleep(1500);
+        await t.put("transaction", 1);
+      })
+      .catch(() => {});
+    this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.put("init", 1);
+      this.initialized = true;
+    }).catch(() => {});
+  }
+
+  async fetch() {
+    return Response.json({
+      init: (await this.ctx.storage.get("init")) ?? null,
+      initialized: this.initialized ?? false,
+    });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -588,6 +634,8 @@ export default {
       if (path === "/late/rpc-hold") return new Response(await stub.rpcHold());
       return stub.fetch(request);
     }
+    if (path.startsWith("/init/"))
+      return env.INIT.get(env.INIT.idFromName("init")).fetch(request);
     if (path.startsWith("/nest/"))
       return env.NEST.get(env.NEST.idFromName("nest")).fetch(request);
     if (path.startsWith("/line/"))

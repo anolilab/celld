@@ -15,8 +15,9 @@
       { "name": "ORDER", "class_name": "Order" },
       { "name": "LINE", "class_name": "Line" },
       { "name": "NEST", "class_name": "Nest" },
-      { "name": "FAR", "class_name": "Far" }
+      { "name": "FAR", "class_name": "Far" },
+      { "name": "INIT", "class_name": "Init" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter", "Rider", "Holder", "Pair", "Mig", "Late", "Order", "Line", "Nest", "Far"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter", "Rider", "Holder", "Pair", "Mig", "Late", "Order", "Line", "Nest", "Far", "Init"] }]
 }
