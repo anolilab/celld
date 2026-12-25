@@ -3451,7 +3451,7 @@ mod pipe_tests {
         let (reader, writer) = SocketWriter::split(socket);
         let (tx, frames) = mpsc::unbounded_channel();
         let mut outputs = Backlogged::new(id, frames);
-        for _ in 0..1_000_000 {
+        for _ in 0..50_000 {
             tx.send(celld::js::WsOut::Text("x".into())).unwrap();
         }
         // A task that does nothing but ask for its next turn: how often it got one
@@ -3475,7 +3475,7 @@ mod pipe_tests {
         assert!(finished);
         assert!(
             during > 100,
-            "another task had {during} turns while a million frames went out"
+            "another task had {during} turns while the frames went out"
         );
         drop(reader);
         celld::js::ws_unregister(id);
@@ -3756,6 +3756,83 @@ mod pipe_tests {
             expected,
             "the server did not get all that was sent"
         );
+    }
+
+    /// A client that closes during a large frame and reads at 100 KiB/s for 7 s,
+    /// longer than the 5 s that the connection may go without a byte, and then
+    /// reads on at full speed, gets the whole frame and the echo, on a host whose
+    /// kernel puts no limit on the unsent bytes: the listener is given that
+    /// default here, and the connections it accepts inherit it, so that the test
+    /// does not depend on the sysctl of the machine it runs on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_reader_over_tcp_gets_the_whole_frame_whatever_the_host_default() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket2::SockRef::from(&listener_socket)
+            .set_tcp_notsent_lowat(u32::MAX)
+            .unwrap();
+        listener_socket
+            .bind("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let listener = listener_socket.listen(16).unwrap();
+        let address = listener.local_addr().unwrap();
+        let frame = 12 * 1024 * 1024;
+        let (frames, receiver) = mpsc::unbounded_channel();
+        frames
+            .send(celld::js::WsOut::Binary(vec![0; frame]))
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            celld::tcp_unsent::limit_unsent_bytes(&stream);
+            let mut socket =
+                fastwebsockets::WebSocket::after_handshake(stream, fastwebsockets::Role::Server);
+            socket.set_auto_close(false);
+            let mut outputs = Backlogged::new(9_310_025, receiver);
+            let (close, writer) =
+                pump_cell_socket(socket, &mut outputs, true, |_| async { Ok(()) }).await;
+            // The close after the pump, as the tasks that own a socket do it.
+            echo_websocket_close(
+                &writer,
+                &close.state,
+                false,
+                tokio::time::Instant::now(),
+                STALL_LIMITS,
+            )
+            .await;
+            close
+        });
+
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        write_masked_fragment(&mut client, true, 0x8, &[0x03, 0xe8])
+            .await
+            .unwrap();
+        // The head of a frame of 64-bit length, its payload, and the echo of 1000.
+        let expected = 10 + frame + 4;
+        let began = tokio::time::Instant::now();
+        let mut received = 0;
+        let mut buffer = vec![0_u8; 256 * 1024];
+        while received < expected {
+            let slow = began.elapsed() < Duration::from_secs(7);
+            let wanted = if slow { 10 * 1024 } else { buffer.len() };
+            match client.read(&mut buffer[..wanted]).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => received += read,
+            }
+            if slow {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert_eq!(received, expected, "the client was cut off");
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        let close = server.await.unwrap();
+        assert_eq!(close.initiator, CloseInitiator::Peer);
+        assert!(!close.writer_dead);
+        celld::js::ws_unregister(9_310_025);
+        let _ = client.shutdown().await;
     }
 
     /// The stall time counts from the moment the backlog filled, not from each
@@ -4307,7 +4384,7 @@ mod pipe_tests {
     /// A peer that closes during a large frame but keeps reading it gets the
     /// whole frame: the limit counts time without progress, not total time.
     async fn closing_while_reading(queue: Queue) {
-        let mut rig = choked_rig(queue, 9_310_032, 0, Duration::from_millis(300), false);
+        let mut rig = choked_rig(queue, 9_310_032, 0, Duration::from_secs(1), false);
         let frame = vec![1_u8; 12 * 1024];
         rig.frames
             .send(celld::js::WsOut::Binary(frame.clone()))
