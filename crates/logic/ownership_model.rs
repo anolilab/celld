@@ -50,6 +50,10 @@
 //! - A forwarded request is not delivered: a request that routes to another
 //!   node ends there.
 //! - Alarms, websockets and the capacity lookup are not driven.
+//! - A runtime start fails only as a budgeted fault of the first starts of the
+//!   run, and the cleanup stop it causes proves and closes the database in one
+//!   step. The invariant is that no process parks the cell with its database
+//!   open.
 //! - A preserved restart runs through the core's lease start and its local
 //!   resume, but the predecessor's quiesce is one step, taken only when every
 //!   row its log holds is already in the bucket.
@@ -115,6 +119,10 @@ pub(crate) struct ModelConfig {
     pub drains: u8,
     pub preserved: u8,
     pub flushes: u8,
+    /// How many runtime starts fail, the first ones of the run: the
+    /// application will not load. A failed start stops the runtime with a
+    /// cleanup stop, which proves and closes the database its restore opened.
+    pub start_failures: u8,
     /// Nodes may renew their leases, and a renewal that finds its lease
     /// fenced ends the process.
     pub renew: bool,
@@ -138,6 +146,7 @@ impl ModelConfig {
             drains: 0,
             preserved: 0,
             flushes: 0,
+            start_failures: 0,
             renew: false,
             token: TokenKind::PerWrite,
             durability: Durability::Mixed,
@@ -252,6 +261,10 @@ struct Local {
     epoch: Epoch,
     rows: BTreeSet<WriteId>,
     unproven: BTreeSet<WriteId>,
+    /// A restore or a resume opened the database, and no stop has closed it.
+    /// Nothing but a stop closes it, and a cell that is not running holds none
+    /// open.
+    open: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -289,6 +302,7 @@ struct Budget {
     drains: u8,
     preserved: u8,
     flushes: u8,
+    start_failures: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -522,15 +536,38 @@ impl Ownership {
                     saw_rows: false,
                 });
             }
-            Effect::StartRuntime { op, .. } => queue.push(Event::RuntimeStarted {
-                now_mono_ms: 0,
-                op,
-                isolate: None,
-                generation: 0,
-                result: Ok(()),
-            }),
+            Effect::StartRuntime { op, .. } => {
+                let fails = world.budget.start_failures > 0;
+                if fails {
+                    world.budget.start_failures -= 1;
+                    labels.push("start_failed");
+                }
+                queue.push(Event::RuntimeStarted {
+                    now_mono_ms: 0,
+                    op,
+                    isolate: None,
+                    generation: 0,
+                    result: if fails {
+                        Err(Failure::Definite)
+                    } else {
+                        Ok(())
+                    },
+                });
+            }
             Effect::Publish { op, .. } => queue.push(Event::Published { op, result: Ok(()) }),
-            Effect::StopRuntime { op, .. } => queue.push(Event::RuntimeStopped { op }),
+            Effect::StopRuntime {
+                op, epoch, cause, ..
+            } => {
+                // A cleanup stop proves the database durable before it
+                // closes it.
+                if cause == StopCause::Cleanup {
+                    self.upload_local(world, node, epoch);
+                }
+                if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                    local.open = false;
+                }
+                queue.push(Event::RuntimeStopped { op });
+            }
             Effect::EnsureDurable { op, epoch, .. } => {
                 // An eviction's proof: everything committed is in the bucket.
                 if self.cfg.mutant != ShellMutant::ReleaseWithoutFlush {
@@ -781,6 +818,9 @@ impl Ownership {
                 let proc = world.procs[node].as_mut().expect("proc");
                 if spec.resume.is_some() {
                     labels.push("resumed");
+                    if let Some(local) = proc.local.as_mut() {
+                        local.open = true;
+                    }
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
                         op,
@@ -794,6 +834,7 @@ impl Ownership {
                         epoch: spec.epoch,
                         rows: BTreeSet::new(),
                         unproven: BTreeSet::new(),
+                        open: true,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -838,6 +879,7 @@ impl Ownership {
                         epoch: spec.epoch,
                         rows,
                         unproven: BTreeSet::new(),
+                        open: true,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1142,6 +1184,7 @@ impl Model for Ownership {
                 drains: self.cfg.drains,
                 preserved: self.cfg.preserved,
                 flushes: self.cfg.flushes,
+                start_failures: self.cfg.start_failures,
             },
             ghost: Ghost::default(),
         };
@@ -1365,6 +1408,7 @@ impl Model for Ownership {
                 next.pred_log_sealed = sealed;
                 next.local = old.local.map(|mut local| {
                     local.unproven.clear();
+                    local.open = false;
                     local
                 });
                 if let (Some(epoch), Some(_)) = (epoch, next.local.as_ref()) {
@@ -1473,6 +1517,19 @@ impl Model for Ownership {
 
     fn check(&self, world: &World) -> Vec<Violation> {
         let mut found = world.ghost.violations.clone();
+        for (node, proc) in world.procs.iter().enumerate() {
+            let Some(proc) = proc else { continue };
+            let parked = matches!(
+                proc.state.phase(CELL),
+                Some(Phase::Dormant { .. } | Phase::Inactive)
+            );
+            if parked && proc.local.as_ref().is_some_and(|local| local.open) {
+                found.push(Violation::new(
+                    "open_database_in_parked_cell",
+                    format!("node {node} parked the cell with its database still open"),
+                ));
+            }
+        }
         if let Some(text) = &world.ghost.panic {
             found.push(Violation::new("core_panic", text.clone()));
         }

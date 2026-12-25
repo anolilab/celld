@@ -95,6 +95,15 @@ fn pass_configs() -> Vec<(&'static str, ModelConfig)> {
                 ..config(2, 1)
             },
         ),
+        (
+            "a runtime start fails, mixed proofs",
+            ModelConfig {
+                start_failures: 1,
+                crashes: 0,
+                ambiguous: 0,
+                ..config(2, 1)
+            },
+        ),
     ]
 }
 
@@ -111,6 +120,7 @@ const REQUIRED_LABELS: &[&str] = &[
     "released",
     "restart",
     "resumed",
+    "start_failed",
     "takeover_applied",
     "verify_refused",
 ];

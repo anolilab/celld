@@ -1,3 +1,6 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+
 //! A runtime start that fails leaves the database its restore opened, and
 //! nothing but a stop closes it.
 
