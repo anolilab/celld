@@ -170,7 +170,7 @@ async fn a_cpu_stop_in_the_code_of_another_object_leaves_no_open_transaction() {
     let (status, body) = ask(&server, "/do/a/release?cpu=1").await;
     assert!(status >= 500, "the release answered {status}: {body}");
     assert!(parked.await.expect("the parked request") >= 500);
-    let acknowledged = super::harness::wait_until(
+    super::harness::wait_until(
         "a write the object acknowledges after the stop",
         Duration::from_secs(30),
         || async {
@@ -179,7 +179,6 @@ async fn a_cpu_stop_in_the_code_of_another_object_leaves_no_open_transaction() {
         },
     )
     .await;
-    let _ = acknowledged;
     assert_eq!(rows(&server, "b", "&cpu=1").await, ["base", "after"]);
     server.kill9();
     server.restart().await;
