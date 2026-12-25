@@ -688,6 +688,87 @@ export class Stale extends DurableObject {
   }
 }
 
+// What the old callbacks of the `Reset` object did, where its reset cannot clear it.
+const resetLog = [];
+
+// Objects that reset while a transaction is open on their connection: a
+// transaction past its limit, a holder retired at its budget, a block that
+// failed after it started one, and a `process.exit` inside one. What the object
+// that replaces it reads and commits must not depend on the old callback.
+export class Reset extends DurableObject {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const note = (text) => resetLog.push(text);
+    switch (url.pathname) {
+      case "/reset/state":
+        return Response.json({
+          values: Object.fromEntries(await this.ctx.storage.list()),
+          log: resetLog,
+        });
+      case "/reset/commit":
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("next", 1);
+        });
+        return new Response("ok");
+      // The next event of the object: it starts a transaction, writes, and then
+      // rolls it back after the old callback has had its time to settle.
+      case "/reset/replacement":
+        try {
+          await this.ctx.storage.transaction(async (t) => {
+            await t.put("n1", 1);
+            await sleep(Number(url.searchParams.get("ms") ?? 2000));
+            throw new Error("the replacement rolls back");
+          });
+        } catch {}
+        return new Response("done");
+      case "/reset/limit":
+        // Answers at once; its transaction writes and never settles in time.
+        this.ctx.storage
+          .transaction(async (t) => {
+            await t.put("limit", 1);
+            await sleep(31_000);
+            note("limit settled");
+          })
+          .catch((error) => note(`limit rejected: ${error.message}`));
+        return new Response("started");
+      case "/reset/held":
+        // The holder is retired at its budget while its transaction is open.
+        this.ctx.waitUntil(
+          this.ctx.storage.transaction(async (t) => {
+            await t.put("held", 1);
+            // Nothing ends this wait, so nothing but the object's reset can end
+            // the transaction.
+            await new Promise(() => {});
+          }),
+        );
+        return new Response("held");
+      case "/reset/failed-block":
+        this.ctx
+          .blockConcurrencyWhile(async () => {
+            // Nested: a transaction the block starts and does not await.
+            this.ctx.storage
+              .transaction(async (t) => {
+                await t.put("inner", 1);
+                await sleep(500);
+                note("inner settled");
+              })
+              .catch((error) => note(`inner rejected: ${error.message}`));
+            throw new Error("the block failed");
+          })
+          .catch(() => {});
+        return new Response("started");
+      case "/reset/exit":
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("exit", 1);
+          process.exit(1);
+        });
+        return new Response("not reached");
+      default:
+        return new Response("unknown", { status: 404 });
+    }
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -710,6 +791,8 @@ export default {
       if (path === "/late/rpc-hold") return new Response(await stub.rpcHold());
       return stub.fetch(request);
     }
+    if (path.startsWith("/reset/"))
+      return env.RESET.get(env.RESET.idFromName("reset")).fetch(request);
     if (path.startsWith("/slow/"))
       return env.SLOW.get(env.SLOW.idFromName("slow")).fetch(request);
     if (path.startsWith("/stale/"))

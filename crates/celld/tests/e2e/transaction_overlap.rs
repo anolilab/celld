@@ -716,3 +716,115 @@ async fn an_abort_inside_a_nested_transaction_rolls_back_every_layer() {
     assert_eq!(state["uncommitted"], Value::Null, "{state}");
     assert_eq!(state["outer"], Value::Null, "{state}");
 }
+
+/// A server whose requests may wait for a gate longer than the usual budget, and
+/// whose `Reset` object keeps its log in the one isolate.
+async fn start_reset(budget: &str) -> Server {
+    Server::start(
+        "transaction-overlap",
+        &[
+            ("CELLD_MAX_STATELESS_ISOLATES", "1"),
+            ("CELLD_HANDLER_BUDGET_S", budget),
+        ],
+    )
+    .await
+}
+
+/// The next event of the object after a reset: it does not see what the old
+/// transaction wrote and never committed, nothing the old callback does later
+/// reaches it, and its own transaction commits.
+async fn assert_the_replacement_is_clean(server: &Server, uncommitted: &[&str]) {
+    // A request that waits for a shut gate past the budget is answered with an
+    // error, so it is asked again until the gate is open.
+    let state: Value = wait_until("the object to serve", Duration::from_secs(60), || async {
+        let response = reqwest::get(server.url("/reset/state")).await.ok()?;
+        response
+            .status()
+            .is_success()
+            .then_some(response)?
+            .json::<Value>()
+            .await
+            .ok()
+    })
+    .await;
+    for key in uncommitted {
+        assert_eq!(state["values"][*key], Value::Null, "{key}: {state}");
+    }
+    let committed = within(15, "the next transaction", async {
+        server.get_text("/reset/commit").await
+    })
+    .await;
+    assert_eq!(committed, "ok");
+    let state: Value = server.get_json("/reset/state").await;
+    assert_eq!(state["values"]["next"], 1, "{state}");
+    for key in uncommitted {
+        assert_eq!(state["values"][*key], Value::Null, "{key}: {state}");
+    }
+}
+
+/// A transaction that writes and outlasts the 30 s limit: the object resets at
+/// the limit. The next event starts a transaction of its own, and the old
+/// callback settles in the middle of it at 31 s: neither its commit nor its
+/// rollback may take the replacement's transaction with it.
+#[tokio::test]
+async fn a_transaction_past_the_block_limit_leaves_nothing_to_its_replacement() {
+    let server = start_reset("120").await;
+    assert_eq!(
+        fetch_text(&server, "/reset/limit").await.expect("limit"),
+        "started"
+    );
+    // The requests that wait for the gate are refused when the object resets at
+    // the limit, so ask until one is served: that is the next event.
+    wait_until("the object to reset", Duration::from_secs(60), || async {
+        let response = reqwest::get(server.url("/reset/state")).await.ok()?;
+        response.status().is_success().then_some(())
+    })
+    .await;
+    // The old callback settles at 31 s, in the middle of this transaction.
+    assert_eq!(
+        within(30, "the replacement", async {
+            fetch_text(&server, "/reset/replacement?ms=2000")
+                .await
+                .expect("replacement")
+        })
+        .await,
+        "done"
+    );
+    assert_the_replacement_is_clean(&server, &["limit", "n1"]).await;
+}
+
+/// The event that holds the gate by a transaction is retired at its budget: the
+/// next event does not read the transaction's writes.
+#[tokio::test]
+async fn a_holder_retired_in_a_transaction_leaves_nothing_to_its_replacement() {
+    let server = start_reset("3").await;
+    assert_eq!(server.get_text("/reset/held").await, "held");
+    assert_the_replacement_is_clean(&server, &["held"]).await;
+}
+
+/// A block fails after it started a transaction it does not await: the object
+/// resets, and the transaction that settles later changes nothing in the one that
+/// replaces it.
+#[tokio::test]
+async fn a_failed_block_with_a_transaction_in_it_leaves_nothing_to_its_replacement() {
+    let server = start_reset("120").await;
+    assert_eq!(server.get_text("/reset/failed-block").await, "started");
+    let replacement = fetch_text(&server, "/reset/replacement?ms=1500");
+    assert_eq!(
+        within(30, "the replacement", async {
+            replacement.await.expect("replacement")
+        })
+        .await,
+        "done"
+    );
+    assert_the_replacement_is_clean(&server, &["inner", "n1"]).await;
+}
+
+/// `process.exit` inside a transaction ends the object, and the transaction with
+/// it.
+#[tokio::test]
+async fn process_exit_in_a_transaction_leaves_nothing_to_its_replacement() {
+    let server = start_reset("120").await;
+    let _ = fetch_text(&server, "/reset/exit").await;
+    assert_the_replacement_is_clean(&server, &["exit"]).await;
+}
