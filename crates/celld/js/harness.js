@@ -9,6 +9,7 @@
 // through a prototype would pass the table itself to that code. The host
 // checks each route it receives as well (see `scoping.rs`).
 const __primReflectApply = Reflect.apply;
+const __primFreeze = Object.freeze;
 const __primWeakMapGet = WeakMap.prototype.get;
 const __primWeakMapHas = WeakMap.prototype.has;
 const __primWeakMapSet = WeakMap.prototype.set;
@@ -4083,12 +4084,14 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    const record = { cell: scope };
+    // Frozen: the record rides on async frames that code can reach through the
+    // methods of the collections, and a reset acts on the cell it names.
+    const record = __primFreeze({ cell: scope });
     __weakSet(__stateCells, state, record);
     state._constructing = true;
     __mapSet(__constructing, scope, record);
     try {
-      inst = new cls(state, __cell.env);
+      inst = __withOwner(record, () => new cls(state, __cell.env));
     } catch (error) {
       // What the constructor armed before it threw belongs to no instance.
       __dropCellTimers(scope, false);

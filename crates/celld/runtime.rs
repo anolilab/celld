@@ -3633,16 +3633,25 @@ pub(crate) async fn run_timer_wake(
         let Some(runtime) = app.runtime.as_ref() else {
             return;
         };
-        // Only a cell resident here: a request for another would start it.
-        if !runtime.is_published(&cell) {
-            return;
-        }
-        match app.timer_wake_request(cell.clone()).await {
-            Ok(crate::actor::Routed {
-                request,
-                route: celld_logic::Route::Local,
-            }) => routed = Some((app, request)),
-            _ => return,
+        // A cell that is being evicted refuses the wake. If the eviction does not
+        // go through, the cell is still published, and its timers are still due.
+        loop {
+            if !runtime.is_published(&cell) {
+                return;
+            }
+            match app.timer_wake_request(cell.clone()).await {
+                Ok(crate::actor::Routed {
+                    request,
+                    route: celld_logic::Route::Local,
+                }) => {
+                    routed = Some((app, request));
+                    break;
+                }
+                Err(celld_logic::RequestError::NodeUnavailable) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await
+                }
+                _ => return,
+            }
         }
     }
     let activity = routed.map(|(app, request)| app.activity(request, cell.clone()));

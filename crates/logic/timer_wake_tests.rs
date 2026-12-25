@@ -122,18 +122,117 @@ fn a_wake_that_was_cancelled_after_it_was_routed_leaves_nothing_behind() {
     assert!(!shell.state.is_active(CELL));
 }
 
+/// What the core answers the wake `request`, if it did.
+fn answered(effects: &[Effect], request: RequestId) -> Option<&Result<Route, RequestError>> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::Complete { request: r, result } if *r == request => Some(result),
+        _ => None,
+    })
+}
+
 #[test]
-fn a_wake_that_waits_for_room_and_is_cancelled_leaves_nothing_behind() {
+fn a_wake_for_an_object_that_is_not_resident_is_refused_and_leaves_nothing_behind() {
     let mut shell = Shell::new(Config {
         max_resident: 1,
         ..config()
     });
     let holder = shell.request(CELL);
-    // The object this wake is for has no room yet, so the wake queues.
-    start_wake(&mut shell, WAKE, "b");
-    assert!(shell.state.timer_wakes.contains(&WAKE));
-    shell.send(Event::Cancel { request: WAKE });
+    // Another object has no room, and a wake is no reason to queue it or to start it.
+    let now_mono_ms = shell.tick(1);
+    let effects = shell.send(Event::TimerWakeRequestAt {
+        request: WAKE,
+        cell: "b".into(),
+        now_mono_ms,
+    });
+    assert!(matches!(
+        answered(&effects, WAKE),
+        Some(Err(RequestError::NodeUnavailable))
+    ));
     assert!(shell.state.timer_wakes.is_empty());
-    assert!(!shell.state.is_active("b"));
+    assert!(shell.state.phase("b").is_none());
     shell.finish(holder);
+}
+
+#[test]
+fn a_wake_during_the_proof_of_an_eviction_does_not_call_it_off() {
+    let mut shell = Shell::new(config());
+    let request = shell.request(CELL);
+    shell.finish(request);
+    shell.tick(5_000);
+    sample(&mut shell);
+    assert!(matches!(
+        shell.state.phase(CELL),
+        Some(Phase::EnsuringDurability { .. })
+    ));
+    let now_mono_ms = shell.tick(1);
+    let effects = shell.send(Event::TimerWakeRequestAt {
+        request: WAKE,
+        cell: CELL.into(),
+        now_mono_ms,
+    });
+    assert!(matches!(
+        answered(&effects, WAKE),
+        Some(Err(RequestError::NodeUnavailable))
+    ));
+    assert!(shell.state.timer_wakes.is_empty());
+    // The proof goes on to the stop, and the object leaves.
+    shell.finish_eviction(CELL);
+    assert!(matches!(
+        shell.state.phase(CELL),
+        Some(Phase::Dormant { .. })
+    ));
+}
+
+#[test]
+fn a_wake_whose_write_is_pinned_leaves_no_mark_when_another_write_resets_the_cell() {
+    let mut shell = Shell::new(config());
+    let first = shell.request(CELL);
+    start_wake(&mut shell, WAKE, CELL);
+    // A write of the wake, on the gate, and the wake's callback done: pinned.
+    shell.send(Event::Output {
+        request: WAKE,
+        channel: Channel::Response,
+        position: Some(7),
+        observed: None,
+        epoch: None,
+    });
+    shell.send(Event::ActivityFinished { request: WAKE });
+    assert!(shell.state.timer_wakes.contains(&WAKE));
+    // The write of another request fails its proof, which resets the cell and
+    // takes every write still on the gate with it.
+    shell.send(Event::Output {
+        request: first,
+        channel: Channel::Response,
+        position: Some(9),
+        observed: None,
+        epoch: None,
+    });
+    let gates: Vec<OpId> = std::iter::from_fn(|| {
+        shell.take(|effect| match effect {
+            Effect::AwaitDurable { op, .. } => Some(*op),
+            _ => None,
+        })
+    })
+    .collect();
+    assert!(!gates.is_empty());
+    shell.send(Event::DurableReached {
+        op: *gates.last().unwrap(),
+        result: Err(Failure::Definite),
+        source: ProofSource::Fleet,
+    });
+    assert!(
+        shell.state.timer_wakes.is_empty(),
+        "a reset left the mark of a wake behind"
+    );
+}
+
+#[test]
+fn a_wake_that_is_running_leaves_no_mark_when_the_node_is_fenced() {
+    let mut shell = Shell::new(config());
+    let request = shell.request(CELL);
+    shell.finish(request);
+    start_wake(&mut shell, WAKE, CELL);
+    assert!(shell.state.timer_wakes.contains(&WAKE));
+    shell.send(Event::NodeFenced);
+    assert!(shell.state.timer_wakes.is_empty());
 }

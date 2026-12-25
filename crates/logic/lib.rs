@@ -4195,6 +4195,20 @@ impl State {
     /// nor its end counts as use of the cell. One that does not come to
     /// activity (it failed at once, or went to another node) leaves no mark.
     fn timer_wake_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+        // Only a cell that serves runs its timers. A wake is no reason to call an
+        // eviction off, to abandon its stop, or to start the cell again: the shell
+        // asks again while the cell is published here.
+        if !self
+            .cells
+            .get(&id)
+            .is_some_and(|cell| !cell.quiescing && matches!(cell.phase, Phase::Resident { .. }))
+        {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
+            return;
+        }
         self.timer_wakes.insert(request);
         self.request(request, id, false, false, effects);
         if !self.request_cells.contains_key(&request)
@@ -7388,6 +7402,7 @@ impl State {
             match gate.owner {
                 GateOwner::Output(held) => {
                     self.gate_pinned.remove(&held.request);
+                    self.timer_wakes.remove(&held.request);
                     effects.push(Effect::Release {
                         request: held.request,
                         channel: held.channel,
@@ -7411,6 +7426,7 @@ impl State {
                 }
             }
             for held in gate.followers {
+                self.timer_wakes.remove(&held.request);
                 effects.push(Effect::Release {
                     request: held.request,
                     channel: held.channel,
@@ -7449,6 +7465,7 @@ impl State {
         for request in running {
             self.deactivate_request(request);
             self.gate_pinned.remove(&request);
+            self.timer_wakes.remove(&request);
         }
         let op = self.cell_op(id);
         if let Some(cell) = self.cells.get_mut(id) {
@@ -7617,6 +7634,7 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
+        self.timer_wakes.clear();
         // Every barrier is drained below, so no round has anything left to
         // answer: a late read result finds no round and releases nothing.
         self.verify_rounds.clear();

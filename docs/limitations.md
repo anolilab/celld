@@ -65,9 +65,13 @@ APIs, and Wrangler configuration.
   is still running on a timer of its own goes on, as on an object that was not
   reset, and what it arms from then on is the old instance's: it stops with the
   call, and does not run for the next instance. The instance is the one the
-  event was given, and rides with the event for as long as any of its work
-  does; work that no event of the object started, a call back into it through a
-  stub, arms for the instance that is current. An `AbortSignal.timeout` is such
+  event was given (the one being built, for work a constructor starts), and
+  rides on the async context of the event's code, so it goes with the last of
+  that code; work that no event of the object started, a call back into it
+  through a stub, arms for the instance that is current. A timer that is already
+  running when its instance is reset runs until the event that holds it ends,
+  and an interval holds an answered event open, as it does on a node without
+  this change; it ends with the object's eviction or the node's leaving. An `AbortSignal.timeout` is such
   a timer, and it holds nothing at all: it lets an answered event end, and any call, listener or
   `fetch` that later uses the signal still sees it abort. A timer that a
   continuation of an ended event starts never fires. A stateless Worker keeps no
@@ -79,8 +83,13 @@ APIs, and Wrangler configuration.
   the node logs `orphaned_timers_dropped`. What events that end in their first
   turn leave is counted every 256 timers armed, so up to 255 more can be kept
   between two counts. A wake of an object is no use of it, so a timer left
-  behind does not put off its idle eviction. At
-  most 8 rounds of one interval run at once: the object skips a round of its own
+  behind does not put off its idle eviction, and a wake that arrives while the
+  object is being evicted is refused, and asked for again once it is not. An
+  interval that goes on writing keeps its object in memory all the same: each
+  round's write is on the output gate until it is durable, a write that is on
+  the gate keeps its request active, and a cell with an active request is not
+  evicted, so rounds that come faster than the store proves them are never
+  idle. At most 8 rounds of one interval run at once: the object skips a round of its own
   that finds the limit, with a warning, and an interval whose callback never
   settles stops itself and nothing else. A timer can run a little after its
   deadline when the isolate is busy. A timeout signal passed to an entrypoint

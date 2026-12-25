@@ -8,8 +8,9 @@
     "bindings": [
       { "name": "LC", "class_name": "Lifecycle" },
       { "name": "FLAKY", "class_name": "Flaky" },
-      { "name": "BLOCKY", "class_name": "Blocky" }
+      { "name": "BLOCKY", "class_name": "Blocky" },
+      { "name": "LATE", "class_name": "Late" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle", "Flaky", "Blocky"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lifecycle", "Flaky", "Blocky", "Late"] }]
 }

@@ -279,3 +279,42 @@ async fn an_armed_again_timer_and_interval_keep_their_async_context() {
     .await;
     assert_eq!(stored, ["timeout:stored", "interval:stored"], "{stored:?}");
 }
+
+/// Work a constructor starts has the instance that was being built for its
+/// owner: what it arms after the object was reset and rebuilt is the old
+/// instance's, and does not run beside the next one.
+#[tokio::test]
+async fn work_a_constructor_started_arms_for_its_own_instance() {
+    let server = Server::start("timer-lifecycle", &[]).await;
+    assert_eq!(server.get_text("/late").await, "built");
+    let _ = reqwest::get(server.url("/late-abort")).await;
+    assert_eq!(server.get_text("/late").await, "built");
+    // The old constructor's work arms a signal half a second after it started,
+    // which holds no event open and is due two seconds after that.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        server.get_text("/late-ticks").await,
+        "0",
+        "a timer of the reset instance runs beside the next one"
+    );
+}
+
+/// A script that gets hold of the record an event carries for its object cannot
+/// change it, so a reset of its own object acts on that object alone: another
+/// object's open transaction commits.
+#[tokio::test]
+async fn a_script_cannot_point_a_reset_at_another_objects_transaction() {
+    let server = Server::start("timer-lifecycle", &[("CELLD_HANDLER_BUDGET_S", "30")]).await;
+    let scope = server.get_text("/obj/b/scope").await;
+    let url = server.url("/obj/b/tx-hold");
+    let hold = tokio::spawn(async move { reqwest::get(url).await.expect("hold").text().await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = reqwest::get(server.url(&format!("/obj/a/leak-reset?target={scope}"))).await;
+    assert_eq!(hold.await.expect("task").expect("body"), "done");
+    assert_eq!(server.get_text("/obj/b/tx-read").await, "committed");
+    let leak = server.get_text("/obj/a/leak-state").await;
+    assert!(
+        leak.contains("\"frozen\":true") && !leak.contains(&scope),
+        "the record was changed: {leak}"
+    );
+}

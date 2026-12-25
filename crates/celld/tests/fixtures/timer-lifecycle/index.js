@@ -58,7 +58,7 @@ export class Lifecycle extends DurableObject {
       case "/interval-hang":
         setInterval(() => {
           this.ctx.storage.put("tick", (globalThis.written = (globalThis.written ?? 0) + 1));
-        }, 200);
+        }, Number(new URL(request.url).searchParams.get("ms") ?? 200));
         await new Promise(() => {});
         break;
       // The same, then an object that is reset by a failed critical section.
@@ -75,6 +75,42 @@ export class Lifecycle extends DurableObject {
       case "/abort":
         this.ctx.abort();
         return new Response("not reached");
+      // A transaction that stays open for a while, on an object other than the
+      // one that reaches for it.
+      case "/tx-hold":
+        await this.ctx.storage.transaction(async (txn) => {
+          await txn.put("tx", "committed");
+          await sleep(1500);
+        });
+        return new Response("done");
+      case "/tx-read":
+        return new Response((await this.ctx.storage.get("tx")) ?? "none");
+      case "/scope":
+        return new Response(`Lifecycle:${this.ctx.id.toString()}`);
+      // Takes the record an event carries for its object by way of the methods
+      // of `Map`, tries to point it at another object, and resets its own.
+      case "/leak-reset": {
+        const target = new URL(request.url).searchParams.get("target");
+        const set = Map.prototype.set;
+        let leaked;
+        Map.prototype.set = function (key, value) {
+          if (value !== null && typeof value === "object" && "cell" in value) leaked = value;
+          return set.call(this, key, value);
+        };
+        try {
+          als.run(1, () => {});
+        } finally {
+          Map.prototype.set = set;
+        }
+        try {
+          leaked.cell = target;
+        } catch {}
+        globalThis.leak = { found: leaked !== undefined, cell: leaked?.cell, frozen: Object.isFrozen(leaked) };
+        this.ctx.abort();
+        return new Response("not reached");
+      }
+      case "/leak-state":
+        return Response.json(globalThis.leak ?? null);
       case "/tick":
         return new Response(String((await this.ctx.storage.get("tick")) ?? 0));
       // Timers made under an AsyncLocalStorage store, with their event ended.
@@ -96,6 +132,36 @@ export class Lifecycle extends DurableObject {
         return Response.json(this.stores);
       default:
         return new Response("ready");
+    }
+  }
+}
+
+// An object whose first construction starts work that arms an interval after the
+// constructor has returned, and after the object has been reset.
+export class Late extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    if (!globalThis.lateBuilt) {
+      globalThis.lateBuilt = true;
+      (async () => {
+        await sleep(500);
+        // Holds no event open, so it is due after the event that runs this ended.
+        AbortSignal.timeout(2000).addEventListener("abort", () => {
+          globalThis.lateTicks = (globalThis.lateTicks ?? 0) + 1;
+        });
+      })();
+    }
+  }
+
+  async fetch(request) {
+    switch (new URL(request.url).pathname) {
+      case "/late-abort":
+        this.ctx.abort();
+        return new Response("not reached");
+      case "/late-ticks":
+        return new Response(String(globalThis.lateTicks ?? 0));
+      default:
+        return new Response("built");
     }
   }
 }
@@ -156,6 +222,15 @@ export default {
       await call.catch(() => {});
       return new Response("aborted");
     }
+    const where = new URL(request.url);
+    // Another object of the same class, by name: /obj/<name>/<path>.
+    const named = /^\/obj\/([^/]+)(\/.*)$/.exec(where.pathname);
+    if (named)
+      return env.LC.get(env.LC.idFromName(named[1])).fetch(
+        new Request(`http://do${named[2]}${where.search}`),
+      );
+    if (where.pathname.startsWith("/late"))
+      return env.LATE.get(env.LATE.idFromName("late")).fetch(request);
     if (new URL(request.url).pathname.startsWith("/blocky"))
       return env.BLOCKY.get(env.BLOCKY.idFromName("blocky")).fetch(request);
     if (new URL(request.url).pathname.startsWith("/flaky"))
