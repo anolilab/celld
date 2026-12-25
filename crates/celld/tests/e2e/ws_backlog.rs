@@ -47,6 +47,50 @@ async fn read_flood(server: &Server, path: &str) -> (usize, Option<u16>) {
     (received, code)
 }
 
+/// A client that stops reading while the object's one large frame is half
+/// written, and then closes, must not keep the socket: the object's close
+/// handler runs and the socket is unregistered once the write is given up.
+#[tokio::test]
+async fn a_client_that_closes_while_a_frame_is_stuck_does_not_keep_the_socket() {
+    use serde_json::Value;
+
+    let server = Server::start("ws-backlog", &[]).await;
+    let mut socket = client(&server, "/object/stuck").await;
+    socket.set_auto_close(false);
+    socket
+        .write_frame(Frame::text(Payload::Borrowed(b"go")))
+        .await
+        .expect("send");
+    // The object's 32 MiB frame is stuck half written: nobody reads it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = |text: String| serde_json::from_str::<Value>(&text).expect("state");
+    assert_eq!(
+        state(server.get_text("/object/stuck/state").await)["sockets"],
+        1
+    );
+    socket
+        .write_frame(Frame::close(1000, b""))
+        .await
+        .expect("close");
+
+    let began = std::time::Instant::now();
+    let released = loop {
+        let now = state(server.get_text("/object/stuck/state").await);
+        if now["closed"] == 1000 && now["sockets"] == 0 {
+            break true;
+        }
+        if began.elapsed() > Duration::from_secs(30) {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(
+        released,
+        "the close handler or the unregister never ran: {}",
+        server.get_text("/object/stuck/state").await
+    );
+}
+
 #[tokio::test]
 async fn a_worker_socket_whose_client_does_not_read_is_closed_with_1011_at_16_mib() {
     let server = Server::start("ws-backlog", &[]).await;

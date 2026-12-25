@@ -143,6 +143,13 @@ and its value.
   the cell moves to another node, so the application must store the
   connection intent and reconnect.
 - A node limits the resident cells and outbound WebSockets.
+- A client that stops reading has limited time to take what is queued for it.
+  After the queue passes 16 MiB, it has 60 s from that moment to take what is
+  queued, the 1011 close included. After a close, celld waits at most 5 s for a
+  frame the client left half written, and 10 s in all for the frames queued
+  behind it and the close echo. When a limit runs out, celld drops the
+  connection without finishing the frame or the close, and the client sees
+  1006. The cell's close handler runs either way.
 
 ## Platforms
 

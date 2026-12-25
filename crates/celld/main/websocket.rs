@@ -1145,6 +1145,14 @@ impl PumpClose {
 /// itself, with a peer that stopped reading.
 const MESSAGE_TOO_BIG_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a write that the peer does not take may hold the pump once the peer
+/// has closed, and how long an automatic pong waits for the writer such a write
+/// holds. The writer checks its stop signal between frames only, and the stall
+/// of a full backlog needs 16 MiB queued, so without this a peer that stopped
+/// reading in the middle of a frame and then closed would hold the socket, and
+/// the cleanup after the pump, for good.
+const PEER_CLOSE_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What writing one frame did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Written {
@@ -1245,6 +1253,13 @@ trait Outputs {
         std::future::pending()
     }
 
+    /// How long the pump waits for a write that the peer does not take once the
+    /// peer has closed or pinged: the pump gives the write up after this, and
+    /// drops the connection.
+    fn settle_timeout(&self) -> std::time::Duration {
+        PEER_CLOSE_SETTLE_TIMEOUT
+    }
+
     /// How long the pump goes on reading the peer after it wrote the close the
     /// application sent. Closing a TCP socket that still has unread receive
     /// data makes the kernel send a reset, and the reset discards celld's own
@@ -1272,6 +1287,8 @@ struct Backlogged {
     backlog: std::sync::Arc<celld::js::WsBacklog>,
     /// How long a write may go on once the backlog filled.
     stall: std::time::Duration,
+    /// See [`Outputs::settle_timeout`].
+    settle: std::time::Duration,
 }
 
 impl Backlogged {
@@ -1281,6 +1298,7 @@ impl Backlogged {
             frames,
             backlog: celld::js::ws_backlog(id),
             stall: BACKLOGGED_WRITE_TIMEOUT,
+            settle: PEER_CLOSE_SETTLE_TIMEOUT,
         }
     }
 
@@ -1301,6 +1319,10 @@ impl Outputs for Backlogged {
 
     async fn stalled(&self) {
         stalled_after_overflow(&self.backlog, self.stall).await;
+    }
+
+    fn settle_timeout(&self) -> std::time::Duration {
+        self.settle
     }
 }
 
@@ -1429,6 +1451,7 @@ where
     let writer: SocketWriter<S> = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
 
     let linger = outputs.close_linger();
+    let settle = outputs.settle_timeout();
     let mut close = PumpClose {
         state: (1006, String::new(), false),
         initiator: CloseInitiator::Transport,
@@ -1443,6 +1466,7 @@ where
     {
         let obligated_writer = writer.clone();
         let close_written = &close_written;
+        let abandoned = &abandoned;
         let mut obligated = move |frame: WsFrame<'_>| {
             let writer = obligated_writer.clone();
             // The reply borrows the reader's buffer, and the write outlives the
@@ -1456,7 +1480,18 @@ where
                 Payload::Owned(frame.payload.to_vec()),
             );
             async move {
-                let written = writer.lock().await.write_frame(reply).await;
+                // A frame the peer does not take holds the writer, and the close
+                // that ends the pump may be behind this very ping, so the wait
+                // is bounded: the pong is dropped, and the read goes on.
+                let Ok(mut socket) = tokio::time::timeout(settle, writer.lock()).await else {
+                    return Ok(());
+                };
+                let Ok(written) = tokio::time::timeout(settle, socket.write_frame(reply)).await
+                else {
+                    // Half a pong may be on the wire: nothing follows it.
+                    abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(fastwebsockets::WebSocketError::ConnectionClosed);
+                };
                 // After our close frame no further frame can be written, so a
                 // pong for a ping that arrives while the pump lingers fails.
                 // That failure must not end the read: the close echo of the
@@ -1602,8 +1637,11 @@ where
                         )
                         .await;
                     }
-                } else {
-                    let _ = write.await;
+                } else if tokio::time::timeout(settle, &mut write).await.is_err() {
+                    // The peer closed while a frame was half written and takes
+                    // no more of it: the frame is given up, like the one that
+                    // holds a 1009, and nothing follows it.
+                    abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             result = &mut write => {
@@ -2812,7 +2850,7 @@ mod pipe_tests {
         }
     }
 
-    /// The write half of a socket whose far end is `pipe` bytes deep.
+    /// The write half of a socket over `near`, with its read half kept alive.
     fn tail_writer(
         near: tokio::io::DuplexStream,
     ) -> (
@@ -2967,6 +3005,68 @@ mod pipe_tests {
         assert!(began.elapsed() < Duration::from_millis(2500));
         peer.abort();
         celld::js::ws_unregister(id);
+    }
+
+    /// A pump whose peer took the first kilobyte of a large frame and nothing
+    /// after it, and then sent `peer` frames: the pump must end within its
+    /// deadline, and nothing may follow the half-written frame.
+    async fn stuck_write_then_peer_frames(id: u64, pings_first: bool) {
+        use tokio::io::AsyncReadExt;
+        let (far, near) = tokio::io::duplex(1024);
+        let mut near =
+            fastwebsockets::WebSocket::after_handshake(near, fastwebsockets::Role::Server);
+        near.set_auto_close(false);
+        let (tx, frames) = mpsc::unbounded_channel();
+        let mut outputs = Backlogged::new(id, frames);
+        outputs.settle = Duration::from_millis(300);
+        tx.send(celld::js::WsOut::Binary(vec![0; 256 * 1024]))
+            .unwrap();
+        let pump = tokio::spawn(async move {
+            let (close, writer) =
+                pump_cell_socket(near, &mut outputs, false, |_| async { Ok(()) }).await;
+            (close, writer, outputs)
+        });
+        let (mut reader, mut writer) = tokio::io::split(far);
+        // Let the pump reach the write that no one reads.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if pings_first {
+            write_masked_fragment(&mut writer, true, 0x9, b"hi")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        write_masked_fragment(&mut writer, true, 0x8, &[0x03, 0xe8])
+            .await
+            .unwrap();
+        let (close, pump_writer, _outputs) = tokio::time::timeout(Duration::from_secs(3), pump)
+            .await
+            .expect("a write stuck when the peer closed held the pump")
+            .unwrap();
+        assert_eq!(close.initiator, CloseInitiator::Peer);
+        assert_eq!(close.state.0, 1000);
+        assert!(close.writer_dead, "the stuck write was not given up");
+        // Only the prefix of the stuck frame crossed, and no pong or close
+        // followed it.
+        drop(pump_writer);
+        drop(writer);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.len() <= 1024, "{} bytes crossed", rest.len());
+    }
+
+    /// The peer stops reading in the middle of a frame and then closes. The
+    /// writer checks its stop signal between frames only, so the pump used to
+    /// wait for the frame for good, and the cleanup after it never ran.
+    #[tokio::test]
+    async fn a_peer_close_while_a_write_is_stuck_does_not_hold_the_pump() {
+        stuck_write_then_peer_frames(9_310_021, false).await;
+    }
+
+    /// The same, with a ping before the close: the automatic pong waits for the
+    /// writer the stuck frame holds, so the reader never reached the close.
+    #[tokio::test]
+    async fn a_ping_before_the_close_does_not_hide_it_behind_a_stuck_write() {
+        stuck_write_then_peer_frames(9_310_022, true).await;
     }
 
     /// The header of one masked client frame, with the payload length it
