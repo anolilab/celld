@@ -1004,6 +1004,15 @@ fn finish_open(
     if sqlite_vec {
         register_vec0_extension(&c)?;
     }
+    // The shadow tables of a virtual table (a vec0 table's `_metadatachunks`,
+    // an FTS5 table's `_data` and `_idx`) are plain tables to SQL, and a Worker
+    // that rewrites one can send the module's native code reading out of
+    // bounds. Defensive mode makes SQLite refuse those writes, and writes to
+    // the schema through `writable_schema`, on every connection that runs
+    // Worker SQL: this one serves cells, facets and D1. `TRUSTED_SCHEMA` stays
+    // on: turning it off would stop a trigger or view an application has
+    // from calling functions it calls today.
+    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     schema(&c)?;
     if replicated_wake {
         wake_record::initialize(&c, scope, epoch)?;
@@ -5720,5 +5729,104 @@ mod recycle_tests {
         );
         close(&longer);
         close(root);
+    }
+}
+
+#[cfg(test)]
+mod defensive_mode_tests {
+    use super::*;
+
+    fn open_cell(name: &str, sqlite_vec: bool) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        let scope = format!("Defensive:{name}");
+        open_with_compat(&scope, &path, sqlite_vec).unwrap();
+        (dir, scope)
+    }
+
+    fn exec(scope: &str, sql: &str) -> Result<D1Response, D1Failure> {
+        d1_run(
+            scope,
+            &D1Request::Exec {
+                sql: sql.to_string(),
+                rows: false,
+            },
+        )
+    }
+
+    fn ran(result: Result<D1Response, D1Failure>) -> D1Response {
+        result.unwrap_or_else(|failure| panic!("{}", failure.message))
+    }
+
+    fn refusal(scope: &str, sql: &str) -> String {
+        match exec(scope, sql) {
+            Err(failure) => failure.message,
+            Ok(_) => panic!("{sql:?} ran"),
+        }
+    }
+
+    #[test]
+    fn a_shadow_table_of_a_vec0_table_cannot_be_written_by_worker_sql() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("vec0", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE v USING vec0(embedding float[3], label text); \
+             INSERT INTO v (rowid, embedding, label) VALUES (1, '[1.0, 2.0, 3.0]', 'a');",
+        ));
+        for sql in [
+            "UPDATE v_metadatachunks00 SET data = X'00';",
+            "DELETE FROM v_metadatachunks00;",
+        ] {
+            let message = refusal(&scope, sql);
+            assert!(message.contains("may not be modified"), "{sql}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_table_of_an_fts5_table_cannot_be_written_by_worker_sql() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("fts5", false);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE t USING fts5(body); INSERT INTO t (body) VALUES ('hello world');",
+        ));
+        let message = refusal(&scope, "UPDATE t_data SET block = X'00';");
+        assert!(message.contains("may not be modified"), "{message}");
+    }
+
+    #[test]
+    fn what_celld_and_ordinary_sql_write_keeps_working() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (_dir, scope) = open_cell("ordinary", true);
+        ran(exec(
+            &scope,
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT); \
+             INSERT INTO u (v) VALUES ('a'); UPDATE u SET v = 'b' WHERE id = 1; \
+             CREATE VIRTUAL TABLE t USING fts5(body); \
+             INSERT INTO t (body) VALUES ('hello world'), ('goodbye'); \
+             UPDATE t SET body = 'hello there' WHERE rowid = 1; \
+             DELETE FROM t WHERE rowid = 2; \
+             CREATE VIRTUAL TABLE v USING vec0(embedding float[3]); \
+             INSERT INTO v (rowid, embedding) VALUES (1, '[1.0, 2.0, 3.0]'), (2, '[3.0, 2.0, 1.0]'); \
+             DELETE FROM v WHERE rowid = 2; \
+             INSERT INTO t (t) VALUES ('optimize');",
+        ));
+        let response = ran(d1_run(
+            &scope,
+            &D1Request::Prepared {
+                sql: "SELECT (SELECT count(*) FROM t WHERE t MATCH 'hello'), \
+                      (SELECT count(*) FROM v WHERE embedding MATCH '[1.0, 2.0, 3.0]' AND k = 1)"
+                    .to_string(),
+                params: Vec::new(),
+                first: false,
+            },
+        ));
+        let rows = serde_json::to_string(&response).unwrap();
+        assert!(rows.contains("[1,1]") || rows.contains("1,1"), "{rows}");
+        put_serialized(&scope, "key", b"value").unwrap();
     }
 }
