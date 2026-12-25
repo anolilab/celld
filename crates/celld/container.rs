@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Containers attached to Durable Objects: the engine side of
 //! `ctx.container`.
@@ -2725,24 +2726,39 @@ impl ContainerEngine {
         // is the one answer that means "not yet": retry it briefly, as
         // workerd does. Breaking on `Running: false` here lost the pid of a
         // short command whenever the inspect landed in that window.
-        let mut pid = 0;
-        for _ in 0..20 {
-            let info = self
-                .docker
-                .expect(
-                    "GET",
-                    &format!("/exec/{exec_id}/json"),
-                    None,
-                    "inspect exec",
-                )
-                .await?
-                .json()?;
-            pid = info.get("Pid").and_then(Value::as_i64).unwrap_or(0);
-            if pid != 0 {
-                break;
+        let polled = async {
+            let mut pid = 0;
+            for _ in 0..20 {
+                let info = self
+                    .docker
+                    .expect(
+                        "GET",
+                        &format!("/exec/{exec_id}/json"),
+                        None,
+                        "inspect exec",
+                    )
+                    .await?
+                    .json()?;
+                pid = info.get("Pid").and_then(Value::as_i64).unwrap_or(0);
+                if pid != 0 {
+                    break;
+                }
+                asyncrt::sleep(Duration::from_millis(50)).await;
             }
-            asyncrt::sleep(Duration::from_millis(50)).await;
+            Ok::<_, anyhow::Error>(pid)
         }
+        .await;
+        let pid = match polled {
+            Ok(pid) => pid,
+            Err(error) => {
+                // The process is already running in the container and no
+                // handle is registered for it, so nothing else would ever
+                // stop it. The inspect error is what the caller sees.
+                let _ =
+                    kill_marked(&self.docker, &container, &marker, params.user.as_deref(), 9).await;
+                return Err(error);
+            }
+        };
         let (read, write) = tokio::io::split(stream);
         let (stdout_tx, stdout_rx) = mpsc::channel(16);
         let (stderr_tx, stderr_rx) = mpsc::channel(16);
@@ -3055,37 +3071,56 @@ impl ExecProcess {
     /// by their ancestry, in a shell scan of the container's `/proc`, which
     /// needs only `sh`, `cat` and `tr`; see [`kill_script`].
     pub async fn kill(&self, signal: u32) -> anyhow::Result<()> {
-        let mut body = json!({
-            "AttachStdin": false, "AttachStdout": false, "AttachStderr": false,
-            "Cmd": ["sh", "-c", kill_script("/proc", &self.marker, signal)],
-        });
-        if let Some(user) = &self.user {
-            body["User"] = json!(user);
-        }
-        let created = self
-            .docker
-            .expect(
-                "POST",
-                &format!("/containers/{}/exec", self.container),
-                Some(body),
-                "create exec",
-            )
-            .await?
-            .json()?;
-        let id = created
-            .get("Id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("exec create answered without an id"))?;
-        self.docker
-            .expect(
-                "POST",
-                &format!("/exec/{id}/start"),
-                Some(json!({ "Detach": true })),
-                "start exec",
-            )
-            .await?;
-        Ok(())
+        kill_marked(
+            &self.docker,
+            &self.container,
+            &self.marker,
+            self.user.as_deref(),
+            signal,
+        )
+        .await
     }
+}
+
+/// Signal the processes that carry `marker`, by an exec of [`kill_script`] in
+/// `container`. It needs no [`ExecProcess`], so an exec that failed before it
+/// had one can still be stopped.
+async fn kill_marked(
+    docker: &Docker,
+    container: &str,
+    marker: &str,
+    user: Option<&str>,
+    signal: u32,
+) -> anyhow::Result<()> {
+    let mut body = json!({
+        "AttachStdin": false, "AttachStdout": false, "AttachStderr": false,
+        "Cmd": ["sh", "-c", kill_script("/proc", marker, signal)],
+    });
+    if let Some(user) = user {
+        body["User"] = json!(user);
+    }
+    let created = docker
+        .expect(
+            "POST",
+            &format!("/containers/{container}/exec"),
+            Some(body),
+            "create exec",
+        )
+        .await?
+        .json()?;
+    let id = created
+        .get("Id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("exec create answered without an id"))?;
+    docker
+        .expect(
+            "POST",
+            &format!("/exec/{id}/start"),
+            Some(json!({ "Detach": true })),
+            "start exec",
+        )
+        .await?;
+    Ok(())
 }
 
 /// The environment variable that names an exec's processes.
