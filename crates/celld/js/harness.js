@@ -3712,7 +3712,7 @@ __celld.__makeLoader = () => {
           `${JSON.stringify(__loaderServiceMarker)}.`,
           "DataCloneError");
       if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-          __stubMeta.has(v) || __doStubMeta.has(v))
+          __weakHas(__stubMeta, v) || __weakHas(__doStubMeta, v))
         throw new DOMException(
           "Worker Loader env supports only Service Binding capabilities.",
           "DataCloneError");
@@ -4093,7 +4093,7 @@ const __rpcProject = (value) => {
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-        __stubMeta.has(v) || __weakHas(__svcMeta, v) || __doStubMeta.has(v) ||
+        __weakHas(__stubMeta, v) || __weakHas(__svcMeta, v) || __weakHas(__doStubMeta, v) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
         v instanceof Response || v instanceof ReadableStream ||
         v instanceof WritableStream || v instanceof AbortSignal ||
@@ -4375,7 +4375,7 @@ const __stubResolve = (target, prop) => {
   const value = target[prop];
   // Keep celld's own stubs and pipeline nodes unwrapped because the wrapper
   // would lose their metadata.
-  return typeof value === "function" && !__stubMeta.has(value) &&
+  return typeof value === "function" && !__weakHas(__stubMeta, value) &&
       !(value instanceof __cf.RpcPromise) &&
       !(value instanceof __cf.RpcProperty)
     ? __rpcBindMethod(value, target) : value;
@@ -4570,7 +4570,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
-    const meta = __stubMeta.get(v);
+    const meta = __weakGet(__stubMeta, v);
     if (meta) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -4617,7 +4617,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       seen.set(v, marker);
       return marker;
     }
-    const doId = __doStubMeta.get(v);
+    const doId = __weakGet(__doStubMeta, v);
     if (doId !== undefined) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -4829,7 +4829,7 @@ const __stubRevive = (value) => {
       const stub = entry === undefined
         ? __foreignStub()
         : __makeStub(entry, v.c);
-      const meta = __stubMeta.get(stub);
+      const meta = __weakGet(__stubMeta, stub);
       if (meta) handles.push(meta);
       return stub;
     }
@@ -4908,7 +4908,7 @@ const __entrypointResolve = (inst, prop) => {
       prop in Object.prototype)
     throw __rpcNoSuchMethod(prop);
   const value = inst[prop];
-  return typeof value === "function" && !__stubMeta.has(value) &&
+  return typeof value === "function" && !__weakHas(__stubMeta, value) &&
       !(value instanceof __cf.RpcPromise) &&
       !(value instanceof __cf.RpcProperty)
     ? __rpcBindMethod(value, inst) : value;
@@ -4930,7 +4930,7 @@ const __walkable = (v) =>
 const __rpcWalk = async (root, path, args, entrypointRoot) => {
   let value = root;
   for (let i = 0; i < path.length; i++) {
-    const meta = __stubMeta.get(value);
+    const meta = __weakGet(__stubMeta, value);
     if (meta) {
       if (meta.disposed) throw __stubDisposedError();
       const rest = path.slice(i);
@@ -5053,7 +5053,7 @@ const __stubOp = (meta, path, args) => {
 // Durable Object stubs and Proxies participate.
 const __walkLocal = (parent, path, args) => {
   for (let i = 0; i < path.length; i++) {
-    const meta = __stubMeta.get(parent);
+    const meta = __weakGet(__stubMeta, parent);
     if (meta) return __stubOp(meta, path.slice(i), args);
     const prop = path[i];
     const member = parent == null ? undefined : parent[prop];
@@ -5071,7 +5071,7 @@ const __walkLocal = (parent, path, args) => {
     return Reflect.apply(member, parent, args);
   }
   if (args === null) return parent;
-  const meta = __stubMeta.get(parent);
+  const meta = __weakGet(__stubMeta, parent);
   if (meta) return __stubOp(meta, [], args);
   if (typeof parent !== "function")
     throw new TypeError("The RPC value is not callable.");
@@ -5174,7 +5174,7 @@ const __makeStub = (entry, callable) => {
     apply: (_b, _this, args) => __makeNode(
       __valueSession(__stubOp(meta, [], args)), [], __ctxNow()),
   });
-  __stubMeta.set(stub, meta);
+  __weakSet(__stubMeta, stub, meta);
   return stub;
 };
 // A loopback service stub for one of this worker's own
@@ -5251,7 +5251,7 @@ const __storedLift = (value) => {
     // side tables and brands before touching any property -- a
     // stub or pipeline proxy answers every property read with a
     // fresh RpcProperty node.
-    if (__stubMeta.has(v) || v instanceof __cf.RpcTarget)
+    if (__weakHas(__stubMeta, v) || v instanceof __cf.RpcTarget)
       throw new DOMException(
         "Durable Object storage can only store stubs with " +
         "durable identity: service stubs from ctx.exports and " +
@@ -5274,7 +5274,7 @@ const __storedLift = (value) => {
         '". This type does not support serialization.',
         "DataCloneError");
     if (typeof v === "function") return v; // leave to the clone
-    const doId = __doStubMeta.get(v);
+    const doId = __weakGet(__doStubMeta, v);
     if (doId !== undefined) {
       lifted = true;
       const marker = { "__celld$do": doId._className,
@@ -5425,7 +5425,7 @@ const __rpcDesArgs = (bytes) => {
 const __noDispose = () => {};
 const __noDisposeProperty = { configurable: true, value: __noDispose };
 const __markPlainDisposable = (value) => {
-  if (value !== null && typeof value === "object" && !__stubMeta.has(value)) {
+  if (value !== null && typeof value === "object" && !__weakHas(__stubMeta, value)) {
     const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === Array.prototype ||
         proto === null) {
@@ -5442,7 +5442,7 @@ const __rpcDes = (bytes) => {
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
-        !__stubMeta.has(value)) {
+        !__weakHas(__stubMeta, value)) {
       Object.defineProperty(value, Symbol.dispose, {
         configurable: true,
         value: () => {
@@ -5666,7 +5666,7 @@ class DurableObjectNamespace {
         )),
       );
     }});
-    __doStubMeta.set(stub, id);
+    __weakSet(__doStubMeta, stub, id);
     return stub;
   }
 }

@@ -58,6 +58,7 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod stub_tables;
     pub mod telemetry_http;
     pub mod transform_backpressure;
     pub mod version;
