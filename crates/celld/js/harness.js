@@ -1519,27 +1519,36 @@ const __constructing = new Map();
 const __timerOwner = (origin) =>
   __mapGet(__constructing, origin) ??
   __weakGet(__stateCells, __cell.instances[origin]?.__celldState);
-// The instance each event was given, for as long as the events that came after
-// it do not push it out: an event keeps arming timers for the instance it was
-// given after the object is reset, and after its handler has answered (in
-// `waitUntil` work), and they are that instance's, not the next one's.
-const __OWNER_RING = 4096;
-const __eventOwners = new Map();
-const __ownerRing = new Array(__OWNER_RING);
-let __ownerNext = 0;
-const __recordOwner = (context, owner) => {
-  if (__mapGet(__eventOwners, context) === owner) return;
-  const old = __ownerRing[__ownerNext];
-  if (old !== undefined) __mapDelete(__eventOwners, old);
-  __ownerRing[__ownerNext] = context;
-  __ownerNext = (__ownerNext + 1) % __OWNER_RING;
-  __mapSet(__eventOwners, context, owner);
-};
+// The record of the instance an event was given rides on the async context
+// frame its code runs in. Every continuation of the event carries that frame:
+// what its handler arms after the object is reset, and what its `waitUntil` work
+// arms after the handler answered, is that instance's, not the next one's. The
+// record goes with the last continuation, and names the instance without
+// referring to it.
+const __ownerKey = Symbol("celld.owner");
 const __armingOwner = (origin) => {
   const constructing = __mapGet(__constructing, origin);
   if (constructing !== undefined) return constructing;
-  const given = __mapGet(__eventOwners, String(__io_context_id()));
+  const frame = __als_get();
+  const given = frame === undefined ? undefined : __mapGet(frame, __ownerKey);
   return given?.cell === origin ? given : __timerOwner(origin);
+};
+// Gives the event whose frame this is the instance it runs for.
+const __giveOwner = (record) => {
+  const frame = __als_get();
+  if (frame !== undefined) __mapSet(frame, __ownerKey, record);
+};
+// Runs `fn` on a frame that names `record`, for an event that has none yet.
+const __withOwner = (record, fn) => {
+  const prior = __als_get();
+  const frame = new Map(prior);
+  __mapSet(frame, __ownerKey, record);
+  __als_set(frame);
+  try {
+    return fn();
+  } finally {
+    __als_set(prior);
+  }
 };
 const __stale = (timer) => timer.owner !== __timerOwner(timer.origin);
 // Runs a timer callback in the async context it was made in, with the I/O
@@ -4100,9 +4109,7 @@ function _instance(scope) {
 }
 async function _readyInstance(scope) {
   const inst = _instance(scope);
-  const context = String(__io_context_id());
-  if (context !== "")
-    __recordOwner(context, __weakGet(__stateCells, inst.__celldState));
+  __giveOwner(__weakGet(__stateCells, inst.__celldState));
   await inst.__celldState._ready();
   return inst;
 }
@@ -6771,6 +6778,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
     const dispatch = (async () => {
       const inst = await _readyInstance(scope);
       return await __ctxRun(undefined, () => {
+        __giveOwner(__weakGet(__stateCells, inst.__celldState));
         const incoming = __makeRequest(
           url,
           method,
@@ -7375,11 +7383,13 @@ __celld.__wsOpen = async (scope, wsId, protocol) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
-    socket.protocol = protocol;
-    socket.readyState = WebSocket.READY_STATE_OPEN;
-    socket.dispatchEvent(new Event("open"));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
+      socket.protocol = protocol;
+      socket.readyState = WebSocket.READY_STATE_OPEN;
+      socket.dispatchEvent(new Event("open"));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -7389,12 +7399,14 @@ __celld.__wsMessage = async (scope, wsId, msg) => {
   actorEvent.frame = true;
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
-      socket._dispatchMessage(msg);
-    else if (typeof inst.webSocketMessage === "function")
-      await __runSocketHandler("webSocketMessage",
-        () => inst.webSocketMessage(socket, msg));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+        socket._dispatchMessage(msg);
+      else if (typeof inst.webSocketMessage === "function")
+        await __runSocketHandler("webSocketMessage",
+          () => inst.webSocketMessage(socket, msg));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -7404,13 +7416,15 @@ __celld.__wsBinary = async (scope, wsId, data) => {
   actorEvent.frame = true;
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-    if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
-      socket._dispatchMessage(bytes);
-    else if (typeof inst.webSocketMessage === "function")
-      await __runSocketHandler("webSocketMessage",
-        () => inst.webSocketMessage(socket, bytes));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+        socket._dispatchMessage(bytes);
+      else if (typeof inst.webSocketMessage === "function")
+        await __runSocketHandler("webSocketMessage",
+          () => inst.webSocketMessage(socket, bytes));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -7420,20 +7434,22 @@ __celld.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
   actorEvent.frame = true;
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    if (!socket._hibernatable && typeof socket._dispatchClose === "function")
-      socket._dispatchClose(code, reason, wasClean);
-    else if (!wasClean && typeof inst.webSocketError === "function")
-      // A hibernatable socket reports an abnormal closure through
-      // webSocketError, which celld listed as a handler name and never
-      // called.
-      await __runSocketHandler("webSocketError", () => inst.webSocketError(
-        socket,
-        new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
-      ));
-    else if (typeof inst.webSocketClose === "function")
-      await __runSocketHandler("webSocketClose",
-        () => inst.webSocketClose(socket, code, reason, wasClean));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      if (!socket._hibernatable && typeof socket._dispatchClose === "function")
+        socket._dispatchClose(code, reason, wasClean);
+      else if (!wasClean && typeof inst.webSocketError === "function")
+        // A hibernatable socket reports an abnormal closure through
+        // webSocketError, which celld listed as a handler name and never
+        // called.
+        await __runSocketHandler("webSocketError", () => inst.webSocketError(
+          socket,
+          new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
+        ));
+      else if (typeof inst.webSocketClose === "function")
+        await __runSocketHandler("webSocketClose",
+          () => inst.webSocketClose(socket, code, reason, wasClean));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -7443,8 +7459,10 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
-    if (typeof inst.alarm !== "function") return;
-    await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      if (typeof inst.alarm !== "function") return;
+      await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+    });
   } finally {
     __endActorEvent(actorEvent);
   }

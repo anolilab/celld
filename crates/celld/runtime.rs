@@ -3637,7 +3637,7 @@ pub(crate) async fn run_timer_wake(
         if !runtime.is_published(&cell) {
             return;
         }
-        match app.request(cell.clone()).await {
+        match app.timer_wake_request(cell.clone()).await {
             Ok(crate::actor::Routed {
                 request,
                 route: celld_logic::Route::Local,

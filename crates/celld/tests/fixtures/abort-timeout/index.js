@@ -199,7 +199,9 @@ export class Holder extends DurableObject {
       // A call that arms an interval after the object was aborted and rebuilt,
       // in its handler and in `waitUntil` work, and counts its rounds.
       case "/late-interval":
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await new Promise((resolve) =>
+          setTimeout(resolve, Number(url.searchParams.get("sleep") ?? 1000)),
+        );
         setInterval(() => {
           globalThis.lateRounds = (globalThis.lateRounds ?? 0) + 1;
         }, 100);

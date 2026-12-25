@@ -53,6 +53,14 @@ export class Lifecycle extends DurableObject {
           this.ctx.storage.put("tick", (globalThis.written = (globalThis.written ?? 0) + 1));
         }, 100);
         return new Response("armed");
+      // An interval that writes each round, and a call that never answers: its
+      // client leaves, and the interval is the object's.
+      case "/interval-hang":
+        setInterval(() => {
+          this.ctx.storage.put("tick", (globalThis.written = (globalThis.written ?? 0) + 1));
+        }, 200);
+        await new Promise(() => {});
+        break;
       // The same, then an object that is reset by a failed critical section.
       case "/bcw-fail":
         setInterval(() => {

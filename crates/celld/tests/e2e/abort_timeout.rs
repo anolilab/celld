@@ -188,6 +188,9 @@ async fn a_call_in_a_transaction_does_not_take_a_due_timer() {
 #[tokio::test]
 async fn an_interval_that_outlasts_its_period_does_not_pile_up_callbacks() {
     let server = Server::start("abort-timeout", &[("CELLD_HANDLER_BUDGET_S", "60")]).await;
+    // The object is up before the client leaves: a client that leaves before it
+    // starts leaves no interval behind.
+    assert_eq!(server.get_text("/touch/a").await, "touched");
     // The client leaves before the first round, so the event ends with the
     // interval pending.
     let client = reqwest::Client::builder()
@@ -347,4 +350,42 @@ async fn wait_until_work_that_arms_an_interval_after_an_abort_arms_it_for_its_ow
         &[("CELLD_HANDLER_BUDGET_S", "4")],
     )
     .await;
+}
+
+/// The instance an event was given is not remembered in a list that newer events
+/// push it out of: a call that arms an interval after thousands of other events
+/// have run arms it for its own instance still, and it stops with the call.
+#[tokio::test]
+async fn an_old_call_arms_for_its_instance_after_thousands_of_newer_events() {
+    let server = Server::start("abort-timeout", &[("CELLD_HANDLER_BUDGET_S", "30")]).await;
+    let url = server.url("/late-interval/a?sleep=14000");
+    let call = tokio::spawn(async move { reqwest::get(url).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = reqwest::get(server.url("/abort-now/a")).await;
+    assert_eq!(server.get_text("/touch/a").await, "touched");
+    // Far more events than any list of the last ones would hold.
+    let client = reqwest::Client::new();
+    let mut touches = tokio::task::JoinSet::new();
+    let mut next = 0u32;
+    while next < 6000 {
+        while touches.len() < 64 && next < 6000 {
+            let (client, url) = (client.clone(), server.url("/touch/other"));
+            touches.spawn(async move {
+                let _ = client.get(url).send().await;
+            });
+            next += 1;
+        }
+        let _ = touches.join_next().await;
+    }
+    while touches.join_next().await.is_some() {}
+    let _ = call.await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let rounds = server.get_text("/late-rounds/a").await;
+    assert_ne!(rounds, "0", "the interval never ran, so nothing was tested");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        server.get_text("/late-rounds/a").await,
+        rounds,
+        "the old call's interval runs for the next instance"
+    );
 }

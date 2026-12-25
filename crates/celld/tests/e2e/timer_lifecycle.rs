@@ -54,6 +54,47 @@ async fn the_timers_of_an_evicted_object_do_not_run_in_its_next_incarnation() {
     assert_eq!(server.get_text("/evict-read").await, "never ran");
 }
 
+/// An interval the client of its call left behind is the object's, and runs
+/// while the object is loaded. It does not keep the object loaded: the object is
+/// evicted after its idle time, as when it has no timers, and the timers of that
+/// instance go with it. The next instance finds none writing.
+#[tokio::test]
+async fn an_interval_left_behind_does_not_keep_an_idle_object_loaded() {
+    let server = Server::start(
+        "timer-lifecycle",
+        &[
+            ("CELLD_HANDLER_BUDGET_S", "60"),
+            ("CELLD_RESUME_DORMANT_LOCAL", "1"),
+            ("CELLD_IDLE_EVICT_S", "1"),
+        ],
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .expect("client");
+    assert!(client
+        .get(server.url("/interval-hang"))
+        .send()
+        .await
+        .is_err());
+    wait_until("the object's eviction", Duration::from_secs(40), || async {
+        server
+            .log_text()
+            .contains("eviction_durability_barrier")
+            .then_some(())
+    })
+    .await;
+    // The object wakes for this call, as a new instance, which holds no timers.
+    let before = server.get_text("/tick").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        server.get_text("/tick").await,
+        before,
+        "the interval of the evicted instance kept running"
+    );
+}
+
 /// The interval an object left behind writes while the object lives, and stops
 /// with the instance: after `ctx.abort()`, a failed critical section or a
 /// constructor that throws, the new instance finds no old callback writing.

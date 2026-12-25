@@ -730,6 +730,8 @@ pub enum ResidentWork {
     WebSocket(u64),
     /// The output gate for an effect that the cell's running work raised.
     OutputGate,
+    /// A timer the object runs in an event of its own, which is no use of it.
+    TimerWake,
 }
 
 pub enum Message {
@@ -1619,6 +1621,13 @@ impl AppHandle {
     /// handlers. See `ResidentWork::OutputGate`.
     pub async fn gate_request(&self, cell: String) -> Result<Routed, RequestError> {
         self.request_with_mode(cell, false, Some(ResidentWork::OutputGate))
+            .await
+    }
+
+    /// Route a timer the object runs for itself, as a request that does not
+    /// count as use of the object.
+    pub async fn timer_wake_request(&self, cell: String) -> Result<Routed, RequestError> {
+        self.request_with_mode(cell, false, Some(ResidentWork::TimerWake))
             .await
     }
 
@@ -2974,6 +2983,12 @@ impl Actor {
                             cell: cell.clone(),
                             websocket,
                             now_ms: now_ms(),
+                            now_mono_ms: crate::asyncrt::mono_ms(),
+                        }
+                    } else if resident_work == Some(ResidentWork::TimerWake) {
+                        Event::TimerWakeRequestAt {
+                            request,
+                            cell: cell.clone(),
                             now_mono_ms: crate::asyncrt::mono_ms(),
                         }
                     } else if resident_work == Some(ResidentWork::OutputGate) {

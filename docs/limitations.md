@@ -64,18 +64,22 @@ APIs, and Wrangler configuration.
   for the next one. Only the timers whose event has ended go then. A call that
   is still running on a timer of its own goes on, as on an object that was not
   reset, and what it arms from then on is the old instance's: it stops with the
-  call (an interval holds an answered call open until its budget, as it does
-  anywhere), and does not run for the next instance. An `AbortSignal.timeout` is such a timer, and it holds
-  nothing at all: it lets an answered event end, and any call, listener or
+  call, and does not run for the next instance. The instance is the one the
+  event was given, and rides with the event for as long as any of its work
+  does; work that no event of the object started, a call back into it through a
+  stub, arms for the instance that is current. An `AbortSignal.timeout` is such
+  a timer, and it holds nothing at all: it lets an answered event end, and any call, listener or
   `fetch` that later uses the signal still sees it abort. A timer that a
   continuation of an ended event starts never fires. A stateless Worker keeps no
   timer past its request: its callbacks do not run for another request, and a
   promise built on one stays pending for whoever awaits it. An object keeps at
   most 1024 timers whose events ended, and an isolate 16384 (a quarter more
   between two counts); past that the timers that are not due go, the timeout
-  signals' first and the oldest first, and a timer that is due goes last, and the node logs
-  `orphaned_timers_dropped`. The object keeps what events that end in their
-  first turn leave counted as they leave it, so the cap holds while they do. At
+  signals' first and the oldest first, and a timer that is due goes last, and
+  the node logs `orphaned_timers_dropped`. What events that end in their first
+  turn leave is counted every 256 timers armed, so up to 255 more can be kept
+  between two counts. A wake of an object is no use of it, so a timer left
+  behind does not put off its idle eviction. At
   most 8 rounds of one interval run at once: the object skips a round of its own
   that finds the limit, with a warning, and an interval whose callback never
   settles stops itself and nothing else. A timer can run a little after its
