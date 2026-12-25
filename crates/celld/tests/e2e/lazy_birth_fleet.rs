@@ -1731,11 +1731,14 @@ async fn requests_per_minted_agent(mode: &'static str) -> MintedCost {
 /// 1.05.
 ///
 /// The class B total is reported and not asserted. `read` also reads the nodes'
-/// leases in the background (the members' capability, twice a second, whether or
-/// not an agent is minted, and the grant gate, a few times a second while grants
-/// are asked), which cost per second. Per agent they come to about as much as the
-/// GET that `read` saves when agents are minted slowly, as on a loaded runner, so
-/// the total per agent of the two modes cannot be ordered.
+/// leases in the background while grants are asked (the members' capability, twice
+/// a second, and the grant gate, a few times a second), which cost per second. Per
+/// agent they come to about as much as the GET that `read` saves when agents are
+/// minted slowly, as on a loaded runner, so the total per agent of the two modes
+/// cannot be ordered. A node that mints nothing reads none of them; see
+/// `idle_nodes_in_read_do_not_read_each_others_leases`. The figure per agent is
+/// the window minus an idle window, so it counts those reads during minting and
+/// not the ones an idle node no longer makes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
     let off = requests_per_minted_agent("off").await;
@@ -1777,6 +1780,57 @@ async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
         "the flag off makes one class B request per agent on its keys: {:.3}",
         off.agent_b
     );
+}
+
+/// Nodes that mint nothing read almost nothing: in `read`, idle nodes read each
+/// other's leases a few times a minute, not twice a second, and the first agent
+/// after an idle spell is not made to wait for a read of them. The reads of the
+/// flag off in the same window are about 30 for three nodes in 40 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_nodes_in_read_do_not_read_each_others_leases() {
+    let Some(fleet) = Fleet::start_counted("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        // Let the reads that follow a grant end first.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let from = proxy.take();
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let idle = support::diff(&proxy.take(), &from).expect("diff");
+        let secs = started.elapsed().as_secs_f64();
+        let (_, b) = class_totals(&idle);
+        let leases = requests_on(&idle, "GET", "nodes/");
+        eprintln!(
+            "IDLE {secs:.0}s, three nodes: class B {b} ({:.1} per node per minute), GET nodes/ {leases}",
+            b as f64 * 60.0 / secs / 3.0
+        );
+        for ((kind, shape, part), count) in &idle {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        assert!(leases <= 120, "idle nodes read {leases} leases in {secs:.0}s");
+        // The first agent after each idle spell: its grant reads the members' leases
+        // itself, and that read is the only one it waits for.
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let began = Instant::now();
+            assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+            times.push(began.elapsed().as_secs_f64() * 1_000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "FIRST after idle, ms: {:?} (median {:.1}, max {:.1})",
+            times.iter().map(|t| t.round()).collect::<Vec<_>>(),
+            median(times.clone()),
+            times.last().unwrap()
+        );
+        fleet
+    })
+    .await;
 }
 
 const READ: &[(&str, &str)] = &[
