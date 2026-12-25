@@ -50,6 +50,9 @@ pub struct DeclinedUpgrade {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Why `body` is not the server's body: reading the response fails with
+    /// this instead of answering empty.
+    pub body_error: Option<String>,
 }
 
 /// What an outbound handshake produced.

@@ -43,7 +43,8 @@ use tokio::io::AsyncWrite;
 /// The most bytes of a declined upgrade's body that are kept: 1 MiB. The body
 /// is bytes from a server the Worker chose to dial, and the caller's timeout
 /// leaves room for a fast one to send a gigabyte into the node's memory. A body
-/// past the cap is answered empty, as one that fails to read is.
+/// past the cap, or one that fails to read, is not kept, and reading the
+/// response fails with [`Declined::body_error`] instead of answering empty.
 pub(crate) const MAX_DECLINED_BODY_BYTES: usize = 1 << 20;
 
 /// A server response that was not a 101.
@@ -51,6 +52,10 @@ pub struct Declined {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    /// Why `body` is not the server's body, when it is not: it was longer than
+    /// [`MAX_DECLINED_BODY_BYTES`] or could not be read. The status and the
+    /// headers are the server's own.
+    pub body_error: Option<String>,
 }
 
 pub enum Error {
@@ -229,19 +234,33 @@ async fn connect_filtered(
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let status = response.status();
         let headers = response.headers().clone();
-        let body = if want_body {
-            Limited::new(response.into_body(), MAX_DECLINED_BODY_BYTES)
+        let (body, body_error) = if want_body {
+            match Limited::new(response.into_body(), MAX_DECLINED_BODY_BYTES)
                 .collect()
                 .await
-                .map(|body| body.to_bytes().to_vec())
-                .unwrap_or_default()
+            {
+                Ok(body) => (body.to_bytes().to_vec(), None),
+                Err(error) if error.is::<http_body_util::LengthLimitError>() => (
+                    Vec::new(),
+                    Some(format!(
+                        "the body of the refused WebSocket upgrade is longer than {MAX_DECLINED_BODY_BYTES} bytes and was not kept"
+                    )),
+                ),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!(
+                        "the body of the refused WebSocket upgrade could not be read: {error}"
+                    )),
+                ),
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         return Err(Error::Declined(Box::new(Declined {
             status,
             headers,
             body,
+            body_error,
         })));
     }
     if response
@@ -306,25 +325,30 @@ mod tests {
         format!("ws://127.0.0.1:{port}/")
     }
 
-    async fn declined_body(url: &str) -> Vec<u8> {
+    async fn declined_body(url: &str) -> (Vec<u8>, Option<String>) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         match connect(url, Default::default()).await {
-            Err(Error::Declined(declined)) => declined.body,
+            Err(Error::Declined(declined)) => (declined.body, declined.body_error),
             Err(error) => panic!("not declined: {error}"),
             Ok(_) => panic!("upgraded"),
         }
     }
 
     #[tokio::test]
-    async fn a_declined_body_past_the_cap_is_not_held() {
+    async fn a_declined_body_past_the_cap_is_not_held_and_says_so() {
         let url = decline_with_body(3 << 20).await;
-        assert!(declined_body(&url).await.is_empty());
+        let (body, error) = declined_body(&url).await;
+        assert!(body.is_empty());
+        let error = error.expect("a body that was not kept names the reason");
+        assert!(error.contains("longer than 1048576 bytes"), "{error}");
     }
 
     #[tokio::test]
     async fn a_declined_body_within_the_cap_is_returned_whole() {
         let url = decline_with_body(MAX_DECLINED_BODY_BYTES).await;
-        assert_eq!(declined_body(&url).await.len(), MAX_DECLINED_BODY_BYTES);
+        let (body, error) = declined_body(&url).await;
+        assert_eq!(body.len(), MAX_DECLINED_BODY_BYTES);
+        assert_eq!(error, None);
     }
 
     #[tokio::test]
@@ -336,6 +360,7 @@ mod tests {
             Err(Error::Declined(declined)) => {
                 assert_eq!(declined.status, hyper::StatusCode::FORBIDDEN);
                 assert!(declined.body.is_empty());
+                assert_eq!(declined.body_error, None);
             }
             Err(error) => panic!("not declined: {error}"),
             Ok(_) => panic!("upgraded"),

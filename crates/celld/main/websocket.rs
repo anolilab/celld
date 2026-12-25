@@ -994,6 +994,7 @@ pub(crate) async fn outbound_websocket_task(
                     })
                     .collect(),
                 body: declined.body,
+                body_error: declined.body_error,
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
                 protocol: None,
