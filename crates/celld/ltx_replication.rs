@@ -83,6 +83,9 @@ impl Replication {
             prior: spec.prior.clone(),
         };
         let activated = self.ltx.activate_with(options, allow_paged).await?;
+        // Older live-named epochs of this cell are superseded now; pruning
+        // them needs the bucket, so it runs after the activation is done.
+        self.ltx.spawn_prune_superseded(cell, spec.epoch);
         Ok((activated.path, activated.restored, activated.vfs))
     }
 
@@ -104,6 +107,12 @@ impl Replication {
 
     pub fn local_cells(&self) -> Vec<celld_logic::LocalCell> {
         self.ltx.local_cells()
+    }
+
+    /// Sweep superseded live-named epochs once, in the background. Call it
+    /// only after the node's lease is installed, when boot recovery is over.
+    pub fn start_boot_epoch_sweep(&self) {
+        self.ltx.spawn_boot_epoch_sweep();
     }
 
     pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {

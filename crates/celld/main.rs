@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 // The binary contains connection, startup, shutdown, and V8 shell code. The
 // library Actor owns the execution domain and its routed adapters.
@@ -5247,7 +5248,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // fleet's due set once each.
         let boot_ms = now_ms();
         let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        let due = celld::wake::due_scan(&client, boot_ms as i64).await;
+        let (due, _) = celld::wake::due_scan(&client, boot_ms as i64).await;
         for (cell, entry_ms) in celld::wake::elected_due(&ownership, &node, &live, due).await {
             let _ = app.tx.send(Message::WakeHint {
                 cell,
