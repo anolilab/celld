@@ -51,6 +51,7 @@ mod e2e {
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod retire;
+    pub mod rewriter_limits;
     pub mod rpc_streams;
     pub mod runtime_pool;
     pub mod scoping;

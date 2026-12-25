@@ -17,14 +17,79 @@
 //! is refused instead of growing the process.
 use super::*;
 
+/// The most decompressed output one call may buffer: 128 MiB, workerd's default
+/// for one call (`Z_MAX_CHUNK` in its `zlib-util.h`), and no more than the
+/// isolate has left of its backing-store budget. Past it the call throws a
+/// `RangeError` instead of growing the process, which neither V8 nor the budget
+/// sees until the bytes are handed to JS.
+const MAX_DECOMPRESSED_BYTES: usize = 128 << 20;
+
+/// Input fed to a decoding stream at a time, so its output is checked between
+/// slices. Deflate expands at most about 1000 to 1, so a slice cannot take the
+/// output more than about 16 MiB past the ceiling.
+const STREAM_INPUT_SLICE: usize = 16 * 1024;
+
+/// Decompressed output went past the ceiling of the call.
+#[derive(Debug)]
+struct OutputLimit(usize);
+
+impl std::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decompressed output exceeds {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for OutputLimit {}
+
+/// What one decompression call may produce in this isolate.
+fn decompressed_limit(scope: &mut v8::PinScope) -> usize {
+    let remaining = scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .map_or(usize::MAX, |state| {
+            state.external.cap().saturating_sub(state.external.used())
+        });
+    MAX_DECOMPRESSED_BYTES.min(remaining)
+}
+
+/// Read a decoder to its end, refusing more than `limit` bytes.
+fn read_capped(decoder: &mut impl std::io::Read, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(OutputLimit(limit).into());
+    }
+    Ok(out)
+}
+
+/// Throw `error`: a `RangeError` for the ceiling, otherwise a `TypeError` when
+/// `type_error` and a plain `Error` when not.
+fn throw_zlib_error(
+    scope: &mut v8::PinScope,
+    error: &anyhow::Error,
+    text: String,
+    type_error: bool,
+) {
+    let message = v8::String::new(scope, &text).unwrap();
+    let exception = if error.downcast_ref::<OutputLimit>().is_some() {
+        v8::Exception::range_error(scope, message)
+    } else if type_error {
+        v8::Exception::type_error(scope, message)
+    } else {
+        v8::Exception::error(scope, message)
+    };
+    scope.throw_exception(exception);
+}
+
 pub(super) fn op_zlib(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mode = args.get(0).to_rust_string_lossy(scope);
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let limit = decompressed_limit(scope);
     let result = (|| -> Result<Vec<u8>> {
         match mode.as_str() {
             "gzip" => {
@@ -33,45 +98,32 @@ pub(super) fn op_zlib(
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "gunzip" => {
-                let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "gunzip" => read_capped(&mut flate2::read::GzDecoder::new(bytes.as_slice()), limit),
             "deflate" => {
                 let mut encoder =
                     flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "inflate" => {
-                let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "inflate" => read_capped(&mut flate2::read::ZlibDecoder::new(bytes.as_slice()), limit),
             "deflateRaw" => {
                 let mut encoder =
                     flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "inflateRaw" => {
-                let mut decoder = flate2::read::DeflateDecoder::new(bytes.as_slice());
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
-            }
+            "inflateRaw" => read_capped(
+                &mut flate2::read::DeflateDecoder::new(bytes.as_slice()),
+                limit,
+            ),
             _ => Err(anyhow!("unsupported zlib operation")),
         }
     })();
     match result {
         Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
         Err(error) => {
-            let message = v8::String::new(scope, &format!("zlib: {error}")).unwrap();
-            let exception = v8::Exception::error(scope, message);
-            scope.throw_exception(exception);
+            let text = format!("zlib: {error}");
+            throw_zlib_error(scope, &error, text, false);
         }
     }
 }
@@ -135,23 +187,33 @@ impl ZlibStream {
         }
     }
 
-    /// Write one chunk and return whatever output it produced. Decoded
+    /// Write one chunk and return whatever output it produced, which a
+    /// decoder keeps to `limit` bytes. Decoded
     /// output flows per chunk; encoders hold theirs until a full buffer
     /// accumulates (matching Workerd, whose suite reads a small message
     /// back as one chunk), with the rest arriving from `finish`. A
     /// decoder that stops consuming input has hit the end of the
     /// compressed stream, so leftover bytes are trailing garbage —
     /// Workerd's strict_compression_checks.
-    fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>> {
+    fn push(&mut self, mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
         use std::io::Write;
         const ENCODER_CHUNK: usize = 32 * 1024;
         let failure = self.failure();
-        let held = if self.decompress() { 0 } else { ENCODER_CHUNK };
+        let decompress = self.decompress();
+        let held = if decompress { 0 } else { ENCODER_CHUNK };
         zlib_each!(self, w => {
             while !input.is_empty() {
-                let n = w.write(input).map_err(|_| anyhow!(failure))?;
+                let slice = if decompress {
+                    &input[..input.len().min(STREAM_INPUT_SLICE)]
+                } else {
+                    input
+                };
+                let n = w.write(slice).map_err(|_| anyhow!(failure))?;
                 if n == 0 { return Err(anyhow!(failure)); }
                 input = &input[n..];
+                if decompress && w.get_ref().len() > limit {
+                    return Err(OutputLimit(limit).into());
+                }
             }
             if w.get_ref().len() < held { return Ok(Vec::new()); }
             Ok(std::mem::take(w.get_mut()))
@@ -213,9 +275,12 @@ fn zlib_stream_return(
     match result {
         Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
         Err(error) => {
-            let message = v8::String::new(scope, &error.to_string()).unwrap();
-            let exception = v8::Exception::type_error(scope, message);
-            scope.throw_exception(exception);
+            let text = if error.downcast_ref::<OutputLimit>().is_some() {
+                format!("zlib: {error}")
+            } else {
+                error.to_string()
+            };
+            throw_zlib_error(scope, &error, text, true);
         }
     }
 }
@@ -263,10 +328,11 @@ pub(super) fn op_zlib_stream_push(
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let limit = decompressed_limit(scope);
     let streams = &mut zlib_streams(scope).live;
     let result = match streams.get_mut(&id) {
         Some(stream) => {
-            let out = stream.push(&bytes);
+            let out = stream.push(&bytes, limit);
             if out.is_err() {
                 streams.remove(&id);
             }
@@ -538,6 +604,146 @@ export default {
                 "the retired isolate's stream table outlived it"
             );
             assert_eq!(live(&other), 1);
+        });
+    }
+
+    /// What a snippet returns when it runs in a loaded isolate.
+    fn eval(body: &str) -> String {
+        let mut worker = load();
+        worker.eval_internal_for_test(body)
+    }
+
+    /// [`eval`] in an isolate whose backing-store budget is `cap` bytes.
+    fn eval_with_budget(cap: usize, body: &str) -> String {
+        let mut worker = load();
+        worker.set_external_limit_for_test(cap);
+        worker.eval_internal_for_test(body)
+    }
+
+    /// 70 MiB of zeros under a 100 MiB budget: its own buffer and the 30 MiB or
+    /// so the budget leaves are all a decompression has to grow into.
+    const BUDGET: usize = 100 << 20;
+    const BOMB: &str = r#"
+        const plain = new Uint8Array(70 << 20);
+        const gzipped = __celld.__zlib("gzip", plain);
+        const deflated = __celld.__zlib("deflate", plain);
+        const raw = __celld.__zlib("deflateRaw", plain);
+    "#;
+
+    #[test]
+    fn a_one_shot_decompression_past_what_the_budget_leaves_throws_a_range_error() {
+        on_engine_thread(|| {
+            for (mode, input) in [
+                ("gunzip", "gzipped"),
+                ("inflate", "deflated"),
+                ("inflateRaw", "raw"),
+            ] {
+                let out = eval_with_budget(
+                    BUDGET,
+                    &format!(
+                        r#"{BOMB}
+                    try {{ __celld.__zlib("{mode}", {input}); return "decoded"; }}
+                    catch (error) {{ return error.name + ": " + error.message; }}"#
+                    ),
+                );
+                assert!(
+                    out.starts_with("RangeError: zlib: decompressed output"),
+                    "{mode}: {out}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_stream_push_past_what_the_budget_leaves_throws_a_range_error_and_ends_the_stream() {
+        on_engine_thread(|| {
+            let out = eval_with_budget(
+                BUDGET,
+                &format!(
+                    r#"{BOMB}
+                const id = __celld.__zlib_stream_new("gzip", true);
+                const attempt = () => {{
+                  try {{ __celld.__zlib_stream_push(id, gzipped); return "pushed"; }}
+                  catch (error) {{ return error.name + ": " + error.message; }}
+                }};
+                return attempt() + "\n" + attempt();"#
+                ),
+            );
+            let mut lines = out.lines();
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|line| line.starts_with("RangeError: zlib: decompressed output")),
+                "{out}"
+            );
+            assert_eq!(
+                lines.next(),
+                Some("TypeError: zlib stream already closed"),
+                "{out}"
+            );
+        });
+    }
+
+    /// `gunzipSync` of tens of megabytes is ordinary use, and is under the
+    /// 128 MiB that one call may produce.
+    #[test]
+    fn a_50_mib_output_decodes_in_one_call() {
+        on_engine_thread(|| {
+            let out = eval(
+                r#"
+                const plain = new Uint8Array(50 << 20).fill(3);
+                const results = [];
+                for (const [pack, unpack] of [
+                  ["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"],
+                ]) {
+                  const back = __celld.__zlib(unpack, __celld.__zlib(pack, plain));
+                  results.push(back.length === plain.length && back[back.length - 1] === 3);
+                }
+                return results.join();"#,
+            );
+            assert_eq!(out, "true,true,true");
+        });
+    }
+
+    /// The ceiling itself, without an isolate to hold the bytes.
+    #[test]
+    fn the_ceiling_of_one_call_is_128_mib() {
+        use std::io::Write;
+        let zeros = vec![0u8; 1 << 20];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..129 {
+            encoder.write_all(&zeros).unwrap();
+        }
+        let gzipped = encoder.finish().unwrap();
+        let decode = |limit| read_capped(&mut flate2::read::GzDecoder::new(&gzipped[..]), limit);
+        assert_eq!(MAX_DECOMPRESSED_BYTES, 128 << 20);
+        assert!(decode(MAX_DECOMPRESSED_BYTES)
+            .is_err_and(|e| e.downcast_ref::<OutputLimit>().is_some()));
+        assert_eq!(
+            decode(MAX_DECOMPRESSED_BYTES + (1 << 20)).unwrap().len(),
+            129 << 20
+        );
+    }
+
+    #[test]
+    fn output_under_the_ceiling_still_decodes() {
+        on_engine_thread(|| {
+            let out = eval(
+                r#"
+                const plain = new Uint8Array(8 << 20).fill(7);
+                const results = [];
+                for (const [pack, unpack] of [
+                  ["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"],
+                ]) {
+                  const back = __celld.__zlib(unpack, __celld.__zlib(pack, plain));
+                  results.push(back.length === plain.length && back[back.length - 1] === 7);
+                }
+                const id = __celld.__zlib_stream_new("gzip", true);
+                const streamed = __celld.__zlib_stream_push(id, __celld.__zlib("gzip", plain));
+                results.push(streamed.length > 0 && streamed.length <= plain.length);
+                return results.join();"#,
+            );
+            assert_eq!(out, "true,true,true,true");
         });
     }
 }

@@ -796,7 +796,13 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     // The server answered without upgrading. That is an ordinary response,
     // not a connection error, and it is returned unchanged.
     __sockets.delete(id);
-    const response = new Response(new Uint8Array(raw.body), {
+    // A body the host did not keep is not an empty one: reading it fails.
+    const body = raw.bodyError
+      ? new ReadableStream({
+        start: (controller) => controller.error(new TypeError(raw.bodyError)),
+      })
+      : new Uint8Array(raw.body);
+    const response = new Response(body, {
       status: raw.status,
       headers: raw.headers,
     });

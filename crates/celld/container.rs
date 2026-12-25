@@ -1221,6 +1221,9 @@ pub struct ContainerEngine {
     networks: tokio::sync::Mutex<Option<(String, String)>>,
     /// Whether this process has installed the fence on the node's bridges.
     fenced: tokio::sync::Mutex<bool>,
+    /// Whether a container's exposed ports are published on loopback: off Linux,
+    /// where the node cannot dial the bridge.
+    publish_ports: bool,
 }
 
 /// What the runtime told this module about the node: set once at start.
@@ -1471,6 +1474,7 @@ impl ContainerEngine {
             cells: Mutex::new(HashMap::new()),
             networks: tokio::sync::Mutex::new(None),
             fenced: tokio::sync::Mutex::new(false),
+            publish_ports: !cfg!(target_os = "linux"),
         };
         engine.reap().await?;
         // Only an engine that connected has a worker: a failed connect is not
@@ -1493,6 +1497,39 @@ impl ContainerEngine {
             }
         }
         Ok(())
+    }
+
+    /// The image's exposed TCP ports, from the engine's image inspect. Empty,
+    /// not an error, when the inspect fails or the image exposes nothing: the
+    /// container then publishes nothing, which `PublishAllPorts` did for such an
+    /// image, and it still starts. A failed inspect is logged.
+    async fn image_exposed_ports(&self, image: &str) -> Vec<u16> {
+        let reply = match self
+            .docker
+            .call("GET", &format!("/images/{image}/json"), None)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!(image, %error, "image inspect failed; no container port is published");
+                return Vec::new();
+            }
+        };
+        if !reply.status.is_success() {
+            tracing::warn!(
+                image,
+                status = %reply.status,
+                "image inspect was refused; no container port is published"
+            );
+            return Vec::new();
+        }
+        match reply.json() {
+            Ok(inspect) => exposed_tcp_ports(&inspect),
+            Err(error) => {
+                tracing::warn!(image, %error, "image inspect is not JSON; no container port is published");
+                Vec::new()
+            }
+        }
     }
 
     /// Make the class's image present in the engine, loading it from the
@@ -2206,9 +2243,18 @@ impl ContainerEngine {
         // daemon's seccomp profile, and a process ceiling. What a class
         // legitimately needs beyond this is a config question for later,
         // not a default. The kernel boundary itself is the runtime's.
+        // Off Linux the node reaches a container only through published ports.
+        // `PublishAllPorts` binds them on every interface of the machine, so the
+        // image's exposed TCP ports are published explicitly on loopback, the
+        // daemon still choosing the host port. Linux publishes nothing.
+        let exposed_ports = if self.publish_ports {
+            self.image_exposed_ports(&image).await
+        } else {
+            Vec::new()
+        };
         let mut host_config = json!({
             "NetworkMode": if offline { &internal } else { &open },
-            "PublishAllPorts": !cfg!(target_os = "linux"),
+            "PublishAllPorts": false,
             "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges"],
             "PidsLimit": PIDS_LIMIT,
@@ -2218,6 +2264,9 @@ impl ContainerEngine {
             // fork bomb left exactly these behind.
             "Init": true,
         });
+        if self.publish_ports {
+            host_config["PortBindings"] = Value::Object(loopback_port_bindings(&exposed_ports));
+        }
         // A class can name its own runtime, else the node default. A class
         // that needs isolation names `runsc`, and the node's daemon must
         // have it or the start fails, so the class runs only where its
@@ -3194,6 +3243,41 @@ mod endpoint_tests {
     }
 }
 
+/// The image's exposed TCP ports from an image-inspect body
+/// (`Config.ExposedPorts`, keys such as `"8080/tcp"`). UDP entries are ignored,
+/// as the node only dials TCP, and a key that does not parse is skipped.
+fn exposed_tcp_ports(inspect: &Value) -> Vec<u16> {
+    inspect
+        .pointer("/Config/ExposedPorts")
+        .and_then(Value::as_object)
+        .map(|ports| {
+            ports
+                .keys()
+                .filter_map(|key| {
+                    key.strip_suffix("/tcp")?
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port != 0)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Bindings that publish each port on loopback. An empty `HostPort` leaves the
+/// choice of host port to the daemon, as `PublishAllPorts` did.
+fn loopback_port_bindings(ports: &[u16]) -> serde_json::Map<String, Value> {
+    ports
+        .iter()
+        .map(|port| {
+            (
+                format!("{port}/tcp"),
+                json!([{ "HostIp": "127.0.0.1", "HostPort": "" }]),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod image_tests {
     use super::*;
@@ -3210,6 +3294,25 @@ mod image_tests {
             max_instances: None,
             runtime: None,
         }
+    }
+
+    #[test]
+    fn exposed_ports_are_the_tcp_ones_that_parse() {
+        let inspect = json!({ "Config": { "ExposedPorts": {
+            "3000/tcp": {}, "53/udp": {}, "not-a-port/tcp": {}, "0/tcp": {}, "70000/tcp": {},
+        } } });
+        assert_eq!(exposed_tcp_ports(&inspect), vec![3000]);
+        assert!(exposed_tcp_ports(&json!({})).is_empty());
+        assert!(exposed_tcp_ports(&json!({ "Config": {} })).is_empty());
+    }
+
+    #[test]
+    fn a_port_is_published_on_loopback_with_a_host_port_the_daemon_picks() {
+        assert_eq!(
+            Value::Object(loopback_port_bindings(&[3000])),
+            json!({ "3000/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }] })
+        );
+        assert!(loopback_port_bindings(&[]).is_empty());
     }
 
     #[test]
@@ -3864,6 +3967,12 @@ mod engine_tests {
     }
 
     fn rig(lifecycle: Duration) -> Rig {
+        rig_publishing(lifecycle, !cfg!(target_os = "linux"))
+    }
+
+    /// A rig whose engine publishes exposed ports (or not) whatever the
+    /// platform, so the Linux build can see what the other platforms send.
+    fn rig_publishing(lifecycle: Duration, publish_ports: bool) -> Rig {
         let runtime = asyncrt::install_test_host_runtime();
         *FENCE_IMAGE.write().unwrap() = Some("celld-fence:test".to_string());
         let dir = tempfile::tempdir().unwrap();
@@ -3871,7 +3980,7 @@ mod engine_tests {
             let fake = FakeEngine::start().await;
             let docker =
                 Docker::new(fake.socket()).with_timeouts(crate::docker::CONTROL_TIMEOUT, lifecycle);
-            let engine = ContainerEngine::connect(
+            let mut engine = ContainerEngine::connect(
                 docker,
                 "test-node".to_string(),
                 None,
@@ -3882,6 +3991,7 @@ mod engine_tests {
             )
             .await
             .unwrap();
+            engine.publish_ports = publish_ports;
             (fake, Arc::new(engine))
         });
         Rig {
@@ -3896,6 +4006,15 @@ mod engine_tests {
         /// A handle for the cell, as `attach` makes it, or the one that is
         /// there.
         fn cell(&self, scope: &str) -> Arc<CellContainer> {
+            self.cell_with_images(scope, BTreeMap::new())
+        }
+
+        /// [`Self::cell`] of a class that also names `images`.
+        fn cell_with_images(
+            &self,
+            scope: &str,
+            images: BTreeMap<String, String>,
+        ) -> Arc<CellContainer> {
             let mut cells = self.engine.cells.lock().unwrap();
             cells
                 .entry(scope.to_string())
@@ -3906,7 +4025,7 @@ mod engine_tests {
                         spec: Arc::new(ContainerSpec {
                             class_name: "Runner".to_string(),
                             image: "celld-image:test".to_string(),
-                            images: BTreeMap::new(),
+                            images,
                             instance_type: None,
                             max_instances: None,
                             runtime: None,
@@ -3957,6 +4076,71 @@ mod engine_tests {
             self.runtime
                 .block_on(async { tokio::time::sleep(Duration::from_millis(3500)).await });
         }
+    }
+
+    /// A container's exposed ports are reachable from the host only where the
+    /// node cannot dial the bridge. They are published on loopback there, never
+    /// on the interfaces of the machine, and nowhere on Linux.
+    #[test]
+    fn published_ports_are_bound_on_loopback_only() {
+        let rig = rig(crate::docker::LIFECYCLE_TIMEOUT);
+        rig.fake.expose_ports(&["8080/tcp", "3000/tcp", "53/udp"]);
+        let cell = rig.cell("Runner:ports");
+        rig.start(&cell);
+        let host = rig.fake.created()[0]["HostConfig"].clone();
+        assert_eq!(host["PublishAllPorts"], json!(false), "{host}");
+        if cfg!(target_os = "linux") {
+            assert!(host.get("PortBindings").is_none(), "{host}");
+        } else {
+            assert_eq!(
+                host["PortBindings"],
+                json!({
+                    "3000/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }],
+                    "8080/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }],
+                }),
+                "{host}"
+            );
+        }
+    }
+
+    /// The ports published are those of the image the start chose, which a
+    /// class can name per start, not those of the class's default image.
+    #[test]
+    fn the_ports_published_are_those_of_the_image_the_start_chose() {
+        let rig = rig_publishing(crate::docker::LIFECYCLE_TIMEOUT, true);
+        rig.fake.expose_ports_of("celld-image:test", &["8080/tcp"]);
+        rig.fake.expose_ports_of("celld-image:other", &["9090/tcp"]);
+        let images = BTreeMap::from([("other".to_string(), "celld-image:other".to_string())]);
+        let published = |scope: &str, image: Option<&str>| {
+            let cell = rig.cell_with_images(scope, images.clone());
+            let run = cell.begin_run();
+            rig.runtime
+                .block_on(rig.engine.start(&cell, run, Rig::params(image)))
+                .unwrap();
+            let host = rig.fake.created().last().unwrap()["HostConfig"].clone();
+            host["PortBindings"]
+                .as_object()
+                .map(|ports| ports.keys().cloned().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            published("Runner:default", None),
+            Some(vec!["8080/tcp".to_string()])
+        );
+        assert_eq!(
+            published("Runner:named", Some("other")),
+            Some(vec!["9090/tcp".to_string()])
+        );
+    }
+
+    /// Where the node does not publish ports it does not ask for them.
+    #[test]
+    fn no_port_is_published_where_the_node_can_dial_the_bridge() {
+        let rig = rig_publishing(crate::docker::LIFECYCLE_TIMEOUT, false);
+        rig.fake.expose_ports(&["8080/tcp"]);
+        let cell = rig.cell("Runner:bridge");
+        rig.start(&cell);
+        let host = rig.fake.created()[0]["HostConfig"].clone();
+        assert!(host.get("PortBindings").is_none(), "{host}");
     }
 
     // A stop whose destroy is still in the engine when the object starts the
@@ -4921,6 +5105,7 @@ mod sweep_tests {
             cells: Mutex::new(HashMap::new()),
             networks: tokio::sync::Mutex::new(None),
             fenced: tokio::sync::Mutex::new(false),
+            publish_ports: !cfg!(target_os = "linux"),
             removals: Arc::new(Removals::new(Duration::from_secs(1))),
         });
         let spec = Arc::new(ContainerSpec {
