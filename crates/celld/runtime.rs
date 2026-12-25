@@ -2461,7 +2461,15 @@ async fn drive_worker(
                 }
                 Wake::Expired => {
                     let bounded = entry.lingering_left(budget).is_some();
+                    // The client is told the event failed, so a call of it that
+                    // has not started must not run later: it would run twice
+                    // when the client retries.
+                    let waiting = entry.has_keep_alive();
                     entry.time_out(budget);
+                    if waiting {
+                        slot.turn(|worker| worker.turn_end_place_waits(&entry))
+                            .await;
+                    }
                     // An event the budget bounds ends with it: its sockets are
                     // closed, as when an event retires, and the work that lives
                     // as long as the event is dropped.

@@ -369,7 +369,8 @@ async fn an_answered_event_queued_for_its_place_ends_at_its_budget() {
 }
 
 /// The event is resumed in the holder's own turn, which makes its call there.
-/// It is still the event that ends at its budget, and the holder is not.
+/// The call is counted on the event that made it, so that event ends at its
+/// budget and the holder, whose turn drives the call, does not.
 #[tokio::test]
 async fn an_event_resumed_by_the_holder_and_queued_for_its_place_ends_at_its_budget() {
     assert_a_queued_event_ends_at_its_budget("", true).await;
