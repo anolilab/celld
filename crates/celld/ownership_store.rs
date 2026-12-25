@@ -253,6 +253,12 @@ struct MemberCap {
 /// How long a refreshed answer about a member may be used at ship time.
 const MEMBER_CAP_FRESH_MS: u64 = 5_000;
 
+/// How long after the last need for a member's answer the refresh keeps reading:
+/// a grant that was asked, or a round that wanted to carry marks. As long as an
+/// answer may be used, so a burst of grants finds the answers kept fresh, and no
+/// longer: a node that grants nothing reads nothing.
+const MEMBER_CAP_KEEP_WARM_MS: u64 = 5_000;
+
 /// The longest one lease read of the refresh may take.
 const MEMBER_CAP_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -286,6 +292,24 @@ fn lease_format(lease: &NodeLeaseWire, now: u64) -> u32 {
         return 0;
     }
     lease.session.as_ref().map_or(0, |session| session.format)
+}
+
+/// Whether the refresh of the members' answers has anything to read: a mark
+/// waits, or the answers were last needed (`need`, 0 for never) within
+/// [`MEMBER_CAP_KEEP_WARM_MS`] of `now`.
+fn member_caps_wanted(need: u64, now: u64, mark_waiting: bool) -> bool {
+    mark_waiting || (need != 0 && now.saturating_sub(need) <= MEMBER_CAP_KEEP_WARM_MS)
+}
+
+/// What a read of a member's lease, begun at `read_ms`, says about marks.
+fn member_cap(lease: &NodeLeaseWire, wall: u64, read_ms: u64) -> MemberCap {
+    MemberCap {
+        generation: lease.generation.clone(),
+        capable: lease_capable(lease, wall),
+        format: lease_format(lease, wall),
+        read_ms,
+        expires_ms: lease.expires_ms,
+    }
 }
 
 /// The lowest session format among the live leases, and whether the leases were
@@ -974,7 +998,12 @@ pub struct BucketOwnership {
     /// generation (the identity of the lease), whether it can read marks, when
     /// it was read and when it expires. Consulted at ship time; never filled
     /// there.
-    member_caps: std::sync::Mutex<std::collections::HashMap<String, MemberCap>>,
+    member_caps: Arc<std::sync::Mutex<std::collections::HashMap<String, MemberCap>>>,
+    /// When (monotonic ms, 0 for never) the answers of the members were last
+    /// needed: by a grant that asked whether its ensemble can prove a mark, or by
+    /// a round of the ship loop that had marks to carry. The refresh reads only
+    /// while that is recent or a mark waits.
+    cap_need: std::sync::atomic::AtomicU64,
     /// The members of rounds that the ship loop asked about, so that the refresh
     /// reads their leases too.
     wanted_members: std::sync::Mutex<std::collections::BTreeSet<String>>,
@@ -1256,7 +1285,8 @@ impl BucketOwnership {
             marks_gate: marks_gate.clone(),
             marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
-            member_caps: std::sync::Mutex::default(),
+            member_caps: Arc::default(),
+            cap_need: std::sync::atomic::AtomicU64::new(0),
             wanted_members: std::sync::Mutex::default(),
             #[cfg(test)]
             lease_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
@@ -2277,7 +2307,10 @@ impl BucketOwnership {
     /// lease answers for the very process that the round goes to (the lease's
     /// generation is the member's), `None` when any member has no fresh answer or
     /// another process holds its name now. Reads nothing: the answers come from
-    /// [`Self::refresh_member_capability`], which runs off the ship path.
+    /// [`Self::refresh_member_capability`] and from the read that decides a grant
+    /// ([`Self::start_marks_read`]), which both run off the ship path. A round that
+    /// finds none after an idle spell goes without its marks, and whoever queued
+    /// one asks again, as a grant does.
     ///
     /// The members must advertise at least `min_format`.
     pub fn members_cached_at(&self, members: &[(String, String)], min_format: u32) -> Option<bool> {
@@ -2286,6 +2319,8 @@ impl BucketOwnership {
             wanted.extend(members.iter().map(|(node, _)| node.clone()));
         }
         let now = crate::asyncrt::mono_ms();
+        self.cap_need
+            .store(now.max(1), std::sync::atomic::Ordering::Relaxed);
         let wall = now_ms();
         let caps = self.member_caps.lock().unwrap();
         let mut all_capable = true;
@@ -2306,7 +2341,24 @@ impl BucketOwnership {
     /// asked about, together, each under a bound, and keep what they say. Run
     /// periodically by a task of its own, so the ship loop never waits on the
     /// bucket for it.
+    ///
+    /// It reads only while the answers are wanted: a grant asked within
+    /// [`MEMBER_CAP_KEEP_WARM_MS`], a round that had marks to carry, or a mark that
+    /// waits now. A node that grants nothing reads nothing. A grant after an idle
+    /// spell needs no read of this task: the read that decides it
+    /// ([`Self::start_marks_read`]) leaves the members' answers here, as fresh as
+    /// it is itself.
     pub async fn refresh_member_capability(&self) {
+        self.refresh_member_capability_for(crate::session::marks_pending())
+            .await;
+    }
+
+    /// [`Self::refresh_member_capability`], told whether a mark waits.
+    async fn refresh_member_capability_for(&self, mark_waiting: bool) {
+        let need = self.cap_need.load(std::sync::atomic::Ordering::Relaxed);
+        if !member_caps_wanted(need, crate::asyncrt::mono_ms(), mark_waiting) {
+            return;
+        }
         let mut nodes: std::collections::BTreeSet<String> =
             self.wanted_members.lock().unwrap().clone();
         if let Some(log) = &self.own_log.lock().unwrap().1 {
@@ -2328,16 +2380,7 @@ impl BucketOwnership {
             let mut caps = self.member_caps.lock().unwrap();
             match read {
                 Ok(Ok(Some(lease))) => {
-                    caps.insert(
-                        node,
-                        MemberCap {
-                            generation: lease.generation.clone(),
-                            capable: lease_capable(&lease, wall),
-                            format: lease_format(&lease, wall),
-                            read_ms: crate::asyncrt::mono_ms(),
-                            expires_ms: lease.expires_ms,
-                        },
-                    );
+                    caps.insert(node, member_cap(&lease, wall, crate::asyncrt::mono_ms()));
                 }
                 // A lease that is gone, or a read that failed or timed out, leaves
                 // no fresh answer: what was kept goes stale.
@@ -2364,6 +2407,10 @@ impl BucketOwnership {
         if ensemble.is_empty() {
             return false;
         }
+        self.cap_need.store(
+            crate::asyncrt::mono_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let ensemble = ensemble.to_vec();
         let kept = || {
             let now = crate::asyncrt::mono_ms();
@@ -2405,10 +2452,11 @@ impl BucketOwnership {
     /// own. Every member must advertise the format and be live. The answer is
     /// kept for a few seconds, but never past the soonest expiry it saw.
     fn start_marks_read(&self, seq: u64, ensemble: Vec<String>) {
-        let (bucket, marks, reads) = (
+        let (bucket, marks, reads, caps) = (
             self.bucket.clone(),
             self.marks.clone(),
             self.lease_reads.clone(),
+            self.member_caps.clone(),
         );
         #[cfg(test)]
         let delay = *self.lease_read_delay.lock().unwrap();
@@ -2433,7 +2481,15 @@ impl BucketOwnership {
                 match crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read).await {
                     Ok(leases) => {
                         let (mut allowed, mut soonest, mut real) = (true, u64::MAX, true);
-                        for lease in leases {
+                        for (member, lease) in ensemble.iter().zip(leases) {
+                            // The answers that these reads gave are what the ship
+                            // loop needs for the round that carries the mark, so
+                            // the members' leases are not read a second time for it.
+                            if let Ok(Some(lease)) = &lease {
+                                caps.lock()
+                                    .unwrap()
+                                    .insert(member.clone(), member_cap(lease, wall, began));
+                            }
                             match lease {
                                 Ok(Some(lease)) if lease_capable(&lease, wall) => {
                                     soonest = soonest.min(lease.expires_ms);
@@ -3899,6 +3955,62 @@ mod grant_tests {
             ownership.members_cached_at(&members(&["m"]), LEAVE_FORMAT),
             Some(true)
         );
+    }
+
+    /// A node that asks for no grant reads no lease for the members' answers, and
+    /// the read that decides a grant leaves those answers fresh, so the first
+    /// grant after an idle spell needs no read of the refresh.
+    #[tokio::test]
+    async fn the_members_answers_are_read_only_while_a_grant_wants_them() {
+        let (_dir, bucket, ownership) = world();
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        let members = vec![("m".to_string(), "k".to_string())];
+        // Idle: nothing was asked, so the refresh reads nothing and no answer is kept.
+        ownership.refresh_member_capability_for(false).await;
+        assert!(ownership.member_caps.lock().unwrap().is_empty());
+        // A grant is decided: its own read leaves the member's answer.
+        assert!(ownership.members_read_marks(&["m".to_string()]).await);
+        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
+        // The grant alone wakes the refresh, which goes on reading for a while. No
+        // round has asked yet: that would wake it as well.
+        ownership.member_caps.lock().unwrap().clear();
+        ownership.refresh_member_capability_for(false).await;
+        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
+        // A round that carries the mark finds the answer.
+        assert_eq!(
+            ownership.members_cached_at(&members, SESSION_FORMAT),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_refresh_goes_quiet_once_nothing_has_asked_for_a_while() {
+        let ago = MEMBER_CAP_KEEP_WARM_MS;
+        assert!(!member_caps_wanted(0, 1_000_000, false), "never asked");
+        assert!(
+            member_caps_wanted(999_000, 1_000_000, false),
+            "asked lately"
+        );
+        assert!(member_caps_wanted(1_000_000 - ago, 1_000_000, false));
+        assert!(!member_caps_wanted(1_000_000 - ago - 1, 1_000_000, false));
+        assert!(member_caps_wanted(0, 1_000_000, true), "a mark waits");
     }
 
     /// An ensemble member whose lease has expired cannot prove a mark, however
