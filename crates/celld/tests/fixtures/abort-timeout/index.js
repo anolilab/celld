@@ -1,0 +1,138 @@
+import { DurableObject } from "cloudflare:workers";
+
+const HOUR = 60 * 60 * 1000;
+
+// How long each signal below lives. The event that makes it answers in a few
+// milliseconds, so it has ended long before the signal fires.
+const SHORT = 1000;
+
+const aborted = (signal) =>
+  signal.aborted
+    ? Promise.resolve()
+    : new Promise((resolve) => signal.addEventListener("abort", resolve));
+
+// An object that makes `AbortSignal.timeout` signals in one call and uses them
+// in another, or leaves them behind.
+export class Holder extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    // Made when the object is built, by the event that first reaches it.
+    this.constructorSignal = AbortSignal.timeout(SHORT);
+    this.fired = false;
+    this.received = "none";
+  }
+
+  // Called by another object: waits for the signal in `waitUntil` work.
+  receive(signal) {
+    this.ctx.waitUntil(
+      aborted(signal).then(() => {
+        this.received = "aborted";
+      }),
+    );
+    return "waiting";
+  }
+
+  state() {
+    return this.received;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    switch (url.pathname) {
+      case "/touch":
+        return new Response("touched");
+      // A signal made in the constructor, awaited by a later call.
+      case "/constructor-signal":
+        await aborted(this.constructorSignal);
+        return new Response("aborted");
+      // A signal one call stores on `this` and the next one awaits.
+      case "/store":
+        this.stored = AbortSignal.timeout(SHORT);
+        return new Response("stored");
+      case "/await-stored":
+        await aborted(this.stored);
+        return new Response("aborted");
+      // The same stored signal, handed to `fetch` by the next call.
+      case "/fetch-stored": {
+        try {
+          await fetch(url.searchParams.get("target"), { signal: this.stored });
+          return new Response("answered");
+        } catch (error) {
+          return new Response(error.name);
+        }
+      }
+      // An accepted WebSocket that a timeout listener closes.
+      case "/socket": {
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept();
+        if (url.searchParams.get("listener") === "1") {
+          server.addEventListener("message", () => {});
+        }
+        AbortSignal.timeout(SHORT).addEventListener("abort", () => {
+          server.close(1000, "timeout");
+        });
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      // A listener left behind after the reply that updates object state.
+      case "/leave-listener":
+        AbortSignal.timeout(SHORT).addEventListener("abort", () => {
+          this.fired = true;
+        });
+        return new Response("armed");
+      case "/fired":
+        return new Response(String(this.fired));
+      // Sends a signal to another object and does not wait for the call.
+      case "/send-signal": {
+        const receiver = this.env.HOLDER.get(this.env.HOLDER.idFromName("receiver"));
+        receiver.receive(AbortSignal.timeout(SHORT)).catch(() => {});
+        return new Response("sent");
+      }
+      case "/received":
+        return new Response(this.received);
+      // A signal that nothing waits on.
+      case "/bare":
+        AbortSignal.timeout(HOUR);
+        return new Response("armed");
+      default:
+        return new Response("not found", { status: 404 });
+    }
+  }
+}
+
+const holder = (env, name) => env.HOLDER.get(env.HOLDER.idFromName(name));
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const [, route, name] = url.pathname.split("/");
+    switch (route) {
+      case "__ready":
+        return new Response("ready");
+      // Something that answers only when it is aborted.
+      case "slow":
+        await new Promise((resolve) => setTimeout(resolve, 20000));
+        return new Response("late");
+      case "socket": {
+        const response = await holder(env, name).fetch(
+          new Request(`http://do/socket?listener=${url.searchParams.get("listener")}`, {
+            headers: { Upgrade: "websocket" },
+          }),
+        );
+        const socket = response.webSocket;
+        socket.accept();
+        return new Response(
+          await Promise.race([
+            new Promise((resolve) => socket.addEventListener("close", () => resolve("closed"))),
+            new Promise((resolve) => setTimeout(() => resolve("open"), 8000)),
+          ]),
+        );
+      }
+      case "fetch-stored":
+        return holder(env, name).fetch(
+          new Request(`http://do/fetch-stored?target=${encodeURIComponent(`${url.origin}/slow/x`)}`),
+        );
+      default:
+        return holder(env, name).fetch(new Request(`http://do/${route}`));
+    }
+  },
+};
