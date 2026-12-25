@@ -116,18 +116,23 @@ wake, advances the epoch, so an epoch never has two writers.
 The record is `cells/<cell>/own.json`. celld never deletes it, and it must stay
 in the bucket for the life of the cell. The first claim also leaves a second
 trace, after the record and before the cell runs: a claim marker,
-`cells/<cell>/ltx/claim.json`. celld never changes or deletes it. The record and
-the marker carry the same nonce, and a node whose marker write finds another
-nonce does not run the cell. `storage_counters.claim_marker` in `/state` counts the
-markers that the node wrote, finished for another node, backfilled, read and refused.
-Two kinds of claim have no marker, because the
-minting session's chunk under `fleet/sessions/` is their trace: an id that a
-`CELLD_LAZY_BIRTH=read` session granted, and a claim that is entered in the
-chunk's taken table. A missing record next to a marker or LTX under
-`cells/<cell>/ltx/` means that the record was lost, for example to a manual
-deletion. celld then refuses to acquire the cell, because a new record at epoch 1
-would start it with an empty database. Each request that must read the record,
-to acquire the cell or to find its owner, fails, and the node writes
+`cells/<cell>/ltx/claim.json`. celld never changes or deletes it. The record of a
+first claim and its marker carry the same nonce, and a node whose first claim
+finds a marker with another nonce does not run the cell. A later claim replaces
+the nonce in the record with `marked`. `storage_counters.claim_marker` in `/state`
+counts the markers that the node wrote at a first claim, the ones it finished for
+a claim that had stopped, the backfills, the backfills that failed, the marker
+reads, and the refusals because a marker held another claim. A refusal because
+the record is missing is not in this count.
+
+Two kinds of first claim write no marker, because the minting session's chunk
+under `fleet/sessions/` is their trace: an id that a `CELLD_LAZY_BIRTH=read`
+session granted, and a claim that is entered in the chunk's taken table. A later
+claim of such a cell can still write one. A missing record next to a marker or
+LTX under `cells/<cell>/ltx/` means that the record was lost, for example to a
+manual deletion. celld then refuses to acquire the cell, because a new record at
+epoch 1 would start it with an empty database. Each request that must read the
+record, to acquire the cell or to find its owner, fails, and the node writes
 `celld ownership record lost` to stderr. The node then refuses the cell for 10
 seconds without a bucket request, so it writes the line at most once in that
 interval. A node that still serves the cell keeps serving it and keeps writing
@@ -135,6 +140,10 @@ LTX until it stops. That node cannot acknowledge a write that a bucket proof
 covers, because the record no longer names it, so the write fails and the node
 writes `celld output gate` to stderr. With `CELLD_DURABILITY=bucket`, every
 write takes a bucket proof.
+
+A record can also be present and refused: when the marker holds another claim,
+the line is `celld ownership record lost: <cell>: the claim marker holds another
+claim`. The repair below applies, and it replaces that record.
 
 celld cannot detect the loss while the cell has no trace: no marker, no entry in
 a session's chunk, and no LTX. That is so when the marker was lost with the
@@ -146,19 +155,25 @@ either node acknowledged after the loss can be overwritten. The protection is
 to never delete an object under `cells/`. While a node of a build that writes no
 marker is live, its own claims have this gap.
 
+After an upgrade from a build that writes no marker, the next claim of each
+existing cell writes its marker: one more PUT per cell, once. If that PUT fails
+or takes longer than 5 seconds, the claim goes on without `marked`, the node logs
+it once for the cell and counts it as `backfill_failed`, and the next claim tries
+again. A healthy cell keeps serving. A first claim does not go on without its
+marker: it fails, and the read that settles it finishes the marker.
+
 An older build also drops what a newer one wrote. It reads a record without
 `claim` and `marked`, and the record that it writes over one has neither. If the
 marker of that cell named another claim, so that a newer node had refused the
 cell, a newer node that claims the record the older build wrote takes the marker
 that is there as the trace of the claim, writes `marked`, and the refusal is
-gone. Do not run an older build against a cell that celld refused, and finish
-the rollout before the repair below is needed.
+gone. An older build does not compare the nonces, so it can also run such a cell
+at once. Repair every refused cell before you start an older build in the fleet.
 
-A claim that was never used can be refused too. A node writes the record and
-then the marker, and the cell runs only after both. If the node stops there and
-the record is lost, the cell has a marker and no LTX, and celld refuses it,
-although nothing was ever written to it. The repair below applies: with no
-`e<epoch>` prefix, the released record is at epoch 1048576.
+If the cell never writes and the record is lost, the cell has a marker and no
+LTX, and celld refuses it, although it holds no data. A node writes the record
+and then the marker, and the cell runs only after both. The repair below applies:
+with no `e<epoch>` prefix, the released record is at epoch 1048576.
 
 To restore the cell, first stop each node that served the cell with SIGTERM, not
 with `POST /shutdown?handoff=preserve`. A preserved restart resumes its cells
