@@ -1348,11 +1348,15 @@ impl BucketOwnership {
     /// claim writes the ownership record first, so LTX proves that a record
     /// existed before the listing. So does the marker, which a first claim
     /// writes after its record. One listing of at most two objects answers: the
-    /// marker sorts before every epoch prefix.
+    /// marker sorts before every epoch prefix, and the first other object ends it.
     pub async fn ltx_listing(&self, cell: &str) -> anyhow::Result<Listing> {
+        // The first object that is not the marker answers, so a cell with LTX
+        // takes one name of the listing, as it did before the marker.
         let names = self
             .bucket
-            .list_head(&format!("cells/{cell}/ltx"), 2)
+            .list_names(&format!("cells/{cell}/ltx"), 2, |name| {
+                name != claim_marker::MARKER_NAME
+            })
             .await?;
         Ok(Listing::classify(names.iter().map(String::as_str)))
     }

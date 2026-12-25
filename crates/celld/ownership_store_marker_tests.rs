@@ -13,6 +13,7 @@ use crate::bucket::{Bucket, StorageBackend};
 use crate::cell_directory_runs::testing::Counting;
 use crate::session::{Mode, Session};
 use celld_logic::Failure;
+use object_store::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 
 const MINE: &str = "node-a";
@@ -21,8 +22,150 @@ const CELL: &str = "c";
 
 struct Rig {
     counting: Arc<Counting>,
+    shaped: Arc<Shaped>,
     bucket: Bucket,
     _dir: tempfile::TempDir,
+}
+
+/// The counting store, which can also fail a request, apply a write and then fail
+/// it, count the names a listing hands out, and change an object as a listing
+/// starts. It does nothing of this until a test asks.
+#[derive(Debug)]
+struct Shaped {
+    inner: Arc<Counting>,
+    /// The next read of a key that ends so fails.
+    fail_get: std::sync::Mutex<Vec<String>>,
+    /// The next write of a key that ends so fails, applied or not.
+    fail_put: std::sync::Mutex<Vec<String>>,
+    put_applies_then_fails: std::sync::atomic::AtomicBool,
+    /// Names that listings handed out.
+    pulled: Arc<std::sync::atomic::AtomicUsize>,
+    /// An object written every time a listing under `.../ltx` starts.
+    churn: std::sync::Mutex<Option<(String, String)>>,
+}
+
+impl std::fmt::Display for Shaped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.inner, formatter)
+    }
+}
+
+fn injected() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "shaped",
+        source: "injected".into(),
+    }
+}
+
+fn take_match(list: &std::sync::Mutex<Vec<String>>, location: &Path) -> bool {
+    let mut list = list.lock().unwrap();
+    match list
+        .iter()
+        .position(|suffix| location.as_ref().ends_with(suffix.as_str()))
+    {
+        Some(index) => {
+            list.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for Shaped {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if take_match(&self.fail_put, location) {
+            if self.put_applies_then_fails.load(SeqCst) {
+                self.inner.put_opts(location, payload, options).await?;
+            }
+            return Err(injected());
+        }
+        self.inner.put_opts(location, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if take_match(&self.fail_get, location) {
+            return Err(injected());
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        use object_store::ObjectStoreExt as _;
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        let churn = prefix
+            .as_ref()
+            .filter(|prefix| prefix.as_ref().ends_with("/ltx"))
+            .and_then(|_| self.churn.lock().unwrap().clone());
+        // The names are counted where the caller pulls them.
+        let pulled = self.pulled.clone();
+        futures_util::stream::once(async move {
+            if let Some((key, body)) = churn {
+                let _ = inner.put(&Path::from(key), body.into_bytes().into()).await;
+            }
+            inner.list(prefix.as_ref())
+        })
+        .flatten()
+        .inspect(move |_| {
+            pulled.fetch_add(1, SeqCst);
+        })
+        .boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
 }
 
 fn rig() -> Rig {
@@ -34,11 +177,20 @@ fn rig_at(prefix: &str) -> Rig {
     crate::asyncrt::install_test_host_runtime();
     let dir = tempfile::tempdir().unwrap();
     let counting = Arc::new(Counting::default());
+    let shaped = Arc::new(Shaped {
+        inner: counting.clone(),
+        fail_get: Default::default(),
+        fail_put: Default::default(),
+        put_applies_then_fails: Default::default(),
+        pulled: Default::default(),
+        churn: Default::default(),
+    });
     let local =
         Arc::new(crate::local_store::LocalStore::open(dir.path().join("db.sqlite")).unwrap());
-    let bucket = Bucket::for_test(counting.clone(), local, prefix, StorageBackend::Local);
+    let bucket = Bucket::for_test(shaped.clone(), local, prefix, StorageBackend::Local);
     Rig {
         counting,
+        shaped,
         bucket,
         _dir: dir,
     }
@@ -180,6 +332,36 @@ async fn any_object_but_the_marker_counts_as_ltx() {
         bucket_of(&node).ltx_listing(CELL).await.unwrap(),
         Listing::Ltx
     );
+}
+
+/// The first object that is not the marker answers: a cell with LTX takes one name
+/// of the listing, as before the marker, so a store that hands out one key at a
+/// time is not asked for another page.
+#[tokio::test]
+async fn the_listing_takes_no_more_names_than_it_needs() {
+    let rig = rig();
+    let node = rig.node(MINE);
+    let bucket = bucket_of(&node);
+    let pulled = |rig: &Rig| rig.shaped.pulled.swap(0, SeqCst);
+
+    rig.ltx().await;
+    rig.put("cells/c/ltx/e1/0000/0002-0002.ltx", "ltx").await;
+    pulled(&rig);
+    assert_eq!(bucket.ltx_listing(CELL).await.unwrap(), Listing::Ltx);
+    assert_eq!(pulled(&rig), 1, "LTX: one name");
+
+    rig.marker("n1").await;
+    assert_eq!(bucket.ltx_listing(CELL).await.unwrap(), Listing::Ltx);
+    assert_eq!(pulled(&rig), 2, "the marker, then the first other name");
+
+    let only = self::rig();
+    only.marker("n1").await;
+    let node = only.node(MINE);
+    assert_eq!(
+        bucket_of(&node).ltx_listing(CELL).await.unwrap(),
+        Listing::MarkerOnly
+    );
+    assert_eq!(pulled(&only), 1, "the marker is all there is");
 }
 
 // ---- no request in normal operation ----
@@ -408,6 +590,122 @@ async fn a_claim_whose_record_was_not_read_here_reads_it_and_is_lost_if_it_chang
         .unwrap();
     assert!(matches!(lost, CasOutcome::Rejected));
     assert_eq!(rig.record_text().await["epoch"], 2);
+}
+
+// ---- requests that fail ----
+
+/// Read the record of a cell that another node holds, for a claim over it.
+async fn read_theirs(rig: &Rig, body: &str) -> (Ownership, String) {
+    rig.record(body).await;
+    let node = rig.node(MINE);
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    (node, record.etag)
+}
+
+const THEIR_CLAIM: &str = r#"{"node":"node-b","epoch":1,"claim":"n1"}"#;
+
+#[tokio::test]
+async fn a_failed_read_of_the_marker_fails_the_claim_and_writes_nothing() {
+    let rig = rig();
+    let (node, etag) = read_theirs(&rig, THEIR_CLAIM).await;
+    rig.shaped
+        .fail_get
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    let claim = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(etag.clone()), 2)
+        .await;
+    assert!(claim.is_err());
+    assert_eq!(rig.text(OWN).await.as_deref(), Some(THEIR_CLAIM));
+    assert!(rig.marker_nonce().await.is_none());
+    assert!(
+        !bucket_of(&node).lost_record_held(CELL, crate::asyncrt::mono_ms()),
+        "nothing is known to be lost, so nothing is held"
+    );
+    // The read that settles it, and the claim again, go through.
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    let outcome = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 2)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Applied));
+    assert_eq!(rig.record_text().await["marked"], true);
+    assert_eq!(rig.marker_nonce().await.as_deref(), Some("n1"));
+}
+
+#[tokio::test]
+async fn a_failed_write_of_the_marker_fails_the_claim_and_leaves_the_record() {
+    let rig = rig();
+    let (node, etag) = read_theirs(&rig, THEIR_CLAIM).await;
+    rig.shaped
+        .fail_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    let claim = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(etag), 2)
+        .await;
+    assert!(claim.is_err());
+    assert_eq!(rig.text(OWN).await.as_deref(), Some(THEIR_CLAIM));
+    assert!(rig.marker_nonce().await.is_none(), "it did not apply");
+    assert!(!bucket_of(&node).lost_record_held(CELL, crate::asyncrt::mono_ms()));
+}
+
+/// The marker was written and its answer was an error: the next check finds it
+/// and compares it, and does not write it again.
+#[tokio::test]
+async fn a_write_of_the_marker_that_applied_and_answered_with_an_error_is_found_next_time() {
+    let rig = rig();
+    let (node, etag) = read_theirs(&rig, THEIR_CLAIM).await;
+    rig.shaped
+        .fail_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    rig.shaped.put_applies_then_fails.store(true, SeqCst);
+    let claim = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(etag), 2)
+        .await;
+    assert!(claim.is_err());
+    assert_eq!(rig.marker_nonce().await.as_deref(), Some("n1"), "it landed");
+    assert_eq!(rig.text(OWN).await.as_deref(), Some(THEIR_CLAIM));
+
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    rig.reset();
+    let outcome = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 2)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Applied));
+    assert_eq!(
+        rig.keys(),
+        [MARKER, OWN],
+        "read once, written once, no marker write"
+    );
+    assert_eq!(rig.record_text().await["marked"], true);
+}
+
+#[tokio::test]
+async fn a_failed_read_while_a_claim_is_settled_fails_the_read_without_a_hold() {
+    let rig = rig();
+    rig.record(r#"{"node":"node-a","epoch":1,"claim":"n1"}"#)
+        .await;
+    let node = rig.node(MINE);
+    rig.shaped
+        .fail_get
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    assert_eq!(
+        node.read_owner_for_claim(CELL).await.unwrap_err(),
+        Failure::Definite
+    );
+    assert!(!bucket_of(&node).lost_record_held(CELL, crate::asyncrt::mono_ms()));
+    assert!(rig.marker_nonce().await.is_none());
+    // The next read does the check.
+    assert!(node.read_owner_for_claim(CELL).await.unwrap().is_some());
+    assert_eq!(rig.marker_nonce().await.as_deref(), Some("n1"));
 }
 
 // ---- the records kept for the claim that follows a read ----
@@ -685,6 +983,39 @@ mod birth_guard {
             verdict,
             Verdict::Refuse("a birth-form record over a cell that has LTX"),
             "the line that docs/guarantees.md quotes"
+        );
+    }
+
+    /// A record that changes at every listing is judged again twice and then fails
+    /// the read, with no hold: nothing is known to be lost, and the next request
+    /// reads the cell again.
+    #[tokio::test]
+    async fn a_record_that_keeps_changing_fails_the_read_and_is_not_held() {
+        let rig = rig();
+        let (session, scope) = sealed(&rig, 0xc5).await;
+        let own = format!(
+            r#"{{"node":"{THEIRS}","epoch":1,"by":"{}","birth":true}}"#,
+            session.tag()
+        );
+        let etag = put_at(&rig, &scope, "own.json", &own).await;
+        put_at(&rig, &scope, "ltx/claim.json", r#"{"v":1,"nonce":"n1"}"#).await;
+        // Each listing rewrites the record, so each read after it finds a new one.
+        *rig.shaped.churn.lock().unwrap() = Some((format!("cells/{scope}/own.json"), own));
+        let node = rig.node(MINE);
+        let (record, form) = birth_record(&session, &etag);
+        let judged = bucket_of(&node)
+            .judge_tagged(&scope, Some((&record, &form)))
+            .await;
+        let error = judged.expect_err("the record never settled");
+        assert!(
+            format!("{error:#}").contains("changed under the birth-form guard"),
+            "{error:#}"
+        );
+        assert!(!bucket_of(&node).lost_record_held(&scope, crate::asyncrt::mono_ms()));
+        assert_eq!(
+            rig.counting.lists.load(SeqCst),
+            3,
+            "judged once, then again twice"
         );
     }
 
