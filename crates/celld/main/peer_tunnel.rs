@@ -61,6 +61,38 @@ const CONTROL_HEADERS: [&str; 5] = [
     OPERATOR_HEADER,
 ];
 
+/// Add the Worker's headers to the answer of a tunnelled WebSocket upgrade.
+/// The framing and handshake headers are the host's own and never copy, nor do
+/// the names the nodes reserve for each other.
+pub(crate) fn copy_worker_headers(
+    headers: &mut hyper::HeaderMap,
+    worker_headers: &[(String, String)],
+) {
+    for (name, value) in worker_headers {
+        // The calling node obeys `x-cells-route-error` before it looks at the
+        // status, so a forged marker would read as "stale route, nothing ran"
+        // and redispatch the accept.
+        if super::is_reserved_peer_control_header(name) {
+            continue;
+        }
+        let lowered = name.to_ascii_lowercase();
+        if lowered == "content-length"
+            || lowered == "upgrade"
+            || lowered == "connection"
+            || lowered == "sec-websocket-accept"
+        {
+            continue;
+        }
+        let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = hyper::header::HeaderValue::from_str(value) else {
+            continue;
+        };
+        headers.append(name, value);
+    }
+}
+
 enum TunnelKind {
     Do,
     Rpc,
@@ -289,23 +321,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 accept_parts,
                 BodyExt::boxed_unsync(http_body_util::Empty::new().map_err(|never| match never {})),
             );
-            for (name, value) in &worker_headers {
-                let lowered = name.to_ascii_lowercase();
-                if lowered == "content-length"
-                    || lowered == "upgrade"
-                    || lowered == "connection"
-                    || lowered == "sec-websocket-accept"
-                {
-                    continue;
-                }
-                let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
-                    continue;
-                };
-                let Ok(value) = hyper::header::HeaderValue::from_str(value) else {
-                    continue;
-                };
-                answer.headers_mut().append(name, value);
-            }
+            copy_worker_headers(answer.headers_mut(), &worker_headers);
             Ok(peer_response(answer))
         }
     });

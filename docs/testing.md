@@ -131,11 +131,10 @@ its time. The pass runs are exhaustive and fit a debug build. Shell-side
 mutants, each removing one rule, must each break an invariant that their
 control keeps, so a pass cannot come from a checker that cannot fail.
 
-The model finds one window in today's design, pinned as an expected
-counterexample: after a record is lost, a first claim lands over the cell if
-its claimer read the record as absent, either before the record existed or
-before any row reached the bucket. The shell refuses an absent record only
-when the bucket already holds rows. `lazy_birth_model.rs` explores a proposed change to how a cell is born: the
+The model finds no violation in this design. The marker closes one window: a
+first claim that read the record as absent and lands after the record was lost is
+refused by the marker and does not activate. The shell refuses an absent record
+when the bucket holds the marker or rows. `lazy_birth_model.rs` explores a proposed change to how a cell is born: the
 node that minted an id grants the first epoch without writing an ownership
 record, and the grant is sealed into its session record. It is an abstract
 protocol model, because the decision core knows nothing of tagged ids, and its

@@ -38,6 +38,7 @@ use anyhow::Context;
 use celld_logic::log_tier;
 use celld_logic::log_tier::LogState;
 use tracing::debug;
+use tracing::error;
 use tracing::info;
 use tracing::warn;
 
@@ -886,6 +887,85 @@ fn loss_record(
         "ensemble": ensemble.iter().collect::<Vec<_>>(),
         "operator_declared_gone": operator_declared_gone,
         "note": note,
+    })
+}
+
+/// Fold the rows one member returned into what recovery gathers: its marks
+/// into `granted_marks`, its rows into `gathered`, by cell. A row that names no
+/// cell is never made into a key: it is set aside, listed in `left_out` with
+/// the member, and the rest of the member's rows are gathered.
+fn gather_member_rows(
+    member: &str,
+    rows: Vec<Entry>,
+    gathered: &mut BTreeMap<(String, u64, u64), Vec<u8>>,
+    granted_marks: &mut BTreeSet<String>,
+    left_out: &mut Vec<(String, SetAside)>,
+) {
+    let (usable, aside) = split_set_aside(rows);
+    left_out.extend(aside.into_iter().map(|row| (member.to_string(), row)));
+    for entry in usable {
+        if entry.is_mark() {
+            granted_marks.insert(entry.cell);
+            continue;
+        }
+        gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+    }
+}
+
+/// Write the record of the rows recovery of `dead`'s `epoch` set aside, beside
+/// the log record and next to its loss records. It is no session data: the
+/// scans that find a surviving session and the garbage collections read only
+/// the `bundle/` and `recovered/` keys under a session.
+async fn write_set_aside_record(
+    bucket: &Bucket,
+    dead: &str,
+    epoch: u64,
+    recorded_by: &str,
+    left_out: &[(String, SetAside)],
+) -> anyhow::Result<()> {
+    bucket
+        .put(
+            &format!("log/{dead}.e{epoch}.set-aside.json"),
+            serde_json::to_vec(&set_aside_record(
+                dead,
+                epoch,
+                crate::ownership_store::now_ms(),
+                recorded_by,
+                left_out,
+            ))?,
+        )
+        .await?;
+    Ok(())
+}
+
+/// The record of rows recovery set aside because they name no cell: which
+/// member returned each, and enough of it to find it. The names are escaped
+/// and cut short, and the rows' bytes are not kept.
+fn set_aside_record(
+    dead: &str,
+    epoch: u64,
+    recorded_at_ms: u64,
+    recorded_by: &str,
+    left_out: &[(String, SetAside)],
+) -> serde_json::Value {
+    serde_json::json!({
+        "leader": dead,
+        "epoch": epoch,
+        "recorded_at_ms": recorded_at_ms,
+        "recorded_by": recorded_by,
+        "note": "rows that name no cell were returned by a member and left out of this \
+                 recovery; recovery applies every other row",
+        "rows": left_out
+            .iter()
+            .map(|(member, row)| serde_json::json!({
+                "member": member,
+                "seq": row.seq,
+                "cell_epoch": row.cell_epoch,
+                "txid": row.txid,
+                "len": row.len,
+                "name": row.name_preview,
+            }))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -1872,7 +1952,121 @@ pub fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
     out.extend_from_slice(&entry.bytes);
 }
 
-fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
+/// Whether `cell` names a cell the log may carry rows for: a scope that
+/// passes [`celld_logic::cell::valid_cell_scope`], or a facet stream nested
+/// under one, `<scope>/facets/<32 hex>` per level, the form
+/// [`crate::engine_api::facet_cell`] builds. A row's cell becomes the
+/// `cells/<cell>/` path of recovery, and the tail reply that carries it is an
+/// unauthenticated body, so a name that is not a cell is refused at decode.
+fn valid_log_cell(cell: &str) -> bool {
+    let mut levels = cell.split("/facets/");
+    let root = levels.next().unwrap_or("");
+    celld_logic::cell::valid_cell_scope(root)
+        && levels.all(|level| level.len() == 32 && level.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Where a decoded row came from, which decides what a name that is not a
+/// cell means.
+#[derive(Clone, Copy)]
+enum RowSource<'a> {
+    /// An append a peer sends now. Nothing has acknowledged it yet, so a row
+    /// that names no cell is refused with the whole frame.
+    Incoming,
+    /// A row already stored on this node's disk, or a tail reply that carries
+    /// such rows to recovery. Each is an acknowledged write: the structure of
+    /// the batch is what matters, and a row that names no cell is set aside
+    /// by itself (see [`SetAside`]), not the rows around it. The text says
+    /// where it was read.
+    Stored(&'a str),
+}
+
+/// How many rows have been set aside because they name no cell, in this
+/// process.
+static SET_ASIDE_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The rows set aside so far in this process.
+pub fn set_aside_rows_total() -> u64 {
+    SET_ASIDE_ROWS.load(Ordering::Relaxed)
+}
+
+/// A row that names no cell, left out of recovery. Its sequence, epoch and
+/// txid identify it; its bytes and its name are not kept, and no path or key
+/// is built from the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SetAside {
+    /// The log sequence of a row of a follower's log; none for a row of a bundle.
+    pub seq: Option<u64>,
+    pub cell_epoch: u64,
+    pub txid: u64,
+    pub len: usize,
+    /// The name, escaped and cut short, for the log and the record only.
+    pub name_preview: String,
+}
+
+impl SetAside {
+    fn of(entry: &Entry) -> Self {
+        let preview: String = entry.cell.chars().take(64).collect();
+        Self {
+            seq: Some(entry.seq),
+            cell_epoch: entry.cell_epoch,
+            txid: entry.txid,
+            len: entry.bytes.len(),
+            name_preview: format!("{preview:?}"),
+        }
+    }
+
+    fn of_bundle_row(row: &celld_ltx::bundle::BundleRow) -> Self {
+        Self {
+            seq: None,
+            cell_epoch: row.cell_epoch,
+            txid: row.txid,
+            len: row.len as usize,
+            name_preview: format!("{:?}", row.cell.chars().take(64).collect::<String>()),
+        }
+    }
+}
+
+/// The rows already reported, so that a row read again on every pass (a retained
+/// bundle is scanned on each collection tick) is counted and logged once. The
+/// set is bounded: past the bound a row is reported each time it is read.
+static NOTED_SET_ASIDE: std::sync::Mutex<std::collections::BTreeSet<NotedRow>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Where a row was read, its sequence, its cell epoch and its txid.
+type NotedRow = (String, Option<u64>, u64, u64);
+
+/// The most rows remembered as reported.
+const MAX_NOTED_SET_ASIDE: usize = 4096;
+
+/// Count and report a row that names no cell, loudly: it is an acknowledged
+/// write that recovery cannot apply. A row is reported once per process.
+fn note_set_aside(source: &str, row: &SetAside) {
+    {
+        let mut noted = NOTED_SET_ASIDE.lock().unwrap();
+        let key = (source.to_string(), row.seq, row.cell_epoch, row.txid);
+        if noted.contains(&key) {
+            return;
+        }
+        if noted.len() < MAX_NOTED_SET_ASIDE {
+            noted.insert(key);
+        }
+    }
+    let total = SET_ASIDE_ROWS.fetch_add(1, Ordering::Relaxed) + 1;
+    error!(
+        source,
+        seq = ?row.seq,
+        cell_epoch = row.cell_epoch,
+        txid = row.txid,
+        len = row.len,
+        name = %row.name_preview,
+        total,
+        "a stored log row names no cell and is set aside; the rows around it are kept"
+    );
+}
+
+/// Decode one row. The structure is always checked. A row that names no cell
+/// is refused when it arrives in an append, and set aside when it is read back.
+fn decode_entry_from(buf: &mut &[u8], source: RowSource) -> anyhow::Result<Entry> {
     let magic = take(buf, 4, "entry magic")?;
     let mark = magic == MARK_MAGIC;
     if magic != ENTRY_MAGIC && !mark {
@@ -1888,13 +2082,56 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
         mark == (txid == MARK_TXID),
         "log wire: a mark and a row differ by txid"
     );
-    Ok(Entry {
+    let entry = Entry {
         seq,
         cell,
         cell_epoch,
         txid,
         bytes,
-    })
+    };
+    // A mark names a hold, not a path: its suffix is a leave nonce, and a name
+    // that does not parse is ignored by every reader. Only a row is a cell.
+    if !mark && !valid_log_cell(&entry.cell) {
+        match source {
+            RowSource::Incoming => anyhow::bail!("log wire: a row names no valid cell"),
+            // Kept as read, so the sequence stays whole and a tail can carry
+            // the row on; whoever turns a row into a key sets it aside first.
+            RowSource::Stored(from) => note_set_aside(from, &SetAside::of(&entry)),
+        }
+    }
+    Ok(entry)
+}
+
+/// An incoming row: see [`RowSource::Incoming`].
+#[cfg(test)]
+fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
+    decode_entry_from(buf, RowSource::Incoming)
+}
+
+/// Split the rows of a bundle read for `source` into those that name a cell and
+/// those set aside, as [`split_set_aside`] does for a follower's rows. A bundle
+/// is bucket data, so its rows are held to the same check where they become a
+/// key.
+pub(crate) fn split_bundle_rows(
+    rows: Vec<celld_ltx::bundle::BundleRow>,
+    source: &str,
+) -> (Vec<celld_ltx::bundle::BundleRow>, Vec<SetAside>) {
+    let (usable, aside): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| valid_log_cell(&row.cell));
+    let aside: Vec<SetAside> = aside.iter().map(SetAside::of_bundle_row).collect();
+    for row in &aside {
+        note_set_aside(source, row);
+    }
+    (usable, aside)
+}
+
+/// Split `rows` into those that name a cell (or are marks) and those set
+/// aside. Only the first are ever turned into a path or a key.
+pub(crate) fn split_set_aside(rows: Vec<Entry>) -> (Vec<Entry>, Vec<SetAside>) {
+    let (usable, aside): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| row.is_mark() || valid_log_cell(&row.cell));
+    (usable, aside.iter().map(SetAside::of).collect())
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
@@ -1920,7 +2157,7 @@ pub fn decode_append(mut body: &[u8]) -> anyhow::Result<AppendReq> {
     validate_log_leader(&leader).context("invalid log leader identity")?;
     let epoch = take_u64(buf, "append epoch")?;
     let truncate_to = take_u64(buf, "append truncate_to")?;
-    let entries = decode_entries(buf, "append")?;
+    let entries = decode_entries(buf, "append", RowSource::Incoming)?;
     Ok(AppendReq {
         leader,
         epoch,
@@ -1931,11 +2168,11 @@ pub fn decode_append(mut body: &[u8]) -> anyhow::Result<AppendReq> {
 
 /// The shared tail of both framed bodies: a count, that many entries,
 /// and nothing after them.
-fn decode_entries(buf: &mut &[u8], what: &str) -> anyhow::Result<Vec<Entry>> {
+fn decode_entries(buf: &mut &[u8], what: &str, source: RowSource) -> anyhow::Result<Vec<Entry>> {
     let count = take_u32(buf, what)? as usize;
     let mut entries = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        entries.push(decode_entry(buf)?);
+        entries.push(decode_entry_from(buf, source)?);
     }
     if !buf.is_empty() {
         return Err(anyhow!("log wire: trailing bytes after {what}"));
@@ -1962,7 +2199,7 @@ pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
     match take(buf, 4, "tail magic")? {
         magic if magic == LEGACY_TAIL_MAGIC => {
             return Ok(TailReply::Legacy {
-                entries: decode_entries(buf, "tail")?,
+                entries: decode_entries(buf, "tail", RowSource::Stored("tail reply"))?,
             });
         }
         magic if magic == TAIL_MAGIC => {}
@@ -1983,7 +2220,7 @@ pub fn decode_tail_resp(mut body: &[u8]) -> anyhow::Result<TailReply> {
         end,
         complete,
     };
-    let entries = decode_entries(buf, "tail")?;
+    let entries = decode_entries(buf, "tail", RowSource::Stored("tail reply"))?;
     if range.complete && !tail_covers_sealed_range(range.base, range.end, &entries) {
         anyhow::bail!("log wire: complete tail does not cover its range");
     }
@@ -2287,7 +2524,11 @@ fn decode_committed_batch(bytes: &[u8]) -> anyhow::Result<CommittedBatch> {
         end: take_u64(&mut buf, "follower batch end")?,
         sealed_to: take_u64(&mut buf, "follower batch seal")?,
     };
-    let entries = decode_entries(&mut buf, "follower batch")?;
+    let entries = decode_entries(
+        &mut buf,
+        "follower batch",
+        RowSource::Stored("follower batch"),
+    )?;
     let Some(first) = entries.first() else {
         anyhow::bail!("follower batch has no entries");
     };
@@ -3265,7 +3506,10 @@ impl FollowerStore {
                             continue;
                         };
                         match self.filesystem.read(&item.path) {
-                            Ok(bytes) => match decode_entry(&mut bytes.as_slice()) {
+                            Ok(bytes) => match decode_entry_from(
+                                &mut bytes.as_slice(),
+                                RowSource::Stored("follower entry file"),
+                            ) {
                                 Ok(entry) => {
                                     if entry.seq != sequence {
                                         let retained = sequence > base && sequence <= end;
@@ -3339,7 +3583,10 @@ impl FollowerStore {
                         let mut next = Some(named_first);
                         let mut buf = bytes.as_slice();
                         while !buf.is_empty() {
-                            match decode_entry(&mut buf) {
+                            match decode_entry_from(
+                                &mut buf,
+                                RowSource::Stored("follower batch file"),
+                            ) {
                                 Ok(entry) => {
                                     next = Some(entry.seq + 1);
                                     if entry.seq > base {
@@ -6456,6 +6703,8 @@ impl NodeLogManager {
             // possible fleet acknowledgements may declare bounded loss.
             let mut inconclusive = 0_usize;
             let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
+            // Rows a member returned that name no cell, by member.
+            let mut left_out: Vec<(String, SetAside)> = Vec::new();
             // The cells whose `Grant` the followers hold.
             let mut granted_marks: BTreeSet<String> = BTreeSet::new();
             // "A blink is not death" applies to loss declaration too: a
@@ -6599,13 +6848,13 @@ impl NodeLogManager {
                         "recovery discarded rows of a fragment other than the one it is recovering"
                     );
                 }
-                for entry in fate.entries {
-                    if entry.is_mark() {
-                        granted_marks.insert(entry.cell);
-                        continue;
-                    }
-                    gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
-                }
+                gather_member_rows(
+                    member,
+                    fate.entries,
+                    &mut gathered,
+                    &mut granted_marks,
+                    &mut left_out,
+                );
             }
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
@@ -6761,6 +7010,8 @@ impl NodeLogManager {
                                 .with_context(|| format!("decode the marks of bundle {key}"));
                         }
                     }
+                    let (rows, aside) = split_bundle_rows(rows, &key);
+                    left_out.extend(aside.into_iter().map(|row| (format!("bundle {key}"), row)));
                     for row in rows {
                         let payload = celld_ltx::bundle::slice(&bytes, &row)
                             .with_context(|| format!("read a row from recovery bundle {key}"))?;
@@ -6823,6 +7074,24 @@ impl NodeLogManager {
                     )
                     .await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
+            }
+            // Those rows are acknowledged writes that this recovery cannot
+            // apply. The seal goes ahead with every other row, but it is not
+            // a clean one: a permanent record beside the log record lists
+            // what was left out, as the loss record does for a lost witness.
+            // It is written once every row has been gathered, rows of the
+            // bundles too, and before the session is sealed.
+            if !left_out.is_empty() {
+                error!(
+                    dead,
+                    epoch = record.epoch,
+                    rows = left_out.len(),
+                    "recovery will seal this log without {} row(s) that name no cell; \
+                     they are listed in its set-aside record",
+                    left_out.len()
+                );
+                write_set_aside_record(&self.bucket, dead, record.epoch, &self.node, &left_out)
+                    .await?;
             }
             // The dead session's header and chunks are sealed after the gather
             // and before its log record is marked sealed.
@@ -7738,6 +8007,9 @@ impl NodeLogManager {
                 },
                 Fetched::Indexed(rows) => (rows, None),
             };
+            // A row that names no cell is set aside; no cell is listed or
+            // keyed by its name.
+            let (rows, _) = split_bundle_rows(rows, &key);
             bundles.push((key, rows, bytes));
         }
 
@@ -8084,6 +8356,14 @@ impl NodeLogManager {
             }
             let mut paired = Vec::with_capacity(rows.len());
             for row in &rows {
+                // A row that names no cell has no per-cell layout to cover it,
+                // and no key is built from its name: the bundle that carries
+                // it stays.
+                if !valid_log_cell(&row.cell) {
+                    note_set_aside(&key, &SetAside::of_bundle_row(row));
+                    paired.push((row.txid, 0));
+                    break;
+                }
                 let cache_key = (row.cell.clone(), row.cell_epoch);
                 // A cached watermark answers only the rows it reaches; a
                 // higher row asks again, because only that question may read
@@ -9952,6 +10232,87 @@ mod boot_addr_recovery_tests {
         assert!(fate.undecided(false, true, false));
     }
 
+    /// A member whose tail holds [good, bad, good] is still a complete witness,
+    /// and recovery gathers the two good rows and sets the bad one aside.
+    #[test]
+    fn a_member_tail_with_one_bad_row_is_a_witness_and_its_other_rows_are_gathered() {
+        let bad = |seq: u64| Entry {
+            cell: "../x".into(),
+            ..entry(seq)
+        };
+        let transport = Script::new()
+            .on("m:1", SEAL, seal(0, 3, EPOCH))
+            .on(
+                "m:1",
+                TAIL,
+                tail(0, 3, true, EPOCH, vec![entry(1), bad(2), entry(3)]),
+            )
+            .transport();
+        let fate = probe_all(&transport, &candidates(&["m:1"], false));
+        assert!(fate.witness, "the member's tail still covers its range");
+        assert!(!fate.undecided(false, true, false));
+        let mut gathered = BTreeMap::new();
+        let mut marks = BTreeSet::new();
+        let mut left_out = Vec::new();
+        gather_member_rows("m", fate.entries, &mut gathered, &mut marks, &mut left_out);
+        let keys: Vec<_> = gathered.keys().cloned().collect();
+        assert_eq!(
+            keys,
+            [("c".to_string(), 1, 1), ("c".to_string(), 1, 3)],
+            "the two good rows land, and nothing is keyed by the bad name"
+        );
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].0, "m");
+        assert_eq!(left_out[0].1.seq, Some(2));
+    }
+
+    /// The record lands beside the log record, and neither a scan for a
+    /// surviving session nor a garbage collection reads it.
+    #[test]
+    fn the_set_aside_record_is_no_session_data_and_is_not_collected() {
+        run_store(async {
+            let (_dir, bucket) = store();
+            let (_, aside) = split_set_aside(vec![Entry {
+                cell: "../x".into(),
+                ..entry(2)
+            }]);
+            write_set_aside_record(
+                &bucket,
+                "dead/gen1",
+                7,
+                "node-b",
+                &[("m".to_string(), aside[0].clone())],
+            )
+            .await
+            .unwrap();
+            let (bytes, _) = bucket
+                .get("log/dead/gen1.e7.set-aside.json")
+                .await
+                .unwrap()
+                .expect("the record is written");
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["rows"][0]["seq"], 2);
+            assert!(surviving_objects(&bucket, "dead").await.unwrap().is_empty());
+            seal_absent_log(&bucket, "dead").await.unwrap();
+            assert!(
+                bucket
+                    .get("log/dead/gen1.loss.json")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no session data survives, so no loss is declared"
+            );
+            assert!(
+                bucket
+                    .get("log/dead/gen1.e7.set-aside.json")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "sealing leaves the record"
+            );
+        });
+    }
+
     #[test]
     fn an_incomplete_fragment_at_every_address_is_conclusive() {
         let transport = Script::new()
@@ -10561,6 +10922,94 @@ mod fragment_gc_tests {
         }
     }
 
+    /// Three acknowledged rows on a follower's disk, the middle one under a
+    /// name that is no cell, written as a release without the check could have.
+    fn three_rows_with_one_bad() -> Vec<Entry> {
+        let row = |seq: u64, cell: &str| Entry {
+            seq,
+            cell: cell.to_string(),
+            cell_epoch: 1,
+            txid: seq,
+            bytes: vec![seq as u8],
+        };
+        vec![row(1, "C:one"), row(2, "../x"), row(3, "C:three")]
+    }
+
+    fn follower_state(end: u64) -> FollowerState {
+        FollowerState {
+            fragment_epoch: 6,
+            base: 0,
+            end,
+            sealed_to: end,
+        }
+    }
+
+    fn assert_tail_keeps_every_row(tail: &TailResp) {
+        assert!(
+            tail.range.complete,
+            "one bad row must not make the tail incomplete"
+        );
+        assert_eq!(
+            tail.entries.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn a_follower_tail_reads_a_batch_file_with_one_bad_row_whole() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FollowerStore::new(dir.path(), None, "f1");
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            std::fs::create_dir_all(&fragment).unwrap();
+            let state = follower_state(3);
+            std::fs::write(
+                fragment.join("state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                fragment.join("1-3.batch"),
+                encode_committed_batch(state, &three_rows_with_one_bad()),
+            )
+            .unwrap();
+            let tail = store
+                .tail(&TailReq {
+                    leader: "dead/gen2".to_string(),
+                })
+                .await
+                .unwrap();
+            assert_tail_keeps_every_row(&tail);
+        });
+    }
+
+    #[test]
+    fn a_follower_tail_reads_entry_files_with_one_bad_row_whole() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FollowerStore::new(dir.path(), None, "f1");
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            std::fs::create_dir_all(&fragment).unwrap();
+            std::fs::write(
+                fragment.join("state.json"),
+                serde_json::to_vec(&follower_state(3)).unwrap(),
+            )
+            .unwrap();
+            for row in three_rows_with_one_bad() {
+                let mut bytes = Vec::new();
+                encode_entry(&row, &mut bytes);
+                std::fs::write(fragment.join(format!("{}.entry", row.seq)), bytes).unwrap();
+            }
+            let tail = store
+                .tail(&TailReq {
+                    leader: "dead/gen2".to_string(),
+                })
+                .await
+                .unwrap();
+            assert_tail_keeps_every_row(&tail);
+        });
+    }
+
     fn entries(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir)
             .unwrap()
@@ -10698,5 +11147,291 @@ mod fragment_gc_tests {
             assert_eq!(entries(&fragment), 3, "live logless lease: kept");
             assert_eq!(sealed_to(&fragment), 0);
         });
+    }
+}
+
+#[cfg(test)]
+mod log_wire_cell_tests {
+    use super::*;
+
+    fn decode_with(cell: &str, txid: u64) -> anyhow::Result<Entry> {
+        let mut out = Vec::new();
+        encode_entry(
+            &Entry {
+                seq: 1,
+                cell: cell.to_string(),
+                cell_epoch: 1,
+                txid,
+                bytes: vec![1],
+            },
+            &mut out,
+        );
+        decode_entry(&mut &out[..])
+    }
+
+    fn decode_row(cell: &str) -> anyhow::Result<Entry> {
+        decode_with(cell, 1)
+    }
+
+    /// Every name a cell of this runtime has: the scope of an object, of the
+    /// shared reserved classes, of a workflow, a cron and a facet at any depth.
+    fn names_celld_writes() -> Vec<String> {
+        let id = "0123456789abcdef".repeat(4);
+        let scopes = vec![
+            format!("Counter:{id}"),
+            format!("{}:{id}", crate::deploy::D1_CLASS),
+            format!("{}:{id}", crate::deploy::KV_CLASS),
+            format!("{}:{id}", crate::deploy::QUEUE_CLASS),
+            format!("{}:{id}", crate::deploy::RATELIMIT_CLASS),
+            format!("{}:{id}", crate::deploy::workflow_class("my-script_1.v2")),
+            crate::engine_api::d1_cell_scope("a database id"),
+            crate::engine_api::kv_cell_scope("namespace-id", 0),
+            crate::engine_api::queue_cell_scope("jobs"),
+            crate::engine_api::ratelimit_cell_scope("limiter"),
+            "Class$:with.dots-and_more".to_string(),
+            "bare-instance".to_string(),
+            "a".repeat(celld_logic::cell::MAX_CELL_SCOPE),
+        ];
+        let mut names = scopes.clone();
+        for scope in &scopes {
+            for depth in 1..=3 {
+                let path: Vec<String> = (0..depth).map(|level| format!("facet-{level}")).collect();
+                names.push(crate::engine_api::facet_cell(scope, &path));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_name_celld_writes_decodes() {
+        for cell in names_celld_writes() {
+            assert!(
+                decode_row(&cell).is_ok(),
+                "{cell:?} is written and must decode"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_of_every_kind_decodes() {
+        use celld_logic::session_leave::{leave_mark_cell, LeaveMark};
+        for scope in names_celld_writes() {
+            for name in [
+                scope.clone(),
+                leave_mark_cell(
+                    &scope,
+                    &LeaveMark::Leaving {
+                        epoch: 3,
+                        nonce: "n-1".to_string(),
+                    },
+                ),
+                leave_mark_cell(
+                    &scope,
+                    &LeaveMark::Left {
+                        nonce: "n-1".to_string(),
+                    },
+                ),
+            ] {
+                assert!(
+                    decode_with(&name, MARK_TXID).is_ok(),
+                    "the mark {name:?} is written and must decode"
+                );
+            }
+        }
+    }
+
+    fn row(seq: u64, cell: &str) -> Entry {
+        Entry {
+            seq,
+            cell: cell.to_string(),
+            cell_epoch: 1,
+            txid: seq,
+            bytes: vec![seq as u8],
+        }
+    }
+
+    /// Three acknowledged rows, the middle one under a name that is no cell.
+    fn three_rows() -> Vec<Entry> {
+        vec![row(11, "C:one"), row(12, "../x"), row(13, "C:three")]
+    }
+
+    fn seqs(rows: &[Entry]) -> Vec<u64> {
+        rows.iter().map(|row| row.seq).collect()
+    }
+
+    /// An incoming append is where a name is judged strictly: the frame is
+    /// refused whole.
+    #[test]
+    fn an_incoming_append_with_one_bad_row_is_refused_whole() {
+        let body = encode_append(&AppendReq {
+            leader: "node-a".to_string(),
+            epoch: 1,
+            truncate_to: 0,
+            entries: three_rows(),
+        });
+        assert!(decode_append(&body).is_err());
+    }
+
+    /// A stored batch holds acknowledged writes: one bad name must not hide the
+    /// rows around it, nor make the batch read as empty and incomplete.
+    #[test]
+    fn a_stored_batch_with_one_bad_row_still_reads_as_a_whole_batch() {
+        let state = FollowerState {
+            fragment_epoch: 1,
+            base: 10,
+            end: 13,
+            sealed_to: 0,
+        };
+        let before = set_aside_rows_total();
+        let bytes = encode_committed_batch(state, &three_rows());
+        let batch = decode_committed_batch(&bytes).expect("the batch decodes");
+        assert_eq!(seqs(&batch.entries), [11, 12, 13]);
+        assert!(set_aside_rows_total() > before, "the bad row is counted");
+        let (usable, aside) = split_set_aside(batch.entries);
+        assert_eq!(seqs(&usable), [11, 13]);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(aside[0].seq, Some(12));
+        assert!(aside[0].name_preview.contains("../x"), "{aside:?}");
+    }
+
+    /// A tail reply that carries one bad row is not refused: it still covers
+    /// its range, so the member's valid rows count as a complete witness.
+    #[test]
+    fn a_tail_reply_with_one_bad_row_is_kept_and_still_covers_its_range() {
+        let reply = encode_tail_resp(&TailResp {
+            range: TailRange {
+                fragment_epoch: 1,
+                base: 10,
+                end: 13,
+                complete: true,
+            },
+            entries: three_rows(),
+        });
+        let Ok(TailReply::Ranged(tail)) = decode_tail_resp(&reply) else {
+            panic!("the tail is refused");
+        };
+        assert!(tail.range.complete);
+        assert!(tail_covers_sealed_range(10, 13, &tail.entries));
+        let (usable, aside) = split_set_aside(tail.entries);
+        assert_eq!(seqs(&usable), [11, 13]);
+        assert_eq!(
+            aside.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [Some(12)]
+        );
+    }
+
+    /// The set-aside record names each row and the member that returned it,
+    /// and carries none of its bytes.
+    #[test]
+    fn the_set_aside_record_lists_the_rows_and_not_their_bytes() {
+        let (_, aside) = split_set_aside(three_rows());
+        let record = set_aside_record(
+            "dead",
+            4,
+            1_000,
+            "node-b",
+            &[("node-c".to_string(), aside[0].clone())],
+        );
+        assert_eq!(record["rows"][0]["member"], "node-c");
+        assert_eq!(record["rows"][0]["seq"], 12);
+        assert_eq!(record["rows"][0]["len"], 1);
+        assert!(!record.to_string().contains("\"bytes\""), "{record}");
+    }
+
+    /// The rows of a bundle are bucket data: the one under a name that is no
+    /// cell is set aside, and the rows around it are kept.
+    #[test]
+    fn a_bundle_row_that_names_no_cell_is_set_aside_alone() {
+        let row = |cell: &str, txid: u64| celld_ltx::bundle::BundleRow {
+            cell: cell.to_string(),
+            cell_epoch: 1,
+            txid,
+            offset: 0,
+            len: 4,
+        };
+        let before = set_aside_rows_total();
+        let (usable, aside) = split_bundle_rows(
+            vec![row("C:one", 1), row("../x", 2), row("C:three", 3)],
+            "log/dead/gen1/bundle/e1-00000001.ltxb",
+        );
+        assert_eq!(
+            usable.iter().map(|row| row.txid).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(aside.len(), 1);
+        assert_eq!((aside[0].seq, aside[0].txid), (None, 2));
+        assert!(set_aside_rows_total() > before);
+        let record = set_aside_record(
+            "dead/gen1",
+            1,
+            0,
+            "node-b",
+            &[("bundle log/x".to_string(), aside[0].clone())],
+        );
+        assert!(record["rows"][0]["seq"].is_null(), "{record}");
+    }
+
+    /// A retained bundle is scanned again on every collection tick: its bad row
+    /// is counted and logged once.
+    #[test]
+    fn a_row_scanned_again_is_counted_once() {
+        let rows = || {
+            vec![celld_ltx::bundle::BundleRow {
+                cell: "a/b/c".to_string(),
+                cell_epoch: 9,
+                txid: 4242,
+                offset: 0,
+                len: 1,
+            }]
+        };
+        let before = set_aside_rows_total();
+        for _ in 0..3 {
+            split_bundle_rows(rows(), "log/dead/gen7/bundle/scanned-again.ltxb");
+        }
+        assert_eq!(set_aside_rows_total(), before + 1);
+    }
+
+    /// A mark is never a set-aside row: its name is a hold, not a path.
+    #[test]
+    fn a_mark_is_never_set_aside() {
+        let mark = Entry {
+            seq: 5,
+            cell: "not a cell at all".to_string(),
+            cell_epoch: 1,
+            txid: MARK_TXID,
+            bytes: Vec::new(),
+        };
+        let (usable, aside) = split_set_aside(vec![mark]);
+        assert_eq!(usable.len(), 1);
+        assert!(aside.is_empty());
+    }
+
+    /// A row's cell becomes `cells/<cell>/` during recovery, and a peer's reply
+    /// is an unauthenticated body: a name that is not a cell is refused before
+    /// its bytes can land under another path.
+    #[test]
+    fn a_row_that_names_no_cell_is_refused() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        for cell in [
+            "".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "../x".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "Class:\0".to_string(),
+            "Class:caf\u{e9}".to_string(),
+            "Class:instance/".to_string(),
+            format!("/facets/{hex}"),
+            "Class:instance/facets/short".to_string(),
+            format!("Class:instance/facets/{}g", &hex[..31]),
+            format!("Class:instance/facets/{hex}/extra"),
+            format!("Class:instance/facets/{hex}/facets/"),
+            "Class:instance/facets/".to_string(),
+            format!("../x/facets/{hex}"),
+            "a".repeat(celld_logic::cell::MAX_CELL_SCOPE + 1),
+        ] {
+            assert!(decode_row(&cell).is_err(), "{cell:?} names no cell");
+        }
     }
 }

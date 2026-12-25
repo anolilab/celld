@@ -617,6 +617,7 @@ pub(super) fn op_ws_upgrade(
                 "status": declined.status,
                 "headers": declined.headers,
                 "body": declined.body,
+                "bodyError": declined.body_error,
             })
             .to_string(),
             None => serde_json::json!({

@@ -1,0 +1,25 @@
+{
+  "name": "transaction-overlap",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "CELL", "class_name": "Cell" },
+      { "name": "STARTER", "class_name": "Starter" },
+      { "name": "RIDER", "class_name": "Rider" },
+      { "name": "HOLDER", "class_name": "Holder" },
+      { "name": "PAIR", "class_name": "Pair" },
+      { "name": "MIG", "class_name": "Mig" },
+      { "name": "LATE", "class_name": "Late" },
+      { "name": "ORDER", "class_name": "Order" },
+      { "name": "LINE", "class_name": "Line" },
+      { "name": "NEST", "class_name": "Nest" },
+      { "name": "FAR", "class_name": "Far" },
+      { "name": "SLOW", "class_name": "Slow" },
+      { "name": "STALE", "class_name": "Stale" },
+      { "name": "RESET", "class_name": "Reset" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Starter", "Rider", "Holder", "Pair", "Mig", "Late", "Order", "Line", "Nest", "Far", "Slow", "Stale", "Reset"] }]
+}

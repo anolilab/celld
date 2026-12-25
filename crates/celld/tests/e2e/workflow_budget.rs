@@ -90,7 +90,11 @@ async fn count(server: &Server, key: &str) -> u64 {
 async fn a_step_that_cannot_get_its_full_timeout_starts_in_a_fresh_turn() {
     let server = Server::start("workflow-budget", &[BUDGET]).await;
     // The second step wants 1.7 s but only about 0.9 s of the 1.8 s cap is left,
-    // less than half the budget.
+    // less than half the budget. Its callback runs 1 s: longer than what is left
+    // in the first turn, shorter than its own timeout, so only a fresh turn lets
+    // it finish. Reading the counter first starts its object here: a cold call
+    // inside the step took up to 600 ms of that second on a slow machine.
+    assert_eq!(count(&server, "late").await, 0);
     server.get_text("/start?flow=late").await;
 
     let done = finished(&server, "late").await;

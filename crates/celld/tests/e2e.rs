@@ -3,6 +3,7 @@
 mod e2e {
     pub mod ai;
     pub mod alarms;
+    pub mod assets_binding;
     pub mod body_clone;
     pub mod boot_recovery_kill;
     pub mod burst_lease;
@@ -17,6 +18,7 @@ mod e2e {
     pub mod d1_batch;
     pub mod d1_export;
     pub mod d1_local;
+    pub mod damaged_cached_copy;
     pub mod deploy_compat_flags;
     pub mod deploy_node_imports;
     pub mod deploy_sourcemap;
@@ -51,6 +53,7 @@ mod e2e {
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod retire;
+    pub mod rewriter_limits;
     pub mod rpc_streams;
     pub mod runtime_pool;
     pub mod scoping;
@@ -58,7 +61,9 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod stub_tables;
     pub mod telemetry_http;
+    pub mod transaction_overlap;
     pub mod transform_backpressure;
     pub mod version;
     pub mod version_metadata;

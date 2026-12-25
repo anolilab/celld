@@ -148,27 +148,29 @@ claim`. The repair below applies, and it replaces that record.
 celld cannot detect the loss while the cell has no trace: no marker, no entry in
 a session's chunk, and no LTX. That is so when the marker was lost with the
 record, and for a cell whose claims were all made by a build that writes no
-marker. Such a cell gets its marker at its next claim by a build that writes
-it. In that state a lost record lets another node claim the cell as new while
-the first owner still serves it: the cell can start empty, and a write that
-either node acknowledged after the loss can be overwritten. The protection is
-to never delete an object under `cells/`. While a node of a build that writes no
-marker is live, its own claims have this gap.
+marker. Such a cell gets its marker at the next claim by a build that writes it,
+unless that write fails. In that state a lost record lets another node claim the
+cell as new while the first owner still serves it: the cell can start empty, and
+a write that either node acknowledged after the loss can be overwritten. The
+protection is to never delete an object under `cells/`. While a node of a build
+that writes no marker is live, its own claims have this gap.
 
 After an upgrade from a build that writes no marker, the next claim of each
 existing cell writes its marker: one more PUT per cell, once. If that PUT fails
 or takes longer than 5 seconds, the claim goes on without `marked`, the node logs
 it once for the cell and counts it as `backfill_failed`, and the next claim tries
-again. A healthy cell keeps serving. A first claim does not go on without its
-marker: it fails, and the read that settles it finishes the marker.
+again. The cell keeps serving. A first claim that must write a marker does not go
+on without it: it fails, and the read that settles it finishes the marker. The
+takeover of a cell that a `CELLD_LAZY_BIRTH=read` session granted, after its node
+died, can follow the same rule: while the marker cannot be written, that cell
+does not serve.
 
-An older build also drops what a newer one wrote. It reads a record without
-`claim` and `marked`, and the record that it writes over one has neither. If the
-marker of that cell named another claim, so that a newer node had refused the
-cell, a newer node that claims the record the older build wrote takes the marker
-that is there as the trace of the claim, writes `marked`, and the refusal is
-gone. An older build does not compare the nonces, so it can also run such a cell
-at once. Repair every refused cell before you start an older build in the fleet.
+A build that reads neither `claim` nor `marked` (v0.6.3 and earlier) also drops
+what a newer one wrote: the record that it writes over one has neither field. It
+does not compare the nonces, so it can run a refused cell at once. A newer node
+that then claims the cell takes the marker that is there as the trace, writes
+`marked`, and the refusal is gone. Repair every refused cell before you start
+such a build in the fleet.
 
 If the cell never writes and the record is lost, the cell has a marker and no
 LTX, and celld refuses it, although it holds no data. A node writes the record

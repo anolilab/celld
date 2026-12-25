@@ -22,6 +22,7 @@ use fastwebsockets::Role;
 use fastwebsockets::WebSocket;
 use http_body_util::BodyExt;
 use http_body_util::Empty;
+use http_body_util::Limited;
 use hyper::header::HeaderMap;
 use hyper::header::HeaderValue;
 use hyper::header::CONNECTION;
@@ -39,11 +40,22 @@ use sha1::Sha1;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 
+/// The most bytes of a declined upgrade's body that are kept: 1 MiB. The body
+/// is bytes from a server the Worker chose to dial, and the caller's timeout
+/// leaves room for a fast one to send a gigabyte into the node's memory. A body
+/// past the cap, or one that fails to read, is not kept, and reading the
+/// response fails with [`Declined::body_error`] instead of answering empty.
+pub(crate) const MAX_DECLINED_BODY_BYTES: usize = 1 << 20;
+
 /// A server response that was not a 101.
 pub struct Declined {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    /// Why `body` is not the server's body, when it is not: it was longer than
+    /// [`MAX_DECLINED_BODY_BYTES`] or could not be read. The status and the
+    /// headers are the server's own.
+    pub body_error: Option<String>,
 }
 
 pub enum Error {
@@ -94,7 +106,14 @@ fn accept_key(key: &str) -> String {
 /// The caller owns the timeout: nothing here bounds how long a server may take
 /// to answer.
 pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
-    connect_filtered(url, extra, None, crate::tls_roots::bundled_connector()).await
+    connect_filtered(
+        url,
+        extra,
+        None,
+        crate::tls_roots::bundled_connector(),
+        true,
+    )
+    .await
 }
 
 /// [`connect`] for a Worker's outbound WebSocket: with `CELLD_EGRESS=public`
@@ -103,7 +122,32 @@ pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
 /// [`connect`] and are neither filtered nor given the extra roots.
 pub async fn connect_for_worker(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
     let filter = crate::egress_filter::active();
-    connect_filtered(url, extra, filter.as_deref(), crate::tls_roots::connector()).await
+    connect_filtered(
+        url,
+        extra,
+        filter.as_deref(),
+        crate::tls_roots::connector(),
+        true,
+    )
+    .await
+}
+
+/// [`connect_for_worker`] for a caller that never surfaces a declined upgrade's
+/// body: the bytes are dropped instead of buffered, so a server that sends a lot cannot
+/// trade them for host memory at all.
+pub async fn connect_for_worker_discarding_body(
+    url: &str,
+    extra: HeaderMap,
+) -> Result<Connection, Error> {
+    let filter = crate::egress_filter::active();
+    connect_filtered(
+        url,
+        extra,
+        filter.as_deref(),
+        crate::tls_roots::connector(),
+        false,
+    )
+    .await
 }
 
 async fn connect_filtered(
@@ -111,6 +155,7 @@ async fn connect_filtered(
     extra: HeaderMap,
     filter: Option<&crate::egress_filter::Filter>,
     connector: tokio_rustls::TlsConnector,
+    want_body: bool,
 ) -> Result<Connection, Error> {
     let url = url::Url::parse(url).context("parse WebSocket URL")?;
     // `fetch("http://…", { headers: { Upgrade: "websocket" } })` is the
@@ -192,16 +237,33 @@ async fn connect_filtered(
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map(|body| body.to_bytes().to_vec())
-            .unwrap_or_default();
+        let (body, body_error) = if want_body {
+            match Limited::new(response.into_body(), MAX_DECLINED_BODY_BYTES)
+                .collect()
+                .await
+            {
+                Ok(body) => (body.to_bytes().to_vec(), None),
+                Err(error) if error.is::<http_body_util::LengthLimitError>() => (
+                    Vec::new(),
+                    Some(format!(
+                        "the body of the refused WebSocket upgrade is longer than {MAX_DECLINED_BODY_BYTES} bytes and was not kept"
+                    )),
+                ),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!(
+                        "the body of the refused WebSocket upgrade could not be read: {error}"
+                    )),
+                ),
+            }
+        } else {
+            (Vec::new(), None)
+        };
         return Err(Error::Declined(Box::new(Declined {
             status,
             headers,
             body,
+            body_error,
         })));
     }
     if response
@@ -228,7 +290,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Stream for S {}
 
 #[cfg(test)]
 mod tests {
-    use super::accept_key;
+    use super::{accept_key, connect, Error, MAX_DECLINED_BODY_BYTES};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// The handshake example in RFC 6455, section 1.3.
     #[test]
@@ -237,5 +300,73 @@ mod tests {
             accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    /// A server that refuses every upgrade with a body of `len` bytes.
+    async fn decline_with_body(len: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let head = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {len}\r\n\r\n");
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let chunk = vec![b'x'; 64 * 1024];
+                    let mut sent = 0;
+                    while sent < len {
+                        let n = chunk.len().min(len - sent);
+                        if stream.write_all(&chunk[..n]).await.is_err() {
+                            return;
+                        }
+                        sent += n;
+                    }
+                });
+            }
+        });
+        format!("ws://127.0.0.1:{port}/")
+    }
+
+    async fn declined_body(url: &str) -> (Vec<u8>, Option<String>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        match connect(url, Default::default()).await {
+            Err(Error::Declined(declined)) => (declined.body, declined.body_error),
+            Err(error) => panic!("not declined: {error}"),
+            Ok(_) => panic!("upgraded"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declined_body_past_the_cap_is_not_held_and_says_so() {
+        let url = decline_with_body(3 << 20).await;
+        let (body, error) = declined_body(&url).await;
+        assert!(body.is_empty());
+        let error = error.expect("a body that was not kept names the reason");
+        assert!(error.contains("longer than 1048576 bytes"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_declined_body_within_the_cap_is_returned_whole() {
+        let url = decline_with_body(MAX_DECLINED_BODY_BYTES).await;
+        let (body, error) = declined_body(&url).await;
+        assert_eq!(body.len(), MAX_DECLINED_BODY_BYTES);
+        assert_eq!(error, None);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_wants_no_body_gets_none() {
+        let url = decline_with_body(1024).await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let connector = crate::tls_roots::bundled_connector();
+        match super::connect_filtered(&url, Default::default(), None, connector, false).await {
+            Err(Error::Declined(declined)) => {
+                assert_eq!(declined.status, hyper::StatusCode::FORBIDDEN);
+                assert!(declined.body.is_empty());
+                assert_eq!(declined.body_error, None);
+            }
+            Err(error) => panic!("not declined: {error}"),
+            Ok(_) => panic!("upgraded"),
+        }
     }
 }

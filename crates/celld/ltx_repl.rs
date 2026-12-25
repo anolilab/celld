@@ -959,6 +959,15 @@ struct Cell {
     /// healthy shipper the bucket runs at most one upload per flush interval
     /// behind, which is the tier's stated lag budget.
     last_sync_ms: AtomicU64,
+    /// A capture that may only extend the captured position found that the log
+    /// no longer continues it. Retrying cannot change that, so the stop that
+    /// asked gives up (`ProofRefused`).
+    continuity_broken: AtomicBool,
+    /// The stop of a failed start has taken this cell: every capture of it,
+    /// the background worker's too, may only extend the captured position.
+    /// Otherwise a log damaged in place would be snapshotted through a capture
+    /// that runs between the failed start and the removal of the handle.
+    continuing_only: AtomicBool,
     /// The highest `req_seq` a capture of this cell has begun for, and the
     /// monotonic ms when that capture began. A waiter reads them to learn
     /// whether the upload covering its ticket is in flight (the fixed proof
@@ -3121,6 +3130,8 @@ impl LtxRepl {
             shipped_txid: Arc::new(AtomicU64::new(seed.map_or(0, |pos| pos.txid.0))),
             submitted_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             last_sync_ms: AtomicU64::new(asyncrt::wall_ms().max(0) as u64),
+            continuity_broken: AtomicBool::new(false),
+            continuing_only: AtomicBool::new(false),
             capture_seq: AtomicU64::new(0),
             capture_started_ms: AtomicU64::new(0),
             node_proof_ms: self.node_proof_ms.clone(),
@@ -3578,6 +3589,17 @@ impl LtxRepl {
     /// gates (not the hot write path). Also advances the cell's durable position
     /// so any output-gate waiters ride it.
     pub async fn sync_wait(&self, cell: &str, epoch: u64, timeout: Duration) -> SyncWait {
+        self.sync_wait_mode(cell, epoch, timeout, Capture::Ordinary)
+            .await
+    }
+
+    async fn sync_wait_mode(
+        &self,
+        cell: &str,
+        epoch: u64,
+        timeout: Duration,
+        capture: Capture,
+    ) -> SyncWait {
         let Some(handle) = self
             .cells
             .lock()
@@ -3587,7 +3609,7 @@ impl LtxRepl {
         else {
             return SyncWait::Unsupported;
         };
-        match asyncrt::timeout(timeout, sync_cell(handle.clone())).await {
+        match asyncrt::timeout(timeout, sync_cell(handle.clone(), capture)).await {
             Ok(Some(true)) => SyncWait::Durable,
             Ok(Some(false)) | Err(_) => SyncWait::Failed,
             Ok(None) => SyncWait::Unsupported,
@@ -3610,6 +3632,67 @@ impl LtxRepl {
         // this certified local base cover both a later node and this node's
         // successor activation.
         self.remove_local(cell, epoch, Retained::Base);
+        Ok(())
+    }
+
+    /// From now on every capture of this cell, the workers' of the node loops
+    /// too, may only extend the captured position. The stop of a failed start
+    /// says so for the cell and its facets before the first proof begins, so
+    /// that no capture between the failed start and the removal of a handle
+    /// restarts from a snapshot of a damaged log.
+    pub(crate) fn capture_continuing_only(&self, cell: &str, epoch: u64) {
+        if let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)) {
+            handle.continuing_only.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Close this cell after a runtime start failed, and keep nothing of it.
+    ///
+    /// After a restore or a resume (`prove` false) the application never ran at
+    /// this epoch. The file is a copy of what the bucket holds, an eviction or a
+    /// clean reload having proved it, and it may be the reason the start
+    /// failed. Nothing is captured from it, so it can never be uploaded, and it
+    /// is removed so that no later activation takes it for a base.
+    ///
+    /// After a generation swap (`prove` true) the application ran at this
+    /// epoch and its last writes may be unproven, so the final position is
+    /// proven first, and the failure of that proof is returned for the caller
+    /// to retry within its deadline. The files are removed in both cases: a file
+    /// that just failed to open must not become the next epoch's base, and a
+    /// kept copy outside the resident set makes a clean reload give up.
+    pub(crate) async fn stop_after_failed_start(
+        &self,
+        cell: &str,
+        epoch: u64,
+        prove: bool,
+    ) -> anyhow::Result<()> {
+        self.capture_continuing_only(cell, epoch);
+        if prove {
+            // A log that no longer matches the last captured file would make
+            // the capture restart from a snapshot of what SQLite reads of it,
+            // and that snapshot would replace acknowledged rows. The proof
+            // fails instead, and the caller keeps what it holds.
+            if let Err(error) = self
+                .final_durability_barrier_mode(cell, epoch, Capture::ContinuingOnly)
+                .await
+            {
+                let broken = self
+                    .cells
+                    .lock()
+                    .unwrap()
+                    .get(&(cell.to_string(), epoch))
+                    .is_some_and(|handle| handle.continuity_broken.load(Ordering::SeqCst));
+                return Err(if broken {
+                    anyhow::Error::new(crate::replication::ProofRefused {
+                        cell: cell.to_string(),
+                        epoch,
+                    })
+                } else {
+                    error
+                });
+            }
+        }
+        self.remove_local(cell, epoch, Retained::Nothing);
         Ok(())
     }
 
@@ -4470,8 +4553,21 @@ impl LtxRepl {
     }
 
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.final_durability_barrier_mode(cell, epoch, Capture::Ordinary)
+            .await
+    }
+
+    async fn final_durability_barrier_mode(
+        &self,
+        cell: &str,
+        epoch: u64,
+        capture: Capture,
+    ) -> anyhow::Result<()> {
         let barrier_started_mono_ms = asyncrt::mono_ms();
-        match self.sync_wait(cell, epoch, Duration::from_secs(10)).await {
+        match self
+            .sync_wait_mode(cell, epoch, Duration::from_secs(10), capture)
+            .await
+        {
             SyncWait::Durable => {}
             SyncWait::Unsupported => {
                 return Err(anyhow!(
@@ -5363,6 +5459,16 @@ impl LtxRepl {
     }
 }
 
+/// How a capture treats a log that no longer matches the last captured file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture {
+    /// Restart from a snapshot of the database, as every capture does.
+    Ordinary,
+    /// Only extend the position already captured; a continuity break fails the
+    /// capture and writes nothing (`Db::sync_continuing`).
+    ContinuingOnly,
+}
+
 /// One capture+upload for a cell: advance its durable position on success and
 /// wake its waiters. Everything committed before the capture is durable once
 /// uploaded, so the target is read before `db.sync`.
@@ -5377,7 +5483,7 @@ impl LtxRepl {
 ///
 /// `Some(true)` means success, `Some(false)` means failure, and `None` means
 /// that the replica lost its database.
-async fn sync_cell(handle: CellHandle) -> Option<bool> {
+async fn sync_cell(handle: CellHandle, capture: Capture) -> Option<bool> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
@@ -5391,13 +5497,21 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         let db = replica.as_mut()?.db_mut()?;
         let handoff_pending = handle_.handoff_ticket.load(Ordering::SeqCst)
             > handle_.synced_seq.load(Ordering::SeqCst);
-        let synced = if handoff_pending {
-            db.sync_before_close()
+        let capture = if handle_.continuing_only.load(Ordering::SeqCst) {
+            Capture::ContinuingOnly
         } else {
-            db.sync()
+            capture
+        };
+        let synced = match (capture, handoff_pending) {
+            (Capture::ContinuingOnly, _) => db.sync_continuing(),
+            (Capture::Ordinary, true) => db.sync_before_close(),
+            (Capture::Ordinary, false) => db.sync(),
         };
         if let Err(error) = synced {
             warn!(%error, "ltx wal capture failed");
+            if matches!(error, celld_ltx::Error::ContinuityBreak(_)) {
+                handle_.continuity_broken.store(true, Ordering::SeqCst);
+            }
             return Some(Err(()));
         }
         let dpos = match db.pos() {
@@ -5982,7 +6096,7 @@ async fn sync_loop(
                     }
                     let ok = {
                         let _permit = slots.acquire().await;
-                        sync_cell(cell.clone()).await
+                        sync_cell(cell.clone(), Capture::Ordinary).await
                     };
                     // Registry removal closes the replica while this owned
                     // task can still own the Cell. A closed slot cannot become
@@ -6073,7 +6187,12 @@ async fn bundle_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    if db.sync().is_err() {
+                    let synced = if handle.continuing_only.load(Ordering::SeqCst) {
+                        db.sync_continuing()
+                    } else {
+                        db.sync()
+                    };
+                    if synced.is_err() {
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
@@ -6395,7 +6514,11 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.sync();
+                    let synced = if handle.continuing_only.load(Ordering::SeqCst) {
+                        db.sync_continuing()
+                    } else {
+                        db.sync()
+                    };
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
