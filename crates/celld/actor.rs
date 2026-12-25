@@ -426,7 +426,7 @@ impl Ownership {
         // A grant whose request gave up before its fleet proof is pending: the
         // cell does not activate, and every request for it fails the same way
         // and may be retried.
-        if crate::session::current().is_some_and(|session| session.is_pending_scope(cell)) {
+        if crate::session::current().is_some_and(|session| session.refuses_claim_read(cell)) {
             tracing::warn!(
                 event = "pending_grant",
                 cell,
@@ -652,13 +652,26 @@ impl Ownership {
                     CasOutcome::Rejected
                 })
             }
-            Self::Bucket(bucket) => bucket.cas_owner(cell, guard, epoch).await.map_err(|error| {
-                // Any transport or 5xx failure may have happened after the
-                // store committed. The core reconciles by reading the owner
-                // again.
-                eprintln!("celld ownership CAS ambiguous: {error:#}");
-                Failure::Ambiguous
-            }),
+            Self::Bucket(bucket) => {
+                // The first claim of a birth is settled from here until it is answered,
+                // and a claim that ends in an error, or is dropped, leaves it pending.
+                let settling = if matches!(&guard, CasGuard::Absent) {
+                    crate::session::current().and_then(|session| session.settle_birth(cell))
+                } else {
+                    None
+                };
+                let outcome = bucket.cas_owner(cell, guard, epoch).await;
+                if let (Some(settling), Ok(_)) = (settling, &outcome) {
+                    settling.finish();
+                }
+                outcome.map_err(|error| {
+                    // Any transport or 5xx failure may have happened after the
+                    // store committed. The core reconciles by reading the owner
+                    // again.
+                    eprintln!("celld ownership CAS ambiguous: {error:#}");
+                    Failure::Ambiguous
+                })
+            }
         }
     }
 

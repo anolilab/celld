@@ -61,7 +61,21 @@ impl Node {
         endpoint: &str,
         env: &[(&str, &str)],
     ) -> Node {
-        let (public, internal) = (free_port(), free_port());
+        Node::spawn_at(home, index, bucket, endpoint, env, None)
+    }
+
+    /// [`Self::spawn`] on given ports `(public, internal)`: a restarted process
+    /// that comes back at the address of the one it replaces, as an orchestrator
+    /// restarts it.
+    pub fn spawn_at(
+        home: &Path,
+        index: usize,
+        bucket: &str,
+        endpoint: &str,
+        env: &[(&str, &str)],
+        ports: Option<(u16, u16)>,
+    ) -> Node {
+        let (public, internal) = ports.unwrap_or_else(|| (free_port(), free_port()));
         let home = home.join(format!("node-{index}"));
         std::fs::create_dir_all(&home).expect("create the node directory");
         let log = std::fs::OpenOptions::new()
@@ -159,6 +173,17 @@ impl Node {
             .json()
             .await
             .ok()
+    }
+
+    /// The ports `(public, internal)` of the node.
+    pub fn ports(&self) -> (u16, u16) {
+        let port = |url: &str| {
+            url.rsplit(':')
+                .next()
+                .and_then(|port| port.parse().ok())
+                .expect("a port in the address")
+        };
+        (port(&self.public), port(&self.internal))
     }
 
     pub fn log(&self) -> String {
@@ -348,6 +373,22 @@ impl Fleet {
     pub async fn respawn(&mut self, index: usize, env: &[(&str, &str)]) {
         self.nodes[index].kill();
         let node = Node::spawn(self.home.path(), index, &self.spec, &self.endpoint, env);
+        node.wait_ready(&self.client).await;
+        self.nodes[index] = node;
+    }
+
+    /// [`Self::respawn`] at the address of the process that is replaced.
+    pub async fn respawn_at_the_same_address(&mut self, index: usize, env: &[(&str, &str)]) {
+        let ports = self.nodes[index].ports();
+        self.nodes[index].kill();
+        let node = Node::spawn_at(
+            self.home.path(),
+            index,
+            &self.spec,
+            &self.endpoint,
+            env,
+            Some(ports),
+        );
         node.wait_ready(&self.client).await;
         self.nodes[index] = node;
     }
@@ -2452,7 +2493,9 @@ async fn a_member_that_restarted_while_the_fleet_was_idle_does_not_hold_new_agen
         let epoch = fleet.object("nodes/lazy-0.json").await.unwrap()["log"]["epoch"]
             .as_u64()
             .expect("the epoch of the log");
-        fleet.respawn(2, READ).await;
+        // At its old address, as an orchestrator restarts it: a probe of the old
+        // address finds a live process, and only its lease says it is another.
+        fleet.respawn_at_the_same_address(2, READ).await;
         for turn in 0..6 {
             let asked = Instant::now();
             let out = fleet.try_get_json(0, "/spawn?n=1").await;
@@ -2485,6 +2528,149 @@ async fn a_member_that_restarted_while_the_fleet_was_idle_does_not_hold_new_agen
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// A proxy to the store that holds the answer of every PUT of an `own.json` for as
+/// long as the returned number says (milliseconds, 0 for none). The request itself
+/// reaches the store at once, so the record is in the bucket while its writer
+/// waits for the answer.
+async fn holding_proxy(upstream: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let upstream = upstream
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hold = std::sync::Arc::new(AtomicU64::new(0));
+    let held = hold.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((inbound, _)) = listener.accept().await else {
+                return;
+            };
+            let (upstream, held) = (upstream.clone(), held.clone());
+            tokio::spawn(async move {
+                let Ok(outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_store, mut to_store) = outbound.into_split();
+                let hold_answer = std::sync::Arc::new(AtomicBool::new(false));
+                let mark = hold_answer.clone();
+                let upstream_half = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    while let Ok(n) = from_client.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let head = String::from_utf8_lossy(&buf[..n.min(600)]).to_string();
+                        let first = head.lines().next().unwrap_or("");
+                        if first.starts_with("PUT ") && first.contains("own.json") {
+                            mark.store(true, Ordering::SeqCst);
+                        }
+                        if to_store.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut buf = vec![0u8; 65536];
+                while let Ok(n) = from_store.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if hold_answer.swap(false, Ordering::SeqCst) {
+                        let ms = held.load(Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                upstream_half.abort();
+            });
+        }
+    });
+    (url, hold)
+}
+
+/// The answer of the record of a birth is slow, the core gives the claim up after
+/// 15 s and reads the record back, and the members of the ensemble are gone, so no
+/// grant can be proven. The agent must not act: it is refused, or its grant is in
+/// its chunk (and then it survives a restart of the fleet). A cell that ran with no
+/// grant, and an acknowledged write that no chunk holds, are the failure.
+async fn a_claim_given_up_does_not_act_without_a_grant(hold_ms: u64) {
+    let Ok(store) = std::env::var("AWS_ENDPOINT_URL") else {
+        return;
+    };
+    let (url, hold) = holding_proxy(&store).await;
+    let Some(mut fleet) = Fleet::start_each_at("do-ids", &[READ; 3], Some(url)).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        hold.store(hold_ms, std::sync::atomic::Ordering::SeqCst);
+        let slow = reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .unwrap();
+        let asked = Instant::now();
+        let ask = tokio::spawn(
+            slow.get(format!("{}/spawn?n=1", fleet.nodes[0].public))
+                .send(),
+        );
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        fleet.nodes[1].kill();
+        fleet.nodes[2].kill();
+        let answer = ask.await.unwrap().unwrap();
+        let (status, text) = (answer.status(), answer.text().await.unwrap_or_default());
+        eprintln!("CLAIM answer {status} after {:?}: {text}", asked.elapsed());
+        hold.store(0, std::sync::atomic::Ordering::SeqCst);
+        if !status.is_success() {
+            return;
+        }
+        let id = serde_json::from_str::<Value>(&text).unwrap()["ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let tag = &id[..16];
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .unwrap();
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .unwrap();
+        let counter = counter_of(&header, &id);
+        assert!(
+            chunk["granted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|bit| bit.as_u64() == Some(counter)),
+            "the agent was acknowledged and its grant is in no chunk: {chunk}"
+        );
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_given_up_while_it_waits_for_the_ensemble_does_not_act_without_a_grant() {
+    a_claim_given_up_does_not_act_without_a_grant(13_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_given_up_while_its_record_is_written_does_not_act_without_a_grant() {
+    a_claim_given_up_does_not_act_without_a_grant(16_000).await;
 }
 
 /// S15, the `shadow` and `read` halves. Sessions in `shadow`, then in `read`,

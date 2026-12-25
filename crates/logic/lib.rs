@@ -8217,6 +8217,8 @@ mod alarm_coverage_model;
 #[cfg(test)]
 mod alarm_tests;
 #[cfg(test)]
+mod birth_claim_model;
+#[cfg(test)]
 mod dead_owner_tests;
 #[cfg(test)]
 mod dormant_resume_tests;

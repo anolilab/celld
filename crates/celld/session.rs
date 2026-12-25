@@ -160,6 +160,8 @@ enum LeftChange {
 }
 
 pub struct Session {
+    /// The births whose claim has not been answered yet.
+    settling: Mutex<BTreeSet<u64>>,
     tag: [u8; 8],
     mode: Mode,
     tags: SessionTags,
@@ -272,6 +274,7 @@ impl Session {
             hold_seen: Mutex::default(),
             claimed: Mutex::default(),
             left: Mutex::default(),
+            settling: Mutex::default(),
             pending: Mutex::default(),
             nudge: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
@@ -886,6 +889,35 @@ pub(crate) enum MarkKind {
 pub(crate) struct Hold {
     pub counter: u64,
     pub need: Need,
+}
+
+/// See [`Session::settle_birth`].
+pub(crate) struct Settling<'a> {
+    session: &'a Session,
+    counter: u64,
+    finished: bool,
+}
+
+impl Settling<'_> {
+    /// The claim was answered in a way that leaves the id as the rules want it:
+    /// the grant is proven, or the record was refused and nothing was written.
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        // Pending before settled, so that no read finds the id neither.
+        if !self.finished && self.session.fails_closed() {
+            self.session.mark_pending(self.counter);
+        }
+        self.session
+            .settling
+            .lock()
+            .expect("settling poisoned")
+            .remove(&self.counter);
+    }
 }
 
 impl PendingMark {
@@ -1768,6 +1800,45 @@ impl Session {
                 "the leave trace of {scope} did not finish in time"
             )),
         }
+    }
+
+    /// The claim of an id decided as a birth is being settled from now until the
+    /// guard is finished or dropped. Its record may be in the bucket before its
+    /// grant is, so a read that comes meanwhile (the core gives a claim up after
+    /// its deadline and reads the record back) must not activate the cell on the
+    /// record alone: [`Self::refuses_claim_read`] says no for as long as the id is
+    /// settling. A guard that is dropped without [`Settling::finish`] (the claim
+    /// failed, was cancelled or timed out) leaves the id pending, because a record
+    /// may have been written that no grant covers.
+    pub(crate) fn settle_birth(&self, scope: &str) -> Option<Settling<'_>> {
+        let counter = self
+            .own_counter_of_scope(scope)
+            .filter(|counter| self.is_birth(*counter))?;
+        self.settling
+            .lock()
+            .expect("settling poisoned")
+            .insert(counter);
+        Some(Settling {
+            session: self,
+            counter,
+            finished: false,
+        })
+    }
+
+    /// Whether a read of the record of `scope` for a claim must be refused: the
+    /// grant of the id is pending, or its claim is being settled.
+    pub(crate) fn refuses_claim_read(&self, scope: &str) -> bool {
+        self.own_counter_of_scope(scope).is_some_and(|counter| {
+            self.pending
+                .lock()
+                .expect("pending poisoned")
+                .contains(&counter)
+                || self
+                    .settling
+                    .lock()
+                    .expect("settling poisoned")
+                    .contains(&counter)
+        })
     }
 
     pub fn mark_pending(&self, counter: u64) {

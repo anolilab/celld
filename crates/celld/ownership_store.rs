@@ -899,6 +899,9 @@ impl<A: Clone> GateReads<A> {
     }
 }
 
+/// Answers the members of the installed ensemble, as `(node, generation)`.
+type EnsembleMembers = Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+
 /// The separator in a member key that names a process: `node`, then `generation`.
 /// Control characters are not part of a node name or a generation.
 const MEMBER_KEY_SEPARATOR: char = '\u{1f}';
@@ -959,6 +962,23 @@ fn birth_ensemble_wait() -> std::time::Duration {
 
 #[cfg(test)]
 static BIRTH_ENSEMBLE_WAIT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a request for an id decided as a birth may spend on the ensemble and
+/// on the proof of its mark together: less than the 15 s after which the core
+/// gives a claim up and reads the record back.
+fn birth_claim_budget() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let ms = BIRTH_BUDGET_OVERRIDE_MS.load(Ordering::SeqCst);
+        if ms != 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    std::time::Duration::from_secs(11)
+}
+
+#[cfg(test)]
+static BIRTH_BUDGET_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn mark_proof_wait() -> std::time::Duration {
     std::time::Duration::from_millis(
@@ -1041,7 +1061,7 @@ pub struct BucketOwnership {
     /// The members of the installed ensemble, each with the generation of the
     /// process whose lease named it. The ship gate compares generations, so the
     /// grant gate must too. Set once, beside `ensemble_live`.
-    ensemble_members: std::sync::OnceLock<Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>>,
+    ensemble_members: std::sync::OnceLock<EnsembleMembers>,
     /// Members of the installed ensemble whose lease, as the grant gate read it,
     /// now names another process (the member restarted): `(node, generation the
     /// ensemble names)`. The node log takes them to form the ensemble again.
@@ -2661,6 +2681,9 @@ impl BucketOwnership {
                     }
                     Err(_) => (false, u64::MAX, false),
                 };
+            // A read that failed or ran past its bound says nothing about the
+            // members: its "no" is not kept for the next caller.
+            let soonest = if real { soonest } else { 0 };
             marks.publish(
                 seq,
                 began,
@@ -2846,6 +2869,10 @@ impl BucketOwnership {
         // (K4), and an id decided as a birth is granted or not activated: if the
         // ensemble can no longer prove the mark, that is a failed proof, never a
         // waive (P2).
+        // The wait for the ensemble and the wait for the proof share one budget,
+        // inside the time the core gives a claim before it reads the record back.
+        let budget_ends = crate::asyncrt::mono_ms()
+            .saturating_add(u64::try_from(birth_claim_budget().as_millis()).unwrap_or(u64::MAX));
         let birth = session.is_birth(counter);
         let granting = if session.is_waived(counter) {
             false
@@ -2857,12 +2884,21 @@ impl BucketOwnership {
         // appended yet, so nothing rests on it: this is the question B1 asks again
         // at the append, and the request waits a bounded time for the next
         // ensemble before it answers no. It is a wait, never a waive (P2): the
-        // record already written is a birth-form record, so the only ways on are
-        // the grant or a cell that is not activated. A mark that was appended and
-        // not proven is not this case and fails as before.
+        // record already written is a birth-form record, which no node accepts
+        // without its grant, so this request ends in the grant or in a cell that
+        // is pending; the claim that waits here is marked so that nothing
+        // activates the cell meanwhile (see `Session::settle_birth`). A mark that
+        // was appended and not proven is not this case and fails as before.
         if birth && !self.marks_allowed().await {
-            let recovered =
-                session.fails_closed() && self.marks_allowed_within(birth_ensemble_wait()).await;
+            let left = std::time::Duration::from_millis(
+                budget_ends.saturating_sub(crate::asyncrt::mono_ms()),
+            )
+            .min(birth_ensemble_wait());
+            // The bound covers the reads of the members' leases too.
+            let recovered = session.fails_closed()
+                && crate::asyncrt::timeout(left, self.marks_allowed_within(left))
+                    .await
+                    .unwrap_or(false);
             if !recovered {
                 if session.fails_closed() {
                     session.mark_pending(counter);
@@ -2890,7 +2926,8 @@ impl BucketOwnership {
                 mark_proof_wait().min(SHADOW_PROOF_WAIT)
             };
             let deadline = crate::asyncrt::mono_ms()
-                .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+                .min(budget_ends);
             loop {
                 let left = deadline.saturating_sub(crate::asyncrt::mono_ms());
                 if left == 0 {
@@ -4433,7 +4470,7 @@ mod grant_tests {
         let session = Session::with_tag(Mode::Read, [4; 8], &[]);
         let scope = scope_of(&session, 0);
         session.decide_birth(0, true);
-        let raise = tokio::spawn(async {
+        let raise = crate::asyncrt::spawn(async {
             crate::asyncrt::sleep(std::time::Duration::from_millis(400)).await;
             LIVE.store(true, Ordering::SeqCst);
         });
@@ -4454,6 +4491,86 @@ mod grant_tests {
             "the cell is not left pending"
         );
         let _ = crate::session::take_marks();
+    }
+
+    /// The claim of a birth that is being settled refuses a read of its record, and
+    /// a claim that ends without being finished (an error, a cancel, a timeout of
+    /// the caller) leaves the id pending: a record may be in the bucket that no
+    /// grant covers, and nothing may activate the cell on it.
+    #[test]
+    fn a_claim_that_settles_refuses_a_read_and_a_claim_that_is_dropped_leaves_the_id_pending() {
+        let session = Session::with_tag(Mode::Read, [7; 8], &[]);
+        let scope = scope_of(&session, 0);
+        session.decide_birth(0, true);
+        assert!(!session.refuses_claim_read(&scope));
+        // Finished: the id is as the rules left it.
+        let settling = session.settle_birth(&scope).expect("a birth settles");
+        assert!(
+            session.refuses_claim_read(&scope),
+            "refused while it settles"
+        );
+        settling.finish();
+        assert!(!session.refuses_claim_read(&scope));
+        assert!(!session.is_pending_scope(&scope));
+        // Dropped without being finished: pending, and never a moment with neither.
+        drop(session.settle_birth(&scope).unwrap());
+        assert!(session.is_pending_scope(&scope));
+        assert!(session.refuses_claim_read(&scope));
+        // An id that is not a birth settles nothing; `shadow` rests on no grant.
+        let other = scope_of(&session, 1);
+        assert!(session.settle_birth(&other).is_none());
+        let shadow = Session::with_tag(Mode::Shadow, [8; 8], &[]);
+        let shadow_scope = scope_of(&shadow, 0);
+        shadow.decide_birth(0, true);
+        drop(shadow.settle_birth(&shadow_scope).unwrap());
+        assert!(!shadow.is_pending_scope(&shadow_scope));
+    }
+
+    /// The wait for the ensemble and the wait for the proof share one budget.
+    #[tokio::test]
+    async fn the_wait_for_the_ensemble_and_the_proof_share_one_budget() {
+        let (_dir, ownership) = world_with_an_ensemble().await;
+        ownership.set_ensemble_probe(|| true);
+        BIRTH_BUDGET_OVERRIDE_MS.store(1_500, Ordering::SeqCst);
+        let session = Session::with_tag(Mode::Read, [9; 8], &[]);
+        let scope = scope_of(&session, 0);
+        session.decide_birth(0, true);
+        let began = crate::asyncrt::mono_ms();
+        // No ship loop proves the mark; the default proof wait is ten seconds.
+        let outcome = ownership.after_first_record(&session, &scope).await;
+        BIRTH_BUDGET_OVERRIDE_MS.store(0, Ordering::SeqCst);
+        let _ = crate::session::take_marks();
+        assert!(outcome.is_err());
+        assert!(
+            crate::asyncrt::mono_ms() - began < 4_000,
+            "held {} ms",
+            crate::asyncrt::mono_ms() - began
+        );
+        assert!(session.is_pending_scope(&scope));
+    }
+
+    /// A failed read of the members' leases is not kept as "no": the next ask reads
+    /// again, so a wait for the ensemble can recover from it.
+    #[tokio::test]
+    async fn a_failed_read_of_the_members_is_not_kept() {
+        let (_dir, bucket, ownership) = world();
+        let members = vec!["m".to_string()];
+        // A lease that cannot be read: the read fails, and says nothing about the member.
+        bucket
+            .put_cas("nodes/m.json", b"not a lease".to_vec(), None)
+            .await
+            .unwrap();
+        assert!(!ownership.members_read_marks(&members).await);
+        let (_, etag) = bucket.get("nodes/m.json").await.unwrap().unwrap();
+        let body = serde_json::to_vec(&lease(now_ms() + 60_000, Some(SESSION_FORMAT))).unwrap();
+        bucket
+            .put_cas("nodes/m.json", body, Some(&etag))
+            .await
+            .unwrap();
+        assert!(
+            ownership.members_read_marks(&members).await,
+            "the answer of the failed read was kept"
+        );
     }
 
     /// With no ensemble that can prove the mark for the whole wait, the request fails
