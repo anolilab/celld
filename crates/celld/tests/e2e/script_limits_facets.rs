@@ -29,6 +29,14 @@ impl Stop {
         }
     }
 
+    /// What the caller of the stopped script is told.
+    fn error_text(self) -> &'static str {
+        match self {
+            Stop::Heap => "memory limit",
+            Stop::Cpu => "CPU limit",
+        }
+    }
+
     fn cpu(self) -> &'static str {
         match self {
             Stop::Heap => "",
@@ -73,6 +81,10 @@ async fn assert_neighbour_transaction(stop: Stop) {
     tokio::time::sleep(Duration::from_millis(700)).await;
     let (status, body) = ask(&server, &format!("/do/a/over?{}", stop.query())).await;
     assert!(status >= 500, "the overrun answered {status}: {body}");
+    assert!(
+        body.contains(stop.error_text()),
+        "the overrun answered {status}: {body}"
+    );
     let (answered, answer) = neighbour.await.expect("the neighbour's request");
 
     let expected: Vec<&str> = match stop {
@@ -131,5 +143,119 @@ async fn a_loaded_worker_that_keeps_its_heap_full_serves_again() {
     assert!(status >= 500, "status {status}: {body}");
     for object in ["a", "b", "c"] {
         assert_eq!(rows(&server, object, "").await, ["1"], "{object}");
+    }
+}
+
+/// A stop in the turn of one object can fall in the code of another, whose
+/// promise it resolved. The transaction that code held is not the stopped
+/// event's own, and it still rolls back: a write acknowledged afterwards stays,
+/// and the stopped half does not come back after a kill.
+#[tokio::test]
+async fn a_cpu_stop_in_the_code_of_another_object_leaves_no_open_transaction() {
+    let mut server = start().await;
+    let (status, _) = ask(&server, "/do/b/insert?v=base&cpu=1").await;
+    assert_eq!(status, 200);
+    let parked = {
+        let url = server.url("/do/b/park?cpu=1");
+        tokio::spawn(async move {
+            let response = super::harness::client()
+                .get(url)
+                .send()
+                .await
+                .expect("request");
+            response.status().as_u16()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, body) = ask(&server, "/do/a/release?cpu=1").await;
+    assert!(status >= 500, "the release answered {status}: {body}");
+    assert!(parked.await.expect("the parked request") >= 500);
+    let acknowledged = super::harness::wait_until(
+        "a write the object acknowledges after the stop",
+        Duration::from_secs(30),
+        || async {
+            let (status, _) = ask(&server, "/do/b/insert?v=after&cpu=1").await;
+            (status == 200).then_some(())
+        },
+    )
+    .await;
+    let _ = acknowledged;
+    assert_eq!(rows(&server, "b", "&cpu=1").await, ["base", "after"]);
+    server.kill9();
+    server.restart().await;
+    assert_eq!(rows(&server, "b", "&cpu=1").await, ["base", "after"]);
+}
+
+/// The concurrency blocks that neighbours hold are theirs: a CPU stop of
+/// another object does not end them.
+#[tokio::test]
+async fn a_cpu_stop_does_not_end_the_blocks_of_neighbours() {
+    let server = start().await;
+    let neighbours: Vec<_> = (0..10)
+        .map(|n| {
+            let url = server.url(&format!("/do/n{n}/bcwslow?ms=2000&cpu=1"));
+            tokio::spawn(async move {
+                let response = super::harness::client()
+                    .get(url)
+                    .send()
+                    .await
+                    .expect("request");
+                (
+                    response.status().as_u16(),
+                    response.text().await.unwrap_or_default(),
+                )
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, _) = ask(&server, "/do/a/over?mode=cpu&cpu=1").await;
+    assert!(status >= 500);
+    for (n, neighbour) in neighbours.into_iter().enumerate() {
+        let (status, body) = neighbour.await.expect("a neighbour's request");
+        assert_eq!((status, body.as_str()), (200, "block ok"), "neighbour {n}");
+    }
+}
+
+/// An object overruns every second for twenty seconds while its neighbours
+/// work: none of their requests waits for ever, and each of them is served
+/// when it is over.
+#[tokio::test]
+async fn neighbours_work_through_twenty_overruns_a_second_apart() {
+    let server = start().await;
+    let neighbours = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7"];
+    for object in neighbours {
+        let (status, _) = ask(&server, &format!("/do/{object}/insert?v=base")).await;
+        assert_eq!(status, 200);
+    }
+    let polling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pollers: Vec<_> = neighbours
+        .into_iter()
+        .map(|object| {
+            let (url, polling) = (server.url(&format!("/do/{object}/mem")), polling.clone());
+            tokio::spawn(async move {
+                let mut served = 0_usize;
+                while polling.load(std::sync::atomic::Ordering::Relaxed) {
+                    let response = super::harness::client().get(&url).send().await;
+                    served += usize::from(response.is_ok_and(|r| r.status().as_u16() == 200));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                served
+            })
+        })
+        .collect();
+    for _ in 0..20 {
+        let (status, _) = ask(&server, "/do/a/over?mode=garbage").await;
+        assert!(status >= 500);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    polling.store(false, std::sync::atomic::Ordering::Relaxed);
+    for poller in pollers {
+        assert!(
+            poller.await.expect("a poller") > 0,
+            "a neighbour was never served"
+        );
+    }
+    for object in neighbours {
+        assert_eq!(rows(&server, object, "").await, ["base"], "{object}");
     }
 }

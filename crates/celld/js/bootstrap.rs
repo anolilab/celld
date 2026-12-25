@@ -997,6 +997,9 @@ pub(super) fn adopt_cell(
         !owned || !super::isolate_is_reset(tc),
         "the isolate of this cell reached its memory limit and was reset"
     );
+    if owned {
+        super::forget_restart_note(cell);
+    }
     if let Some(cell_storage) = cell_storage {
         storage::open_at_epoch(
             cell,

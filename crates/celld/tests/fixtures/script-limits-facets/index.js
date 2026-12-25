@@ -8,6 +8,9 @@ import { DurableObject } from "cloudflare:workers";
 
 const kept = [];
 
+// Resolves the request of one object that waits, from the event of another.
+let parked;
+
 // What a script does when it asks for more than it may.
 function overrun(mode) {
   if (mode === "cpu") for (;;) ;
@@ -52,6 +55,27 @@ export class Cell extends DurableObject {
           storage.sql.exec("INSERT INTO t VALUES (?)", v + "-2");
         });
         return new Response("committed " + v);
+      // Waits for another object's event to resolve it, then runs out of CPU
+      // time inside a transaction: in that event's turn, not its own.
+      case "park":
+        await new Promise((resolve) => {
+          parked = resolve;
+        });
+        storage.transactionSync(() => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-transaction')");
+          overrun("cpu");
+        });
+        return new Response("done");
+      case "release":
+        parked?.();
+        await scheduler.wait(100);
+        return new Response("released");
+      // A concurrency block that is open for a while, as a neighbour's is.
+      case "bcwslow":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await scheduler.wait(Number(q.get("ms") ?? 2000));
+        });
+        return new Response("block ok");
       case "bcw":
         await this.ctx.blockConcurrencyWhile(async () => {
           await storage.get("k");

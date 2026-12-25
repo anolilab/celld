@@ -2607,6 +2607,23 @@ fn isolate_is_reset(scope: &v8::Isolate) -> bool {
         .is_some_and(|state| state.reset.load(Ordering::Relaxed))
 }
 
+/// The reason a Durable Object was restarted for, until its new instance opens.
+/// The events of the object that the restart ends are told it, in place of the
+/// text of a restart for a storage error: a reset isolate is not one.
+static RESTART_NOTES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+
+fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, &'static str>> {
+    RESTART_NOTES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forget the reason when the cell's new instance opens.
+fn forget_restart_note(cell: &str) {
+    restart_notes().remove(cell);
+}
+
 /// What a turn that an isolate refuses is told.
 fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
     anyhow!(if state.hosted_cells.load(Ordering::Relaxed) {
@@ -3401,21 +3418,14 @@ fn take_execution_termination_in_context(
 }
 
 /// Retire the input gates of every live event of this isolate and drop the
-/// queued puts of `cell`, or of every cell when it is `None`, from the host,
-/// for a script that was stopped and will not run its own cleanup.
-fn end_gates_and_puts(runtime_state: &ActorRuntimeState, cell: Option<&str>) {
-    {
-        let mut puts = runtime_state
-            .pending_puts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cell {
-            Some(cell) => {
-                puts.remove(cell);
-            }
-            None => puts.clear(),
-        }
-    }
+/// queued puts of every cell, from the host, for an isolate that is being reset
+/// and will not run its own cleanup.
+fn end_gates_and_puts(runtime_state: &ActorRuntimeState) {
+    runtime_state
+        .pending_puts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     let contexts: Vec<Arc<IoContext>> = runtime_state
         .io_contexts
         .lock()
@@ -3429,12 +3439,31 @@ fn end_gates_and_puts(runtime_state: &ActorRuntimeState, cell: Option<&str>) {
     }
 }
 
+/// Ask the harness a question about the object of `cell`, in the isolate that
+/// is running: whether it answers true.
+fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> bool {
+    internal_function(scope, question)
+        .ok()
+        .and_then(|function| {
+            let cell = v8::String::new(scope, cell)?;
+            let recv = v8::undefined(scope).into();
+            function.call(scope, recv, &[cell.into()])
+        })
+        .is_some_and(|answer| answer.is_true())
+}
+
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
 /// facet, does not run its `catch` and `finally`, so the transaction it held is
 /// still open and the gates it held are still shut. The isolate is healthy, so
 /// the harness ends that one object's storage as `_discard` does for a reset,
 /// and the gates of the event are retired. Nothing else restarts: the neighbours
 /// in the isolate go on, and the caller keeps the error of the limit.
+///
+/// A stop can also leave a transaction that nothing owns: the event may have run
+/// the code of another object, whose promise it resolved, or the stop fell
+/// between the start of a transaction and the harness's record of it. One that
+/// an asynchronous callback still waits in is the callback's, and is left alone.
+/// Any other is rolled back, and its object is restarted.
 ///
 /// Should the harness not answer, the host rolls the object's connection back,
 /// latches it and has the actor restart the object.
@@ -3443,20 +3472,31 @@ fn end_cell_after_cpu_stop(
     context: &IoContext,
     runtime_state: &ActorRuntimeState,
 ) {
-    if let Some(cell) = context.event_cell() {
-        end_gates_and_puts(runtime_state, Some(&cell));
-        let discarded = internal_function(scope, "__discardAfterStop")
-            .ok()
-            .and_then(|discard| {
-                let cell = v8::String::new(scope, &cell)?;
-                let recv = v8::undefined(scope).into();
-                discard.call(scope, recv, &[cell.into()])
-            })
-            .is_some_and(|discarded| discarded.is_true());
-        if !discarded {
-            if let Some((root, instance)) = storage::reset_cell(&cell) {
+    let stopped = context.event_cell();
+    if let Some(cell) = &stopped {
+        runtime_state
+            .pending_puts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cell);
+        if !ask_harness_about(scope, "__discardAfterStop", cell) {
+            if let Some((root, instance)) = storage::reset_cell(cell) {
                 crate::host_channels::report_runtime_broken(root, instance, true);
             }
+        }
+    }
+    // The stop can fall between the start of a transaction and the harness's
+    // record of it, and the event can have been running the code of another
+    // object, whose promise it resolved. No script runs now, so a transaction
+    // that no asynchronous callback waits in has lost its owner.
+    for open in storage::scopes_in_a_transaction() {
+        if ask_harness_about(scope, "__transactionWaits", &open) {
+            continue;
+        }
+        if stopped.as_ref() == Some(&open) {
+            storage::roll_back_open_transaction(&open);
+        } else if let Some((root, instance)) = storage::reset_cell(&open) {
+            crate::host_channels::report_runtime_broken(root, instance, true);
         }
     }
     finish_terminated_actor_event(scope, context);
@@ -3485,7 +3525,7 @@ fn reset_isolate(
         return;
     }
     let roots = storage::reset_open_cells();
-    end_gates_and_puts(runtime_state, None);
+    end_gates_and_puts(runtime_state);
     heap.hosted_cells
         .store(!roots.is_empty(), Ordering::Relaxed);
     tracing::warn!(
@@ -3502,6 +3542,7 @@ fn reset_isolate(
     let culprit = culprit.map(|cell| storage::root_of(&cell));
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
+        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR);
         crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
@@ -7167,7 +7208,15 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     drop(guard);
     // The reason is set here, inside the turn: the write delta it carries
     // reads the cell's storage, which only a turn installs.
-    let error = cancel_error(cause);
+    let note = (cause == CancelCause::Restarted)
+        .then(|| {
+            entry
+                .scope
+                .as_deref()
+                .and_then(|cell| restart_notes().get(cell).copied())
+        })
+        .flatten();
+    let error = note.map_or_else(|| cancel_error(cause), |text| anyhow!(text));
     let message = error.to_string();
     // The cut is not the answer's outcome: the client got its reply, and a
     // tail consumer is told that. The cut is logged where it is made.
@@ -10587,7 +10636,7 @@ fn op_loader_drop(
         // different isolate is entered on the same thread. Hand the final
         // reference to the host scheduler so destruction happens after this
         // turn has left V8.
-        asyncrt::op_handle().spawn(async move { drop(entry.state) });
+        asyncrt::op_handle().spawn(async move { drop(entry) });
     }
 }
 

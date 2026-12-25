@@ -1346,7 +1346,7 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
 ///
 /// The rollback goes through [`transaction_control`], so a dirty alarm is
 /// published as it is for any other rollback.
-fn roll_back_open_transaction(scope: &str) {
+pub(crate) fn roll_back_open_transaction(scope: &str) {
     let open = with(scope, |connection| !connection.is_autocommit()).unwrap_or(false);
     if open {
         if let Err(error) = transaction_control(scope, "rollback", false, "") {
@@ -1397,6 +1397,15 @@ pub(crate) fn reset_open_cells() -> Vec<(String, u64)> {
     roots
         .into_iter()
         .filter_map(|root| instance_token(&root).map(|instance| (root, instance)))
+        .collect()
+}
+
+/// The scopes of this isolate with a transaction open on their connection.
+pub(crate) fn scopes_in_a_transaction() -> Vec<String> {
+    let scopes: Vec<String> = dbs(|d| d.borrow().keys().cloned().collect());
+    scopes
+        .into_iter()
+        .filter(|scope| with(scope, |connection| !connection.is_autocommit()).unwrap_or(false))
         .collect()
 }
 

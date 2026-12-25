@@ -3563,11 +3563,19 @@ const __rollBackCell = (state) => {
 // open is ended here as a reset does, and its next event builds the instance
 // afresh. Answers whether there was an instance to discard.
 __celld.__discardAfterStop = (scope) => {
-  const instance = __cell.instances[scope];
-  const state = instance?.__celldState;
+  const state = __cell.instances[scope]?.__celldState;
   if (state === undefined) return false;
   state._discard();
   return true;
+};
+// For the host, after a script was stopped and with none running: whether an
+// asynchronous transaction of `scope` still waits, so that the open transaction
+// on its connection has an owner. A synchronous one that is still published was
+// cut off, and so was one that was opened and not published yet.
+__celld.__transactionWaits = (scope) => {
+  const storage = __cell.instances[scope]?.__celldState?.storage;
+  return storage !== undefined && storage._activeSyncTransaction === null &&
+    storage._activeTransaction !== null;
 };
 class DurableObjectState {
   constructor(scope) {
