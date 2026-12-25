@@ -1438,7 +1438,7 @@ where
                 %cell,
                 epoch,
                 %error,
-                "the host did not release the cell before the deadline; restarting it in place"
+                "the host did not release the cell before the deadline; giving up on the stop"
             );
             return CompletedEffect::plain(Event::RuntimeStopFailed { op });
         }
@@ -4264,6 +4264,9 @@ impl Actor {
                             abandon,
                         },
                         StopCause::Cleanup => crate::runtime::StopMode::Rebase,
+                        StopCause::StartFailed { after_swap } => {
+                            crate::runtime::StopMode::FailedStart { prove: after_swap }
+                        }
                         StopCause::Fence => crate::runtime::StopMode::CloseInPlace,
                         StopCause::Reset => crate::runtime::StopMode::Discard,
                         StopCause::Swap => unreachable!("generation swaps return above"),
@@ -4751,3 +4754,7 @@ mod lost_record_claim_tests;
 #[cfg(test)]
 #[path = "actor/ingress_handoff_tests.rs"]
 mod ingress_handoff_tests;
+
+#[cfg(test)]
+#[path = "actor/stop_retry_tests.rs"]
+mod stop_retry_tests;

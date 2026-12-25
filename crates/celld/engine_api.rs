@@ -863,6 +863,13 @@ pub(crate) enum StopMode {
     },
     /// Prove the final position and retain it for the successor epoch.
     Rebase,
+    /// A runtime start failed. The cell keeps its container, which the idle
+    /// sweep owns. With `prove` (a swap restart, whose application ran at this
+    /// epoch) the final position is proven as in `Rebase`. Without it the
+    /// application never ran at this epoch, so the database is a copy of what
+    /// the bucket holds that may be the reason the start failed: it is removed
+    /// as in `Discard`, and nothing is captured or uploaded from it.
+    FailedStart { prove: bool },
     /// Close without a remote write because the caller lacks authority.
     CloseInPlace,
     /// Remove an image whose durability proof failed.

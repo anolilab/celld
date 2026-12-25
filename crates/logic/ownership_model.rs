@@ -265,6 +265,9 @@ struct Local {
     /// Nothing but a stop closes it, and a cell that is not running holds none
     /// open.
     open: bool,
+    /// The runtime failed to start on this file, which is how a damaged file
+    /// shows itself: nothing may certify it, so an upload of it is a defect.
+    unopened: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -541,6 +544,9 @@ impl Ownership {
                 if fails {
                     world.budget.start_failures -= 1;
                     labels.push("start_failed");
+                    if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                        local.unopened = true;
+                    }
                 }
                 queue.push(Event::RuntimeStarted {
                     now_mono_ms: 0,
@@ -558,10 +564,19 @@ impl Ownership {
             Effect::StopRuntime {
                 op, epoch, cause, ..
             } => {
-                // A cleanup stop proves the database durable before it
-                // closes it.
-                if cause == StopCause::Cleanup {
-                    self.upload_local(world, node, epoch);
+                match cause {
+                    // A cleanup proves the database durable before it closes it.
+                    StopCause::Cleanup | StopCause::StartFailed { after_swap: true } => {
+                        self.upload_local(world, node, epoch);
+                    }
+                    // The application never ran at this epoch: the file is
+                    // removed, and nothing is captured from it.
+                    StopCause::StartFailed { after_swap: false } => {
+                        if let Some(proc) = world.procs[node].as_mut() {
+                            proc.local = None;
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
                     local.open = false;
@@ -651,6 +666,12 @@ impl Ownership {
         }
         let rows: Vec<_> = local.rows.iter().copied().collect();
         local.unproven.clear();
+        if local.unopened {
+            world.ghost.violations.push(Violation::new(
+                "uploaded_unopened_database",
+                format!("node {node} uploaded epoch {epoch} from a database that did not open"),
+            ));
+        }
         for row in rows {
             Self::put_bucket(world, epoch, row, author);
         }
@@ -835,6 +856,7 @@ impl Ownership {
                         rows: BTreeSet::new(),
                         unproven: BTreeSet::new(),
                         open: true,
+                        unopened: false,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -880,6 +902,7 @@ impl Ownership {
                         rows,
                         unproven: BTreeSet::new(),
                         open: true,
+                        unopened: false,
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,

@@ -1515,6 +1515,9 @@ impl RuntimeManager {
                 {
                     crate::container::Release::Keep
                 }
+                // `start_cell` leaves the container to the idle sweep when a
+                // start fails, so the stop that follows must not destroy it.
+                StopMode::FailedStart { .. } => crate::container::Release::Keep,
                 _ => crate::container::Release::Destroy,
             };
             engine.release(cell, release).await;
@@ -1615,9 +1618,11 @@ impl RuntimeManager {
                         )
                         .await
                         .map(|_| ()),
-                    StopMode::Rebase => replication.release(cell, epoch).await,
+                    StopMode::Rebase | StopMode::FailedStart { prove: true } => {
+                        replication.release(cell, epoch).await
+                    }
                     StopMode::CloseInPlace => replication.close_in_place(cell, epoch).await,
-                    StopMode::Discard => {
+                    StopMode::Discard | StopMode::FailedStart { prove: false } => {
                         replication.ltx().discard(cell, epoch);
                         Ok(())
                     }
@@ -1642,9 +1647,11 @@ impl RuntimeManager {
                         .evict(&facet, epoch, crate::ltx_repl::Retained::Nothing, None)
                         .await
                         .map(|_| ()),
-                    StopMode::Rebase => replication.release(&facet, epoch).await,
+                    StopMode::Rebase | StopMode::FailedStart { prove: true } => {
+                        replication.release(&facet, epoch).await
+                    }
                     StopMode::CloseInPlace => replication.close_in_place(&facet, epoch).await,
-                    StopMode::Discard => {
+                    StopMode::Discard | StopMode::FailedStart { prove: false } => {
                         replication.ltx().discard(&facet, epoch);
                         Ok(())
                     }

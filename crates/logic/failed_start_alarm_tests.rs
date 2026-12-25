@@ -98,8 +98,8 @@ impl Run {
         })
     }
 
-    /// Fail the start and leave the cleanup stop it causes unanswered. The
-    /// stop proves the database durable first, so it can outlast the re-arm.
+    /// Fail the start and leave the stop it causes unanswered. The stop is an
+    /// effect the shell completes later, so it can outlast the re-arm.
     fn fail_start_leaving_the_stop(&mut self, held: &[Effect]) -> Vec<Effect> {
         let op = held
             .iter()
@@ -117,14 +117,14 @@ impl Run {
         })
     }
 
-    /// The cleanup stop a failed start asked for.
-    fn cleanup_stop(effects: &[Effect]) -> OpId {
+    /// The stop a failed start asked for.
+    fn start_failed_stop(effects: &[Effect]) -> OpId {
         effects
             .iter()
             .find_map(|effect| match effect {
                 Effect::StopRuntime {
                     op,
-                    cause: StopCause::Cleanup,
+                    cause: StopCause::StartFailed { .. },
                     ..
                 } => Some(*op),
                 _ => None,
@@ -132,11 +132,10 @@ impl Run {
             .expect("a failed start stops the runtime")
     }
 
-    /// Fail the start and complete the cleanup stop, which parks the cell
-    /// dormant.
+    /// Fail the start and complete its stop, which parks the cell dormant.
     fn fail_start(&mut self, held: &[Effect]) -> Vec<Effect> {
         let mut effects = self.fail_start_leaving_the_stop(held);
-        let stop = Self::cleanup_stop(&effects);
+        let stop = Self::start_failed_stop(&effects);
         effects.extend(self.feed(Event::RuntimeStopped { op: stop }));
         effects
     }
@@ -386,16 +385,16 @@ fn a_retry_waits_a_full_backoff_after_the_failed_start() {
     );
 }
 
-/// The cleanup stop proves the database durable before it closes it, so it can
-/// still be running when the re-armed timer fires. The alarm must survive that:
+/// The stop that closes the database is still running when the re-armed timer
+/// can fire. The alarm must survive that:
 /// the timer finds the cell stopping, tries again shortly, and reactivates the
 /// cell once the stop has parked it.
 #[test]
-fn an_uncovered_alarm_outlives_a_cleanup_stop_that_is_still_running() {
+fn an_uncovered_alarm_outlives_a_stop_that_is_still_running() {
     let mut run = Run::new();
     let held = run.restore_with_overdue_alarm(false);
     let effects = run.fail_start_leaving_the_stop(&held);
-    let stop = Run::cleanup_stop(&effects);
+    let stop = Run::start_failed_stop(&effects);
     let rearmed = run.timers[1].0.clone();
 
     run.clock = NOW_MS + BACKOFF_MS;

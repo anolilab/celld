@@ -1387,7 +1387,24 @@ pub struct LocalCell {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopCause {
+    /// A runtime that published nothing after it ran: prove its database
+    /// durable and close it.
     Cleanup,
+    /// A runtime start failed, so the application never ran at this epoch.
+    ///
+    /// After a restore or a resume the file is a copy of what the bucket
+    /// already holds (an eviction or a clean reload proved it), and it may be
+    /// the very reason the start failed. Nothing there is worth proving, and a
+    /// capture of it could publish a damaged image as the newest copy, so the
+    /// stop discards it and the next activation restores from the bucket.
+    ///
+    /// After a generation swap (`after_swap`) the application did run at this
+    /// epoch and its last writes may be unproven, so the stop proves and closes
+    /// the database, and gives up at its deadline rather than retrying for
+    /// ever (`runtime_stop_failed`).
+    StartFailed {
+        after_swap: bool,
+    },
     /// `rebalance` means this eviction hands the cell to the fleet: its
     /// ownership record is released and the local replica is not worth
     /// keeping. An idle eviction is the opposite on both counts -- it

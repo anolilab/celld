@@ -17,6 +17,7 @@ mod e2e {
     pub mod d1_batch;
     pub mod d1_export;
     pub mod d1_local;
+    pub mod damaged_cached_copy;
     pub mod deploy_compat_flags;
     pub mod deploy_node_imports;
     pub mod deploy_sourcemap;

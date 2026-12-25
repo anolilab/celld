@@ -5504,9 +5504,8 @@ impl State {
                 // restore opened it, or the swap's stop left it open, and the
                 // shell's failed start does not close it. Parking the cell
                 // dormant here left it open for good, and the next activation
-                // opened the next epoch beside it. A cleanup stop proves it
-                // durable and closes it first, as a failed publish does.
-                self.begin_cleanup(&id, &mut cell, epoch, effects);
+                // opened the next epoch beside it. A stop closes it first.
+                self.begin_failed_start_stop(&id, &mut cell, epoch, swapping, effects);
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5753,9 +5752,9 @@ impl State {
         self.cells.insert(id, cell);
     }
 
-    /// Stop a cell whose runtime failed to start or publish with a cleanup
-    /// stop, which proves its database durable and closes it before the cell
-    /// parks dormant (`runtime_stopped`).
+    /// Stop a cell whose runtime failed to publish with a cleanup stop, which
+    /// proves its database durable and closes it before the cell parks
+    /// dormant (`runtime_stopped`).
     fn begin_cleanup(
         &mut self,
         id: &str,
@@ -5763,8 +5762,34 @@ impl State {
         epoch: Epoch,
         effects: &mut Vec<Effect>,
     ) {
+        self.begin_stop(id, cell, epoch, StopCause::Cleanup, effects);
+    }
+
+    /// Stop a cell whose runtime failed to start, so the database its restore
+    /// or resume opened is closed before the cell parks dormant. A swap
+    /// restart proves it first (see [`StopCause::StartFailed`]), within a
+    /// deadline.
+    fn begin_failed_start_stop(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        after_swap: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        let cause = StopCause::StartFailed { after_swap };
+        self.begin_stop(id, cell, epoch, cause, effects);
+    }
+
+    fn begin_stop(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        cause: StopCause,
+        effects: &mut Vec<Effect>,
+    ) {
         let op = self.cell_op(id);
-        let cause = StopCause::Cleanup;
         set_phase(
             &mut self.occupied,
             cell,
@@ -5775,7 +5800,7 @@ impl State {
             cell: id.to_string(),
             epoch,
             cause,
-            bounded: false,
+            bounded: matches!(cause, StopCause::StartFailed { after_swap: true }),
         });
     }
 
@@ -5804,6 +5829,10 @@ impl State {
             StopCause::Cleanup => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
+            }
+            StopCause::StartFailed { .. } => {
+                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
+                self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
             }
             // `Inactive`, not `Dormant`: the next request re-reads the
             // ownership record. A proof that could not be completed is exactly
@@ -5922,9 +5951,24 @@ impl State {
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
+        if matches!(cause, StopCause::StartFailed { after_swap: true }) {
+            // The swap's restart failed and its database could not be proven
+            // within the deadline. Closing it without a proof would drop what
+            // it holds beyond the bucket, and retrying for ever would hold the
+            // cell's slot, so it parks dormant with the database left open, as
+            // a failed restart did before it was stopped: the record stays
+            // with this node (`restore_failed`) and the open replica goes on
+            // shipping what it holds. The next activation claims a new epoch.
+            cell.isolate = None;
+            set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
+            self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
+            self.cells.insert(id, cell);
+            self.pump_capacity(effects);
+            return;
+        }
         assert!(
             matches!(cause, StopCause::Evict { .. }),
-            "only an eviction stop is bounded"
+            "only an eviction stop or a failed swap restart is bounded"
         );
         self.finish_eviction(op, Err(error), effects);
 
