@@ -4655,8 +4655,10 @@ mod engine_tests {
     fn a_stop_that_the_cell_outlasts_leaves_the_runs_own_container() {
         let rig = rig(crate::docker::LIFECYCLE_TIMEOUT);
         let (cell, own) = cell_with_an_earlier_container(&rig, "Runner:other");
-        // The earlier run's container takes a while to go.
-        rig.fake.delay_next_delete(Duration::from_millis(800));
+        // The earlier run's container takes a while to go: long enough that a
+        // paused or loaded process still has the stop in the engine when the
+        // cell returns.
+        rig.fake.delay_next_delete(Duration::from_secs(4));
         let stopping = {
             let (engine, cell) = (rig.engine.clone(), cell.clone());
             rig.runtime.spawn(async move { engine.forget(&cell).await })
@@ -4665,6 +4667,10 @@ mod engine_tests {
         rig.wait_for("the stop to reach the engine", |fake| {
             deletes(fake) > before
         });
+        assert!(
+            !stopping.is_finished(),
+            "the stop ended before the cell returned, so this checks nothing"
+        );
         cell.state.lock().unwrap().attached += 1;
         rig.runtime.block_on(async { stopping.await.unwrap() });
         assert_eq!(

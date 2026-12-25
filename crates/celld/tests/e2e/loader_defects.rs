@@ -285,3 +285,54 @@ async fn a_dynamic_workers_report_is_delivered_after_its_work_is_cut_at_the_limi
     .await;
     assert_eq!(reports, "3");
 }
+
+/// A handler budget shorter than the background budget must not cut the Worker
+/// that loaded a Dynamic Worker: its own `waitUntil` work runs on, and the
+/// report of the child, which exists only once the child is cut at the
+/// background budget, is still delivered.
+#[tokio::test]
+async fn a_shorter_handler_budget_does_not_cut_the_worker_that_carries_a_report() {
+    let server = Server::start(
+        "loader-tail",
+        &[
+            ("CELLD_MAX_STATELESS_ISOLATES", "1"),
+            ("CELLD_BACKGROUND_BUDGET_S", "6"),
+            ("CELLD_HANDLER_BUDGET_S", "3"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/run-own").await, "child");
+    let own = wait_until("its own work", Duration::from_secs(30), || async {
+        let own = server.get_text("/own").await;
+        (own == "1").then_some(own)
+    })
+    .await;
+    assert_eq!(own, "1");
+    let reports = wait_until("the report", Duration::from_secs(30), || async {
+        let reports = server.get_text("/reports").await;
+        (reports == "1").then_some(reports)
+    })
+    .await;
+    assert_eq!(reports, "1");
+}
+
+/// The same when the two budgets are equal.
+#[tokio::test]
+async fn equal_handler_and_background_budgets_still_deliver_a_dynamic_workers_report() {
+    let server = Server::start(
+        "loader-tail",
+        &[
+            ("CELLD_MAX_STATELESS_ISOLATES", "1"),
+            ("CELLD_BACKGROUND_BUDGET_S", "3"),
+            ("CELLD_HANDLER_BUDGET_S", "3"),
+        ],
+    )
+    .await;
+    assert_eq!(server.get_text("/run").await, "child");
+    let reports = wait_until("the report", Duration::from_secs(30), || async {
+        let reports = server.get_text("/reports").await;
+        (reports == "1").then_some(reports)
+    })
+    .await;
+    assert_eq!(reports, "1");
+}

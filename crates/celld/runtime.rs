@@ -4333,6 +4333,51 @@ export class Probe extends WorkerEntrypoint {
         });
     }
 
+    /// An event that carries a Dynamic Worker's tail delivery outlives the
+    /// child, which runs to the background budget before its report exists. It
+    /// gets the longer of the handler budget and the background budget plus a
+    /// margin for the delivery, whichever kind of event it is, and nothing else
+    /// changes: an event without a delivery keeps its own limit, and so does one
+    /// whose handler budget is already long enough.
+    #[test]
+    fn an_event_that_carries_a_tail_delivery_outlives_the_child_it_waits_for() {
+        run_on_engine_thread(|| async {
+            let pool = crate::pool::tests::pool_running(BACKGROUND_SCOPE_SCRIPT);
+            let slot = crate::pool::tests::grown(&pool);
+            let margin = js::TAIL_DELIVERY_MARGIN;
+            let secs = Duration::from_secs;
+            for fetch_style in [true, false] {
+                let job = if fetch_style {
+                    fetch_job("http://test/never", None).0
+                } else {
+                    queue_job().0
+                };
+                let (begun, _started) = slot.turn(|worker| worker.turn_begin(job, None)).await;
+                let mut entry = begun.expect("in flight");
+                // Without a delivery, the limit the kind of event always had.
+                let own = |background, handler| if fetch_style { background } else { handler };
+                assert_eq!(
+                    entry.background_limit(secs(6), secs(3)),
+                    Some(own(secs(6), secs(3)))
+                );
+                entry.gated_reply_and_io_context().1.note_tail_delivery();
+                // A handler budget shorter than the background budget, and one
+                // equal to it, would cut the event before the report arrives.
+                assert_eq!(
+                    entry.background_limit(secs(6), secs(3)),
+                    Some(secs(6) + margin)
+                );
+                assert_eq!(
+                    entry.background_limit(secs(3), secs(3)),
+                    Some(secs(3) + margin)
+                );
+                // The defaults are not changed: the handler budget is longer.
+                assert_eq!(entry.background_limit(secs(30), secs(300)), Some(secs(300)));
+                entry.abandon();
+            }
+        });
+    }
+
     /// A client that hangs up before the answer leaves the `waitUntil` work
     /// that the handler registered, and the budget ends it: the flag that
     /// scopes the budget is decided when the event starts, not when it answers.
