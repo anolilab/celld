@@ -876,15 +876,17 @@ fn authorize_sql(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::
     }
 }
 
-/// The virtual tables of each cell connection, by the connection's handle.
+/// The vec0 tables of each cell connection, by the connection's handle.
 ///
-/// The authorizer cannot ask SQLite whether a table is virtual, and one rule
-/// needs to know: `ALTER TABLE ... RENAME` of a vec0 table succeeds without
-/// renaming its shadow tables, so the renamed table is bound to whatever tables
-/// of the new name's shadow names a Worker made, and defensive mode protects
-/// only tables that are shadow tables when they are written. The set is rebuilt
-/// from the schema when a connection opens, so an entry left by a closed
-/// connection whose handle is reused is replaced before any SQL runs.
+/// The authorizer cannot ask SQLite what a table is, and one rule needs to
+/// know: `ALTER TABLE ... RENAME` of a vec0 table succeeds without renaming its
+/// shadow tables, so the renamed table is bound to whatever tables of the new
+/// name's shadow names a Worker made, and defensive mode protects only tables
+/// that are shadow tables when they are written. FTS5 renames its own shadow
+/// tables, so the usual rebuild of an FTS5 table (create the new one, copy,
+/// drop the old one, rename) stays open. The set is rebuilt from the schema
+/// when a connection opens, so an entry left by a closed connection whose
+/// handle is reused is replaced before any SQL runs.
 fn virtual_tables() -> &'static std::sync::Mutex<HashMap<usize, HashSet<String>>> {
     static TABLES: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, HashSet<String>>>> =
         std::sync::OnceLock::new();
@@ -897,11 +899,28 @@ fn connection_key(connection: &Connection) -> usize {
     unsafe { connection.handle() as usize }
 }
 
+/// Whether a stored `CREATE VIRTUAL TABLE` statement names a module that
+/// renames its own shadow tables. A statement that does not read as one is not
+/// trusted: its table stays unrenamable.
+fn renames_its_shadow_tables(sql: &str) -> bool {
+    static STATEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?is)^\s*CREATE\s+VIRTUAL\s+TABLE\s+(?:"(?:[^"]|"")*"|\[[^\]]*\]|`(?:[^`]|``)*`|'(?:[^']|'')*'|[^\s"'\[`(]+)\s+USING\s+fts5(?:vocab)?\s*\("#,
+        )
+        .unwrap()
+    });
+    STATEMENT.is_match(sql)
+}
+
 fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
     let names = connection
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|name| name.map(|name| name.to_ascii_lowercase()))
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")?
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .filter_map(|row| match row {
+            Ok((_, sql)) if renames_its_shadow_tables(&sql) => None,
+            Ok((name, _)) => Some(Ok(name.to_ascii_lowercase())),
+            Err(error) => Some(Err(error)),
+        })
         .collect::<Result<HashSet<_>, _>>()?;
     virtual_tables()
         .lock()
@@ -910,25 +929,25 @@ fn remember_virtual_tables(connection: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The most virtual tables the authorizer tracks for one connection. SQLite
+/// The most vec0 tables the authorizer tracks for one connection. SQLite
 /// authorizes a statement when it is prepared, so a name is recorded for a
 /// statement that is only explained or never commits, and a script could
 /// otherwise grow the set without bound. A connection that tracks this many
-/// refuses another `CREATE VIRTUAL TABLE`.
+/// refuses another `CREATE VIRTUAL TABLE` of vec0.
 const MAX_TRACKED_VIRTUAL_TABLES: usize = 1024;
 
-/// The longest name of a virtual table that is tracked, in bytes. A longer one
+/// The longest name of a vec0 table that is tracked, in bytes. A longer one
 /// is refused, so the set stays small whatever the statements are.
 const MAX_VIRTUAL_TABLE_NAME_BYTES: usize = 256;
 
 /// Install the authorizer on a cell connection: [`authorize_sql`], with a table
-/// altered only if it is not virtual.
+/// altered only if it is not a vec0 table.
 ///
 /// A name leaves the set only when the connection reopens and reads the schema
 /// again. A drop is authorized when the statement is prepared, which a script
 /// can do with `EXPLAIN` and without dropping anything, so a name taken out then
-/// would let the table be renamed while it still exists. A table dropped and
-/// made again as an ordinary one stays refused until its cell reopens.
+/// would let the table be renamed while it still exists. A vec0 table dropped
+/// and made again as an ordinary one stays refused until its cell reopens.
 fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::hooks::{AuthAction, Authorization};
 
@@ -946,7 +965,12 @@ fn install_sql_authorizer(connection: &mut Connection) -> rusqlite::Result<()> {
                 }
                 None
             }
-            AuthAction::CreateVtable { table_name, .. } => Some(table_name.to_ascii_lowercase()),
+            AuthAction::CreateVtable {
+                table_name,
+                module_name,
+            } => module_name
+                .eq_ignore_ascii_case("vec0")
+                .then(|| table_name.to_ascii_lowercase()),
             _ => None,
         };
         let verdict = authorize_sql_installed(context);
@@ -5936,7 +5960,7 @@ mod defensive_mode_tests {
     /// are written. The rename is refused, for a table made in this session and
     /// for one an earlier connection made.
     #[test]
-    fn a_virtual_table_cannot_be_renamed_over_tables_a_worker_planted() {
+    fn a_vec0_table_cannot_be_renamed_over_tables_a_worker_planted() {
         let cells = Cells::default();
         let _installed = cells.install();
         let (dir, scope) = open_cell("rename", true);
@@ -5944,17 +5968,13 @@ mod defensive_mode_tests {
             &scope,
             "CREATE VIRTUAL TABLE v USING vec0(embedding float[3], label text); \
              INSERT INTO v (rowid, embedding, label) VALUES (1, '[1.0, 2.0, 3.0]', 'a'); \
-             CREATE VIRTUAL TABLE t USING fts5(body); \
              CREATE TABLE plain (x); CREATE TABLE w_chunks (x); CREATE TABLE w_rowids (x);",
         ));
         let planted = |scope: &str| {
-            for rename in ["ALTER TABLE v RENAME TO w;", "ALTER TABLE t RENAME TO u;"] {
+            for rename in ["ALTER TABLE v RENAME TO w;", "ALTER TABLE V RENAME TO w;"] {
                 assert!(exec(scope, rename).is_err(), "{rename} ran");
             }
-            ran(exec(
-                scope,
-                "SELECT count(*) FROM v; SELECT count(*) FROM t;",
-            ));
+            ran(exec(scope, "SELECT count(*) FROM v;"));
         };
         planted(&scope);
         // A connection opened later reads the virtual tables from the schema.
@@ -5964,6 +5984,45 @@ mod defensive_mode_tests {
         ran(exec(&scope, "ALTER TABLE plain RENAME TO renamed;"));
     }
 
+    /// The usual way to change an FTS5 table is to build the new one, copy,
+    /// drop the old one and rename the new one into its place. FTS5 renames its
+    /// own shadow tables, so the rename is not a way round defensive mode.
+    #[test]
+    fn an_fts5_table_can_be_rebuilt_and_renamed_into_place() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let (dir, scope) = open_cell("rebuild", true);
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE docs USING fts5(body); \
+             INSERT INTO docs (body) VALUES ('hello world'), ('goodbye'); \
+             CREATE VIRTUAL TABLE vocab USING fts5vocab(docs, 'row');",
+        ));
+        let rebuild = "CREATE VIRTUAL TABLE docs_new USING fts5(body, title); \
+             INSERT INTO docs_new (rowid, body) SELECT rowid, body FROM docs; \
+             DROP TABLE vocab; DROP TABLE docs; \
+             ALTER TABLE docs_new RENAME TO docs;";
+        ran(exec(&scope, rebuild));
+        ran(exec(
+            &scope,
+            "SELECT count(*) FROM docs WHERE docs MATCH 'hello';",
+        ));
+        // And again on a connection that reads the table from the schema.
+        let path = dir.path().join("cell.db").to_string_lossy().into_owned();
+        open_with_compat(&scope, &path, true).unwrap();
+        ran(exec(
+            &scope,
+            &rebuild
+                .replace("docs_new", "docs_next")
+                .replace("DROP TABLE vocab; ", ""),
+        ));
+        ran(exec(
+            &scope,
+            "SELECT count(*) FROM docs WHERE docs MATCH 'hello';",
+        ));
+        ran(exec(&scope, "ALTER TABLE docs RENAME TO renamed_docs;"));
+    }
+
     /// SQLite authorizes a drop when it prepares the statement, which a script
     /// can do with EXPLAIN and without dropping anything.
     #[test]
@@ -5971,7 +6030,10 @@ mod defensive_mode_tests {
         let cells = Cells::default();
         let _installed = cells.install();
         let (dir, scope) = open_cell("explain", true);
-        ran(exec(&scope, "CREATE VIRTUAL TABLE t USING fts5(body);"));
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE t USING vec0(embedding float[3]);",
+        ));
         ran(exec(&scope, "EXPLAIN DROP TABLE t;"));
         assert!(exec(&scope, "ALTER TABLE t RENAME TO u;").is_err());
         // Dropped and made again as an ordinary table, it is refused until its
@@ -5984,34 +6046,45 @@ mod defensive_mode_tests {
     }
 
     #[test]
-    fn the_tracked_names_of_a_connection_are_bounded() {
+    fn the_tracked_vec0_names_of_a_connection_are_bounded() {
         let cells = Cells::default();
         let _installed = cells.install();
-        let (_dir, scope) = open_cell("bound", false);
+        let (_dir, scope) = open_cell("bound", true);
         for i in 0..MAX_TRACKED_VIRTUAL_TABLES {
             ran(exec(
                 &scope,
-                &format!("EXPLAIN CREATE VIRTUAL TABLE explained_{i} USING fts5(body);"),
+                &format!(
+                    "EXPLAIN CREATE VIRTUAL TABLE explained_{i} USING vec0(embedding float[3]);"
+                ),
             ));
         }
-        assert!(exec(&scope, "CREATE VIRTUAL TABLE one_more USING fts5(body);").is_err());
+        assert!(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE one_more USING vec0(embedding float[3]);"
+        )
+        .is_err());
+        // An FTS5 table is not tracked, so it is not held to the bound.
+        ran(exec(
+            &scope,
+            "CREATE VIRTUAL TABLE text_table USING fts5(body);",
+        ));
     }
 
     #[test]
-    fn the_name_of_a_virtual_table_is_bounded() {
+    fn the_name_of_a_vec0_table_is_bounded() {
         let cells = Cells::default();
         let _installed = cells.install();
-        let (_dir, scope) = open_cell("long", false);
+        let (_dir, scope) = open_cell("long", true);
         let long = "n".repeat(MAX_VIRTUAL_TABLE_NAME_BYTES + 1);
         assert!(exec(
             &scope,
-            &format!("CREATE VIRTUAL TABLE {long} USING fts5(body);")
+            &format!("CREATE VIRTUAL TABLE {long} USING vec0(embedding float[3]);")
         )
         .is_err());
         let longest = "n".repeat(MAX_VIRTUAL_TABLE_NAME_BYTES);
         ran(exec(
             &scope,
-            &format!("CREATE VIRTUAL TABLE {longest} USING fts5(body);"),
+            &format!("CREATE VIRTUAL TABLE {longest} USING vec0(embedding float[3]);"),
         ));
     }
 }
