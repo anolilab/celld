@@ -592,7 +592,7 @@ impl Pool {
     /// produced sixteen isolates under load — the breach scaled with offered
     /// concurrency, and the configured limit was met only when serialised.
     fn grow(&self, cap: Option<usize>) -> Result<Arc<Slot>> {
-        let worker = (self.build)()?;
+        let worker = self.build_on_its_own_stack()?;
         let mut slots = self.slots.write().expect("pool poisoned");
         let live = slots.iter().filter(|slot| !slot.is_retiring()).count();
         if cap.is_some_and(|cap| live >= cap) {
@@ -633,6 +633,26 @@ impl Pool {
         }
         tracing::info!(isolate = %heap_id, slot = id, total = slots.len(), "isolate started");
         Ok(slot)
+    }
+
+    /// Run the build on a thread of its own, and wait for it. V8 allows a script
+    /// a fixed distance from the top of the thread's stack, and the bootstrap and
+    /// the script's modules run during the build. The caller can be far down its
+    /// own stack (a binding call that an event of another isolate makes grows the
+    /// pool from inside that event's poll), where nothing is left of it.
+    fn build_on_its_own_stack(&self) -> Result<js::Worker> {
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        std::thread::scope(|scope| {
+            let build = std::thread::Builder::new()
+                .name("isolate-build".into())
+                .spawn_scoped(scope, || {
+                    let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                    (self.build)()
+                })?;
+            build
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     fn resolve(&self, placement: Placement, cap: Option<usize>) -> Result<Arc<Slot>> {
@@ -967,6 +987,34 @@ pub(crate) mod tests {
 
     pub(crate) fn grown(pool: &Pool) -> Arc<Slot> {
         pool.grow(None).expect("isolate")
+    }
+
+    /// Run `then` with more of the stack used than V8 allows a script.
+    #[inline(never)]
+    fn far_down_the_stack<T>(frames: usize, then: impl FnOnce() -> T) -> T {
+        let used = std::hint::black_box([0_u8; 16 * 1024]);
+        let out = if frames == 0 {
+            then()
+        } else {
+            far_down_the_stack(frames - 1, Box::new(then) as Box<dyn FnOnce() -> T>)
+        };
+        std::hint::black_box(&used);
+        out
+    }
+
+    /// The caller of a pool can be the poll of another isolate's event, with most
+    /// of its thread's stack used. The new isolate starts all the same.
+    #[test]
+    fn an_isolate_starts_when_the_caller_is_far_down_its_stack() {
+        let pool = pool();
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                far_down_the_stack(128, || pool.grow(None).map(|_| ()).expect("isolate"));
+            })
+            .expect("a thread")
+            .join()
+            .expect("the isolate started");
     }
 
     #[tokio::test(flavor = "multi_thread")]
