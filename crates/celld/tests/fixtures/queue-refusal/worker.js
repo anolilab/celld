@@ -12,6 +12,11 @@
 const held = [];
 const deliveries = [];
 
+// A test sets this to start every isolate of the Worker full, so an isolate
+// the pool replaces is as full as the one it replaced.
+const FILL_AT_LOAD_MIB = 0;
+if (FILL_AT_LOAD_MIB > 0) held.push(new Uint8Array(FILL_AT_LOAD_MIB * 1024 * 1024));
+
 export default {
   async queue(batch) {
     for (const message of batch.messages) {

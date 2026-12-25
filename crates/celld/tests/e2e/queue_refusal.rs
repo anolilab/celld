@@ -33,6 +33,15 @@ async fn fill(server: &Server) {
     }
 }
 
+/// The pool retires an idle isolate on its own schedule, and the next one has
+/// room. Fill again when the isolate holds less than it was given.
+async fn refill(server: &Server) {
+    let held: Value = server.get_json("/held").await;
+    if held["bytes"].as_u64().unwrap() < (FILL_MIB as u64) << 20 {
+        fill(server).await;
+    }
+}
+
 async fn send_batch(server: &Server) {
     let _: Value = server
         .get_json(&format!(
@@ -41,8 +50,7 @@ async fn send_batch(server: &Server) {
         .await;
 }
 
-/// The first rows of a queue, as the operator sees them. A reply carries the
-/// bodies, so it holds fewer than the limit.
+/// The rows of a queue, as the operator sees them.
 async fn rows(server: &Server, queue: &str) -> Vec<Value> {
     let (status, reply) = server
         .operator_call(
@@ -75,10 +83,9 @@ async fn a_refused_batch_is_released_without_an_attempt_and_delivered_once_there
         "the refused batch to be released",
         Duration::from_secs(90),
         || async {
-            // A request keeps the pool from retiring the full isolate as idle.
-            let _: Value = server.get_json("/deliveries").await;
+            refill(&server).await;
             let rows = rows(&server, "refuse-src").await;
-            let released = !rows.is_empty()
+            let released = rows.len() == BATCH
                 && rows
                     .iter()
                     .all(|row| row["state"] == "delayed" && row["attempts"] == 0);
@@ -137,24 +144,27 @@ async fn a_consumer_that_throws_still_spends_an_attempt() {
 
 #[tokio::test]
 async fn a_refusal_that_lasts_is_charged_and_the_batch_reaches_its_dead_letter_queue() {
-    let server = Server::start("queue-refusal", ENV).await;
-    fill(&server).await;
+    // Every isolate starts full, because the pool retires an idle one on its
+    // own schedule and the next must be as full.
+    let server = Server::start_with_files("queue-refusal", ENV, |project| {
+        let worker = project.join("worker.js");
+        let source = std::fs::read_to_string(&worker).expect("read the Worker");
+        let source = source.replace(
+            "const FILL_AT_LOAD_MIB = 0;",
+            &format!("const FILL_AT_LOAD_MIB = {FILL_MIB};"),
+        );
+        std::fs::write(&worker, source).expect("write the Worker");
+    })
+    .await;
     send_batch(&server).await;
 
-    // The isolate stays full. The pool retires an idle isolate on its own
-    // schedule and the next one has room, so a request every second also looks
-    // at what the isolate holds and fills a replacement again. After a minute
-    // of refusals the broker stops releasing for free: the attempt is spent, and
-    // with `max_retries: 0` the messages move to the dead-letter queue, though
-    // the handler never ran.
+    // After a minute of refusals the broker stops releasing for free: the
+    // attempt is spent, and with `max_retries: 0` the messages move to the
+    // dead-letter queue, though the handler never ran.
     wait_until(
         "the batch to be dead-lettered",
         Duration::from_secs(240),
         || async {
-            let held: Value = server.get_json("/held").await;
-            if held["bytes"].as_u64().unwrap() < (FILL_MIB as u64) << 20 {
-                fill(&server).await;
-            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             let metrics: Value = server.get_json("/metrics").await;
             (metrics["deadLetter"] == BATCH).then_some(())

@@ -2717,8 +2717,11 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
     };
     let result = match result {
         Ok(result) => result,
-        Err(error) if celld::js::queue_refusal(&error).is_some() => {
-            let refusal = celld::js::queue_refusal(&error).expect("checked above");
+        Err(error) => {
+            let Some(refusal) = celld::js::queue_refusal(&error) else {
+                tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
+                return;
+            };
             let action =
                 release_refused_batch(app, &scope, &queue, &lease_id, &leases, refusal).await;
             tracing::warn!(
@@ -2730,10 +2733,6 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
                 ?action,
                 "Queue batch refused for want of capacity; the action says whether its lease was released or its attempt charged"
             );
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
             return;
         }
     };
@@ -2860,7 +2859,7 @@ async fn release_refused_batch(
             serde_json::from_slice::<serde_json::Value>(&response.body)
                 .ok()
                 .and_then(|body| body.get("action")?.as_str().map(str::to_string))
-                .unwrap_or_else(|| "released".to_string()),
+                .unwrap_or_else(|| "release".to_string()),
         ),
         Ok(Ok(response)) => {
             tracing::warn!(
