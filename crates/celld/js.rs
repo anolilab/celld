@@ -1843,7 +1843,14 @@ impl Engine {
             // fails rather than silently narrowing it; the fix would be to
             // re-embed rusty_v8's `third_party/icu/common/icudtl.dat`,
             // 16-byte-aligned.
+            #[cfg(not(test))]
             let platform = v8::new_default_platform(0, false).make_shared();
+            // The default platform guards V8's memory with a protection key that
+            // only threads created after this call can use. The unit test harness
+            // creates its test threads from one that is older, so a later test
+            // would fault; the binary calls this before it creates any thread.
+            #[cfg(test)]
+            let platform = v8::new_unprotected_default_platform(0, false).make_shared();
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
         });
