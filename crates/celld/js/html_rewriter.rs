@@ -30,6 +30,61 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// The parser threads one isolate may have running at once. Each rewriter owns
+/// an OS thread for as long as it lives, so a script that opens them in a loop
+/// would otherwise take the process's threads.
+pub(super) const MAX_THREADS_PER_ISOLATE: usize = 32;
+
+/// The parser threads the whole node may have running at once, across isolates.
+const MAX_THREADS_PER_PROCESS: usize = 512;
+
+static PROCESS_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The parser threads of one isolate, an isolate slot.
+#[derive(Default)]
+struct IsolateThreads(Arc<std::sync::atomic::AtomicUsize>);
+
+/// One parser thread, counted against its isolate and the node until the thread
+/// ends and drops it.
+struct ThreadSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ThreadSlot {
+    /// Count a thread, or say which limit refuses it.
+    fn take(isolate: &Arc<std::sync::atomic::AtomicUsize>) -> Result<Self, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if PROCESS_THREADS.fetch_add(1, SeqCst) >= MAX_THREADS_PER_PROCESS {
+            PROCESS_THREADS.fetch_sub(1, SeqCst);
+            return Err(format!(
+                "Too many HTMLRewriters are running on this node (limit {MAX_THREADS_PER_PROCESS}); \
+                 finish or cancel the transforms no longer in use."
+            ));
+        }
+        if isolate.fetch_add(1, SeqCst) >= MAX_THREADS_PER_ISOLATE {
+            isolate.fetch_sub(1, SeqCst);
+            PROCESS_THREADS.fetch_sub(1, SeqCst);
+            return Err(format!(
+                "Too many HTMLRewriters in this isolate (limit {MAX_THREADS_PER_ISOLATE}); \
+                 finish or cancel the transforms no longer in use."
+            ));
+        }
+        Ok(Self(isolate.clone()))
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.fetch_sub(1, SeqCst);
+        PROCESS_THREADS.fetch_sub(1, SeqCst);
+    }
+}
+
+fn throw_range_error(scope: &mut v8::PinScope, text: &str) {
+    let message = v8::String::new(scope, text).unwrap();
+    let exception = v8::Exception::range_error(scope, message);
+    scope.throw_exception(exception);
+}
+
 #[derive(serde::Deserialize)]
 struct SelectorConfig {
     selector: String,
@@ -536,12 +591,35 @@ pub(super) fn op_hr_create(
         cmd_resp_tx: Mutex::new(cmd_resp_tx),
     });
     let output_ = output.clone();
+    let isolate = scope
+        .get_slot_mut::<IsolateThreads>()
+        .map(|slot| slot.0.clone());
+    let isolate = isolate.unwrap_or_else(|| {
+        let slot = IsolateThreads::default();
+        let counter = slot.0.clone();
+        scope.set_slot(slot);
+        counter
+    });
+    let slot = match ThreadSlot::take(&isolate) {
+        Ok(slot) => slot,
+        Err(refusal) => return throw_range_error(scope, &refusal),
+    };
     // A dedicated OS thread, not a task: the closure parks on a
     // synchronous channel while JS services a handler, which would
-    // wedge an async worker.
-    std::thread::spawn(move || {
-        run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
-    });
+    // wedge an async worker. A thread that cannot start is an error to throw:
+    // the build aborts on panic.
+    let spawned = std::thread::Builder::new()
+        .name("htmlrewriter".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
+        });
+    if let Err(error) = spawned {
+        return throw_range_error(
+            scope,
+            &format!("HTMLRewriter could not start its parser thread: {error}"),
+        );
+    }
 
     let id = next_id();
     // Account the rewriter to the request, the way a Worker socket is:

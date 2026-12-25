@@ -12727,6 +12727,8 @@ pub mod bootstrap;
 pub mod modules;
 #[cfg(test)]
 mod ratelimit_tests;
+#[cfg(test)]
+mod rewriter_thread_tests;
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
