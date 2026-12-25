@@ -1,0 +1,58 @@
+{
+  "description": "A Content-Length, Transfer-Encoding, Host or Connection that a script sets on an outbound request is not sent: the host frames the request and names the peer.",
+  "requests": [
+    {
+      "name": "false-length",
+      "method": "GET",
+      "path": "/false-length"
+    },
+    {
+      "name": "upper-case-length",
+      "method": "GET",
+      "path": "/upper-case-length"
+    },
+    {
+      "name": "chunked",
+      "method": "GET",
+      "path": "/chunked"
+    },
+    {
+      "name": "length-twice",
+      "method": "GET",
+      "path": "/length-twice"
+    },
+    {
+      "name": "get-with-length",
+      "method": "GET",
+      "path": "/get-with-length"
+    },
+    {
+      "name": "empty-body",
+      "method": "GET",
+      "path": "/empty-body"
+    },
+    {
+      "name": "no-body",
+      "method": "GET",
+      "path": "/no-body"
+    },
+    {
+      "name": "host",
+      "method": "GET",
+      "path": "/host"
+    },
+    {
+      "name": "connection",
+      "method": "GET",
+      "path": "/connection"
+    }
+  ],
+  "normalise": {
+    "regexes": [
+      {
+        "pattern": "127\\.0\\.0\\.1:\\d+",
+        "replace": "<peer>"
+      }
+    ]
+  }
+}

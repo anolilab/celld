@@ -7,7 +7,7 @@ are original programs, not copies of workerd's own tests.
 
 This is a first slice. It compares status, a set of response headers, and the
 body, for HTTP requests. WebSocket frame order, alarm firing and storage state
-are not compared yet, and the corpus is six fixtures, not the projects under
+are not compared yet, and the corpus is seven fixtures, not the projects under
 `examples/`. See [#5](https://github.com/anolilab/celld/issues/5).
 
 ## Run it

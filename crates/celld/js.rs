@@ -10757,23 +10757,19 @@ fn op_fetch(
         let mut rb = client.request(m.clone(), &url).timeout(fetch_timeout());
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
-        // `None`. Install the zero length here unless the Worker supplied a
-        // framing header, so the body distinction survives the HTTP client.
+        // `None`. Install the zero length below, so the body distinction
+        // survives the HTTP client.
         let empty_body_needs_length = body
             .as_ref()
-            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()))
-            && !headers.iter().any(|(name, _)| {
-                name.eq_ignore_ascii_case("content-length")
-                    || name.eq_ignore_ascii_case("transfer-encoding")
-            });
-        // A body that arrives as a stream is framed by the host alone: the
-        // Worker's own Content-Length or Transfer-Encoding describes a body it
-        // already has, and would frame this one wrongly.
-        let streamed = matches!(body, Some(RequestBody::Stream(_)));
+            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()));
+        // The host alone frames the request and names the peer, as workerd does:
+        // a Content-Length or Transfer-Encoding a script sets describes a body
+        // it had somewhere else (a forwarded request's headers, say), and Host
+        // and Connection belong to the connection. None of them is sent.
         for (name, value) in headers {
-            if streamed
-                && (name.eq_ignore_ascii_case("content-length")
-                    || name.eq_ignore_ascii_case("transfer-encoding"))
+            if ["content-length", "transfer-encoding", "host", "connection"]
+                .iter()
+                .any(|own| name.eq_ignore_ascii_case(own))
             {
                 continue;
             }
