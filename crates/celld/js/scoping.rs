@@ -208,6 +208,12 @@ pub(super) fn may_call_service(
     false
 }
 
+/// The R2 bucket identities the script declared, for an op that checks them
+/// later, once it has resolved what the caller named.
+pub(super) fn declared_buckets(scope: &mut v8::PinScope) -> HashSet<String> {
+    actor_runtime_state(scope).declared.r2_buckets.clone()
+}
+
 /// Refuse an R2 bucket the script did not declare. Throws and returns `false`.
 pub(super) fn may_use_bucket(scope: &mut v8::PinScope, bucket: &str) -> bool {
     if actor_runtime_state(scope).declared.allows_bucket(bucket) {
