@@ -62,6 +62,9 @@ pub(super) fn op_r2_head(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
         let meta = head(&bucket_name, &key).await?;
@@ -88,6 +91,9 @@ pub(super) fn op_r2_get(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let request = serde_json::from_str::<GetRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 get options: {error}"));
@@ -131,6 +137,9 @@ pub(super) fn op_r2_delete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let keys = serde_json::from_str::<Vec<String>>(&args.get(1).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 delete key list: {error}"));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -152,6 +161,9 @@ pub(super) fn op_r2_list(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let request_json = args.get(1).to_rust_string_lossy(scope);
     let id =
         asyncrt::enqueue(async move { Ok(list(&bucket_name, &request_json).await?.to_string()) });
@@ -177,6 +189,9 @@ pub(super) fn op_r2_put(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let body = view_bytes(args.get(2));
     let request = serde_json::from_str::<PutRequest>(&args.get(3).to_rust_string_lossy(scope))
@@ -231,12 +246,21 @@ pub(super) fn op_r2_put_begin(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let request_json = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
+        let owner = bucket_name.clone();
         let put = open_put(bucket_name, key, &request_json)?;
         reap_puts();
         let put_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // The owner and the entry go in under one hold of the owners lock, so
+        // a sweep of closed owners cannot run between them.
+        let mut owners = owners().lock().unwrap();
+        forget_closed_owners(&mut owners);
+        owners.insert(put_id, owner);
         puts()
             .lock()
             .unwrap()
@@ -255,6 +279,10 @@ pub(super) fn op_r2_put_chunk(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let put_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, put_id) {
+        return;
+    }
+    let buckets = super::scoping::declared_buckets(scope);
     let chunk = view_bytes(args.get(1));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
@@ -262,11 +290,7 @@ pub(super) fn op_r2_put_chunk(
             return Err("R2 put: a body chunk must be an ArrayBuffer view".to_string());
         };
         await_egress_gate(gate).await?;
-        let put = puts()
-            .lock()
-            .unwrap()
-            .get(&put_id)
-            .cloned()
+        let put = resolve(puts(), &buckets, put_id, false)?
             .ok_or_else(|| format!("R2 streaming write {put_id} is not open"))?;
         // A failed chunk leaves the write open, so `__r2_put_end` can
         // abort the parts already on the store.
@@ -285,6 +309,10 @@ pub(super) fn op_r2_put_end(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let put_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, put_id) {
+        return;
+    }
+    let buckets = super::scoping::declared_buckets(scope);
     let abort = args.get(1).boolean_value(scope);
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
     let id = asyncrt::enqueue(async move {
@@ -292,7 +320,7 @@ pub(super) fn op_r2_put_end(
         // refuses the effect, the normal cleanup path can abort a live multipart
         // upload instead of dropping its handle and orphaning its parts.
         await_egress_gate(gate).await?;
-        let put = puts().lock().unwrap().remove(&put_id);
+        let put = resolve(puts(), &buckets, put_id, true)?;
         let Some(put) = put else {
             return Err(format!("R2 streaming write {put_id} is not open"));
         };
@@ -363,6 +391,81 @@ static UPLOADS: OnceLock<Open<UploadEntry>> = OnceLock::new();
 /// one deployment-global id space across that node's isolates.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The bucket each open streaming write and multipart upload belongs to, by
+/// host id. The ids count up and one registry serves every script on the node,
+/// so an op that continues one checks its bucket against what the caller
+/// declared before it touches the entry.
+fn owners() -> &'static std::sync::Mutex<HashMap<u64, String>> {
+    static OWNERS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, String>>> =
+        std::sync::OnceLock::new();
+    OWNERS.get_or_init(Default::default)
+}
+
+/// Record `bucket` as the owner of `id`, as an open write or upload does.
+#[cfg(test)]
+pub(crate) fn own_for_test(id: u64, bucket: &str) {
+    owners().lock().unwrap().insert(id, bucket.to_string());
+}
+
+/// Whether the caller may continue the write or upload `id`. An id nothing
+/// holds is left to the op, which answers that it is not open. An id that is
+/// open with no owner on record is refused: the op cannot say whose it is.
+fn may_continue(scope: &mut v8::PinScope, id: u64) -> bool {
+    let bucket = {
+        let owners = owners().lock().unwrap();
+        match owners.get(&id) {
+            Some(bucket) => bucket.clone(),
+            None if is_open(id) => {
+                drop(owners);
+                loader_throw(scope, "R2 write or upload has no owner on record");
+                return false;
+            }
+            None => return true,
+        }
+    };
+    super::scoping::may_use_bucket(scope, &bucket)
+}
+
+/// Whether a streaming write or a multipart upload is open under `id`. The
+/// owners lock comes before either registry's, wherever both are held.
+fn is_open(id: u64) -> bool {
+    puts().lock().unwrap().contains_key(&id) || uploads().lock().unwrap().contains_key(&id)
+}
+
+/// The entry `id` names in `registry` (taken out of it when `remove`), for a
+/// caller that declared `buckets`. The ownership check and the lookup are one
+/// hold of the owners lock, which the creation of an entry also holds across
+/// both its inserts, so a caller cannot pass the check on an id that no entry
+/// has yet and then find another script's entry under it.
+fn resolve<T>(
+    registry: &'static Open<T>,
+    buckets: &std::collections::HashSet<String>,
+    id: u64,
+    remove: bool,
+) -> Result<Option<Arc<tokio::sync::Mutex<T>>>, String> {
+    let owners = owners().lock().unwrap();
+    match owners.get(&id) {
+        Some(bucket) if !buckets.contains(bucket) => {
+            return Err(format!("R2 bucket {bucket:?} is not bound in this Worker"));
+        }
+        Some(_) => {}
+        None if is_open(id) => return Err("R2 write or upload has no owner on record".to_string()),
+        None => {}
+    }
+    let mut entries = registry.lock().unwrap();
+    Ok(if remove {
+        entries.remove(&id)
+    } else {
+        entries.get(&id).cloned()
+    })
+}
+
+/// Forget the owner of every id no registry holds any more. The caller holds
+/// the owners lock.
+fn forget_closed_owners(owners: &mut HashMap<u64, String>) {
+    owners.retain(|id, _| is_open(*id));
+}
+
 fn uploads() -> &'static Open<UploadEntry> {
     UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -404,6 +507,9 @@ pub(super) fn op_r2_mp_begin(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let request = serde_json::from_str::<PutRequest>(&args.get(2).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 multipart options: {error}"));
@@ -425,6 +531,9 @@ pub(super) fn op_r2_mp_begin(
             .await
             .map_err(|error| error.to_string())?;
         let upload_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut owners = owners().lock().unwrap();
+        forget_closed_owners(&mut owners);
+        owners.insert(upload_id, bucket_name.clone());
         uploads().lock().unwrap().insert(
             upload_id,
             Arc::new(tokio::sync::Mutex::new(UploadEntry {
@@ -452,6 +561,9 @@ pub(super) fn op_r2_mp_resume(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let bucket_name = args.get(0).to_rust_string_lossy(scope);
+    if !super::scoping::may_use_bucket(scope, &bucket_name) {
+        return;
+    }
     let key = args.get(1).to_rust_string_lossy(scope);
     let upload_id = args.get(2).to_rust_string_lossy(scope);
     let id = asyncrt::enqueue(async move {
@@ -493,6 +605,10 @@ pub(super) fn op_r2_mp_part(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, upload_id) {
+        return;
+    }
+    let buckets = super::scoping::declared_buckets(scope);
     let part_number = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u32;
     let bytes = view_bytes(args.get(2));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -503,11 +619,7 @@ pub(super) fn op_r2_mp_part(
             ));
         };
         await_egress_gate(gate).await?;
-        let entry = uploads()
-            .lock()
-            .unwrap()
-            .get(&upload_id)
-            .cloned()
+        let entry = resolve(uploads(), &buckets, upload_id, false)?
             .ok_or_else(|| format!("R2 multipart upload {upload_id} is not open"))?;
         let mut entry = entry.lock().await;
         entry.touched = Instant::now();
@@ -558,6 +670,10 @@ pub(super) fn op_r2_mp_complete(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, upload_id) {
+        return;
+    }
+    let buckets = super::scoping::declared_buckets(scope);
     let claimed = serde_json::from_str::<Vec<u32>>(&args.get(1).to_rust_string_lossy(scope))
         .map_err(|error| format!("invalid R2 multipart part list: {error}"));
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::R2);
@@ -566,7 +682,7 @@ pub(super) fn op_r2_mp_complete(
         // Keep the upload reachable until the proof succeeds, so a refused
         // completion leaves a handle that `reap_uploads` can abort.
         await_egress_gate(gate).await?;
-        let Some(entry) = uploads().lock().unwrap().remove(&upload_id) else {
+        let Some(entry) = resolve(uploads(), &buckets, upload_id, true)? else {
             return Err(format!("R2 multipart upload {upload_id} is not open"));
         };
         let mut entry = entry.lock().await;
@@ -638,6 +754,10 @@ pub(super) fn op_r2_mp_abort(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let upload_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !may_continue(scope, upload_id) {
+        return;
+    }
+    let buckets = super::scoping::declared_buckets(scope);
     let gate = uploads()
         .lock()
         .unwrap()
@@ -652,7 +772,7 @@ pub(super) fn op_r2_mp_abort(
                 return Ok(String::new());
             };
             await_egress_gate(gate).await?;
-            let entry = uploads().lock().unwrap().remove(&upload_id);
+            let entry = resolve(uploads(), &buckets, upload_id, true)?;
             if let Some(entry) = entry {
                 entry.lock().await.upload.abort().await.map_err(|error| {
                     format!("R2 multipart abort of upload {upload_id}: {error}")
@@ -661,4 +781,52 @@ pub(super) fn op_r2_mp_abort(
             Ok(String::new())
         });
     rv.set(promise_for(scope, id));
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn registry() -> &'static Open<u32> {
+        static REGISTRY: std::sync::OnceLock<Open<u32>> = std::sync::OnceLock::new();
+        REGISTRY.get_or_init(Default::default)
+    }
+
+    fn declared(buckets: &[&str]) -> HashSet<String> {
+        buckets.iter().map(|bucket| (*bucket).to_string()).collect()
+    }
+
+    #[test]
+    fn an_entry_resolves_only_for_a_caller_that_declared_its_bucket() {
+        // Ids the other tests of this module do not use, in a registry of its own.
+        owners().lock().unwrap().insert(7_001, "mine".to_string());
+        registry()
+            .lock()
+            .unwrap()
+            .insert(7_001, Arc::new(tokio::sync::Mutex::new(1)));
+
+        let refused = resolve(registry(), &declared(&["other"]), 7_001, false);
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("R2 bucket \"mine\" is not bound in this Worker")
+        );
+        assert!(
+            registry().lock().unwrap().contains_key(&7_001),
+            "a refused caller took the entry"
+        );
+
+        let removed = resolve(registry(), &declared(&["mine"]), 7_001, true);
+        assert!(matches!(removed, Ok(Some(_))));
+        assert!(!registry().lock().unwrap().contains_key(&7_001));
+        owners().lock().unwrap().remove(&7_001);
+    }
+
+    #[test]
+    fn an_id_that_nothing_holds_resolves_to_nothing() {
+        assert!(matches!(
+            resolve(registry(), &declared(&[]), 7_002, false),
+            Ok(None)
+        ));
+    }
 }

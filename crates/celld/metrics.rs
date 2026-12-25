@@ -343,6 +343,12 @@ const FAMILIES: &[Family] = &[
         "",
         &[("", |r| n(r.node.remote_route_refreshes))],
     ),
+    counter(
+        "celld_log_rows_set_aside_total",
+        "Node log rows that name no cell and were left out of recovery. Each is logged as an error and listed in a record beside the log record.",
+        "",
+        &[("", |_| n(crate::node_log::set_aside_rows_total()))],
+    ),
     gauge(
         "celld_shedding",
         "1 while the node refuses new cells to protect itself, else 0.",
@@ -401,6 +407,7 @@ const FAMILIES: &[Family] = &[
             ("over_budget", |r| n(r.store.evictions[2])),
             ("publish_failed", |r| n(r.store.evictions[3])),
             ("empty", |r| n(r.store.evictions[4])),
+            ("chain", |r| n(r.store.evictions[5])),
         ],
     ),
     counter(

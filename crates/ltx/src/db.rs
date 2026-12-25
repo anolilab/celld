@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 //! db.rs — SQLite database lifecycle: WAL-mode setup, the long-running read-lock
 //! checkpoint takeover, the WAL→LTX capture loop, and manual checkpointing.
 //! Ported from litestream@v0.5.11 `db.go`.
@@ -145,6 +146,11 @@ struct SyncInfo {
     snapshotting: bool,
     /// Reason for the snapshot, for logging and diagnostics.
     reason: String,
+    /// The log is shorter than the captured position and still has the salts
+    /// it was captured under. Its capture continues from the header, which is
+    /// right after a checkpoint of ours (the salts move) and wrong after a cut
+    /// (the frames that remain are older than what was captured).
+    cut_log: bool,
 }
 
 /// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
@@ -426,7 +432,7 @@ impl Db {
         let meta_path = Self::meta_path_for(&path);
 
         let open = |path: &Path| match vfs {
-            Some(vfs) => Connection::open_with_flags_and_vfs(path, OpenFlags::default(), vfs),
+            Some(vfs) => crate::paged_vfs::open_connection(path, OpenFlags::default(), vfs),
             None => Connection::open(path),
         };
         let conn = open(&path).map_err(sql_err)?;
@@ -921,6 +927,72 @@ impl Db {
         self.pos_cache = None;
     }
 
+    /// Delete the local L0 files whose transactions are all at or below
+    /// `through`, except the newest L0 file, which `pos`, `verify` and the next
+    /// capture read back. Returns how many files were deleted and how many could not
+    /// be (the first failure is logged).
+    ///
+    /// Every committed transaction leaves one `<min>-<max>.ltx` file in the
+    /// epoch's L0 directory until the cell is evicted, so a write-hot resident
+    /// cell grows the directory without bound. The caller owns the proof that
+    /// `through` is covered: durable in the bucket, and below every position a
+    /// local reader still resumes from.
+    ///
+    /// Best-effort: a file that does not parse, a subdirectory, and a file
+    /// that fails to delete are left in place. A capture only appends newer
+    /// transactions through an atomic rename, so it is either above `through`
+    /// or the newest file, and is never deleted.
+    pub fn retain_l0_through(
+        host: &crate::LtxHost,
+        meta_path: &Path,
+        through: TXID,
+    ) -> Result<(usize, usize)> {
+        let dir = ltx_level_dir(&meta_path.to_string_lossy(), 0);
+        let entries = match host.read_dir(Path::new(&dir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut newest = TXID(0);
+        let mut files = Vec::new();
+        for entry in &entries {
+            if entry.is_dir {
+                continue;
+            }
+            if let Ok((_, max)) = ltx::parse_filename(&entry.file_name.to_string_lossy()) {
+                newest = newest.max(max);
+                files.push((entry.path.clone(), max));
+            }
+        }
+        let mut deleted = 0;
+        let mut failed = 0;
+        let mut first_error = None;
+        for (path, max) in &files {
+            if *max > through || *max >= newest {
+                continue;
+            }
+            match host.remove_file(path) {
+                Ok(()) => deleted += 1,
+                // Already gone: someone else freed it, which is the goal.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    failed += 1;
+                    first_error.get_or_insert((path.clone(), e));
+                }
+            }
+        }
+        if let Some((path, error)) = first_error {
+            tracing::warn!(
+                failed,
+                deleted,
+                path = %path.display(),
+                %error,
+                "local L0 retention could not delete every covered file"
+            );
+        }
+        Ok((deleted, failed))
+    }
+
     /// Removes local LTX files, forcing a fresh snapshot on the next sync.
     /// Ported from `DB.ResetLocalState` (db.go:309-328).
     pub fn reset_local_state(&mut self) -> Result<()> {
@@ -1018,15 +1090,91 @@ impl Db {
     /// Ported from `DB.Sync` (db.go:994-1056). The public entry point of the
     /// capture loop. This function is synchronous as described in the module docs.
     pub fn sync(&mut self) -> Result<()> {
-        self.sync_with_verify_hook(None)
+        self.sync_with_verify_hook(None, true, false)
+    }
+
+    /// `sync` for a capture that must only extend what was already captured.
+    ///
+    /// The ordinary capture restarts from a full snapshot of the database
+    /// whenever the WAL no longer matches the last captured file (a log
+    /// overwritten or truncated by another process), and that snapshot is what
+    /// SQLite makes of the damaged log. A caller that is about to prove
+    /// acknowledged rows and drop the file cannot let the snapshot replace
+    /// them, so here a continuity break is an error and nothing is written.
+    /// The checkpoints are skipped too: they can seal a snapshot of their own.
+    pub fn sync_continuing(&mut self) -> Result<()> {
+        self.sync_with_verify_hook(None, false, true)
+    }
+
+    /// The error of a capture that cannot continue the captured position: the
+    /// reason `verify` found, with the positions that show where the log and
+    /// the captured chain part.
+    fn continuity_break(
+        &mut self,
+        reason: &str,
+        captured: TXID,
+        last: &LastL0Header,
+        wal_size: i64,
+    ) -> Error {
+        let (salt1, salt2) = self.wal_header_bytes().map_or((0, 0), |header| {
+            (be_u32(&header[16..]), be_u32(&header[20..]))
+        });
+        Error::ContinuityBreak(format!(
+            "{reason}: captured through txid {} at log offset {} with salt {:08x}/{:08x}, \
+             the log holds {wal_size} bytes with salt {salt1:08x}/{salt2:08x}",
+            captured.0,
+            last.wal_offset + last.wal_size,
+            last.wal_salt1,
+            last.wal_salt2,
+        ))
+    }
+
+    /// A capture that may only extend the captured position needs a log with a
+    /// header it can read. The self-heal that follows rewrites a missing or
+    /// short log and one with an invalid header, which would put a new log
+    /// under a database that has captured frames.
+    fn require_readable_log(&mut self) -> Result<()> {
+        let pos = self.pos()?;
+        if pos.txid == TXID(0) {
+            return Ok(());
+        }
+        let readable = self.wal_file_size()? >= WAL_HEADER_SIZE as i64
+            && self
+                .wal_header_bytes()
+                .is_ok_and(|header| matches!(be_u32(&header[0..]), 0x377f_0682 | 0x377f_0683));
+        if readable {
+            return Ok(());
+        }
+        let (last, _) = self.last_l0_header(pos.txid)?;
+        let wal_size = self.wal_file_size()?;
+        Err(self.continuity_break("the log has no readable header", pos.txid, &last, wal_size))
+    }
+
+    /// `sync` for the capture that precedes a handoff: it skips the
+    /// time-based checkpoint. That checkpoint only bounds the WAL of a
+    /// database that keeps running, and its sealing write commits a txid
+    /// after the capture, so a handoff would upload that content-free txid
+    /// as its own L0 object just before the snapshot that supersedes it. The
+    /// size-based checkpoints still run. A handoff that is cancelled keeps
+    /// `synced_since_checkpoint`, so the next ordinary sync checkpoints.
+    pub fn sync_before_close(&mut self) -> Result<()> {
+        self.sync_with_verify_hook(None, false, false)
     }
 
     /// `sync` with an optional hook that runs between `verify` and the
     /// capture read — the window a concurrent WAL change would land in.
     /// Test-only through `internal::sync_with_verify_hook`; production
     /// passes `None`.
-    fn sync_with_verify_hook(&mut self, hook: Option<Box<dyn FnOnce()>>) -> Result<()> {
+    fn sync_with_verify_hook(
+        &mut self,
+        hook: Option<Box<dyn FnOnce()>>,
+        timed_checkpoint: bool,
+        continuing: bool,
+    ) -> Result<()> {
         self.last_sync_timing = SyncTiming::default();
+        if continuing {
+            self.require_readable_log()?;
+        }
         let phase = crate::host::telemetry_us();
         // Self-heal: recreate the control tables if something swept them out
         // of `sqlite_schema` from under the replicator — without them every
@@ -1042,16 +1190,18 @@ impl Db {
             crate::host::telemetry_us().saturating_sub(schema_done);
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
-        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook)?;
+        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook, continuing)?;
 
         // Track that data was synced for time-based checkpoint decisions.
         if synced {
             self.synced_since_checkpoint = true;
         }
 
-        let phase = crate::host::telemetry_us();
-        self.checkpoint_if_needed(orig_wal_size, new_wal_size)?;
-        self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
+        if !continuing {
+            let phase = crate::host::telemetry_us();
+            self.checkpoint_if_needed(orig_wal_size, new_wal_size, timed_checkpoint)?;
+            self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
+        }
 
         // Recompute the cached position (kept for parity with db.go:1037-1041).
         let _ = self.pos()?;
@@ -1064,7 +1214,11 @@ impl Db {
     /// Ported from `DB.verifyAndSync` (db.go:1058-1090). Returns
     /// `(orig_wal_size, new_wal_size, synced)` where the sizes are the **logical**
     /// WAL offset (`WALOffset+WALSize` of the last LTX), not file size (#997).
-    fn verify_and_sync(&mut self, between: Option<Box<dyn FnOnce()>>) -> Result<(i64, i64, bool)> {
+    fn verify_and_sync(
+        &mut self,
+        between: Option<Box<dyn FnOnce()>>,
+        continuing: bool,
+    ) -> Result<(i64, i64, bool)> {
         // Use the last synced WAL offset as the logical size for checkpoint
         // decisions; on the first sync fall back to file size (db.go:1062-1069).
         let mut orig_wal_size = self.last_synced_wal_offset;
@@ -1075,6 +1229,18 @@ impl Db {
         let phase = crate::host::telemetry_us();
         let info = self.verify()?;
         self.last_sync_timing.verify_us = crate::host::telemetry_us().saturating_sub(phase);
+        // The first capture of a database has no reason: it is a snapshot by
+        // nature. Every later restart from a snapshot names one.
+        if continuing && info.cut_log {
+            return Err(Error::ContinuityBreak(
+                "the log is shorter than the captured position under the salts it was \
+                 captured with"
+                    .to_string(),
+            ));
+        }
+        if continuing && info.snapshotting && !info.reason.is_empty() {
+            return Err(Error::ContinuityBreak(info.reason));
+        }
         if let Some(between) = between {
             between();
         }
@@ -1111,51 +1277,7 @@ impl Db {
         // sync ago, so the cache answers without re-reading the file; a
         // key miss (restore, compaction, reopen) reads and parses as the
         // port always did.
-        let cache_hit = matches!(&self.last_l0_header, Some((txid, _)) if *txid == pos.txid);
-        let (hdr, ltx_bytes) = if cache_hit {
-            let (_, cached) = self.last_l0_header.as_ref().expect("matched above");
-            (cached.clone(), None)
-        } else {
-            let ltx_path = self.ltx_path(0, pos.txid, pos.txid);
-            let ltx_bytes = match self.host.read(Path::new(&ltx_path)) {
-                Ok(b) => b,
-                Err(e) => {
-                    return Err(Error::Ltx(Box::new(new_ltx_error(
-                        "open",
-                        &ltx_path,
-                        0,
-                        pos.txid.0,
-                        pos.txid.0,
-                        e.into(),
-                    ))));
-                }
-            };
-            let parsed = match ltx::Header::parse(&ltx_bytes) {
-                Ok(h) => h,
-                Err(_) => {
-                    return Err(Error::Ltx(Box::new(new_ltx_error(
-                        "decode",
-                        &ltx_path,
-                        0,
-                        pos.txid.0,
-                        pos.txid.0,
-                        Error::LTXCorrupted,
-                    ))));
-                }
-            };
-            (
-                LastL0Header {
-                    wal_offset: parsed.wal_offset,
-                    wal_size: parsed.wal_size,
-                    wal_salt1: parsed.wal_salt1,
-                    wal_salt2: parsed.wal_salt2,
-                    commit: parsed.commit,
-                    final_pgno: 0,
-                    final_page: Vec::new(),
-                },
-                Some(ltx_bytes),
-            )
-        };
+        let (hdr, ltx_bytes) = self.last_l0_header(pos.txid)?;
         info.offset = hdr.wal_offset + hdr.wal_size;
         info.salt1 = hdr.wal_salt1;
         info.salt2 = hdr.wal_salt2;
@@ -1171,6 +1293,8 @@ impl Db {
                 self.synced_to_wal_end = false;
 
                 let wal_hdr = self.wal_header_bytes()?;
+                info.cut_log = be_u32(&wal_hdr[16..]) == hdr.wal_salt1
+                    && be_u32(&wal_hdr[20..]) == hdr.wal_salt2;
                 info.offset = WAL_HEADER_SIZE as i64;
                 info.salt1 = be_u32(&wal_hdr[16..]);
                 info.salt2 = be_u32(&wal_hdr[20..]);
@@ -1248,6 +1372,171 @@ impl Db {
 
         info.snapshotting = false;
         Ok(info)
+    }
+
+    /// Read the header of the L0 at `txid` that the last capture wrote: from
+    /// the in-memory cache when this instance performed that capture, or from
+    /// the file otherwise (restore, compaction, reopen). Shared by `verify`
+    /// and `has_uncaptured_changes`; the latter needs only the header, never
+    /// the file bytes.
+    fn last_l0_header(&mut self, txid: TXID) -> Result<(LastL0Header, Option<Vec<u8>>)> {
+        if let Some((cached_txid, cached)) = self.last_l0_header.as_ref() {
+            if *cached_txid == txid {
+                return Ok((cached.clone(), None));
+            }
+        }
+        let ltx_path = self.ltx_path(0, txid, txid);
+        let ltx_bytes = match self.host.read(Path::new(&ltx_path)) {
+            Ok(b) => b,
+            Err(e) => {
+                return Err(Error::Ltx(Box::new(new_ltx_error(
+                    "open",
+                    &ltx_path,
+                    0,
+                    txid.0,
+                    txid.0,
+                    e.into(),
+                ))));
+            }
+        };
+        let parsed = match ltx::Header::parse(&ltx_bytes) {
+            Ok(h) => h,
+            Err(_) => {
+                return Err(Error::Ltx(Box::new(new_ltx_error(
+                    "decode",
+                    &ltx_path,
+                    0,
+                    txid.0,
+                    txid.0,
+                    Error::LTXCorrupted,
+                ))));
+            }
+        };
+        Ok((
+            LastL0Header {
+                wal_offset: parsed.wal_offset,
+                wal_size: parsed.wal_size,
+                wal_salt1: parsed.wal_salt1,
+                wal_salt2: parsed.wal_salt2,
+                commit: parsed.commit,
+                final_pgno: 0,
+                final_page: Vec::new(),
+            },
+            Some(ltx_bytes),
+        ))
+    }
+
+    /// Whether the database holds commits the per-cell prefix does not: frames
+    /// in the WAL past the newest captured L0, or nothing captured at all.
+    ///
+    /// Mirrors `verify`'s continuity accounting (the last L0's WAL offset and
+    /// salts against the live WAL) without mutating anything: no watermark
+    /// moves, no cache fills, no db or WAL writes. Any uncertainty answers
+    /// true, so the caller syncs rather than dropping a row. The lazy-handoff
+    /// eviction uses it to tell a fully covered chain (skip the final sync)
+    /// from a WAL-only tail (sync it first); `Db::pos` cannot see that tail.
+    pub fn has_uncaptured_changes(&mut self) -> Result<bool> {
+        Ok(self.uncaptured_changes().unwrap_or(true))
+    }
+
+    fn uncaptured_changes(&mut self) -> Result<bool> {
+        let (_, max_txid) = self.max_ltx()?;
+        if max_txid == TXID(0) {
+            // No capture at all: prove the position by sync.
+            return Ok(true);
+        }
+        let (hdr, _) = self.last_l0_header(max_txid)?;
+        let offset = hdr.wal_offset + hdr.wal_size;
+        let wal_size = self.wal_file_size()?;
+        if wal_size < WAL_HEADER_SIZE as i64 {
+            // No WAL: either our own checkpoint removed it after a full
+            // capture, or something else removed it. Only the first is proved.
+            return Ok(!self.synced_to_wal_end);
+        }
+        if offset > wal_size {
+            // Truncated past the capture without our checkpoint: unknown.
+            return Ok(true);
+        }
+        let wal_hdr = self.wal_header_bytes()?;
+        let salt_match =
+            be_u32(&wal_hdr[16..]) == hdr.wal_salt1 && be_u32(&wal_hdr[20..]) == hdr.wal_salt2;
+        if !salt_match {
+            // New generation (or a foreign overwrite) with unknown content.
+            return Ok(true);
+        }
+        if wal_size == offset {
+            return Ok(false);
+        }
+        // Same generation, file longer than the capture: a checkpoint restart
+        // leaves stale bytes behind without truncating, so size alone cannot
+        // tell them from genuinely new frames. Validate the next frame's
+        // checksum chain instead: stale bytes fail, new frames pass.
+        self.frame_valid_at(offset, hdr.wal_salt1, hdr.wal_salt2, wal_size)
+    }
+
+    /// Whether the WAL holds a checksum-valid frame at `offset` in the salt
+    /// chain (`salt1`, `salt2`): the exact "is there another commit" test.
+    /// Reads only the header and the two frames around `offset` through the
+    /// held WAL handle. Any uncertainty answers true (prove by sync); only a
+    /// definitively absent or stale frame answers false.
+    fn frame_valid_at(
+        &mut self,
+        offset: i64,
+        salt1: u32,
+        salt2: u32,
+        wal_size: i64,
+    ) -> Result<bool> {
+        let page_size = self.page_size;
+        if page_size == 0 {
+            return Ok(true);
+        }
+        let frame_size = page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+        if offset - frame_size < WAL_HEADER_SIZE as i64
+            || (offset - WAL_HEADER_SIZE as i64) % frame_size != 0
+        {
+            // Not a frame boundary the capture could have left: unknown.
+            return Ok(true);
+        }
+        if wal_size < offset + frame_size {
+            // The WAL ends inside the next frame: a torn, uncommitted write is
+            // not a change.
+            return Ok(false);
+        }
+        let tail_base = offset - frame_size;
+        let mut window = vec![0u8; WAL_HEADER_SIZE + 2 * frame_size as usize];
+        let read = self.with_wal_file(|file| {
+            let hdr = file.read_exact_at(0, WAL_HEADER_SIZE)?;
+            let tail = file.read_exact_at(tail_base as u64, 2 * frame_size as usize)?;
+            Ok((hdr, tail))
+        });
+        let (hdr, tail) = match read {
+            Ok((hdr, tail))
+                if hdr.len() == WAL_HEADER_SIZE && tail.len() == 2 * frame_size as usize =>
+            {
+                (hdr, tail)
+            }
+            // The file changed under us after the size check: unknown.
+            _ => return Ok(true),
+        };
+        window[..WAL_HEADER_SIZE].copy_from_slice(&hdr);
+        window[WAL_HEADER_SIZE..].copy_from_slice(&tail);
+        let mut reader =
+            match WalReader::new_with_offset_over_tail(&window, tail_base, offset, salt1, salt2) {
+                // The previous frame no longer matches, or the header is garbage:
+                // the WAL changed under us. Unknown.
+                Err(_) => return Ok(true),
+                Ok(reader) => reader,
+            };
+        let mut page = vec![0u8; page_size as usize];
+        match reader.read_frame(&mut page) {
+            // A checksum-valid frame past the capture: a real pending commit.
+            Ok(_) => Ok(true),
+            // Salt or checksum mismatch (`WalError::Eof` is exactly the
+            // no-further-valid-frame signal, and a short read is impossible
+            // after the size check): stale bytes from an older generation.
+            Err(WalError::Eof) => Ok(false),
+            Err(_) => Ok(true),
+        }
     }
 
     /// Checks whether the last page read in the WAL exists in the last LTX file.
@@ -1764,8 +2053,14 @@ impl Db {
     ///
     /// Ported from `DB.checkpointIfNeeded` (db.go:1092-1156). Checks
     /// in priority order: TruncatePageN (TRUNCATE, blocking) → MinCheckpointPageN
-    /// (PASSIVE) → CheckpointInterval (PASSIVE, gated on `synced_since_checkpoint`).
-    fn checkpoint_if_needed(&mut self, orig_wal_size: i64, new_wal_size: i64) -> Result<()> {
+    /// (PASSIVE) → CheckpointInterval (PASSIVE, gated on `synced_since_checkpoint`,
+    /// and skipped when `timed` is false).
+    fn checkpoint_if_needed(
+        &mut self,
+        orig_wal_size: i64,
+        new_wal_size: i64,
+        timed: bool,
+    ) -> Result<()> {
         if self.page_size == 0 {
             return Ok(());
         }
@@ -1810,7 +2105,7 @@ impl Db {
         // Priority 3: time-based PASSIVE, gated on data synced since last
         // checkpoint (#896). Uses the DB-file mtime and a logical-size guard so an
         // idle DB does not spin LTX files (db.go:1133-1153).
-        if self.checkpoint_interval > Duration::ZERO && self.synced_since_checkpoint {
+        if timed && self.checkpoint_interval > Duration::ZERO && self.synced_since_checkpoint {
             let elapsed = self.host.file_age(&self.path)?;
             if elapsed > self.checkpoint_interval && new_wal_size > calc_wal_size(self.page_size, 1)
             {
@@ -1867,7 +2162,7 @@ impl Db {
 
         // Copy the end of the WAL before the checkpoint to capture as much as
         // possible (db.go:1823-1826).
-        self.verify_and_sync(None)?;
+        self.verify_and_sync(None, false)?;
 
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let pre_checkpoint_frame_n = if self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
@@ -1943,7 +2238,7 @@ impl Db {
                 };
                 self.sync_inner(info)?;
             } else {
-                self.verify_and_sync(None)?;
+                self.verify_and_sync(None, false)?;
             }
             Ok(())
         })();
@@ -2008,7 +2303,7 @@ impl Db {
                 // Commits can land between the earlier sync and acquisition of
                 // the barrier. This second sync seals them before the
                 // checkpoint.
-                self.verify_and_sync(None)?;
+                self.verify_and_sync(None, false)?;
             }
             if let Some(hook) = hook {
                 hook();
@@ -2462,7 +2757,7 @@ pub mod internal {
     /// read — the only window in which a WAL change can reach the
     /// previous-frame check without `verify` seeing it first.
     pub fn sync_with_verify_hook(db: &mut Db, hook: impl FnOnce() + 'static) -> Result<()> {
-        db.sync_with_verify_hook(Some(Box::new(hook)))
+        db.sync_with_verify_hook(Some(Box::new(hook)), true, false)
     }
 
     pub fn wal_journal_mode(db: &Db) -> Result<String> {
@@ -2555,5 +2850,66 @@ pub mod internal {
 
     pub fn be_u32(bytes: &[u8]) -> u32 {
         super::be_u32(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_test_db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Db::open(&path).unwrap();
+        (dir, db)
+    }
+
+    fn write_row(db: &Db) {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS t(x TEXT); INSERT INTO t(x) VALUES('hello');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn no_uncaptured_changes_after_sync() {
+        let (_dir, mut db) = open_test_db();
+        write_row(&db);
+        db.sync().unwrap();
+        assert!(
+            !db.has_uncaptured_changes().unwrap(),
+            "a full capture covers every commit"
+        );
+    }
+
+    #[test]
+    fn uncaptured_changes_after_commit_without_sync() {
+        let (_dir, mut db) = open_test_db();
+        write_row(&db);
+        db.sync().unwrap();
+        write_row(&db);
+        assert!(
+            db.has_uncaptured_changes().unwrap(),
+            "a WAL-only commit is invisible to the L0 position"
+        );
+    }
+
+    #[test]
+    fn no_uncaptured_changes_after_checkpoint_restart_leaves_stale_tail() {
+        let (_dir, mut db) = open_test_db();
+        write_row(&db);
+        db.sync().unwrap();
+        // Make the time-based checkpoint due, as for a cell that lives past
+        // the interval. The restart keeps the same salts and leaves the old
+        // frames' bytes behind without truncating, so the file is longer than
+        // the capture: only the checksum chain tells the stale tail from a
+        // genuinely new frame.
+        db.checkpoint_interval = Duration::from_nanos(1);
+        db.sync().unwrap();
+        assert!(
+            !db.has_uncaptured_changes().unwrap(),
+            "stale bytes past the capture fail the checksum and are not changes"
+        );
     }
 }

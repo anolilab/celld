@@ -1,0 +1,315 @@
+---
+import Base from "../layouts/Base.astro";
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
+const repo = "https://github.com/anolilab/celld";
+const doc = (p: string) => `${repo}/blob/main/${p}`;
+
+const services = [
+  ["Workers", "Yes", "Fetch handlers, service bindings, JS RPC, Node.js compatibility."],
+  ["Durable Objects", "Yes", "SQLite storage, alarms, hibernating WebSockets."],
+  ["KV, Queues, D1, Workflows", "Yes", "Each one is a cell, with the same ownership, replication and failover as a Durable Object."],
+  ["R2", "Yes", "Bindings read, write and list objects directly in the fleet bucket."],
+  ["Cron Triggers, static assets", "Yes", "One cron run per occurrence across the fleet."],
+  ["Containers", "Experimental", "A Durable Object that supervises a container. Can change without notice."],
+  ["Workers AI, Email, Hyperdrive", "Partial", "A substantial part is unavailable. Some need a backend you configure."],
+  ["Vectorize, Browser Rendering", "No", "Not implemented."],
+];
+---
+
+<Base
+  title="celld: self-hosted Durable Objects"
+  description="celld runs Cloudflare Workers and Durable Objects code on your own machines. Every cell's state lives in a bucket you own, and a write is acknowledged only once it survives a failure."
+>
+  <header class="top">
+    <div class="wrap">
+      <a class="brand" href={`${base}/`}><img src={`${base}/favicon.svg`} alt="" width="24" height="24" />celld</a>
+      <nav aria-label="Sections">
+        <a href="#what">What it is</a>
+        <a href="#properties">Properties</a>
+        <a href="#durability">Durability</a>
+        <a href="#compat">Compatibility</a>
+        <a href="#quickstart">Quick start</a>
+      </nav>
+      <a class="links" href={repo}>GitHub</a>
+      <button class="icon-btn" id="theme" type="button" aria-label="Switch between light and dark theme">
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path></svg>
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <p class="kicker">Open source, Apache-2.0</p>
+          <h1>Durable Objects on your own machines.</h1>
+          <p class="lede">
+            celld runs Cloudflare Workers and Durable Objects code as written. Every cell keeps its state in a
+            bucket you own, and a write is acknowledged only once it survives a failure.
+          </p>
+          <div class="cta">
+            <a class="btn primary" href="#quickstart">Quick start</a>
+            <a class="btn" href={doc("docs/README.md")}>Read the docs</a>
+            <a class="btn" href={repo}>GitHub</a>
+          </div>
+          <p class="badge">Beta release. Linux and macOS; Windows is not supported.</p>
+        </div>
+
+        <svg class="diagram" viewBox="0 0 520 390" role="img" aria-labelledby="dg-t dg-d">
+          <title id="dg-t">Three celld nodes writing to one bucket</title>
+          <desc id="dg-d">Three nodes, each running cells, send their writes down to one bucket that holds all cell state.</desc>
+
+          <path class="wire" d="M160 65H190M330 65H360" stroke-dasharray="4 4"></path>
+          {[20, 190, 360].map((x, i) => (
+            <g>
+              <rect class="box" x={x} y="30" width="140" height="70" rx="10"></rect>
+              <text class="label" x={x + 70} y="58" text-anchor="middle">{`node ${"ABC"[i]}`}</text>
+              <text class="sub" x={x + 70} y="78" text-anchor="middle">{["cells 1, 4, 7", "cells 2, 5", "cells 3, 6, 8"][i]}</text>
+            </g>
+          ))}
+
+          <path class="wire" d="M90 100C90 190 260 180 260 262"></path>
+          <path class="wire" d="M260 100V262"></path>
+          <path class="wire" d="M430 100C430 190 260 180 260 262"></path>
+          <path class="flow" d="M90 100C90 190 260 180 260 262"></path>
+          <path class="flow" d="M260 100V262" style="animation-delay: -0.5s"></path>
+          <path class="flow" d="M430 100C430 190 260 180 260 262" style="animation-delay: -0.9s"></path>
+
+          <path class="bucket" d="M170 285v62a90 18 0 0 0 180 0v-62"></path>
+          <ellipse class="bucket" cx="260" cy="285" rx="90" ry="18"></ellipse>
+          <circle class="dot pulse" cx="260" cy="285" r="4"></circle>
+          <text class="label" x="260" y="327" text-anchor="middle">your bucket</text>
+          <text class="sub" x="260" y="345" text-anchor="middle">cell state, ownership records</text>
+        </svg>
+      </div>
+    </section>
+
+    <section id="what" class="alt">
+      <div class="wrap two">
+        <div class="sec-head">
+          <p class="kicker">What it is</p>
+          <h2>A runtime for cells, with a bucket as the database.</h2>
+        </div>
+        <div class="prose">
+          <p>
+            celld is a daemon. You run one <code>celld</code> process on each machine, and each one embeds V8 and
+            executes Worker bundles. The nodes that share one bucket are a fleet. You deploy the
+            <code>wrangler.json</code> project you already have.
+          </p>
+          <p>
+            Each Durable Object is a <strong>cell</strong>: a named server with its own SQLite database. The
+            bucket holds the deployments, the cell state, and a small ownership record for each cell.
+          </p>
+          <p>
+            A conditional bucket write gives a node ownership of a cell, so exactly one node serves a cell at a
+            time. There is no membership protocol and no consensus service. An inactive cell costs almost nothing.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="properties">
+      <div class="wrap">
+        <div class="sec-head">
+          <p class="kicker">Key properties</p>
+          <h2>What you get, and what you run.</h2>
+        </div>
+        <div class="cards three">
+          <div class="card">
+            <h3>Workers and Durable Objects, as written</h3>
+            <p>Deploy from your existing <code>wrangler.json</code>. Unsupported APIs and config are rejected at deploy or first use. See the compatibility table below for the gaps.</p>
+          </div>
+          <div class="card">
+            <h3>One bucket, nothing else</h3>
+            <p>No separate database, coordinator or join service. Use an S3-compatible bucket, or a <code>gs://</code> or <code>az://</code> one, that you own.</p>
+          </div>
+          <div class="card">
+            <h3>Durable before acknowledged</h3>
+            <p>A write is not answered until it survives a failure. A cell restores from the bucket, so nodes stay replaceable.</p>
+          </div>
+          <div class="card">
+            <h3>One owner per cell</h3>
+            <p>A conditional write claims a cell and the claim expires unless renewed, so a failed machine releases its cells. Two nodes never write one database.</p>
+          </div>
+          <div class="card">
+            <h3>Runs on your machines</h3>
+            <p>A single binary per node. Run it under a supervisor such as Docker or Kubernetes. <code>celld dev</code> needs no cloud bucket.</p>
+          </div>
+          <div class="card">
+            <h3>Built for many small objects</h3>
+            <p>Rooms, agents, or one cell per user or tenant. Each has its own SQLite database, so there is no shared database to shard.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="durability" class="alt">
+      <div class="wrap two">
+        <div>
+          <p class="kicker">Durability</p>
+          <h2>How a write is acknowledged.</h2>
+          <p class="lede">
+            celld captures each committed SQLite write, and a gate holds the response until a durability proof
+            covers it. A client cannot act on a value that a crash can still lose.
+          </p>
+          <p class="note">
+            <strong>Run two or more nodes if write latency matters.</strong> With one node, every write waits for a
+            bucket round trip, which is much slower than a peer's disk. It stays correct either way.
+          </p>
+        </div>
+        <ol class="steps">
+          <li>
+            <b>One node, or <code>CELLD_DURABILITY=bucket</code></b>
+            <span>The write is answered after it is in the bucket. One storage round trip per write.</span>
+          </li>
+          <li>
+            <b>Two or more nodes, the default</b>
+            <span>The owner sends the write to one or two other nodes. It is answered when they hold it on disk, or when the bucket upload finishes, whichever comes first. The upload follows.</span>
+          </li>
+          <li>
+            <b>When a node fails</b>
+            <span>Another node takes its cells over. Before it restores a cell, it collects the writes the stopped node had not uploaded. The bucket holds the long-term state.</span>
+          </li>
+        </ol>
+      </div>
+      <div class="wrap">
+        <p class="note">
+          The bucket must support conditional writes and ranged reads. <code>celld diagnose</code> tests this, and each
+          node tests it before it serves. Treat access to the bucket and its credentials as fleet administrator
+          access. Details: <a href={doc("docs/guarantees.md")}>what celld guarantees</a>.
+        </p>
+      </div>
+    </section>
+
+    <section id="compat">
+      <div class="wrap">
+        <div class="sec-head">
+          <p class="kicker">Compatibility</p>
+          <h2>What runs today.</h2>
+          <p class="lede">
+            celld runs the programmatic Workers platform. A product that needs the Cloudflare network, a GPU or a
+            browser farm is out of scope. This is a summary; the full list is in
+            <a href={doc("docs/cloudflare-compat.md")}>Cloudflare compatibility</a>.
+          </p>
+        </div>
+        <div class="tbl">
+          <table>
+            <thead><tr><th scope="col">Service</th><th scope="col">Status</th><th scope="col">Notes</th></tr></thead>
+            <tbody>
+              {services.map(([name, status, note]) => (
+                <tr><td>{name}</td><td>{status}</td><td>{note}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p class="note">
+          One fleet runs one application, with no account service, multi-tenant scheduler or managed ingress. See
+          <a href={doc("docs/limitations.md")}>limitations</a> and <a href={doc("docs/security.md")}>security</a>
+          before you operate a public fleet.
+        </p>
+      </div>
+    </section>
+
+    <section id="quickstart" class="alt">
+      <div class="wrap">
+        <div class="sec-head">
+          <p class="kicker">Quick start</p>
+          <h2>From source to a running fleet.</h2>
+          <p class="lede">
+            There are no release binaries or container images yet, so build from source with the Rust toolchain
+            pinned in the repository. Worker projects also need <code>esbuild</code> on your <code>PATH</code>.
+          </p>
+        </div>
+
+        <div class="step">
+          <h3><small>1</small>Build and install</h3>
+<pre><code>cargo build --release --locked -p celld
+install -m 755 target/release/celld ~/.local/bin/celld</code></pre>
+        </div>
+
+        <div class="step">
+          <h3><small>2</small>Run an application locally</h3>
+          <p>No cloud bucket needed. It serves on <code>http://127.0.0.1:9876</code> and rebuilds when you change the project. State stays in <code>.celld/dev</code>.</p>
+<pre><code>celld dev</code></pre>
+        </div>
+
+        <div class="step">
+          <h3><small>3</small>Deploy to a bucket and start a node</h3>
+          <p>celld uses the standard AWS credential chain. Use <code>--endpoint</code> for another S3-compatible service.</p>
+<pre><code>celld deploy . \
+  --bucket s3://my-cells-bucket
+
+export CELLD_OPERATOR_TOKEN=...   <span class="c"># one value for the whole fleet</span>
+celld \
+  --bucket s3://my-cells-bucket \
+  --listen 0.0.0.0:8080 \
+  --internal-listen 10.0.0.12:8081 \
+  --advertise 10.0.0.12:8081</code></pre>
+        </div>
+
+        <div class="step">
+          <h3><small>4</small>Add a second node</h3>
+          <p>Start another node with the same bucket settings and the same <code>CELLD_OPERATOR_TOKEN</code>. It finds the first node through the bucket, and writes no longer wait for the bucket. Keep the internal port on a private network.</p>
+        </div>
+
+        <p class="note">
+          More in the <a href={doc("README.md")}>README</a> and the <a href={doc("docs/README.md")}>documentation</a>:
+          container image, <code>celld diagnose</code>, and the <code>celld d1</code>, <code>kv</code>,
+          <code>r2</code> and <code>queue</code> commands.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <div>
+        <a class="brand" href={`${base}/`}><img src={`${base}/favicon.svg`} alt="" width="24" height="24" />celld</a>
+        <p class="fine">Self-hosted, distributed Durable Objects. Apache-2.0, maintained by Anolilab.</p>
+      </div>
+      <nav aria-label="On this page">
+        <h2>Page</h2>
+        <ul>
+          <li><a href="#what">What it is</a></li>
+          <li><a href="#properties">Properties</a></li>
+          <li><a href="#durability">Durability</a></li>
+          <li><a href="#compat">Compatibility</a></li>
+          <li><a href="#quickstart">Quick start</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="Documentation">
+        <h2>Docs</h2>
+        <ul>
+          <li><a href={doc("docs/README.md")}>Documentation</a></li>
+          <li><a href={doc("docs/guarantees.md")}>Guarantees</a></li>
+          <li><a href={doc("docs/cloudflare-compat.md")}>Compatibility</a></li>
+          <li><a href={doc("docs/limitations.md")}>Limitations</a></li>
+          <li><a href={doc("docs/security.md")}>Security</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="Project">
+        <h2>Project</h2>
+        <ul>
+          <li><a href={repo}>GitHub</a></li>
+          <li><a href={doc("docs/roadmap.md")}>Roadmap</a></li>
+          <li><a href={doc("CONTRIBUTING.md")}>Contributing</a></li>
+          <li><a href={doc("LICENSE")}>License</a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+
+  <script is:inline>
+    document.getElementById("theme").addEventListener("click", function () {
+      var root = document.documentElement;
+      var dark = root.dataset.theme
+        ? root.dataset.theme === "dark"
+        : matchMedia("(prefers-color-scheme: dark)").matches;
+      var next = dark ? "light" : "dark";
+      root.dataset.theme = next;
+      try { localStorage.setItem("celld-theme", next); } catch (e) {}
+    });
+  </script>
+</Base>

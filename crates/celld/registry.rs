@@ -62,6 +62,9 @@ pub(crate) const SHADOW_LOOKUPS: usize = 16;
 pub(crate) const LOOKUP_DEADLINE: Duration = Duration::from_secs(2);
 /// Cells whose coverage this process has observed.
 const EVIDENCE_CAP: usize = 1 << 19;
+/// Samples a node keeps for the bench, per kind, so a long run does not grow
+/// without bound.
+const SAMPLES_CAP: usize = 400_000;
 /// Delta ids one root push is read for.
 pub(crate) const PUSH_IDS: usize = 8;
 /// Cached deltas that no root this node read names: what pushes may add.
@@ -258,12 +261,20 @@ pub(crate) struct Snapshot {
 pub(crate) struct Io {
     pub gets: AtomicU64,
     pub bytes: AtomicU64,
+    /// Of `gets`, the delta reads this lookup made itself.
+    pub delta_gets: AtomicU64,
 }
 
 impl Io {
     pub(crate) fn get(&self, bytes: usize) {
         self.gets.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// A delta read, which is also a get.
+    pub(crate) fn delta_get(&self, bytes: usize) {
+        self.get(bytes);
+        self.delta_gets.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -275,8 +286,101 @@ pub(crate) struct LookupResult {
     pub micros: u64,
 }
 
+/// Where a lookup came from: a claim's shadow lookup, a first write's backstop,
+/// or anything else (the compactor's checks, the debug route).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupKind {
+    Plain,
+    Shadow,
+    Backstop,
+}
+
+const KINDS: [&str; 3] = ["plain", "shadow", "backstop"];
+
+/// The doubts an `Unknown` names, in the order of their counters.
+const DOUBTS: [&str; 9] = [
+    "root_unreadable",
+    "over_cap",
+    "root_not_fresh",
+    "gate_closed",
+    "delta_unloaded",
+    "map_unloaded",
+    "late",
+    "level1_unreadable",
+    "level2_unreadable",
+];
+
+fn doubt_slot(doubt: Doubt) -> usize {
+    match doubt {
+        Doubt::RootUnreadable => 0,
+        Doubt::OverCap => 1,
+        Doubt::RootNotFresh => 2,
+        Doubt::GateClosed => 3,
+        Doubt::DeltaUnloaded => 4,
+        Doubt::MapUnloaded => 5,
+        Doubt::Late => 6,
+        Doubt::LevelUnreadable(1) => 7,
+        Doubt::LevelUnreadable(_) => 8,
+    }
+}
+
+impl Counters {
+    /// Count one answer under its origin, its doubt if it is `Unknown`, and its
+    /// duration. Atomic counters only: a lookup takes no lock for it.
+    pub(crate) fn record_answer(&self, answer: &Answer, kind: LookupKind, micros: u64) {
+        self.lookups_by_origin[kind as usize].fetch_add(1, Ordering::Relaxed);
+        self.lookup_us.record(micros);
+        if let Answer::Unknown(doubt) = answer {
+            self.unknown_by_origin[kind as usize].fetch_add(1, Ordering::Relaxed);
+            self.unknown_by_doubt[doubt_slot(*doubt)].fetch_add(1, Ordering::Relaxed);
+            if *doubt == Doubt::Late {
+                self.late_overshoot_us
+                    .record(micros.saturating_sub(LOOKUP_DEADLINE.as_micros() as u64));
+            }
+        }
+    }
+}
+
+/// Microsecond values counted by power-of-two bucket: bucket `i` holds values in
+/// `[2^i, 2^(i+1))`, bucket 0 also holds 0 and the last holds everything above.
+#[derive(Debug, Default)]
+pub(crate) struct Log2Histogram([AtomicU64; 24]);
+
+impl Log2Histogram {
+    pub(crate) fn record(&self, micros: u64) {
+        let bucket = (63 - (micros | 1).leading_zeros()) as usize;
+        self.0[bucket.min(self.0.len() - 1)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The buckets that hold a value, by their lower bound in microseconds.
+    fn json(&self) -> serde_json::Value {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(bucket, count)| {
+                let count = count.load(Ordering::Relaxed);
+                (count > 0).then(|| (format!("ge_{}us", 1_u64 << bucket), count.into()))
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+            .into()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
+    /// Lookups and their `Unknown` answers by origin, in the order of `KINDS`.
+    pub lookups_by_origin: [AtomicU64; 3],
+    pub unknown_by_origin: [AtomicU64; 3],
+    /// `Unknown` answers by doubt, in the order of `DOUBTS`.
+    pub unknown_by_doubt: [AtomicU64; 9],
+    /// How long a lookup took, and how far past `LOOKUP_DEADLINE` a late one
+    /// was when it answered: a store that is slow shows in the first, a runtime
+    /// that polls late in the second.
+    pub lookup_us: Log2Histogram,
+    pub late_overshoot_us: Log2Histogram,
+    /// Time from the spawn of a shadow lookup to its first poll. The deadline
+    /// does not include it, so a slow start never makes a lookup late.
+    pub shadow_start_delay_us: Log2Histogram,
     pub lookups: AtomicU64,
     pub new: AtomicU64,
     pub exists: AtomicU64,
@@ -285,6 +389,10 @@ pub(crate) struct Counters {
     pub bytes: AtomicU64,
     pub root_reads: AtomicU64,
     pub delta_loads: AtomicU64,
+    /// Of `delta_loads`, the deltas a lookup read itself, which are the ones in
+    /// its `gets`; the watch loop, the cover poll and the debug routes read the
+    /// others.
+    pub lookup_delta_loads: AtomicU64,
     pub segments_written: AtomicU64,
     pub backstop_lookups: AtomicU64,
     pub backstop_exists: AtomicU64,
@@ -301,6 +409,9 @@ pub(crate) struct Counters {
     pub spills_timer: AtomicU64,
     pub base_merges: AtomicU64,
     pub jobs_discarded: AtomicU64,
+    /// Of `jobs_discarded`, the jobs whose commit failed (a map that could not be
+    /// written), not jobs whose inputs changed under them.
+    pub commits_failed: AtomicU64,
     /// Segments a pass left for the next one because its read budget ran out.
     pub reads_deferred: AtomicU64,
     pub merge_check_failures: AtomicU64,
@@ -349,9 +460,45 @@ pub(crate) struct Counters {
     pub seed_blocked: AtomicU64,
 }
 
+/// What the bench reads over the debug routes: raw latency samples, kept only
+/// when the debug routes are on (`push_capped` records nothing otherwise).
+#[derive(Debug, Default)]
+pub(crate) struct Samples {
+    pub lookup_us: Vec<u64>,
+    pub claim_to_covered_ms: Vec<u64>,
+    pub segment_to_covered_ms: Vec<u64>,
+    pub pass_to_covered_ms: Vec<u64>,
+    pub pass_us: Vec<u64>,
+    pub pass_gap_ms: Vec<u64>,
+    /// Each pass: when it started, how long it took, the jobs running beside it and the segments it folded.
+    pub pass_log: Vec<(u64, u64, u64, u64)>,
+    pub job_ms: Vec<(String, u64)>,
+    pub waits: Vec<(String, u64, String)>,
+}
+
+/// Record `value` for the bench: nothing unless `CELLD_REGISTRY_DEBUG_API=1`.
+pub(crate) fn push_capped<T>(samples: &mut Vec<T>, value: T) {
+    if crate::registry_api::enabled() && samples.len() < SAMPLES_CAP {
+        samples.push(value);
+    }
+}
+
+/// Test hooks the bench sets over the debug routes; all off by default.
+#[derive(Debug, Default)]
+pub(crate) struct Holds {
+    /// Keep prepared jobs from committing.
+    pub commit: AtomicBool,
+    /// Let two jobs prepare at once.
+    pub schedule: AtomicBool,
+    /// Delay every root write by this many milliseconds.
+    pub root_write_ms: AtomicU64,
+}
+
 /// A cell this process queued at a claim, until its coverage is observed.
 #[derive(Debug)]
 pub(crate) struct Created {
+    pub claim_ms: u64,
+    pub flushed_ms: Option<u64>,
     /// This process created the cell (epoch 1): it needs no lookup, only its own entry's coverage.
     pub created_here: bool,
     pub seg: Option<String>,
@@ -388,6 +535,14 @@ pub struct Registry {
     pub(crate) cfg: Config,
     view: Mutex<View>,
     pub(crate) counters: Counters,
+    pub(crate) samples: Mutex<Samples>,
+    pub(crate) holds: Holds,
+    /// The last events of the holder, for the debug state route.
+    pub(crate) debug: Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// Jobs the debug route asked the holder to run: kind, partition and the
+    /// compactor epoch that accepted the request. A holder of another epoch
+    /// drops it.
+    pub(crate) forced: Mutex<std::collections::VecDeque<(String, usize, u64)>>,
     pub(crate) queue: Mutex<Queue>,
     pub(crate) flushing: tokio::sync::Mutex<()>,
     pub(crate) queued: tokio::sync::Notify,
@@ -464,6 +619,10 @@ impl Registry {
             cfg,
             view: Mutex::new(View::default()),
             counters: Counters::default(),
+            samples: Mutex::new(Samples::default()),
+            holds: Holds::default(),
+            debug: Mutex::new(serde_json::Map::new()),
+            forced: Mutex::new(std::collections::VecDeque::new()),
             queue: Mutex::new(Queue {
                 waiting: BTreeMap::new(),
                 created: HashMap::new(),
@@ -733,7 +892,7 @@ impl Registry {
         let load = cell
             .get_or_try_init(|| async {
                 let (delta, size) = objects::read_delta(store.as_ref(), &self.prefix, id).await?;
-                io.get(size);
+                io.delta_get(size);
                 if pushed {
                     &self.counters.prefetch_loads
                 } else {
@@ -913,6 +1072,11 @@ impl Registry {
     /// R1 for one key, from a root this call reads. The `own.json` read that
     /// preceded it returned absent, so the root read here is later.
     pub(crate) async fn lookup(&self, key: &Key) -> LookupResult {
+        self.lookup_as(key, LookupKind::Plain).await
+    }
+
+    /// [`Self::lookup`], counted under `kind`.
+    pub(crate) async fn lookup_as(&self, key: &Key, kind: LookupKind) -> LookupResult {
         let io = Io::default();
         let started = crate::asyncrt::mono_us();
         let answer =
@@ -928,6 +1092,9 @@ impl Registry {
         let counters = &self.counters;
         counters.lookups.fetch_add(1, Ordering::Relaxed);
         counters.gets.fetch_add(gets, Ordering::Relaxed);
+        counters
+            .lookup_delta_loads
+            .fetch_add(io.delta_gets.load(Ordering::Relaxed), Ordering::Relaxed);
         counters.bytes.fetch_add(bytes, Ordering::Relaxed);
         match answer {
             Answer::New => &counters.new,
@@ -935,6 +1102,10 @@ impl Registry {
             Answer::Unknown(_) => &counters.unknown,
         }
         .fetch_add(1, Ordering::Relaxed);
+        counters.record_answer(&answer, kind, micros);
+        if crate::registry_api::enabled() {
+            push_capped(&mut self.samples.lock().unwrap().lookup_us, micros);
+        }
         LookupResult {
             answer,
             gets,
@@ -1055,6 +1226,7 @@ impl Registry {
             ("bytes", &counters.bytes),
             ("root_reads", &counters.root_reads),
             ("delta_loads", &counters.delta_loads),
+            ("lookup_delta_loads", &counters.lookup_delta_loads),
             ("segments_written", &counters.segments_written),
             ("backstop_lookups", &counters.backstop_lookups),
             ("backstop_exists", &counters.backstop_exists),
@@ -1070,6 +1242,7 @@ impl Registry {
             ("spills_timer", &counters.spills_timer),
             ("base_merges", &counters.base_merges),
             ("jobs_discarded", &counters.jobs_discarded),
+            ("commits_failed", &counters.commits_failed),
             ("reads_deferred", &counters.reads_deferred),
             ("merge_check_failures", &counters.merge_check_failures),
             ("takeovers", &counters.takeovers),
@@ -1105,7 +1278,7 @@ impl Registry {
         .into_iter()
         .map(|(name, value)| (name.to_owned(), load(value).into()))
         .collect();
-        serde_json::json!({
+        let mut state = serde_json::json!({
             "node": self.node,
             "session": self.session,
             "holder": self.role.holder.load(Ordering::Relaxed),
@@ -1114,10 +1287,150 @@ impl Registry {
             "queue": { "waiting": waiting, "created": created, "evidence": evidence },
             "waiters": self.waiters.load(Ordering::Relaxed),
             "counters": counters_json,
-        })
+            "unknown_by_doubt": by_name(&DOUBTS, &counters.unknown_by_doubt),
+            "lookups_by_origin": by_name(&KINDS, &counters.lookups_by_origin),
+            "unknown_by_origin": by_name(&KINDS, &counters.unknown_by_origin),
+            "lookup_us": counters.lookup_us.json(),
+            "late_overshoot_us": counters.late_overshoot_us.json(),
+            "shadow_start_delay_us": counters.shadow_start_delay_us.json(),
+        });
+        let debug = self.debug.lock().unwrap().clone();
+        if let Some(object) = state.as_object_mut() {
+            object.extend(debug);
+        }
+        state
     }
+
+    /// The raw samples for the bench, and a reset of them when `take`.
+    pub(crate) fn samples_json(&self, take: bool) -> serde_json::Value {
+        // Cells claimed here that no root has named after 20 s: they leave no
+        // sample, so the gate reads them from the queue.
+        let now = crate::asyncrt::mono_ms();
+        let uncovered_over_20s = self
+            .queue
+            .lock()
+            .unwrap()
+            .created
+            .values()
+            .filter(|created| now.saturating_sub(created.claim_ms) > 20_000)
+            .count();
+        let mut samples = self.samples.lock().unwrap();
+        let value = serde_json::json!({
+            "uncovered_over_20s": uncovered_over_20s,
+            "lookup_us": samples.lookup_us,
+            "claim_to_covered_ms": samples.claim_to_covered_ms,
+            "segment_to_covered_ms": samples.segment_to_covered_ms,
+            "pass_to_covered_ms": samples.pass_to_covered_ms,
+            "pass_us": samples.pass_us, "pass_gap_ms": samples.pass_gap_ms,
+            "pass_log": samples.pass_log, "job_ms": samples.job_ms, "waits": samples.waits,
+        });
+        if take {
+            *samples = Samples::default();
+        }
+        value
+    }
+}
+
+fn by_name(names: &[&str], counts: &[AtomicU64]) -> serde_json::Value {
+    names
+        .iter()
+        .zip(counts)
+        .map(|(name, count)| ((*name).to_owned(), count.load(Ordering::Relaxed).into()))
+        .collect::<serde_json::Map<String, serde_json::Value>>()
+        .into()
 }
 
 pub(crate) fn evidence_key(key: &Key) -> u128 {
     u128::from_be_bytes(*key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn total(counts: &[AtomicU64]) -> u64 {
+        counts
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[test]
+    fn each_doubt_increments_its_own_counter() {
+        let doubts = [
+            Doubt::RootUnreadable,
+            Doubt::OverCap,
+            Doubt::RootNotFresh,
+            Doubt::GateClosed,
+            Doubt::DeltaUnloaded,
+            Doubt::MapUnloaded,
+            Doubt::Late,
+            Doubt::LevelUnreadable(1),
+            Doubt::LevelUnreadable(2),
+        ];
+        assert_eq!(doubts.len(), DOUBTS.len());
+        for (slot, doubt) in doubts.into_iter().enumerate() {
+            let counters = Counters::default();
+            counters.record_answer(&Answer::Unknown(doubt), LookupKind::Plain, 10);
+            for (other, count) in counters.unknown_by_doubt.iter().enumerate() {
+                assert_eq!(
+                    count.load(Ordering::Relaxed),
+                    u64::from(other == slot),
+                    "{doubt:?} counted in slot {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_is_counted_under_its_origin_and_only_unknown_names_a_doubt() {
+        let counters = Counters::default();
+        counters.record_answer(&Answer::New, LookupKind::Shadow, 10);
+        counters.record_answer(&Answer::Unknown(Doubt::Late), LookupKind::Shadow, 10);
+        counters.record_answer(
+            &Answer::Unknown(Doubt::GateClosed),
+            LookupKind::Backstop,
+            10,
+        );
+        let by = |counts: &[AtomicU64; 3], kind: LookupKind| {
+            counts[kind as usize].load(Ordering::Relaxed)
+        };
+        assert_eq!(by(&counters.lookups_by_origin, LookupKind::Shadow), 2);
+        assert_eq!(by(&counters.unknown_by_origin, LookupKind::Shadow), 1);
+        assert_eq!(by(&counters.unknown_by_origin, LookupKind::Backstop), 1);
+        assert_eq!(by(&counters.unknown_by_origin, LookupKind::Plain), 0);
+        assert_eq!(total(&counters.unknown_by_doubt), 2);
+    }
+
+    #[test]
+    fn a_late_answer_records_how_far_past_the_deadline_it_came() {
+        let counters = Counters::default();
+        let deadline = LOOKUP_DEADLINE.as_micros() as u64;
+        counters.record_answer(
+            &Answer::Unknown(Doubt::Late),
+            LookupKind::Plain,
+            deadline + 1_000,
+        );
+        counters.record_answer(
+            &Answer::Unknown(Doubt::GateClosed),
+            LookupKind::Plain,
+            deadline,
+        );
+        assert_eq!(
+            counters.late_overshoot_us.json(),
+            serde_json::json!({ "ge_512us": 1 })
+        );
+    }
+
+    #[test]
+    fn the_histogram_buckets_by_power_of_two_and_caps_the_last() {
+        let histogram = Log2Histogram::default();
+        for micros in [0, 1, 2, 3, 1_000, u64::MAX] {
+            histogram.record(micros);
+        }
+        assert_eq!(
+            histogram.json(),
+            serde_json::json!({ "ge_1us": 2, "ge_2us": 2, "ge_512us": 1, "ge_8388608us": 1 })
+        );
+    }
 }

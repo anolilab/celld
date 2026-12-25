@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::IpAddr;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +29,7 @@ use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use regex::Regex;
 use serde_json::{json, Value};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 /// S3 Standard request prices in dollars, per request.
 pub const CLASS_A_PRICE: f64 = 0.005 / 1000.0;
@@ -421,7 +423,29 @@ pub fn diff(after: &Tally, before: &Tally) -> Result<Tally, String> {
 pub struct Proxy {
     pub url: String,
     tally: Arc<Mutex<Tally>>,
+    records: Option<Arc<Mutex<Vec<RequestRecord>>>>,
     accept: tokio::task::JoinHandle<()>,
+}
+
+/// One request as the store answered it, kept in arrival order when the proxy
+/// is started with [`ProxyOptions::record`]. The path and query are as sent
+/// (percent-encoded), so a caller can apply its own billing rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestRecord {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub status: u16,
+}
+
+/// What a proxy does beyond relaying and tallying.
+#[derive(Clone, Default)]
+pub struct ProxyOptions {
+    /// Added before every relayed request, to emulate a store that is far
+    /// away. The control routes are not delayed.
+    pub delay: Duration,
+    /// Keep a [`RequestRecord`] per relayed request.
+    pub record: bool,
 }
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -436,13 +460,37 @@ impl Proxy {
         root: String,
         classifier: Classifier,
     ) -> Proxy {
+        Proxy::start_with(listen, upstream, root, classifier, ProxyOptions::default()).await
+    }
+
+    /// [`Proxy::start`] with a per-request delay and an optional record of
+    /// every request.
+    pub async fn start_with(
+        listen: &str,
+        upstream: String,
+        root: String,
+        classifier: Classifier,
+        options: ProxyOptions,
+    ) -> Proxy {
+        let records = options
+            .record
+            .then(|| Arc::new(Mutex::new(Vec::<RequestRecord>::new())));
+        let (shared_records, delay) = (records.clone(), options.delay);
         let listener = TcpListener::bind(listen).await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let tally = Arc::new(Mutex::new(Tally::new()));
         let shared = tally.clone();
         let classifier_info = classifier.describe();
         let accept = tokio::spawn(async move {
-            while let Ok((stream, peer)) = listener.accept().await {
+            loop {
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("counting proxy: accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                };
                 let (tally, upstream, root, classifier) = (
                     shared.clone(),
                     upstream.clone(),
@@ -450,9 +498,16 @@ impl Proxy {
                     classifier.clone(),
                 );
                 let classifier_info = classifier_info.clone();
+                let records = shared_records.clone();
                 let service = service_fn(move |request: Request<Incoming>| {
                     let (tally, upstream, root) = (tally.clone(), upstream.clone(), root.clone());
                     let classifier_info = classifier_info.clone();
+                    let records = records.clone();
+                    let sent = (
+                        request.method().to_string(),
+                        request.uri().path().to_owned(),
+                        request.uri().query().unwrap_or("").to_owned(),
+                    );
                     let kind = kind(&request);
                     let batch = kind == "BATCH_DELETE";
                     let key = relative(&key_of(&request), &root);
@@ -472,6 +527,9 @@ impl Proxy {
                                 request.uri().path(),
                                 peer.ip(),
                             ));
+                        }
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
                         }
                         let (response, shape) = if batch {
                             let (parts, body) = request.into_parts();
@@ -495,6 +553,14 @@ impl Proxy {
                             .unwrap()
                             .entry((kind.to_owned(), shape, part))
                             .or_default() += 1;
+                        if let Some(records) = records {
+                            records.lock().unwrap().push(RequestRecord {
+                                method: sent.0,
+                                path: sent.1,
+                                query: sent.2,
+                                status: response.status().as_u16(),
+                            });
+                        }
                         Ok::<_, BoxError>(response)
                     }
                 });
@@ -504,7 +570,39 @@ impl Proxy {
                 );
             }
         });
-        Proxy { url, tally, accept }
+        Proxy {
+            url,
+            tally,
+            records,
+            accept,
+        }
+    }
+
+    /// The requests recorded so far, oldest first; empty unless the proxy was
+    /// started with `record`.
+    pub fn records(&self) -> Vec<RequestRecord> {
+        self.records
+            .as_ref()
+            .map(|records| records.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// [`Proxy::record_count`] as a function that outlives the borrow, for a
+    /// task that marks a moment in the run.
+    pub fn record_counter(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let records = self.records.clone();
+        move || {
+            records
+                .as_ref()
+                .map_or(0, |records| records.lock().unwrap().len())
+        }
+    }
+
+    /// How many requests are recorded: a mark to slice [`Proxy::records`] by.
+    pub fn record_count(&self) -> usize {
+        self.records
+            .as_ref()
+            .map_or(0, |records| records.lock().unwrap().len())
     }
 
     pub fn source(&self) -> TallySource {
@@ -559,16 +657,39 @@ pub fn control_response(
     }
 }
 
+type UpstreamBody = BoxBody<Bytes, BoxError>;
+
+/// One pooled client to the store: a connection per request would run a laptop
+/// out of ephemeral ports at the rates a lookup check reaches.
+fn upstream_client() -> &'static hyper_util::client::legacy::Client<
+    hyper_util::client::legacy::connect::HttpConnector,
+    UpstreamBody,
+> {
+    static CLIENT: std::sync::OnceLock<
+        hyper_util::client::legacy::Client<
+            hyper_util::client::legacy::connect::HttpConnector,
+            UpstreamBody,
+        >,
+    > = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http()
+    })
+}
+
 async fn forward<B>(upstream: String, request: Request<B>) -> Result<Response<ProxyBody>, BoxError>
 where
-    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + Sync + 'static,
     B::Error: Into<BoxError>,
 {
-    let stream = TcpStream::connect(upstream).await?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(connection);
-    Ok(sender.send_request(request).await?.map(BodyExt::boxed))
+    let (mut parts, body) = request.into_parts();
+    let target = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    parts.uri = format!("http://{upstream}{target}").parse()?;
+    let request = Request::from_parts(parts, body.map_err(Into::into).boxed());
+    Ok(upstream_client()
+        .request(request)
+        .await?
+        .map(BodyExt::boxed))
 }
 
 /// The request kind a store bills: a GET on the bucket itself is a LIST, and
@@ -1200,4 +1321,164 @@ pub fn free_port() -> u16 {
         .local_addr()
         .expect("read local address")
         .port()
+}
+
+/// The `celld` binary under test.
+pub const CELLD: &str = env!("CARGO_BIN_EXE_celld");
+
+/// The binary a fleet runs: `CELLD_BENCH_BIN` when set (a build of another
+/// revision), else the one built beside this bench.
+pub fn celld_bin() -> String {
+    env_text("CELLD_BENCH_BIN").unwrap_or_else(|| CELLD.to_owned())
+}
+
+/// The operator token of every node a bench starts, and the one it sends.
+pub const OPERATOR_TOKEN: &str = "bench-operator-token";
+
+/// One `celld` fleet node in its own process group, stopped on drop. Shared by
+/// the bench targets that run a real fleet.
+pub struct Node {
+    child: Child,
+    /// The process group was killed and the child reaped (or it exited): its
+    /// group id may be another process's now, so nothing signals it again.
+    reaped: bool,
+    pub public: String,
+    pub internal: String,
+}
+
+impl Node {
+    pub fn spawn(
+        dir: &Path,
+        index: usize,
+        bucket: &str,
+        endpoint: &str,
+        env: &[(&str, &str)],
+    ) -> Node {
+        Node::spawn_bin(&celld_bin(), dir, index, bucket, endpoint, env)
+    }
+
+    /// [`Node::spawn`] for a given binary, so one run can start two builds.
+    pub fn spawn_bin(
+        bin: &str,
+        dir: &Path,
+        index: usize,
+        bucket: &str,
+        endpoint: &str,
+        env: &[(&str, &str)],
+    ) -> Node {
+        let (public, internal) = (free_port(), free_port());
+        let home = dir.join(format!("node-{index}"));
+        std::fs::create_dir_all(&home).expect("create node directory");
+        // Appended, not truncated: a respawned node keeps its earlier lines, so
+        // a count over the log covers the node's whole run.
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("celld.log"))
+            .expect("open node log");
+        let child = Command::new(bin)
+            .args([
+                "--bucket",
+                bucket,
+                "--endpoint",
+                endpoint,
+                "--region",
+                "us-east-1",
+            ])
+            .args(["--listen", &format!("127.0.0.1:{public}")])
+            .args(["--internal-listen", &format!("127.0.0.1:{internal}")])
+            .args(["--advertise", &format!("127.0.0.1:{internal}")])
+            .env("CELLD_NODE", format!("node-{index}"))
+            .env("CELLD_WATCH", home.join("state"))
+            // The internal listener asks for this token, and no node writes
+            // a token file into the developer's own configuration directory.
+            .env("CELLD_OPERATOR_TOKEN", OPERATOR_TOKEN)
+            .env("CELLD_CONFIG_DIR", home.join("config"))
+            .envs(env.iter().copied())
+            .current_dir(&home)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().expect("clone log handle"))
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .expect("spawn celld");
+        Node {
+            child,
+            reaped: false,
+            public: format!("http://127.0.0.1:{public}"),
+            internal: format!("http://127.0.0.1:{internal}"),
+        }
+    }
+
+    /// Waits for celld's own health check, which also waits for the fleet
+    /// to settle, and for the Worker to answer.
+    pub async fn wait_ready(&self, client: &reqwest::Client) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let paths = ["/.well-known/celld/health", "/__ready"];
+        while Instant::now() < deadline {
+            let mut ready = true;
+            for path in paths {
+                ready &= client
+                    .get(format!("{}{path}", self.public))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
+            }
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("node at {} did not become ready", self.public);
+    }
+
+    /// The node's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// SIGKILL the whole process group and reap it: a crash, with no handoff.
+    pub fn kill(&mut self) {
+        let group = format!("-{}", self.child.id());
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+
+    /// Ask the node to drain and hand its cells off, then wait for it to exit.
+    pub async fn drain(&mut self, client: &reqwest::Client, within: Duration) -> bool {
+        let _ = client
+            .post(format!("{}/shutdown", self.internal))
+            .send()
+            .await;
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.reaped = true;
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // A child that exited was reaped by `try_wait`: its group id is free.
+        if self.reaped || matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let group = format!("-{}", self.child.id());
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+        let _ = self.child.wait();
+    }
 }

@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Fleet initialization and resumable wake-index migration during startup.
 use crate::bucket::Bucket;
@@ -51,13 +52,13 @@ pub(crate) async fn mark_registry(
             return Ok(true);
         }
         record.registry = 1;
-        match store
-            .put_opts(
-                &path,
-                PutPayload::from_bytes(serde_json::to_vec(&record)?.into()),
-                PutOptions::from(PutMode::Update(version)),
-            )
-            .await
+        match crate::bucket::put_opts_retrying(
+            store,
+            &path,
+            PutPayload::from_bytes(serde_json::to_vec(&record)?.into()),
+            PutOptions::from(PutMode::Update(version)),
+        )
+        .await
         {
             Ok(_) => return Ok(true),
             Err(error) if crate::bucket::is_clean_cas_rejection(&error) => continue,
@@ -254,6 +255,7 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::ObjectStoreExt as _;
+    use object_store::{PutMode, PutOptions, PutPayload};
 
     #[tokio::test]
     async fn the_registry_marker_is_written_once_and_this_binary_still_reads_the_record() {
@@ -292,5 +294,114 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, again);
+    }
+
+    /// A store that aborts the first conditional write it sees the way a
+    /// store with a per-key lock answers a same-key race, then behaves like
+    /// memory.
+    #[derive(Debug)]
+    struct AbortsFirstConditionalWrite {
+        inner: InMemory,
+        aborted: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for AbortsFirstConditionalWrite {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("aborts-first-conditional-write")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for AbortsFirstConditionalWrite {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let conditional = !matches!(opts.mode, PutMode::Overwrite);
+            if conditional && !self.aborted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::AlreadyExists {
+                    path: location.to_string(),
+                    source: "Server returned non-2xx status code: 409 Conflict: \
+                             <Error><Code>OperationAborted</Code></Error>"
+                        .to_string()
+                        .into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Two nodes starting at once race to mark the registry. A conditional
+    /// write the store aborts did not apply and is not a lost race: it is
+    /// retried, so neither starter fails.
+    #[tokio::test]
+    async fn two_starters_marking_the_registry_survive_an_aborted_write() {
+        crate::asyncrt::install_test_host_runtime();
+        let store = AbortsFirstConditionalWrite {
+            inner: InMemory::new(),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+        };
+        store
+            .put(
+                &Path::from("fleet/wake/format.json"),
+                br#"{"format":2}"#.to_vec().into(),
+            )
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(
+            mark_registry(&store, "fleet/"),
+            mark_registry(&store, "fleet/")
+        );
+        assert!(first.expect("the first starter is not failed"));
+        assert!(second.expect("the second starter is not failed"));
     }
 }

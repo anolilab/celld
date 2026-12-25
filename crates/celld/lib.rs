@@ -48,6 +48,7 @@ pub mod engine_api;
 pub mod env_vars;
 pub(crate) mod facet_streams;
 pub mod fleet;
+pub(crate) mod fresh_ids;
 pub mod generation;
 pub(crate) mod grant_wait_store;
 pub mod host_channels;
@@ -82,6 +83,10 @@ pub mod queue_policy;
 pub mod r2_cli;
 pub(crate) mod r2_store;
 pub mod registry;
+pub mod registry_api;
+#[cfg(test)]
+#[path = "benches/birth_registry/gates.rs"]
+mod registry_bench_gates;
 pub(crate) mod registry_compactor;
 pub(crate) mod registry_objects;
 pub(crate) mod registry_pace;
@@ -90,6 +95,9 @@ pub(crate) mod registry_writer;
 pub mod replication;
 pub(crate) mod response_encoding;
 pub mod runtime;
+#[cfg(test)]
+#[path = "benches/s3bench/accounting.rs"]
+mod s3bench_accounting;
 pub mod secret_cli;
 pub mod secrets;
 pub mod session;
@@ -104,6 +112,8 @@ pub mod startup;
 pub mod storage;
 pub(crate) mod storage_counters;
 pub mod tail_consumers;
+#[cfg(target_os = "linux")]
+pub mod tcp_unsent;
 pub mod telemetry;
 pub mod tls_roots;
 pub mod wake;
@@ -111,6 +121,7 @@ pub mod wake_entry;
 pub mod wake_format;
 pub mod workerd_flags;
 pub mod ws_client;
+pub mod ws_message;
 pub mod ws_registry;
 
 /// Completion token for a resident-isolate reservation made by the decision

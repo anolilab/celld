@@ -71,6 +71,28 @@ impl std::fmt::Display for EvictionAbandoned {
 
 impl std::error::Error for EvictionAbandoned {}
 
+/// The proof of a stop cannot succeed: the log no longer continues the position
+/// already captured, so the only capture left would be a snapshot of what SQLite
+/// makes of it, which would replace acknowledged rows. It is a distinct type so
+/// that the shell gives up at once instead of retrying until the deadline.
+#[derive(Debug)]
+pub struct ProofRefused {
+    pub cell: String,
+    pub epoch: u64,
+}
+
+impl std::fmt::Display for ProofRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the log of {} epoch {} does not continue the position already captured",
+            self.cell, self.epoch
+        )
+    }
+}
+
+impl std::error::Error for ProofRefused {}
+
 /// A same-epoch wake found nothing to reopen: the database or its LTX metadata
 /// is gone from this node. The core answers with an epoch claim in the same
 /// wake, so the failure is an expected fallback and no cell is left unserved.

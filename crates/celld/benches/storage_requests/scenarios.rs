@@ -223,7 +223,8 @@ pub fn sum_storage(states: &[Value], agents: usize) -> Value {
     let over_budget = total(&["evictions", "over_budget"]);
     let publish_failed = total(&["evictions", "publish_failed"]);
     let empty = total(&["evictions", "empty"]);
-    let evicted = snapshot + paged + over_budget + publish_failed + empty;
+    let chain = total(&["evictions", "chain"]);
+    let evicted = snapshot + paged + over_budget + publish_failed + empty + chain;
     // A snapshot that failed to publish is a cell a pack could have taken.
     let packable = snapshot + publish_failed;
     json!({
@@ -241,11 +242,12 @@ pub fn sum_storage(states: &[Value], agents: usize) -> Value {
             "over_budget": over_budget,
             "publish_failed": publish_failed,
             "empty": empty,
+            "chain": chain,
         },
         "evicted_share": share(evicted, agents as u64),
         "evictions_exceed_agents": evicted > agents as u64,
         "snapshot_share_of_evictions": share(snapshot, evicted),
-        "packable_share": share(packable, packable + paged + over_budget),
+        "packable_share": share(packable, packable + paged + over_budget + chain),
     })
 }
 

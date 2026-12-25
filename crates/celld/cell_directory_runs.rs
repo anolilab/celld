@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The compacted tiers of the cell directory: partition heads, run objects, the
 //! compactor's ledger and its freshness marker, under [`ROOT`].
@@ -327,13 +328,13 @@ pub(crate) async fn put_if(
         Some(version) => PutMode::Update(version),
         None => PutMode::Create,
     };
-    match store
-        .put_opts(
-            &Path::from(key),
-            PutPayload::from_bytes(Bytes::from(body)),
-            PutOptions::from(mode),
-        )
-        .await
+    match crate::bucket::put_opts_retrying(
+        store,
+        &Path::from(key),
+        PutPayload::from_bytes(Bytes::from(body)),
+        PutOptions::from(mode),
+    )
+    .await
     {
         Ok(_) => Ok(Cas::Applied),
         Err(error)
@@ -457,6 +458,10 @@ pub(crate) mod testing {
         pub whole_gets: AtomicUsize,
         pub lists: AtomicUsize,
         pub puts: AtomicUsize,
+        /// Requests for an object's metadata alone.
+        pub heads: AtomicUsize,
+        /// Such a request never answers, as when the bucket stalls it.
+        pub hanging_heads: AtomicBool,
         /// Every key a request named, whatever the request: a write, a read, a
         /// listing's prefix or a delete.
         pub touched: Arc<std::sync::Mutex<Vec<String>>>,
@@ -465,6 +470,12 @@ pub(crate) mod testing {
         /// Segment writes wait for a permit, when set. A permit is consumed by
         /// the write that takes it.
         pub segment_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Reads wait for a permit, when set, as on a bucket that answers
+        /// slowly. A permit is consumed by the read that takes it.
+        pub get_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Reads that reached `get_gate` and are waiting there or were let
+        /// through.
+        pub gated_gets: AtomicUsize,
         /// Refuse the next conditional write of a head, as a lost race does.
         pub refuse_head_update: AtomicBool,
         /// Apply the next conditional write of a head and then refuse it, as a
@@ -485,6 +496,15 @@ pub(crate) mod testing {
         pub down: AtomicBool,
         /// A delete never answers, as when the bucket stalls it.
         pub hanging_deletes: AtomicBool,
+        /// Keys asked of `delete_stream`, answered or not.
+        pub deletes: Arc<AtomicUsize>,
+        /// Calls of `delete_stream`, each one bulk request on an S3-family store.
+        pub delete_calls: AtomicUsize,
+        /// Every delete fails, as when the bucket refuses them.
+        pub failing_deletes: AtomicBool,
+        /// A delete answers one error and then ends without answering the
+        /// rest of its keys.
+        pub truncated_deletes: AtomicBool,
         /// Changes the bucket the first time a key is read, as another node
         /// does between a listing and the read that follows it.
         pub swap_on_first_get: std::sync::Mutex<Option<Swap>>,
@@ -631,8 +651,19 @@ pub(crate) mod testing {
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
             self.begin()?;
+            if options.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+                if self.hanging_heads.load(Ordering::SeqCst) {
+                    return std::future::pending().await;
+                }
+            }
             self.touch(location.as_ref());
             self.note_born(location.as_ref());
+            let gate = self.get_gate.lock().unwrap().clone();
+            if let Some(gate) = gate.filter(|_| !options.head) {
+                self.gated_gets.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("the gate stays open").forget();
+            }
             let swap = {
                 let mut pending = self.swap_on_first_get.lock().unwrap();
                 match pending.as_ref() {
@@ -682,17 +713,31 @@ pub(crate) mod testing {
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
             self.requests.fetch_add(1, Ordering::SeqCst);
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
             if self.hanging_deletes.load(Ordering::SeqCst) {
                 return futures_util::stream::pending().boxed();
             }
             let touched = self.touched.clone();
+            let deletes = self.deletes.clone();
             let locations = locations
                 .inspect(move |location| {
                     if let Ok(location) = location {
                         touched.lock().unwrap().push(location.to_string());
+                        deletes.fetch_add(1, Ordering::SeqCst);
                     }
                 })
                 .boxed();
+            if self.truncated_deletes.load(Ordering::SeqCst) {
+                return futures_util::stream::once(async {
+                    Err(refused("the bucket refuses deletes"))
+                })
+                .boxed();
+            }
+            if self.failing_deletes.load(Ordering::SeqCst) {
+                return locations
+                    .map(|_| Err(refused("the bucket refuses deletes")))
+                    .boxed();
+            }
             self.inner.delete_stream(locations)
         }
 

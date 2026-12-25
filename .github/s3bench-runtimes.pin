@@ -1,0 +1,11 @@
+# The runtimes the s3bench job shows beside celld, for reference. Each archive
+# is fetched by exact version and verified against the SHA-256 below before
+# anything in it is unpacked; Cello's is also checked against the SHA256SUMS of
+# its release. Bump a version and its digests together; the digest of a release
+# asset is `shasum -a 256` of the file, which GitHub also lists on the release.
+CELLO_VERSION=0.8.0
+CELLO_SHA256_LINUX_AMD64=1a7045cedc55f0849b6991e47e50d291dd52f829c584aa8551bc88d11745219c
+CELLO_SHA256_SUMS=ee49f5101a0686dafe592a1f5486b69828cd18bd4ba36c49122600544aae2245
+WORKERD_VERSION=1.20261202.1
+WORKERD_SHA256_LINUX_64=a018d27096bb20770b3bef24dfd4d9e6d8cca3859390423b7353e4946af5c3e5
+WORKERD_SHA256_DARWIN_ARM64=061c93ecc1a2d67270bd8e02d006e03bcb559771cd82a42146ab32278146267b

@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Memory-pressure shedding as a pure classifier of a memory sample plus the
 //! prior shedding state (the hysteresis latch). No I/O, no clock — the env
@@ -65,8 +66,8 @@ pub struct Latches {
 /// may never move the complete cgroup charge at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
-    /// The greater of allocator-adjusted RSS and the allocator-adjusted active
-    /// cgroup working set. An eviction can return this memory.
+    /// Allocator-adjusted RSS, bounded by the allocator-adjusted active cgroup
+    /// working set when one is readable. An eviction can return this memory.
     InUse,
     /// The complete cgroup charge, with process RSS as a host fallback.
     Rss,
@@ -104,19 +105,23 @@ pub struct Load {
 
 impl Load {
     /// The ordinary pressure measurement. A cgroup working set contains active
-    /// kernel charges that process RSS omits. Subtract the same measured
-    /// allocator slack from it, or retained pages would recreate the admission
-    /// wedge through the cgroup path. The process measurement remains the floor
-    /// because cgroup and RSS accounting can differ for shared pages.
+    /// kernel charges that process RSS omits, while `/proc/self/statm` RSS
+    /// counts pages that `MADV_FREE` released: the kernel still charges them
+    /// to the group but lists them as `inactive_file`, which the working set
+    /// subtracts. When a working set is readable it therefore bounds the
+    /// process measurement. The measured allocator slack is still subtracted
+    /// from it, or retained pages would recreate the admission wedge through
+    /// the cgroup path. Without a cgroup the process measurement decides.
     pub fn memory_bytes(self) -> u64 {
         let allocator_slack = self.rss_bytes.saturating_sub(self.in_use_bytes);
-        let cgroup_in_use = self
-            .cgroup_working_set_bytes
-            .unwrap_or_default()
-            .saturating_sub(allocator_slack);
-        self.in_use_bytes
-            .max(cgroup_in_use)
-            .saturating_add(self.container_reserved_bytes)
+        let measured = match self.cgroup_working_set_bytes {
+            Some(working_set) => self
+                .in_use_bytes
+                .min(working_set)
+                .max(working_set.saturating_sub(allocator_slack)),
+            None => self.in_use_bytes,
+        };
+        measured.saturating_add(self.container_reserved_bytes)
     }
 
     /// The hard pressure measurement. `memory.current` is authoritative when
@@ -308,4 +313,101 @@ pub fn may_pin_outbound(pinned_cells: usize, ceiling: Option<usize>) -> bool {
         // node rather than merely budgeted.
         pinned_cells < (cap.saturating_mul(MAX_OUTBOUND_PIN_PERCENT) / 100).max(1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Under a 256 MiB cgroup, pages that `MADV_FREE` released can keep
+    /// `/proc/self/statm` RSS above 200 MiB while the working set, which
+    /// subtracts them as `inactive_file`, reads about 26 MiB. The RSS must not
+    /// override the working set, or the node reads as having no headroom and
+    /// readiness stays at 503.
+    #[test]
+    fn the_cgroup_working_set_bounds_released_pages_that_rss_counts() {
+        let config = PressureConfig::from_limits(Some(256 * MIB), None);
+        let sample = Load {
+            resident_cells: 1,
+            rss_bytes: 213 * MIB,
+            in_use_bytes: 200 * MIB,
+            cgroup_working_set_bytes: Some(26 * MIB),
+            cgroup_current_bytes: Some(27 * MIB),
+            container_reserved_bytes: 0,
+        };
+
+        assert_eq!(sample.memory_bytes(), 26 * MIB);
+        assert!(config.has_headroom(sample));
+        let (latches, reason) = config.classify(sample, Latches::default());
+        assert_eq!(reason, None);
+        assert!(!latches.memory && !latches.rss_hard);
+    }
+
+    /// Reclaimable inactive file pages raise `memory.current` but not the
+    /// working set, so they do not bring the released pages back.
+    #[test]
+    fn inactive_file_cache_does_not_bring_back_released_pages() {
+        let sample = Load {
+            resident_cells: 1,
+            rss_bytes: 213 * MIB,
+            in_use_bytes: 200 * MIB,
+            cgroup_working_set_bytes: Some(30 * MIB),
+            cgroup_current_bytes: Some(210 * MIB),
+            container_reserved_bytes: 0,
+        };
+
+        assert_eq!(sample.memory_bytes(), 30 * MIB);
+    }
+
+    #[test]
+    fn allocator_slack_is_still_relieved_inside_a_cgroup() {
+        let config = PressureConfig::from_limits(Some(256 * MIB), None);
+        // After an eviction: 130 MiB of retained pages inside a 180 MiB
+        // working set.
+        let after_eviction = Load {
+            resident_cells: 1,
+            rss_bytes: 180 * MIB,
+            in_use_bytes: 50 * MIB,
+            cgroup_working_set_bytes: Some(180 * MIB),
+            cgroup_current_bytes: Some(180 * MIB),
+            container_reserved_bytes: 0,
+        };
+
+        assert_eq!(after_eviction.memory_bytes(), 50 * MIB);
+        assert!(config.has_headroom(after_eviction));
+    }
+
+    #[test]
+    fn kernel_charges_outside_rss_still_trip_shedding() {
+        let config = PressureConfig::from_limits(Some(256 * MIB), None);
+        let sample = Load {
+            resident_cells: 1,
+            rss_bytes: 50 * MIB,
+            in_use_bytes: 50 * MIB,
+            cgroup_working_set_bytes: Some(220 * MIB),
+            cgroup_current_bytes: Some(220 * MIB),
+            container_reserved_bytes: 0,
+        };
+
+        assert_eq!(sample.memory_bytes(), 220 * MIB);
+        let (latches, reason) = config.classify(sample, Latches::default());
+        assert!(latches.memory);
+        assert_eq!(reason, Some(SHED_MEMORY));
+    }
+
+    #[test]
+    fn without_a_cgroup_the_process_measurement_decides() {
+        let sample = Load {
+            resident_cells: 1,
+            rss_bytes: 213 * MIB,
+            in_use_bytes: 200 * MIB,
+            cgroup_working_set_bytes: None,
+            cgroup_current_bytes: None,
+            container_reserved_bytes: 10 * MIB,
+        };
+
+        assert_eq!(sample.memory_bytes(), 210 * MIB);
+    }
 }

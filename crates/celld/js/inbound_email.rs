@@ -61,7 +61,7 @@ pub(super) fn begin_email(
                 v8::String::new(tc, &meta).ok_or_else(|| anyhow!("email metadata too large"))?;
             // V8 owns what it is given and a Worker may write to it, so it gets a
             // copy of its own; the event keeps the shared original.
-            let raw = bytes_value(tc, raw.to_vec());
+            let raw = bytes_value(tc, raw.to_vec())?;
             let entrypoint = v8::String::new(tc, "default").unwrap();
             let recv = v8::undefined(tc).into();
             dispatch

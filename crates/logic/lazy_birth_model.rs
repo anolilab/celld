@@ -27,6 +27,7 @@
 //! | `a3_lost_ack` | a restore misses a write acknowledged at a lower epoch |
 //! | `a4_epoch1_foreign` | a record at epoch 1 of a tagged id, written by another than its minting session |
 //! | `a5_claim_over_gap` | a claim lands over a cell whose newest record was written and is gone |
+//! | `refused_without_loss` | with `LazyConfig::marker`: a taker refuses a cell for its claim marker and no record was lost. It catches the marker written before the record |
 //! | `a6_standard_window` | a first claim of the standard path (a waived or shadow id) acts over a record that is gone: the window of today's design, reported and not failed. Revision 3 reaches it. Revision 4 reaches it only when a declared loss took the session's `Grant` and its acknowledged row, one writer (`r4a`, `handoff_shadow`, `handoff_read`) |
 //! | `a6_stalled_first_record` | a stalled create-only write of the minting session lands after its header was sealed, and two writers follow |
 //! | `a7_taken_leave` | a leave-form record is taken over against the sealed chunk |
@@ -59,6 +60,13 @@
 //!   record with the log state of the latest process.
 //! - The read-only variant of the design (the birth-form record and P3) is not
 //!   modelled; mutant M22 has no counterpart here.
+//! - The claim marker (`LazyConfig::marker`, off in every scenario but the
+//!   `marker_*` ones) is modelled for the takers only: the claim of a taker that the
+//!   chunk is no trace of writes it, after its record or, in mutant M45, before it,
+//!   and a taker refuses a marker with no record, or beside the session's record that
+//!   no grant covers. The session's own claim writes none, so its window stays a
+//!   report. The marker is one object per cell, written create-only in one step, and
+//!   not lost; its nonce is the writer's tag.
 //! - Alarms, websockets, capacity, epoch GC and the registry are not modelled.
 //! - A header is created, counted and sealed by single compare-and-swaps; a lost
 //!   header or chunk is modelled by one loss event of each.
@@ -166,6 +174,9 @@ struct Store {
     log: [SessLog; 4],
     bucket: BTreeMap<(Cell, Epoch), BTreeSet<Wid>>,
     prefix_writers: BTreeMap<(Cell, Epoch), BTreeSet<Tag>>,
+    /// `cells/<cell>/ltx/claim.json`: the taker that wrote it. Only a scenario that
+    /// turns `LazyConfig::marker` on writes or reads it.
+    marker: [Option<Tag>; CELLS],
     next_token: u16,
 }
 
@@ -257,6 +268,16 @@ struct Task {
     epoch: Epoch,
     tries: u8,
     saw_rows: bool,
+    /// The claim is one that the chunk is no trace of, so it writes the claim
+    /// marker (`LazyConfig::marker`).
+    marker_claim: bool,
+}
+
+/// What the claim marker makes of a decision.
+enum Judge {
+    /// The record changed since it was read: judge it again.
+    Again,
+    Refused,
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +368,8 @@ struct Ghost {
     /// landed after its header was sealed.
     late_std: bool,
     gap_claims: BTreeMap<(Tag, Epoch), bool>,
+    /// Records lost so far.
+    lost: u8,
     ignore: Vec<&'static str>,
     violations: Vec<Violation>,
 }
@@ -450,6 +473,13 @@ pub(crate) struct LazyConfig {
     /// does beside a successor of a preserved restart. It overrides the design's
     /// `gate_keyed_by_node` for a taker that read no record.
     pub sealed_header_final: bool,
+    /// The claim marker: a claim that the chunk is no trace of writes it, and a
+    /// reader refuses a marker without a record, or beside the session's record
+    /// that no grant covers.
+    pub marker: bool,
+    /// A taker that cannot write first-form records (a lease of an older build is
+    /// live) claims on the standard path: a plain record, and the marker.
+    pub incapable: bool,
     /// Invariants whose failures are not reported: a scenario that wants a
     /// deeper failure than the one a rule's removal shows at once.
     pub ignore: Vec<&'static str>,
@@ -473,6 +503,8 @@ impl LazyConfig {
             early_handoff: false,
             no_ensemble: false,
             sealed_header_final: false,
+            marker: false,
+            incapable: false,
             ignore: Vec::new(),
         }
     }
@@ -1289,7 +1321,7 @@ impl Lazy {
                     // Without an ensemble the announcement goes into the chunk.
                     if let Some(mut ch) = w.s.chunk[usize::from(k)].clone() {
                         if !ch.sealed {
-                            ch.granted[c] = true;
+                            ch.granted[c] |= self.d().left_sets_granted;
                             let left = ch.left[c].get_or_insert(Left {
                                 epoch: e,
                                 nonces: Vec::new(),
@@ -1452,7 +1484,7 @@ impl Lazy {
             }
             None => return,
         };
-        ch.granted[c] = true;
+        ch.granted[c] |= self.d().left_sets_granted;
         let left = ch.left[c].get_or_insert(Left {
             epoch: ep,
             nonces: vec![n],
@@ -1931,6 +1963,7 @@ impl Lazy {
             epoch: 0,
             tries: 0,
             saw_rows: false,
+            marker_claim: false,
         });
     }
 
@@ -1965,6 +1998,39 @@ impl Lazy {
                         placed: self.placement_live(w, c) && !self.gate_ok(w, t.rec.as_ref()),
                     },
                 );
+                let plan = if self.cfg.marker {
+                    match self.marker_plan(w, &mut t, plan) {
+                        Ok(plan) => plan,
+                        Err(Judge::Again) => {
+                            // The record changed under the guard: it is judged again.
+                            t.st = TSt::ReadRec;
+                            labels.push("rejudged");
+                            w.tk[ii].task = Some(t);
+                            return;
+                        }
+                        Err(Judge::Refused) => {
+                            labels.push("marker_refusal");
+                            labels.push("refused");
+                            if w.g.lost == 0 {
+                                Self::violate(
+                                    w,
+                                    "refused_without_loss",
+                                    format!(
+                                        "cell {c}: refused for a marker and no record was lost"
+                                    ),
+                                );
+                            }
+                            t.st = TSt::Done;
+                            w.tk[ii].task = Some(t);
+                            return;
+                        }
+                    }
+                } else {
+                    plan
+                };
+                if t.marker_claim {
+                    labels.push("marker_claim");
+                }
                 t.plan = Some(plan);
                 self.taker_execute(w, i, t, plan, labels);
                 return;
@@ -2042,6 +2108,32 @@ impl Lazy {
             }
         }
         let rec_old = t.rec.clone();
+        // The marker before the record: the mutant, whose record write may then
+        // never apply and leave a marker beside a record nothing replaced.
+        if t.marker_claim && !self.d().marker_after_record {
+            match w.s.marker[c] {
+                None => {
+                    labels.push("marker_first");
+                    w.s.marker[c] = Some(tag)
+                }
+                Some(other) if other == tag => {}
+                Some(_) => {
+                    labels.push("refused");
+                    if w.g.lost == 0 {
+                        Self::violate(
+                            w,
+                            "refused_without_loss",
+                            format!(
+                                "cell {c}: the marker is another claim's, and no record was lost"
+                            ),
+                        );
+                    }
+                    t.st = TSt::Done;
+                    w.tk[ii].task = Some(t);
+                    return;
+                }
+            }
+        }
         match plan {
             Take::Refuse(_) | Take::Forward => {
                 labels.push(if matches!(plan, Take::Forward) {
@@ -2201,6 +2293,22 @@ impl Lazy {
             w.tk[ii].task = Some(t);
             return;
         }
+        // The marker after the record, before the cell acts.
+        if t.marker_claim && self.d().marker_after_record {
+            match w.s.marker[t.c] {
+                None => {
+                    labels.push("marker_after");
+                    w.s.marker[t.c] = Some(tag)
+                }
+                Some(other) if other == tag => {}
+                Some(_) => {
+                    labels.push("marker_refused");
+                    t.st = TSt::Done;
+                    w.tk[ii].task = Some(t);
+                    return;
+                }
+            }
+        }
         if first_form_plan && self.d().k5_marks_chunk {
             t.st = TSt::MarkChunk;
             w.tk[ii].task = Some(t);
@@ -2208,6 +2316,44 @@ impl Lazy {
             w.tk[ii].task = Some(t);
             self.taker_active(w, i, labels);
         }
+    }
+
+    /// What the claim marker changes about a plan. A marker with no record, or beside
+    /// the minting session's record that no grant covers, is a trace of a claim: the
+    /// cell is refused, after the record is read again (a claim made since shows as
+    /// another record, and the cell is judged again). A taker that cannot write
+    /// first-form records claims such a cell on the standard path, which writes the
+    /// marker.
+    fn marker_plan(&self, w: &World, t: &mut Task, plan: Take) -> Result<Take, Judge> {
+        let c = t.c;
+        let over_session_record = matches!(plan, Take::FirstOverRecord { .. });
+        let from_nothing = t.rec.is_none()
+            && matches!(
+                plan,
+                Take::Standard { .. } | Take::FirstNew { .. } | Take::FirstFromNothing { .. }
+            );
+        if w.s.marker[c].is_some() && (over_session_record || from_nothing) {
+            let now = w.s.own[c].as_ref().map(|r| r.token);
+            if now != t.rec.as_ref().map(|r| r.token) {
+                return Err(Judge::Again);
+            }
+            return Err(Judge::Refused);
+        }
+        Ok(match plan {
+            Take::Standard { .. } => {
+                t.marker_claim = true;
+                plan
+            }
+            Take::FirstNew { epoch } if self.cfg.incapable => {
+                t.marker_claim = true;
+                Take::Standard { epoch }
+            }
+            Take::FirstOverRecord { epoch } if self.cfg.incapable => {
+                t.marker_claim = true;
+                Take::Plain { epoch }
+            }
+            other => other,
+        })
     }
 
     fn taker_mark_lost(&self, w: &mut World, i: u8) {
@@ -2844,6 +2990,7 @@ impl Model for Lazy {
             log: Default::default(),
             bucket: BTreeMap::new(),
             prefix_writers: BTreeMap::new(),
+            marker: [None; CELLS],
             next_token: 0,
         };
         for k in 1..minter {
@@ -3437,6 +3584,7 @@ impl Model for Lazy {
             }
             Act::LoseRecord(c) => {
                 w.b.losses -= 1;
+                w.g.lost += 1;
                 // A loss while the cell's rows are only in a node log can start
                 // the cell empty. That is the documented caveat, and it holds
                 // only for an id that was never granted.

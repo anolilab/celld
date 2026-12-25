@@ -15,16 +15,26 @@ a supervisor that restarts the process.
   write.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
-- For epoch GC (`CELLD_LTX_RETENTION_SECS`) only, list-after-write consistency:
-  a listing after a successful write must include the written object. Amazon
-  S3, Cloudflare R2, Google Cloud Storage, and Azure Blob Storage provide it. A
-  Tigris Global or Dual-region bucket provides it only in the region of the
-  write, so do not enable epoch GC on one when fleet nodes are in more than one
-  region.
+- List-after-write consistency: a listing after a successful write must include
+  the written object. A takeover restores a cell by listing the bucket for its
+  epochs and files, and epoch GC (`CELLD_LTX_RETENTION_SECS`) deletes by what
+  it lists. Amazon S3, Cloudflare R2, Google Cloud Storage, and Azure Blob
+  Storage provide it. A Tigris Global or Dual-region bucket provides it only in
+  the region of the write, so a node in another region can restore from a
+  listing that misses a recent write. Such a bucket is supported only when all
+  fleet nodes are in one region.
+- No dependence on a token that differs when the same bytes are written twice.
+  A store whose token is a hash of the body (the same token for equal bytes) is
+  supported: celld never writes one body twice to the same key, and a write that
+  returns an error is settled by a read that compares what the record says, never
+  by sending the body again. `celld diagnose` reports whether the store repeats a
+  token for equal bytes (`cas token repeats for equal bytes: yes|no`); it is
+  information, not a failure.
 
 The qualified stores are Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage,
-and Azure Blob Storage. The release tests run against R2; the S3 path uses the
-same client and headers. Azure was qualified on 2026-08-18, single-node, under
+and Azure Blob Storage; a Tigris Global or Dual-region bucket only with all
+fleet nodes in one region. The release tests run against R2; the S3 path uses
+the same client and headers. Azure was qualified on 2026-08-18, single-node, under
 an account key, a VM managed identity, and an AKS workload identity. A managed
 identity on Azure App Service or Azure Container Apps does not work; see
 [limitations](limitations.md).
@@ -77,7 +87,11 @@ An operator must not delete, expire, or overwrite an object under these
 prefixes, except under `probe/` and `telemetry/`. celld reads these objects to
 fence and restore cells, and celld deletes the objects that it no longer needs.
 A bucket lifecycle rule therefore must not select an object under another
-reserved prefix. In particular, it must exclude `cells/*/own.json`. With a key
+reserved prefix. In particular, it must exclude all of `cells/`: a rule that
+expires `cells/*/own.json` and `cells/*/ltx/claim.json` together removes both
+traces of a claim. A copy of a bucket must include every object under the
+reserved prefixes, except `probe/` and `telemetry/`, and must be made while no
+node runs. With a key
 prefix, each reserved prefix follows the key prefix, for example
 `PREFIX/telemetry/`.
 
@@ -100,30 +114,74 @@ two nodes cannot acquire the same cell. Every activation, a takeover or a local
 wake, advances the epoch, so an epoch never has two writers.
 
 The record is `cells/<cell>/own.json`. celld never deletes it, and it must stay
-in the bucket for the life of the cell. A missing record next to LTX under
-`cells/<cell>/ltx/` means that the record was lost, for example to a lifecycle
-rule. celld then refuses to acquire the cell, because a new record at epoch 1
-would start it with an empty database. Each request that must read the record,
-to acquire the cell or to find its owner, fails, and the node writes
+in the bucket for the life of the cell. The first claim also leaves a second
+trace, after the record and before the cell runs: a claim marker,
+`cells/<cell>/ltx/claim.json`. celld never changes or deletes it. The record of a
+first claim and its marker carry the same nonce, and a node whose first claim
+finds a marker with another nonce does not run the cell. A later claim replaces
+the nonce in the record with `marked`. `storage_counters.claim_marker` in `/state`
+counts the markers that the node wrote at a first claim, the ones it finished for
+a claim that had stopped, the backfills, the backfills that failed, the marker
+reads, and the refusals because a marker held another claim. A refusal because
+the record is missing is not in this count.
+
+Two kinds of first claim write no marker, because the minting session's chunk
+under `fleet/sessions/` is their trace: an id that a `CELLD_LAZY_BIRTH=read`
+session granted, and a claim that is entered in the chunk's taken table. A later
+claim of such a cell can still write one. A missing record next to a marker or
+LTX under `cells/<cell>/ltx/` means that the record was lost, for example to a
+manual deletion. celld then refuses to acquire the cell, because a new record at
+epoch 1 would start it with an empty database. The first claim of an id that
+`newUniqueId` drew in the same process less than 5 seconds ago does not look for
+these traces, while a fleet sample at most 20 seconds old shows that every live
+node writes the marker. Its create-only writes take the place of the check: if
+another claim's record was lost in that time, the marker refuses the cell. If
+that claim was made by a node of a build that writes no marker, which joined
+after the sample, the loss is not detected. Each request that must read the
+record, to acquire the cell or to find its owner, fails, and the node writes
 `celld ownership record lost` to stderr. The node then refuses the cell for 10
 seconds without a bucket request, so it writes the line at most once in that
 interval. A node that still serves the cell keeps serving it and keeps writing
 LTX until it stops. That node cannot acknowledge a write that a bucket proof
 covers, because the record no longer names it, so the write fails and the node
 writes `celld output gate` to stderr. With `CELLD_DURABILITY=bucket`, every
-write takes a bucket proof. celld detects the loss only from LTX under
-`cells/<cell>/ltx/`. A new cell can keep its first writes in a node bundle under
-`log/` until the tiering path drains them, so a loss before that drain starts
-the cell empty.
+write takes a bucket proof.
 
-While a cell has no LTX yet, a lost record also lets another node claim the
-cell as new at epoch 1 while the first owner still serves it, whether that
-node reads the record after the loss or read it as absent before the first
-claim and its claim lands after the loss. Both nodes then
-write epoch 1 to the same LTX keys, so a write that either node acknowledged
-after the loss can be overwritten. The protection is to never delete
-`own.json`: a lifecycle rule must exclude `cells/*/own.json`. #180 tracks the
-gap.
+A record can also be present and refused: when the marker holds another claim,
+the line is `celld ownership record lost: <cell>: the claim marker holds another
+claim`. The repair below applies, and it replaces that record.
+
+celld cannot detect the loss while the cell has no trace: no marker, no entry in
+a session's chunk, and no LTX. That is so when the marker was lost with the
+record, and for a cell whose claims were all made by a build that writes no
+marker. Such a cell gets its marker at the next claim by a build that writes it,
+unless that write fails. In that state a lost record lets another node claim the
+cell as new while the first owner still serves it: the cell can start empty, and
+a write that either node acknowledged after the loss can be overwritten. The
+protection is to never delete an object under `cells/`. While a node of a build
+that writes no marker is live, its own claims have this gap.
+
+After an upgrade from a build that writes no marker, the next claim of each
+existing cell writes its marker: one more PUT per cell, once. If that PUT fails
+or takes longer than 5 seconds, the claim goes on without `marked`, the node logs
+it once for the cell and counts it as `backfill_failed`, and the next claim tries
+again. The cell keeps serving. A first claim that must write a marker does not go
+on without it: it fails, and the read that settles it finishes the marker. The
+takeover of a cell that a `CELLD_LAZY_BIRTH=read` session granted, after its node
+died, can follow the same rule: while the marker cannot be written, that cell
+does not serve.
+
+A build that reads neither `claim` nor `marked` (v0.6.3 and earlier) also drops
+what a newer one wrote: the record that it writes over one has neither field. It
+does not compare the nonces, so it can run a refused cell at once. A newer node
+that then claims the cell takes the marker that is there as the trace, writes
+`marked`, and the refusal is gone. Repair every refused cell before you start
+such a build in the fleet.
+
+If the cell never writes and the record is lost, the cell has a marker and no
+LTX, and celld refuses it, although it holds no data. A node writes the record
+and then the marker, and the cell runs only after both. The repair below applies:
+with no `e<epoch>` prefix, the released record is at epoch 1048576.
 
 To restore the cell, first stop each node that served the cell with SIGTERM, not
 with `POST /shutdown?handoff=preserve`. A preserved restart resumes its cells
@@ -140,14 +198,41 @@ stopped process expires. In that case, wait until `nodes/<node>.json` of the
 stopped process is absent, has no `log` object, or shows `"state": "sealed"` in
 it. A stop that logs `node-log close: sealed epoch` has already sealed its log.
 
-Then write a released record, which names no node, at the newest epoch: the
-numerically highest `e<epoch>` prefix under `cells/<cell>/ltx/`. For a newest
-epoch of 7, the record is `{"node": "", "epoch": 7}`. After the refusal interval
+Then write a released record, which names no node, and replace a record that is
+there. Its epoch is the numerically highest `e<epoch>` prefix under
+`cells/<cell>/ltx/` plus 1048576, or 1048576 when there is no such prefix. For a
+newest epoch of 7, the record is `{"node": "", "epoch": 1048583}`. The distance
+matters: the lost record can have named a later epoch that wrote no LTX, and an
+epoch must never run twice. After the refusal interval
 ends, the next request acquires the cell at the next epoch and restores it from
 the bucket. A released record skips the recovery of the node log of the
 previous owner. A record that is written before these logs are recovered can
 therefore lose acknowledged writes, and a node that still serves the cell
 becomes a second writer.
+
+#### A birth-form record that no grant covers
+
+With `CELLD_LAZY_BIRTH=read`, a session that minted an id writes its first record
+without reading first (a birth-form record, `"birth": true`, at epoch 1). If the
+session's sealed chunk holds no grant for the id and the cell has a claim marker
+or LTX under `cells/<cell>/ltx/`, the record may hide a claim that another node
+made and that was then lost, so a node refuses the cell. The line is `celld
+ownership record lost: <cell>: a birth-form record over a claimed cell`, the hold
+is the same 10 seconds, and the node counts each refusal as `p3_refusals` under
+`storage_counters.lazy_birth_session` in `/state`. celld does not repair it by
+itself: the repair is the one above. Stop each node that served the cell, wait
+until its node log is recovered, and write the released record described there.
+A cell with neither a marker nor LTX is not refused: the record is replaced at
+epoch 2.
+
+Once `read` has run in a fleet, an older binary (one that advertises no session
+format, or format 1) must not join it. It ignores `birth` and runs none of these
+rules, so it could claim a cell whose record was lost. A node of this build
+treats a live older lease as a reason not to grant: while one is live, a session
+waives every new id and takes the standard path. A node that runs with the flag
+`off` advertises no format either, so it closes the grant gate for the whole fleet
+while it is live. Rolling back the flag to `shadow` is safe; rolling back the
+binary is not.
 
 ### The epoch prefix
 
@@ -171,7 +256,18 @@ shutdown; and each chunk of a streamed body. A client therefore cannot act on a
 value that a crash can still lose.
 
 After a bucket proof, celld reads the ownership record once and acknowledges
-only if it still names this node at this epoch. A partitioned node can commit
+only if it still names this node at this epoch. Concurrent writes on one cell
+share that read: a write whose proof lands while a read is in flight joins it
+when its position is at or below the position of the write that issued the
+read, and issues its own read at once otherwise, so sharing never delays a
+write. Positions strictly increase with every committing write, so a joiner
+committed before the issuer did and the issuer's completed proof captured it.
+A write at a position a verified proof already covers releases without a new
+read at all. The read is always issued after a proof that captured the writes
+it answers completed, so a takeover that orphans the prefix fails the gates it
+touches instead of acknowledging into them, and a failed read fails every gate
+it answered. The record check (the node and the session tag it names) runs once
+on the one record every joiner shares. A partitioned node can commit
 locally and replicate into its superseded prefix, but it does not acknowledge.
 The check reads the record instead of a clock, so a paused process or a skewed
 clock cannot pass it.
@@ -274,6 +370,47 @@ continues its predecessor from the cut it paged from, and a predecessor that
 does not end exactly at that cut is not part of the chain. A legacy
 `e<epoch>.seal.json` object does not limit the chain.
 
+With epoch GC on (`CELLD_LTX_RETENTION_SECS`) and `CELLD_LTX_TRIM_SUPERSEDED=1`,
+an eviction that publishes a handoff snapshot lets the node delete, later, the epoch's per-cell L0 and L1
+objects whose last transaction the snapshot covers. It names them from the keys
+this residency uploaded, so it lists nothing. The maintenance pass deletes them
+only when the retention grace has passed since the snapshot, measured on the
+monotonic clock, and the ownership record then shows that the cell has not
+moved: it still names this node at that epoch, or it is the released form this
+node wrote for that epoch (no node, the same epoch, this node's session tag or one
+it carries for the cell; without a session, no node at that epoch). The
+ownership reads run eight at a time, ten seconds each. A
+record that names another node or another epoch drops the delete, and a failed
+read keeps it and tries it again after a back-off. With the trim on, the epoch's
+older snapshot is deleted under the same grace and ownership check, so a
+successor's chain always keeps a base. A cell evicted again during the read
+keeps its new objects for their own grace. The objects go in bulk requests of up to 1,000
+keys, at most four in flight on the node, and the rest are abandoned when the
+node stops. A restore anchors on the epoch's newest snapshot and reads only the
+objects past it. While the cell has not moved, no restore plan reads a deleted
+object: a successor claims a higher epoch only after the record leaves this
+node, and it plans after the snapshot exists. A node that lost the cell and
+publishes a late snapshot above the position its successor's chain cuts the
+epoch at must not delete the objects below that snapshot, because a restore
+bounded to that cut reads them, and the ownership check is what prevents it. A
+restore that planned against the objects before the snapshot existed and reads
+them after the delete plans once more from a fresh listing. A failed or
+abandoned delete leaves garbage that no restore reads, is logged with its first
+cause and its count by kind, and never fails the eviction. Without both
+settings, for a facet stream, and for an eviction without a snapshot, nothing is
+deleted.
+
+An eviction publishes no snapshot for a short chain born in its epoch: one
+that starts at transaction 1 in this epoch's prefix with every object uploaded
+by this residency, that the per-cell prefix covers through every acknowledged
+row, and that holds at most 16 objects. The eviction then ends in its L0-chain
+proof, which reads the position without a capture because the WAL holds nothing
+the prefix lacks, so no row is given up that the bucket cannot restore. A cell
+restored from the bucket, paged in, resumed at its own epoch, or carrying rows
+the per-cell prefix lacks, in the WAL or otherwise, keeps the snapshot,
+as does a chain of more than 16 objects, so a restore reads a bounded number
+of objects. The decision is `celld_logic::handoff::handoff_snapshot_needed`.
+
 A paged cell reads no chain up front. It opens over a sparse local file, reads
 each page from the objects on first use, and fills the rest in the background; a
 filled cell reads only its local file. A chain smaller than
@@ -360,8 +497,9 @@ publications do not block an alarm response.
 Each cleanup pass lists at most 128 objects and processes at most eight cells
 concurrently, continuing the listing on the next pass and restarting after the
 last page. A failed DELETE or a late PUT can need another full scan. The
-interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it and the due-scan
-interval. A large inventory can take many intervals, and each extra node can
+interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it. The same value is
+the longest gap between due scans: a scan runs sooner when the next alarm minute
+comes first. A large inventory can take many intervals, and each extra node can
 repeat the same reads and deletes.
 
 `wake/format.json` selects format 2; `wake/waker.json` holds the advisory lease

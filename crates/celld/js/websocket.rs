@@ -121,6 +121,7 @@ fn prepare_upstream_websocket_handoff(caller: &WsCaller, id: u64) -> bool {
                 pull: queue.into_inner(),
                 outbound: registry.outputs.get(&id).cloned(),
                 room: registry.rooms.get(&id).cloned(),
+                backlog: registry.backlogs.get(&id).cloned(),
             };
             registry.upstream_handoffs.insert(id, handoff);
             true
@@ -616,6 +617,7 @@ pub(super) fn op_ws_upgrade(
                 "status": declined.status,
                 "headers": declined.headers,
                 "body": declined.body,
+                "bodyError": declined.body_error,
             })
             .to_string(),
             None => serde_json::json!({

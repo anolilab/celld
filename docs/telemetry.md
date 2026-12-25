@@ -118,12 +118,13 @@ OTLP yet.
 | `celld_handoffs_total` | counter | `outcome`: `ok`, `failed` |
 | `celld_rebalances_total` | counter | `outcome`: `ok`, `failed` |
 | `celld_remote_route_refreshes_total` | counter | |
+| `celld_log_rows_set_aside_total` | counter | |
 | `celld_shedding` | gauge | 1 while the node refuses new cells |
 | `celld_rss_bytes`, `celld_in_use_bytes` | gauge | |
 | `celld_cgroup_working_set_bytes`, `celld_cgroup_current_bytes` | gauge | |
 | `celld_ids_minted_total` | counter | |
 | `celld_claims_total`, `celld_first_claims_total` | counter | |
-| `celld_evictions_total` | counter | `outcome`: `snapshot`, `paged`, `over_budget`, `publish_failed`, `empty` |
+| `celld_evictions_total` | counter | `outcome`: `snapshot`, `paged`, `over_budget`, `publish_failed`, `empty`, `chain` |
 | `celld_second_claims_total` | counter | `prior`: `released`, `self`, `other` |
 | `celld_releases_total` | counter | `reason`: `drain`, `handoff` |
 | `celld_mint_tracking_evictions_total`, `celld_first_claims_minted_local_total`, `celld_first_claims_minted_local_no_ensemble_total`, `celld_preserved_resumes_total` | counter | |

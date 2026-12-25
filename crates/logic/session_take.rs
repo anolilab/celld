@@ -5,6 +5,7 @@
 //! stands. A test pins it to the model over every combination of a small
 //! domain.
 
+use crate::claim_marker::Listing;
 use crate::session::LeftEntry;
 
 /// The mode in the session's header: it decides what a reader does, not the
@@ -106,6 +107,92 @@ pub fn decide(view: &View) -> Take {
     match view.rec {
         None => decide_absent(view, chunk, hdr.mode),
         Some(rec) => decide_record(view, rec, chunk, hdr.mode),
+    }
+}
+
+/// The guard that a birth-form record gets beside the reader rules (P3). A
+/// birth-form record that no grant covers was written by the session without a
+/// read, so it can hide a cell that a node of the fleet already claimed: when the
+/// rules would replace it by a first-form record and the cell has a claim marker
+/// or LTX under its prefix, the record was created over a lost one and is refused
+/// instead.
+pub fn birth_guard(take: Take, birth: bool, ltx_exists: bool) -> Take {
+    birth_guard_listed(
+        take,
+        birth,
+        if ltx_exists {
+            Listing::Ltx
+        } else {
+            Listing::Empty
+        },
+    )
+}
+
+/// [`birth_guard`] with the three answers of the listing: the claim marker is a
+/// trace of a claim as LTX is, so a cell that holds only the marker is refused
+/// the same way.
+pub fn birth_guard_listed(take: Take, birth: bool, listing: Listing) -> Take {
+    match take {
+        Take::FirstOverRecord { .. } if birth && listing.claimed() => {
+            Take::Refuse("a birth-form record over a claimed cell")
+        }
+        other => other,
+    }
+}
+
+/// The epoch at which a decision claims the cell, if it claims.
+pub fn claim_epoch(take: &Take) -> Option<u64> {
+    match take {
+        Take::Standard { epoch }
+        | Take::FirstFromNothing { epoch }
+        | Take::FirstNew { epoch }
+        | Take::FirstOverRecord { epoch }
+        | Take::Plain { epoch }
+        | Take::ReplaceFirst { epoch }
+        | Take::ValidTakeover { epoch } => Some(*epoch),
+        Take::Refuse(_) | Take::Forward => None,
+    }
+}
+
+/// How the decision of the rules of mode `on` compares with the one of the mode in
+/// the header, for the same cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agreement {
+    /// The same class of answer at the same epoch.
+    Same,
+    /// A difference that the design makes: a *granted* id without a record is a
+    /// lost record in `shadow` and `read`, whose sessions wrote it, and a lazy cell
+    /// in `on`, which `decide` takes by K5 from nothing.
+    ByDesign,
+    /// Any other difference: a rule that depends on the mode where it should not,
+    /// or a leave-form record under a header whose session writes none.
+    Mismatch,
+}
+
+/// Compare the decision for the mode in the header with the decision of mode `on`
+/// for the same view. Both are pure, so the comparison has no effect.
+pub fn compare_with_on(view: &View) -> Agreement {
+    let actual = decide(view);
+    let on_hdr = view.hdr.map(|hdr| Hdr {
+        mode: Mode::On,
+        lost: hdr.lost,
+    });
+    let on = decide(&View {
+        rec: view.rec,
+        hdr: on_hdr.as_ref(),
+        chunk: view.chunk,
+        author_live: view.author_live,
+        placed: view.placed,
+    });
+    if actual == on {
+        return Agreement::Same;
+    }
+    let granted_without_record =
+        view.rec.is_none() && view.chunk.is_some_and(|chunk| chunk.granted);
+    if granted_without_record && matches!(view.hdr, Some(hdr) if hdr.mode != Mode::On) {
+        Agreement::ByDesign
+    } else {
+        Agreement::Mismatch
     }
 }
 

@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 use celld::bucket::Bucket;
 use futures_util::FutureExt as _;
 
-use super::harness::{client, fixture_dir, run_id, signal_group, wait_until};
+use super::harness::{
+    client, delete_all, fixture_dir, fleet_permit, free_port, run_id, signal_group,
+    wait_fleet_node_ready, wait_until_in_fleet,
+};
 
 const CELLD: &str = env!("CARGO_BIN_EXE_celld");
 const TOKEN: &str = "node-log-fleet-token";
@@ -97,20 +100,7 @@ impl Node {
     }
 
     async fn wait_ready_within(&self, client: &reqwest::Client, limit: Duration) {
-        wait_until(
-            &format!("the node at {} to be ready", self.public),
-            limit,
-            || async {
-                for path in ["/.well-known/celld/health", "/__ready"] {
-                    let response = client.get(format!("{}{path}", self.public)).send().await;
-                    if !response.is_ok_and(|response| response.status().is_success()) {
-                        return None;
-                    }
-                }
-                Some(())
-            },
-        )
-        .await;
+        wait_fleet_node_ready(client, &self.public, &self.home, limit).await;
     }
 }
 
@@ -136,14 +126,6 @@ fn drop_child(child: Option<Child>) {
     let _ = child.wait();
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("read the local address")
-        .port()
-}
-
 /// Lines of `log` that contain `needle`.
 fn count(log: &str, needle: &str) -> usize {
     log.lines().filter(|line| line.contains(needle)).count()
@@ -155,6 +137,7 @@ async fn a_killed_node_finishes_its_boot_recovery() {
         eprintln!("skipped: CELLD_STORE_CONTRACT_BUCKET is not set");
         return;
     };
+    let _fleet = fleet_permit().await;
     let endpoint = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
     let run = run_id("nodelog");
     let spec = format!("{}/{run}", bucket.trim_end_matches('/'));
@@ -266,9 +249,10 @@ async fn a_killed_node_finishes_its_boot_recovery() {
                 .collect()
         };
         let before = sweeps(&nodes);
-        wait_until(
+        wait_until_in_fleet(
             "both peers to finish a dead-leader sweep",
             Duration::from_secs(60),
+            &nodes[0].home,
             || async {
                 let now = sweeps(&nodes);
                 now.iter()
@@ -335,18 +319,10 @@ async fn a_killed_node_finishes_its_boot_recovery() {
         }
     }
     nodes.clear();
-    let keys: Vec<String> = store
-        .list("")
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|meta| meta.location.to_string())
-        .collect();
-    let deleted = store.delete_many(&keys).await;
+    let leftovers = delete_all(&store).await;
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
-    let leftovers: Vec<&String> = keys.iter().filter(|key| !deleted.contains(key)).collect();
     assert!(
         leftovers.is_empty(),
         "{} objects were not deleted: {leftovers:?}",

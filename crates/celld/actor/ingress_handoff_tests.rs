@@ -24,6 +24,7 @@ fn peer(node: &str, ingress_only: bool) -> CapacityPeer {
         draining: false,
         ingress_only,
         registry_enforced: false,
+        claim_marker: true,
         generation: String::new(),
     }
 }

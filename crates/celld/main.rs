@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 // The binary contains connection, startup, shutdown, and V8 shell code. The
 // library Actor owns the execution domain and its routed adapters.
@@ -301,25 +302,41 @@ fn peer_response(mut response: HttpReply) -> HttpReply {
     response
 }
 
+/// Whether `name` is one the nodes use to talk to each other: the whole
+/// `x-cells-` namespace (the stale-route and handler-failure signals among
+/// it), and the overload and retryable-cancel signals. The calling node obeys
+/// them on the owner's reply, so a Worker's own response, or an upstream's it
+/// relays, must never set one. They are reserved in both directions: the
+/// tunnel strips them from a request before the handler sees it.
+fn is_reserved_peer_control_header(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-cells-"))
+        || name.eq_ignore_ascii_case("x-celld-overload")
+        || name.eq_ignore_ascii_case(RETRYABLE_CANCEL_HEADER)
+}
+
 /// Decides whether a Worker-set response header reaches the caller. The
 /// `connection` and `transfer-encoding` headers describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
 /// stale framing it must not repeat — except on a HEAD response, where the
 /// body the host measures is empty and the Worker's value is the only
 /// representation length the client can get. RFC 9110 forbids the header on a
-/// 1xx or 204 status, so those never carry one even on a HEAD path.
+/// 1xx or 204 status, so those never carry one even on a HEAD path. Reserved
+/// peer-control names never forward: see [`is_reserved_peer_control_header`].
 fn forwards_worker_header(
     name: &str,
     preserve_representation_length: bool,
     status: StatusCode,
 ) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection" | "transfer-encoding"
-    ) && (!name.eq_ignore_ascii_case("content-length")
-        || (preserve_representation_length
-            && !status.is_informational()
-            && status != StatusCode::NO_CONTENT))
+    !is_reserved_peer_control_header(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "connection" | "transfer-encoding"
+        )
+        && (!name.eq_ignore_ascii_case("content-length")
+            || (preserve_representation_length
+                && !status.is_informational()
+                && status != StatusCode::NO_CONTENT))
 }
 
 fn runtime_response(
@@ -2844,6 +2861,46 @@ async fn internal_registry_root(request: Request<Incoming>, app: AppHandle) -> H
     peer_response(response(StatusCode::OK, "{\"ok\":true}"))
 }
 
+/// The registry's debug routes, which exist only with
+/// `CELLD_REGISTRY_DEBUG_API=1`.
+async fn internal_registry_debug(request: Request<Incoming>, path: String) -> HttpReply {
+    let Some(registry) = celld::registry::global() else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{\"error\":\"no registry\"}",
+        );
+    };
+    let method = request.method().to_string();
+    let query: std::collections::BTreeMap<String, String> = request
+        .uri()
+        .query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = match collect_limited_body(request.into_body(), MAX_PEER_PROTOCOL_BODY_BYTES).await {
+        Ok(body) if body.is_empty() => serde_json::Value::Null,
+        Ok(body) => match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(_) => {
+                return response(
+                    StatusCode::BAD_REQUEST,
+                    "{\"error\":\"the body is not JSON\"}",
+                )
+            }
+        },
+        Err(error) => return body_read_error("registry", error),
+    };
+    match celld::registry_api::serve(&registry, &method, &path, &query, &body).await {
+        Some((status, text)) => {
+            response(StatusCode::from_u16(status).unwrap_or(StatusCode::OK), text)
+        }
+        None => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
+    }
+}
+
 /// A node outside the birth registry's writer rule (the flag is off, or it has bucket
 /// durability) raises the registry's gate number, when the bucket has a registry root,
 /// before it does any per-cell work, once its own lease, matched by generation, says
@@ -3273,6 +3330,9 @@ async fn handle_internal(
         "/peer/registry/root" if celld::registry::global().is_some() => {
             internal_registry_root(request, app).await
         }
+        _ if path.starts_with("/__registry/") && celld::registry_api::enabled() => {
+            internal_registry_debug(request, path.clone()).await
+        }
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/metrics" => metrics_reply(app.counts().await),
@@ -3648,6 +3708,10 @@ fn serve_http_connection(
     // ~70 ms floor on a sub-millisecond VPC path). Responses must leave
     // when written, on every surface.
     let _ = stream.set_nodelay(true);
+    // The number of the descriptor, not a duplicate of it: every connection would
+    // hold a second descriptor for an option that only an upgrade needs.
+    #[cfg(target_os = "linux")]
+    let socket_fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
     Box::pin(async move {
         let peer = stream.peer_addr().ok();
         // Serve on the runtime, not on this task. `main` drives its loop with
@@ -3657,6 +3721,18 @@ fn serve_http_connection(
             let connection_requests = ConnectionWorkerRequests::default();
             let service_requests = connection_requests.clone();
             let service = service_fn(move |request| {
+                // A connection that is about to carry a WebSocket, or a peer
+                // tunnel, keeps a short send queue, so that a peer that reads
+                // slowly can be told from one that reads nothing.
+                #[cfg(target_os = "linux")]
+                if request.headers().contains_key(hyper::header::UPGRADE) {
+                    // SAFETY: the service runs inside the connection future,
+                    // which owns the stream that `socket_fd` names, so the
+                    // descriptor is open for the whole call.
+                    celld::tcp_unsent::limit_unsent_bytes(&unsafe {
+                        std::os::fd::BorrowedFd::borrow_raw(socket_fd)
+                    });
+                }
                 let app = app.clone();
                 let shutdown = shutdown.clone();
                 let service_requests = service_requests.clone();
@@ -3872,6 +3948,17 @@ fn main() -> anyhow::Result<()> {
         builder.worker_threads(workers);
     }
     builder.build()?.block_on(async_main(telemetry_config))
+}
+
+/// Build the first generation on a blocking thread, as a reload builds one.
+///
+/// Built inside the large `async_main` future, the isolate would start with
+/// most of V8's stack allowance already used.
+async fn build_first_generation(
+    graph: DeploymentGraph,
+    options: GenerationOptions,
+) -> anyhow::Result<Generation> {
+    tokio::task::spawn_blocking(move || Generation::build(FIRST_GENERATION, graph, options)).await?
 }
 
 async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
@@ -4259,14 +4346,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let replication = Some(replication);
             // The same two calls a reload makes: there is no boot-only way from
             // a deployment to a serving generation.
-            let generation = Generation::build(
-                FIRST_GENERATION,
+            let generation = build_first_generation(
                 graph,
                 GenerationOptions {
                     node: node.clone(),
                     region: settings.region.clone(),
                 },
-            )?;
+            )
+            .await?;
             let runtime = RuntimeManager::start(
                 generation,
                 RuntimeOptions {
@@ -4458,8 +4545,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // A local script is a one-script deployment with no pointer behind
             // it, built through the same function as a bucket deployment.
             let script_name = options.script_name.clone();
-            let generation = Generation::build(
-                FIRST_GENERATION,
+            let generation = build_first_generation(
                 DeploymentGraph::single(fleet::LoadedDeployment {
                     options,
                     script_name,
@@ -4496,7 +4582,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     node: node.clone(),
                     region: settings.region.clone(),
                 },
-            )?;
+            )
+            .await?;
             (
                 Some(RuntimeManager::start(
                     generation,
@@ -4742,8 +4829,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 probe.upgrade().is_some_and(|manager| manager.proving())
             });
             let gate = bucket_ownership.clone();
-            celld::session::set_mark_gate(Box::new(move |members| {
-                gate.members_cached_capable(members)
+            celld::session::set_mark_gate(Box::new(move |members, min_format| {
+                gate.members_cached_at(members, min_format)
             }));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
             // Recovery-before-install is fatal for every posture: the
@@ -4836,6 +4923,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     while !session.is_closed() {
                         refresher.refresh_member_capability().await;
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                });
+                // The answer a grant reads is kept warm while grants are asked.
+                let warmer = bucket_ownership.clone();
+                tokio::spawn(async move {
+                    while !session.is_closed() {
+                        warmer.refresh_grant_gate().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     }
                 });
             }
@@ -5116,6 +5211,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         (now_ms, Vec::new())
                     }
                 };
+                // The claim marker: every live lease in the sample writes it, or the
+                // sample could not be read and the claim path reads and lists.
+                let markers_everywhere =
+                    celld_logic::claim_marker::fleet_writes_markers(&peers, view_ms);
+                if ownership.set_marker_fleet(view_ms, markers_everywhere) != markers_everywhere {
+                    tracing::info!(
+                        event = "claim_marker_fleet",
+                        open = markers_everywhere,
+                        live_leases = peers.iter().filter(|p| p.expires_ms > view_ms).count(),
+                        view_age_ms = now_ms.saturating_sub(view_ms),
+                        "every live lease writes the claim marker, or one does not"
+                    );
+                }
                 if let Some(registry) = celld::registry::global() {
                     // An `on` node trusts `New` only while every live lease says
                     // its node enforces the writer rule.
@@ -5207,7 +5315,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // fleet's due set once each.
         let boot_ms = now_ms();
         let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        let due = celld::wake::due_scan(&client, boot_ms as i64).await;
+        let (due, _) = celld::wake::due_scan(&client, boot_ms as i64).await;
         for (cell, entry_ms) in celld::wake::elected_due(&ownership, &node, &live, due).await {
             let _ = app.tx.send(Message::WakeHint {
                 cell,
@@ -6276,3 +6384,7 @@ mod operator_token_tests;
 #[cfg(test)]
 #[path = "main/boot_listener_tests.rs"]
 mod boot_listener_tests;
+
+#[cfg(test)]
+#[path = "main/worker_response_header_tests.rs"]
+mod worker_response_header_tests;

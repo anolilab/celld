@@ -273,6 +273,7 @@ async fn seal_chunk(
     tag: &str,
     chunk: u64,
     gather: &BTreeSet<u64>,
+    lefts: &BTreeMap<u64, celld_logic::session::LeftEntry>,
 ) -> anyhow::Result<()> {
     for _ in 0..6 {
         match read_chunk(bucket, tag, chunk).await? {
@@ -283,6 +284,12 @@ async fn seal_chunk(
                 sealed
                     .granted
                     .extend(gather.range(chunk * CHUNK..(chunk + 1) * CHUNK));
+                // The leave marks that the gather found join the left entries of the
+                // chunk, as the session's own checkpoint would have written them.
+                for (counter, entry) in lefts.range(chunk * CHUNK..(chunk + 1) * CHUNK) {
+                    let merged = crate::session::merge_left(sealed.left.get(counter), entry);
+                    sealed.left.insert(*counter, merged);
+                }
                 sealed.rev += 1;
                 if swap_chunk(bucket, tag, chunk, &sealed, &token)
                     .await?
@@ -316,6 +323,44 @@ async fn seal_chunk(
     anyhow::bail!("sealing {} lost every race", chunk_key(tag, chunk))
 }
 
+/// The left entries that the leave marks in `marks` make for the cells that carry
+/// `tag`, by counter. A header without a usable key reads none.
+fn lefts_of_marks(
+    header: &Header,
+    tag: &str,
+    marks: &BTreeSet<String>,
+) -> BTreeMap<u64, celld_logic::session::LeftEntry> {
+    use celld_logic::session_leave::{apply_leave_mark, split_mark_cell};
+    let key: Option<[u8; 32]> = (0..header.key.len() / 2)
+        .map(|i| u8::from_str_radix(header.key.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()
+        .and_then(|bytes| bytes.try_into().ok());
+    let Some(key) = key else {
+        return BTreeMap::new();
+    };
+    let mut lefts: BTreeMap<u64, celld_logic::session::LeftEntry> = BTreeMap::new();
+    for name in marks {
+        let (scope, Some(mark)) = split_mark_cell(name) else {
+            continue;
+        };
+        let counter = scope.rsplit_once(':').and_then(|(_, id)| {
+            let id = crate::engine_api::decode_durable_object_id(id)?;
+            if crate::session::hex(&id[..8]) != tag {
+                return None;
+            }
+            Some(crate::session::decrypt_counter(
+                &key,
+                id[8..16].try_into().ok()?,
+            ))
+        });
+        if let Some(counter) = counter {
+            let held = lefts.remove(&counter);
+            lefts.insert(counter, apply_leave_mark(held, &mark));
+        }
+    }
+    lefts
+}
+
 /// The counters of the cells in `marks` that carry `tag`, read with the key in
 /// the header. A header without a usable key reads none.
 fn counters_of_marks(header: &Header, tag: &str, marks: &BTreeSet<String>) -> BTreeSet<u64> {
@@ -328,7 +373,10 @@ fn counters_of_marks(header: &Header, tag: &str, marks: &BTreeSet<String>) -> BT
     };
     marks
         .iter()
-        .filter_map(|scope| {
+        .filter_map(|name| {
+            // A leave mark names its cell with a suffix; a left entry implies the
+            // granted bit, so the cell counts as granted.
+            let scope = celld_logic::session_leave::split_mark_cell(name).0;
             let (_, id) = scope.rsplit_once(':')?;
             let id = crate::engine_api::decode_durable_object_id(id)?;
             if crate::session::hex(&id[..8]) != tag {
@@ -457,8 +505,9 @@ pub async fn seal_session(
     let header = closed.with_context(|| format!("closing {} lost every race", header_key(tag)))?;
     let mut gather = gather.clone();
     gather.extend(counters_of_marks(&header, tag, marks));
+    let lefts = lefts_of_marks(&header, tag, marks);
     for chunk in 0..header.chunks {
-        seal_chunk(bucket, tag, chunk, &gather).await?;
+        seal_chunk(bucket, tag, chunk, &gather, &lefts).await?;
     }
     for _ in 0..6 {
         match read_header(bucket, tag).await? {

@@ -1,4 +1,6 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Effect dispatch keeps ordinary work off the core's lease timer thread.
 
@@ -19,6 +21,10 @@ pub(crate) enum LeaseRequest {
     ReadSelf {
         op: OpId,
         node: String,
+        /// The prior record's peer-visible expiry for a renewal readback.
+        /// Bounds the read to half the remaining authority; `None`
+        /// (initial acquisition) reads unbounded.
+        authority_expires_ms: Option<u64>,
     },
     Cas {
         op: OpId,
@@ -26,6 +32,20 @@ pub(crate) enum LeaseRequest {
         record: NodeLeaseRecord,
         authority_expires_ms: Option<u64>,
     },
+}
+
+/// How long a renewal waits after a lease conflict before it retries with the
+/// same guard. The retry's own attempt is bounded to half the authority left,
+/// floored at 250 ms, so the wait is skipped unless the authority covers it
+/// plus that floor with margin.
+fn conflict_wait_ms(remaining_ms: u64) -> u64 {
+    const WAIT_MS: u64 = 25;
+    const RETRY_FLOOR_MS: u64 = 250;
+    if remaining_ms >= 2 * (WAIT_MS + RETRY_FLOOR_MS) {
+        WAIT_MS
+    } else {
+        0
+    }
 }
 
 /// Futures and timer arms emitted by one Actor transition.
@@ -66,14 +86,36 @@ impl StepOutput {
         future: impl Future<Output = CompletedEffect> + Send + 'static,
     ) {
         let task = crate::asyncrt::spawn(future);
-        self.spawn_scoped(async move { task.await.expect("actor effect task panicked") });
+        self.spawn_scoped(join_effect(task));
     }
 
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
         let ownership = ownership.clone();
         let future: EffectFuture = match request {
-            LeaseRequest::ReadSelf { op, node } => Box::pin(async move {
-                let result = ownership.read_self_node_lease(&node).await;
+            LeaseRequest::ReadSelf {
+                op,
+                node,
+                authority_expires_ms,
+            } => Box::pin(async move {
+                // A renewal readback that hangs on a stalled store wedges
+                // every renewal behind it until the fence timer, with proven
+                // headroom left. Bound it like the CAS arm and report a
+                // timeout as definite: a read commits nothing, and the core
+                // retries from preserved authority.
+                let result = match authority_expires_ms {
+                    Some(expires_ms) => {
+                        let remaining = expires_ms.saturating_sub(now_ms());
+                        let bound =
+                            std::time::Duration::from_millis((remaining / 2).clamp(250, 2_500));
+                        match crate::asyncrt::timeout(bound, ownership.read_self_node_lease(&node))
+                            .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(Failure::Definite),
+                        }
+                    }
+                    None => ownership.read_self_node_lease(&node).await,
+                };
                 CompletedEffect::plain(Event::SelfNodeLeaseRead {
                     op,
                     now_ms: now_ms(),
@@ -156,6 +198,7 @@ impl StepOutput {
                 let outcome = match &result {
                     Ok(LeaseCasOutcome::Applied { .. }) => "applied",
                     Ok(LeaseCasOutcome::Rejected) => "rejected",
+                    Ok(LeaseCasOutcome::Conflict) => "conflict",
                     Err(Failure::Ambiguous) => "ambiguous",
                     Err(Failure::Definite) => "definite_failure",
                 };
@@ -182,8 +225,22 @@ impl StepOutput {
                         "node lease attempt did not apply"
                     );
                 }
+                // A conflict means the store is still working on another
+                // operation: give it a moment before the core's same-guard
+                // retry lands. The wait is spent out of the authority the
+                // retry needs, so it only happens when that authority can
+                // cover the wait plus an attempt.
+                if let (Ok(LeaseCasOutcome::Conflict), Some(expires_ms)) =
+                    (&result, authority_expires_ms)
+                {
+                    let wait_ms = conflict_wait_ms(expires_ms.saturating_sub(now_ms()));
+                    if wait_ms > 0 {
+                        crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    }
+                }
                 CompletedEffect::plain(Event::NodeLeaseCasCompleted {
                     op,
+                    now_ms: now_ms(),
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     result,
                     stamped_log_state,
@@ -191,6 +248,20 @@ impl StepOutput {
             }),
         };
         self.effects.push(EffectJob::Lease(future));
+    }
+}
+
+/// The completion of one spawned effect. A task that panicked is a bug and takes
+/// the core with it. A task that was cancelled has no completion to report: the
+/// runtime that ran it is going away, so it never completes, and the core is
+/// left to the process's own exit instead of panicking on the way out.
+pub(crate) async fn join_effect<T>(
+    task: impl Future<Output = Result<T, crate::asyncrt::TaskPanic>>,
+) -> T {
+    match task.await {
+        Ok(completed) => completed,
+        Err(error) if error.cancelled => std::future::pending().await,
+        Err(error) => panic!("actor effect task panicked: {error:?}"),
     }
 }
 
@@ -206,9 +277,7 @@ pub(crate) fn drain_step_output(
                 // Spawn only at the production drain so deterministic drivers
                 // can take the futures and retain their existing schedule.
                 let task = crate::asyncrt::spawn(future);
-                effects.push(Box::pin(async move {
-                    task.await.expect("actor effect task panicked")
-                }));
+                effects.push(Box::pin(join_effect(task)));
             }
             EffectJob::Lease(future) => effects.push(future),
         }
@@ -221,5 +290,104 @@ pub(crate) fn drain_step_output(
         if let Some(displaced) = timers.install(&arm, key) {
             delays.remove(&displaced);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join_effect;
+    use crate::asyncrt::TaskPanic;
+    use futures_util::FutureExt;
+
+    fn failed(cancelled: bool) -> Result<u8, TaskPanic> {
+        Err(TaskPanic {
+            message: "task failed".to_owned(),
+            cancelled,
+        })
+    }
+
+    /// The readback after a failed renewal runs out of the authority the node
+    /// has left. A store that never answers it must hand the core a definite
+    /// failure while that authority remains, so the core retries instead of
+    /// waiting on the read until the fence.
+    #[tokio::test]
+    async fn a_renewal_readback_on_a_stalled_store_ends_within_the_authority() {
+        use crate::actor::{MemoryOwnership, Ownership};
+        use crate::ownership_store::now_ms;
+        use celld_logic::{Event, Failure};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        crate::asyncrt::install_test_host_runtime();
+        let memory = Arc::new(Mutex::new(MemoryOwnership {
+            node: "n".to_owned(),
+            owners: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            next_etag: 1,
+        }));
+        let ownership = Ownership::Memory(memory.clone());
+        // The held lock is the store that does not answer.
+        let _stalled = memory.lock().await;
+        let mut out = super::StepOutput::default();
+        out.lease(
+            super::LeaseRequest::ReadSelf {
+                op: 7,
+                node: "n".to_owned(),
+                authority_expires_ms: Some(now_ms() + 1_000),
+            },
+            &ownership,
+        );
+        let Some(super::EffectJob::Lease(read)) = out.effects.pop() else {
+            panic!("the readback is a lease effect");
+        };
+        let completed = crate::asyncrt::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the readback ends while authority remains");
+        assert!(matches!(
+            completed.event,
+            Event::SelfNodeLeaseRead {
+                op: 7,
+                result: Err(Failure::Definite),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_conflict_waits_only_while_the_authority_covers_the_retry() {
+        assert_eq!(super::conflict_wait_ms(9_000), 25);
+        assert_eq!(super::conflict_wait_ms(550), 25);
+        assert_eq!(super::conflict_wait_ms(549), 0);
+        assert_eq!(super::conflict_wait_ms(20), 0);
+        assert_eq!(super::conflict_wait_ms(0), 0);
+    }
+
+    #[test]
+    fn a_completed_effect_is_returned() {
+        assert_eq!(
+            join_effect(async { Ok::<_, TaskPanic>(7_u8) }).now_or_never(),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_effect_never_completes_and_does_not_panic_the_core() {
+        assert!(join_effect(async { failed(true) }).now_or_never().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_detached_inner_task_leaves_the_wrapper_pending() {
+        // `spawn_detached` wraps its inner task in `join_effect`: the wrapper is
+        // what the core polls, so it must stay pending, not panic.
+        let inner = async { failed(true) };
+        let wrapper = join_effect(inner);
+        assert!(wrapper.now_or_never().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "actor effect task panicked")]
+    fn a_panicked_effect_still_panics_the_core() {
+        let _ = join_effect(async { failed(false) }).now_or_never();
     }
 }

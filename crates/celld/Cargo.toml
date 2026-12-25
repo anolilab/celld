@@ -52,6 +52,18 @@ name = "claim_sample"
 path = "benches/claim_sample.rs"
 harness = false
 
+# Compares the build under test with main on two bucket-request workloads, and
+# with two other runtimes for reference. Needs RustFS or another S3 store.
+[[bench]]
+name = "s3bench"
+path = "benches/s3bench.rs"
+harness = false
+
+[[bench]]
+name = "birth_registry"
+path = "benches/birth_registry.rs"
+harness = false
+
 [lints.clippy]
 disallowed_macros = "forbid"
 
@@ -133,6 +145,9 @@ webpki-roots.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 nix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

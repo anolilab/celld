@@ -54,6 +54,41 @@ impl K5Plan {
     }
 }
 
+/// The epoch at which the rules said that a cell is claimed, by the etag of the
+/// record they judged (`None` for no record).
+#[derive(Default)]
+pub(crate) struct Expected(Mutex<HashMap<String, (Option<String>, u64)>>);
+
+/// The most expectations kept; past it the map starts again.
+const EXPECTED_CAP: usize = 4_096;
+
+impl Expected {
+    pub(crate) fn set(&self, cell: &str, etag: Option<String>, epoch: u64) {
+        let mut map = self.0.lock().unwrap();
+        if map.len() >= EXPECTED_CAP {
+            map.clear();
+        }
+        map.insert(cell.to_string(), (etag, epoch));
+    }
+
+    /// Compare the claim that is about to be written with what the rules said. A
+    /// claim over another record than the one judged is not compared.
+    pub(crate) fn check(&self, cell: &str, guard: &CasGuard, epoch: u64) -> Option<bool> {
+        // An id with no tag was never judged here: no lock on the flag-off path.
+        session::id_tag_of_scope(cell)?;
+        let (etag, expected) = self.0.lock().unwrap().remove(cell)?;
+        let same_record = match (guard, &etag) {
+            (CasGuard::Absent, None) => true,
+            (CasGuard::Match(held), Some(judged)) => held == judged,
+            _ => false,
+        };
+        same_record.then(|| {
+            session::note_claim_epoch(cell, epoch == expected, expected, epoch);
+            epoch == expected
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct K5Plans(Mutex<HashMap<String, K5Plan>>);
 
@@ -67,6 +102,18 @@ impl K5Plans {
     }
 }
 
+/// How many times a record that changed under the birth-form guard is judged
+/// again before the read fails, without a hold, and the next request tries again.
+const BIRTH_REJUDGES: usize = 2;
+
+/// One judgement of a record.
+enum Round {
+    Done(Verdict),
+    /// The record read again after the guard's listing is another record, or
+    /// none: the new one is judged.
+    Changed(Option<(OwnerRecord, OwnerForm)>),
+}
+
 /// What the claim path does next.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -74,6 +121,16 @@ pub(crate) enum Verdict {
     Proceed,
     /// The cell is refused, held and logged.
     Refuse(&'static str),
+    /// The header or the chunk was not read in time. Nothing is known to be lost,
+    /// so the cell is refused for now and judged again after the hold; it is not
+    /// reported as a lost record.
+    TimedOut,
+    /// B3: the cell has no record and its session header is not sealed, so only
+    /// the minting session may make its first claim. The claim path goes on as if
+    /// the record named the session's node: a live node is forwarded to, a dead
+    /// one is recovered first (which seals the header) and the cell is judged
+    /// again by the sealed chunk.
+    Forward(OwnerRecord),
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -85,7 +142,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn new_nonce() -> String {
+pub(crate) fn new_nonce() -> String {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).expect("secure random generation");
     hex(&bytes)
@@ -101,16 +158,80 @@ impl BucketOwnership {
         cell: &str,
         record: Option<(&OwnerRecord, &OwnerForm)>,
     ) -> anyhow::Result<Verdict> {
-        let Some(own) = session::current() else {
+        // The reads of another session's header and chunk are bounded, and a read
+        // that does not finish refuses the cell (it is held and logged like any
+        // lost record): the first-form rules fail closed.
+        match crate::asyncrt::timeout(taker_step_wait(), self.judge_tagged_unbounded(cell, record))
+            .await
+        {
+            Ok(verdict) => verdict,
+            Err(_) => Ok(Verdict::TimedOut),
+        }
+    }
+
+    async fn judge_tagged_unbounded(
+        &self,
+        cell: &str,
+        record: Option<(&OwnerRecord, &OwnerForm)>,
+    ) -> anyhow::Result<Verdict> {
+        #[cfg(test)]
+        crate::asyncrt::sleep(self.read_delay()).await;
+        let mut judged = record.map(|(record, form)| (record.clone(), form.clone()));
+        for _ in 0..=BIRTH_REJUDGES {
+            let round = self
+                .judge_tagged_once(cell, judged.as_ref().map(|(record, form)| (record, form)))
+                .await?;
+            match round {
+                Round::Done(verdict) => return Ok(verdict),
+                // The record changed under the guard: it is judged again.
+                Round::Changed(record) => judged = record,
+            }
+        }
+        // It kept changing. Nothing is known to be lost, so this is no refusal and
+        // no hold: the read fails like any failed read, and the next request judges
+        // the cell again.
+        anyhow::bail!(
+            "the record of {cell} changed under the birth-form guard {BIRTH_REJUDGES} times"
+        )
+    }
+
+    /// One judgement of the record as it is read. The birth-form guard reads the
+    /// record again after its listing; a record that changed is the answer
+    /// `Round::Changed`, and the caller judges the new one.
+    async fn judge_tagged_once(
+        &self,
+        cell: &str,
+        record: Option<(&OwnerRecord, &OwnerForm)>,
+    ) -> anyhow::Result<Round> {
+        let mut changed = None;
+        let verdict = self.judge_tagged_inner(cell, record, &mut changed).await?;
+        Ok(match changed {
+            Some(record) => Round::Changed(record),
+            None => Round::Done(verdict),
+        })
+    }
+
+    async fn judge_tagged_inner(
+        &self,
+        cell: &str,
+        record: Option<(&OwnerRecord, &OwnerForm)>,
+        changed: &mut Option<Option<(OwnerRecord, OwnerForm)>>,
+    ) -> anyhow::Result<Verdict> {
+        // The rules run in every mode of this build, and in a process with no
+        // session at all (`off`, or a `shadow` session that was given up): they
+        // follow what another session's header says, never the reader's own flag
+        // (B7). Such a process is no session's author, and it writes no first-form
+        // record.
+        let own = session::current();
+        let own_tag = own.map(|own| own.tag());
+        // An id with no tag takes no lock and no read here.
+        let Some(tag) = session::id_tag_of_scope(cell) else {
             return Ok(Verdict::Proceed);
         };
         // A plan belongs to one decision: a cell that is read again is judged
         // again.
         self.k5.take(cell);
-        let Some(tag) = session::id_tag_of_scope(cell) else {
-            return Ok(Verdict::Proceed);
-        };
-        if tag == own.tag() {
+        if own_tag.as_deref() == Some(tag.as_str()) {
             return Ok(Verdict::Proceed);
         }
         // A record of an older binary names no session and is not judged.
@@ -123,6 +244,26 @@ impl BucketOwnership {
             Some(header) => Some(header),
             None => match store::read_header(&bucket, &tag).await? {
                 Read::Found(header, _) if header.state != store::State::Sealed => {
+                    // A `shadow` session still writes the record of every id with
+                    // the create-only write of today, which arbitrates between it
+                    // and any taker, so only `read` and `on` need the forward.
+                    if record.is_none()
+                        && header.node != self.node_name()
+                        && header.mode != session::Mode::Shadow
+                    {
+                        tracing::debug!(
+                            cell,
+                            tag,
+                            node = %header.node,
+                            "no record and an unsealed header: the minting node decides"
+                        );
+                        return Ok(Verdict::Forward(OwnerRecord {
+                            node: Some(header.node),
+                            epoch: 1,
+                            etag: String::new(),
+                            by: Some(tag),
+                        }));
+                    }
                     tracing::debug!(cell, tag, "session header not sealed; standard path");
                     return Ok(Verdict::Proceed);
                 }
@@ -173,7 +314,10 @@ impl BucketOwnership {
         // finish it, so the cell acts only after the mark.
         if let (Some((record, form)), Some(entries)) = (record, cell_entries.as_mut()) {
             if let (Some(nonce), Some(by)) = (&form.nonce, &record.by) {
-                if *by == own.tag() && entries.taken.is_none() && !entries.unknown {
+                if own_tag.as_deref() == Some(by.as_str())
+                    && entries.taken.is_none()
+                    && !entries.unknown
+                {
                     entries.taken = Some(
                         match store::mark_taken(&bucket, &tag, counter, nonce).await? {
                             store::Marked::Ours => nonce.clone(),
@@ -223,14 +367,69 @@ impl BucketOwnership {
             },
             lost: header.lost,
         });
-        let verdict = take::decide(&take::View {
+        let view = take::View {
             rec: rec.as_ref(),
             hdr: hdr.as_ref(),
             chunk: cell_entries.as_ref(),
             author_live,
             placed: false,
-        });
+        };
+        let verdict = take::decide(&view);
+        // The rules of mode `on`, computed beside the ones in force and compared,
+        // with no effect: no plan and no mark. A difference that the design makes is
+        // counted apart from any other.
+        session::note_taker_agreement(take::compare_with_on(&view));
+        // A birth-form record that no grant covers is also held to the guard of the
+        // standard path: the strictest of the two rules decides (P3).
+        let verdict = match (&verdict, record) {
+            (Take::FirstOverRecord { .. }, Some((judged, form))) if form.birth => {
+                // The trace of a claim is the marker or LTX. The record was read
+                // before the listing, so a claim that another node made in
+                // between would show in the listing and be reported as lost: the
+                // record is read again, and only an unchanged record is refused.
+                let listing = self.ltx_listing(cell).await?;
+                if listing.claimed() {
+                    let again = self
+                        .resolve_owner_form(cell, crate::ownership_store::RecordReader::ClaimReread)
+                        .await?;
+                    if again.as_ref().map(|(record, _)| record.etag.as_str())
+                        != Some(judged.etag.as_str())
+                    {
+                        *changed = Some(again);
+                        return Ok(Verdict::TimedOut);
+                    }
+                }
+                let guarded = take::birth_guard_listed(verdict, true, listing);
+                if matches!(guarded, Take::Refuse(_)) {
+                    session::note_p3_refusal();
+                }
+                guarded
+            }
+            _ => verdict,
+        };
         let judged = record.map(|(record, _)| record.etag.clone());
+        // The chunk is the trace of the claim of this record: its nonce is the taken
+        // entry, or the session granted the id that its birth-form record covers.
+        // The claim over it then needs no marker.
+        let proven = match &verdict {
+            Take::ValidTakeover { .. } => true,
+            Take::Plain { .. } => {
+                record.is_some_and(|(_, form)| form.birth)
+                    && rec
+                        .as_ref()
+                        .is_some_and(|rec| rec.by_minter && rec.epoch == 1)
+                    && cell_entries.as_ref().is_some_and(|chunk| chunk.granted)
+            }
+            _ => false,
+        };
+        if let (true, Some(etag)) = (proven, &judged) {
+            self.note_proof(cell, etag);
+        }
+        // The epoch at which the rules say the cell is claimed; the claim that
+        // follows is compared with it.
+        if let Some(epoch) = take::claim_epoch(&verdict) {
+            self.expected.set(cell, judged.clone(), epoch);
+        }
         let plan = |over: Vec<String>| K5Plan {
             nonce: new_nonce(),
             over,
@@ -244,7 +443,7 @@ impl BucketOwnership {
         let writes_marked_records = !matches!(
             verdict,
             Take::FirstNew { .. } | Take::FirstOverRecord { .. } | Take::ReplaceFirst { .. }
-        ) || self.all_leases_capable(false).await;
+        ) || (own.is_some() && self.all_leases_capable(false).await);
         if !writes_marked_records {
             tracing::info!(
                 event = "session_rule",
@@ -329,6 +528,42 @@ mod tests {
         assert!(replace.conflicts_with(Some(&"other".to_string())));
     }
 
+    /// A claim is compared with the epoch the rules gave only when it is over the
+    /// record they judged, and a difference is counted, not hidden.
+    #[test]
+    fn a_claim_is_compared_with_the_epoch_of_the_rules() {
+        crate::session::register_class("script", "Agent");
+        let key = crate::engine_api::durable_object_id_key(&crate::engine_api::namespace_key(
+            "script", "Agent",
+        ));
+        let tagged = |tag: u8| {
+            let id = crate::engine_api::tagged_object_id(&key, [tag; 8], [2; 8]);
+            format!("Agent:{}", crate::engine_api::durable_object_id_hex(&id))
+        };
+        let (a_cell, b_cell) = (tagged(1), tagged(2));
+        let expected = Expected::default();
+        expected.set(&a_cell, Some("e1".into()), 3);
+        assert_eq!(
+            expected.check(&a_cell, &CasGuard::Match("e1".into()), 3),
+            Some(true)
+        );
+        // A claim over another record than the one judged is not compared.
+        expected.set(&a_cell, Some("e1".into()), 3);
+        assert_eq!(
+            expected.check(&a_cell, &CasGuard::Match("e2".into()), 9),
+            None
+        );
+        // The same record at another epoch is a mismatch.
+        expected.set(&b_cell, None, 2);
+        assert_eq!(expected.check(&b_cell, &CasGuard::Absent, 1), Some(false));
+        // An expectation is used once.
+        assert_eq!(expected.check(&b_cell, &CasGuard::Absent, 1), None);
+        // A cell with no tag takes no lock and is never compared: the flag-off path.
+        expected.set("Agent:plain", None, 2);
+        assert_eq!(expected.check("Agent:plain", &CasGuard::Absent, 1), None);
+        assert_eq!(expected.0.lock().unwrap().len(), 1, "left where it was");
+    }
+
     #[test]
     fn the_id_hex_decoder_refuses_an_odd_or_non_hex_text() {
         assert_eq!(unhex("0aff"), Some(vec![0x0a, 0xff]));
@@ -336,6 +571,26 @@ mod tests {
         assert_eq!(unhex("zz"), None);
     }
 }
+
+/// The longest a step of the path that claims another session's id waits for the
+/// bucket. A step that does not finish fails closed.
+const TAKER_STEP_WAIT_MS: u64 = 5_000;
+
+/// The bound of one step of that path; a test shortens it.
+pub(crate) fn taker_step_wait() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let ms = TAKER_WAIT_OVERRIDE_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms != 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    std::time::Duration::from_millis(TAKER_STEP_WAIT_MS)
+}
+
+#[cfg(test)]
+pub(crate) static TAKER_WAIT_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// The sealed headers this process has read, by tag. A sealed header is final.
 static SEALED_HEADERS: std::sync::Mutex<

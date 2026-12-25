@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Bucket ownership effect adapter, over either conditional-write dialect.
 //!
@@ -9,6 +10,7 @@
 use crate::bucket::Bucket;
 use crate::host_services::HostMetricsSample;
 use anyhow::Context;
+use celld_logic::claim_marker::{self, Listing, Marks};
 use celld_logic::{
     CapacityPeer, CasGuard, CasOutcome, LeaseCasOutcome, NodeLeaseRecord, OwnerRecord,
 };
@@ -60,6 +62,20 @@ struct OwnerWire<'a> {
     /// A leave-form record: the nonce the session announced before it wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
     leave: Option<&'a str>,
+    /// A birth-form record: the minting session's record at epoch 1 that it wrote
+    /// without reading first (P1). It reads as a plain record beside the guard
+    /// that a reader runs over it when no grant covers it (P3).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    birth: bool,
+    /// A first claim whose claim marker this record does not confirm yet: the
+    /// marker's nonce. See `celld_logic::claim_marker`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim: Option<&'a str>,
+    /// Permanent proof of the record's claim exists: the marker, or the session's
+    /// chunk. Set only from a record that says so, or from a marker that this
+    /// claim has just confirmed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    marked: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,15 +90,141 @@ struct OwnerWireOwned {
     over: Vec<String>,
     #[serde(default)]
     leave: Option<String>,
+    #[serde(default)]
+    birth: bool,
+    #[serde(default)]
+    claim: Option<String>,
+    #[serde(default)]
+    marked: bool,
 }
 
 /// The form of a record beyond its node, epoch and `by`: a first-form record
 /// has a nonce and the nonces it replaced, a leave-form record a leave nonce.
+/// `claim` and `marked` are the two fields of the claim marker, which every
+/// writer of a record carries over as the rules of `claim_marker` say.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnerForm {
     pub(crate) nonce: Option<String>,
     pub(crate) over: Vec<String>,
     pub(crate) leave: Option<String>,
+    pub(crate) birth: bool,
+    pub(crate) claim: Option<String>,
+    pub(crate) marked: bool,
+}
+
+impl OwnerForm {
+    /// The two fields of the claim marker.
+    pub(crate) fn marks(&self) -> Marks {
+        Marks {
+            claim: self.claim.clone(),
+            marked: self.marked,
+        }
+    }
+}
+
+/// The claim marker object, `cells/<cell>/ltx/claim.json`. Only `nonce` decides;
+/// the rest is for an operator who reads it.
+#[derive(Serialize)]
+struct MarkerWire<'a> {
+    v: u32,
+    nonce: &'a str,
+    node: &'a str,
+    epoch: u64,
+}
+
+#[derive(Deserialize)]
+struct MarkerWireOwned {
+    nonce: String,
+}
+
+/// What the claim path read of a record, which the compare-and-swap that
+/// replaces it needs: the record's two fields, and whether the read already
+/// compared its marker.
+#[derive(Clone, Debug)]
+struct SeenRecord {
+    etag: String,
+    epoch: u64,
+    marks: Marks,
+    confirmed: bool,
+    /// The session's chunk is the trace of this record's claim: a first-form
+    /// record whose nonce is the taken entry, or a granted birth-form record.
+    proven: bool,
+    /// A birth-form record: the session wrote it without reading first.
+    birth: bool,
+    /// When the claim path read it, in monotonic milliseconds.
+    read_ms: u64,
+}
+
+/// The records the claim path read, by cell. A form travels from the read to the
+/// write by the record's etag, as the first-form plan does. A write whose read
+/// is not here reads the record again.
+#[derive(Default)]
+pub(crate) struct SeenRecords {
+    records: std::sync::Mutex<std::collections::HashMap<String, SeenRecord>>,
+    /// The etag of a record whose claim the session's chunk proves, noted by the
+    /// judgement of the record and taken by the read that follows it.
+    proofs: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// The most records kept.
+const SEEN_RECORDS_CAP: usize = 4_096;
+
+/// How old the fleet sample may be for a claim to rely on it. The sample is taken
+/// every few seconds, so a sample older than this means the tick failed.
+pub(crate) const MARKER_FLEET_MAX_AGE_MS: u64 = 20_000;
+
+/// The most claims remembered as confirmed; past it the map starts again.
+const CONFIRMED_CLAIMS_CAP: usize = 4_096;
+
+/// How long a record is kept for the claim that follows its read. A claim over a
+/// record waits at most for the recovery of the node log of the record's owner.
+/// Every read of a cell leaves a record here, also those of a cell that is only
+/// forwarded to its owner and is never claimed here, so what is older than this
+/// goes when the map is full.
+const SEEN_RECORDS_KEEP_MS: u64 = 120_000;
+
+impl SeenRecords {
+    fn note_proof(&self, cell: &str, etag: &str) {
+        let mut proofs = self.proofs.lock().unwrap();
+        if proofs.len() >= SEEN_RECORDS_CAP {
+            proofs.clear();
+        }
+        proofs.insert(cell.to_string(), etag.to_string());
+    }
+
+    fn set(&self, cell: &str, mut seen: SeenRecord) {
+        let proven = self.proofs.lock().unwrap().remove(cell);
+        seen.proven = proven.as_deref() == Some(seen.etag.as_str());
+        let mut map = self.records.lock().unwrap();
+        if map.len() >= SEEN_RECORDS_CAP && !map.contains_key(cell) {
+            map.retain(|_, kept| seen.read_ms.saturating_sub(kept.read_ms) < SEEN_RECORDS_KEEP_MS);
+            // Reads of more cells than the cap inside one keep time: the claims of
+            // those cells read their record again, one request each.
+            if map.len() >= SEEN_RECORDS_CAP {
+                map.clear();
+            }
+        }
+        map.insert(cell.to_string(), seen);
+    }
+
+    /// The read of the record with this etag, used once.
+    fn take(&self, cell: &str, etag: &str) -> Option<SeenRecord> {
+        let mut map = self.records.lock().unwrap();
+        match map.get(cell) {
+            Some(seen) if seen.etag == etag => map.remove(cell),
+            _ => None,
+        }
+    }
+}
+
+/// What the comparison of a record's claim with the marker found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkerCheck {
+    /// The marker holds the record's nonce, or this check wrote it.
+    Proven,
+    /// The marker holds another nonce: the record is not the claim that it
+    /// proves, and the cell is refused.
+    Refused,
 }
 
 /// The session a node lease advertises: its tag, the tags of a preserved
@@ -106,6 +248,8 @@ pub(crate) struct LeaseSessionWire {
 struct MemberCap {
     generation: String,
     capable: bool,
+    /// The session format its lease advertises.
+    format: u32,
     read_ms: u64,
     expires_ms: u64,
 }
@@ -113,20 +257,107 @@ struct MemberCap {
 /// How long a refreshed answer about a member may be used at ship time.
 const MEMBER_CAP_FRESH_MS: u64 = 5_000;
 
+/// How long after the last need for a member's answer the refresh keeps reading:
+/// a grant that was asked, or a round that wanted to carry marks. As long as an
+/// answer may be used, so a burst of grants finds the answers kept fresh, and no
+/// longer: a node that grants nothing reads nothing.
+const MEMBER_CAP_KEEP_WARM_MS: u64 = 5_000;
+
 /// The longest one lease read of the refresh may take.
 const MEMBER_CAP_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The session format of this build, advertised in its lease.
+/// The format of `Grant` marks in the log and of first-form records with a nonce.
+/// A node that advertises at least this reads both.
 pub(crate) const SESSION_FORMAT: u32 = 1;
+
+/// The format that adds the birth-form record and the reader rules that guard it
+/// (B3, B7, P3, P4), which every build from A5 on runs in every mode. A session
+/// grants an id without a read only while every live lease advertises this: a
+/// node of format 1 ignores `birth` and runs no P3, so it could claim an id
+/// whose record was lost.
+pub(crate) const BIRTH_FORMAT: u32 = 2;
+
+/// The format that adds the `Leaving` and `Left` marks (K3) to the log and the
+/// bundles, with the K1 holds on them. A leave mark rides a round only to members
+/// that advertise it. An older build reads such a mark as the name of a cell that
+/// no id matches, and skips it.
+pub(crate) const LEAVE_FORMAT: u32 = 3;
 
 /// Whether a lease read from the bucket is live and advertises the session
 /// format.
 fn lease_capable(lease: &NodeLeaseWire, now: u64) -> bool {
-    lease.expires_ms > now
-        && lease
-            .session
-            .as_ref()
-            .is_some_and(|session| session.format >= SESSION_FORMAT)
+    lease_format(lease, now) >= SESSION_FORMAT
+}
+
+/// The session format a lease advertises: 0 for a lease that has expired, that
+/// carries no session, or that predates the field.
+fn lease_format(lease: &NodeLeaseWire, now: u64) -> u32 {
+    if lease.expires_ms <= now {
+        return 0;
+    }
+    lease.session.as_ref().map_or(0, |session| session.format)
+}
+
+/// Whether the refresh of the members' answers has anything to read: a mark
+/// waits, or the answers were last needed (`need`, 0 for never) within
+/// [`MEMBER_CAP_KEEP_WARM_MS`] of `now`.
+fn member_caps_wanted(need: u64, now: u64, mark_waiting: bool) -> bool {
+    mark_waiting || (need != 0 && now.saturating_sub(need) <= MEMBER_CAP_KEEP_WARM_MS)
+}
+
+/// What a read of a member's lease, begun at `read_ms`, says about marks.
+fn member_cap(lease: &NodeLeaseWire, wall: u64, read_ms: u64) -> MemberCap {
+    MemberCap {
+        generation: lease.generation.clone(),
+        capable: lease_capable(lease, wall),
+        format: lease_format(lease, wall),
+        read_ms,
+        expires_ms: lease.expires_ms,
+    }
+}
+
+/// The lowest session format among the live leases, and whether the leases were
+/// really read. A read that fails answers 0 with `false`: it fails closed, but
+/// says nothing about the leases, where a lease that advertises no format is a
+/// real 0.
+async fn lowest_lease_format(bucket: &Bucket, reads: &AtomicU64, lists: &AtomicU64) -> (u32, bool) {
+    let wall = now_ms();
+    lists.fetch_add(1, Ordering::Relaxed);
+    let Ok(listed) = bucket.list("nodes/").await else {
+        return (0, false);
+    };
+    let nodes: Vec<String> = listed
+        .iter()
+        .filter_map(|meta| {
+            meta.location
+                .as_ref()
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".json"))
+                .map(str::to_string)
+        })
+        .collect();
+    // The leases are read together, not one after the other: each read is a round
+    // trip.
+    let leases = nodes.iter().map(|node| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        load_lease_wire(bucket, node)
+    });
+    let mut lowest = u32::MAX;
+    let mut real = true;
+    for lease in futures_util::future::join_all(leases).await {
+        match lease {
+            Ok(Some(lease)) if lease.expires_ms > wall => {
+                lowest = lowest.min(lease_format(&lease, wall));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                lowest = 0;
+                real = false;
+            }
+        }
+    }
+    (lowest, real)
 }
 
 async fn load_lease_wire(bucket: &Bucket, node: &str) -> anyhow::Result<Option<NodeLeaseWire>> {
@@ -170,6 +401,12 @@ pub(crate) struct NodeLeaseWire {
     /// process with `CELLD_LAZY_BIRTH=off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<LeaseSessionWire>,
+    /// This node writes the claim marker at a first claim, and compares it at a
+    /// claim over a record that carries one. A lease without it belongs to a node
+    /// that leaves no marker; the fleet may rely on a marker only while every live
+    /// lease advertises this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) claim_marker: bool,
 }
 
 // A separate, versioned key keeps advisory samples out of the node-lease
@@ -275,6 +512,7 @@ impl NodeLeaseWire {
             draining: self.load.draining.unwrap_or(false),
             ingress_only: self.load.ingress_only.unwrap_or(false),
             registry_enforced: self.load.registry_enforced,
+            claim_marker: self.claim_marker,
             generation: self.generation,
         }
     }
@@ -305,6 +543,8 @@ struct NodeLeaseWireRaw {
     load: NodeLoadWire,
     #[serde(default)]
     session: Option<LeaseSessionWire>,
+    #[serde(default)]
+    claim_marker: bool,
 }
 
 impl From<NodeLeaseWireRaw> for NodeLeaseWire {
@@ -325,6 +565,7 @@ impl From<NodeLeaseWireRaw> for NodeLeaseWire {
             log: raw.log,
             load: raw.load,
             session: raw.session,
+            claim_marker: raw.claim_marker,
         }
     }
 }
@@ -518,6 +759,173 @@ pub(crate) const LOST_RECORD_RECHECK_MS: u64 = 10_000;
 /// How long the answer to "may a `Grant` be appended" holds.
 const MARKS_GATE_MS: u64 = 5_000;
 
+/// How old the answer about the leases may be when a session grants an id. Shorter
+/// than the judging cache: an older build whose lease appeared since must close
+/// the grant gate within a second, while one read still serves every id granted
+/// in that second.
+const GRANT_LEASES_MAX_AGE_MS: u64 = 1_000;
+
+/// How long one read of every live lease may take. A read that takes longer
+/// publishes format 0, so the callers waiting on it decline.
+const RECORDS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a caller that needs a read that began after it arrived waits for
+/// it: the read in flight when it arrived, and then its own.
+const RECORDS_FRESH_WAIT_MS: u64 = 6_000;
+
+/// The reads of one gate of leases (the records gate, the marks gate). They run
+/// in tasks of their own, one at a time, so a caller that is cancelled or gives
+/// up does not take its read with it. `A` is what a read answers.
+struct GateReads<A> {
+    /// The newest answer and when its read began. The kept answer that a caller
+    /// takes without a read of its own.
+    gate: Arc<std::sync::Mutex<(u64, A)>>,
+    /// How many reads have begun.
+    started: AtomicU64,
+    /// The number of the last read that published.
+    done: tokio::sync::watch::Sender<u64>,
+    /// Decides which read a caller joins or starts.
+    start: std::sync::Mutex<()>,
+    /// The answers of the last few reads, by number. A caller that waited for
+    /// read N takes N's answer, not whatever a later read has since written to
+    /// the shared gate: reads run one at a time, so a later one can publish
+    /// before the caller is scheduled, and it may have failed. The flag says
+    /// whether the read really observed the leases: a read that failed or timed
+    /// out answers no, but says nothing about the leases.
+    recent: std::sync::Mutex<std::collections::VecDeque<(u64, u64, A, bool)>>,
+}
+
+/// How many published reads are kept for the callers that waited for them.
+const RECORDS_RECENT_KEPT: usize = 16;
+
+impl<A: Clone> GateReads<A> {
+    fn new(gate: Arc<std::sync::Mutex<(u64, A)>>) -> Self {
+        Self {
+            gate,
+            started: AtomicU64::new(0),
+            done: tokio::sync::watch::channel(0).0,
+            start: std::sync::Mutex::new(()),
+            recent: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Publish read `seq`: its answer to the gate and the ring, then its number.
+    /// `real` is false for a read that failed or ran past its bound.
+    fn publish(&self, seq: u64, began: u64, answer: A, real: bool) {
+        *self.gate.lock().unwrap() = (began, answer.clone());
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if recent.len() == RECORDS_RECENT_KEPT {
+                recent.pop_front();
+            }
+            recent.push_back((seq, began, answer, real));
+        }
+        self.done.send_replace(seq);
+    }
+
+    /// The `(began, answer)` of read `seq`, or of the newest read when it has
+    /// left the ring (only a caller that was not scheduled for sixteen reads).
+    ///
+    /// A later read that really observed the leases and said no beats the answer
+    /// of `seq`: `overrule` folds each such answer into it. A later read that
+    /// failed is not folded in, it says nothing about the leases.
+    fn answer_of(&self, seq: u64, overrule: impl Fn(&mut A, &A)) -> (u64, A) {
+        let recent = self.recent.lock().unwrap();
+        let Some((_, began, own, _)) = recent.iter().find(|(number, ..)| *number == seq) else {
+            return self.gate.lock().unwrap().clone();
+        };
+        let mut answer = own.clone();
+        for (_, _, later, _) in recent
+            .iter()
+            .filter(|(number, _, _, real)| *number > seq && *real)
+        {
+            overrule(&mut answer, later);
+        }
+        (*began, answer)
+    }
+
+    /// Answer a caller from the kept answer, or from a read: the one in flight,
+    /// or one that `begin` starts in a task of its own. `fresh` takes only a read
+    /// that began after the caller arrived. `judge` turns the answer of the read
+    /// the caller waited for, with when it began, into the caller's answer, or
+    /// `None` when that read does not answer the caller's question (another
+    /// ensemble), and the caller waits for the next. `None` also when the
+    /// caller's bound of `wait_ms` runs out first: the caller declines.
+    async fn ask<R>(
+        &self,
+        fresh: bool,
+        wait_ms: u64,
+        kept: impl Fn() -> Option<R>,
+        begin: impl Fn(u64),
+        overrule: impl Fn(&mut A, &A),
+        judge: impl Fn(u64, A) -> Option<R>,
+    ) -> Option<R> {
+        let arrival_seq = self.started.load(Ordering::SeqCst);
+        if let Some(answer) = kept() {
+            return Some(answer);
+        }
+        let deadline = crate::asyncrt::mono_ms() + wait_ms;
+        let mut done = self.done.subscribe();
+        loop {
+            // The read this caller needs: one that began after it arrived if it
+            // must be fresh, any that is in flight otherwise; started now when
+            // there is none.
+            let (target, needed) = {
+                let _start = self.start.lock().unwrap();
+                let started = self.started.load(Ordering::SeqCst);
+                let in_flight = started > *done.borrow();
+                if fresh && started > arrival_seq {
+                    (arrival_seq + 1, true)
+                } else if in_flight {
+                    (started, !fresh)
+                } else if let Some(answer) = kept() {
+                    return Some(answer);
+                } else {
+                    self.started.store(started + 1, Ordering::SeqCst);
+                    begin(started + 1);
+                    (started + 1, true)
+                }
+            };
+            let wait = deadline.saturating_sub(crate::asyncrt::mono_ms());
+            let finished = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(wait),
+                done.wait_for(|finished| *finished >= target),
+            )
+            .await;
+            if !matches!(finished, Ok(Ok(_))) {
+                return None;
+            }
+            if needed {
+                let (began, answer) = self.answer_of(target, &overrule);
+                if let Some(answer) = judge(began, answer) {
+                    return Some(answer);
+                }
+            }
+        }
+    }
+}
+
+/// What a read of the members' leases answers for the marks gate.
+#[derive(Clone, Default)]
+struct MarksAnswer {
+    /// Every member is live and advertises the format.
+    allowed: bool,
+    /// The members the read was for.
+    ensemble: Vec<String>,
+    /// The soonest expiry of the leases it saw: the answer is not kept past it.
+    soonest: u64,
+}
+
+/// How long a caller of the marks gate waits for a read of the members' leases:
+/// the bound of the read itself and a margin. Past it the caller declines.
+const MARKS_WAIT_MS: u64 = RECORDS_READ_TIMEOUT.as_millis() as u64 + 500;
+
+/// The answer is read again in the background when it is this old, so that a grant
+/// finds one younger than [`GRANT_LEASES_MAX_AGE_MS`]; and for this long after the
+/// last grant was asked.
+const GRANT_GATE_REFRESH_AFTER_MS: u64 = 300;
+const GRANT_GATE_KEEP_WARM_MS: u64 = 2_000;
+
 /// How long a record waits for the fleet proof of its `Grant`
 /// (`CELLD_LAZY_BIRTH_PROOF_WAIT_MS`, 10 s by default).
 /// The longest a request in `shadow` waits for the proof of a grant.
@@ -575,10 +983,28 @@ pub struct BucketOwnership {
     gate_hold: &'static crate::registry_seed::GateHold,
     /// The first-form record that the next conditional write of a cell carries.
     pub(crate) k5: crate::session_reader::K5Plans,
+    /// The epoch at which the reader rules said a cell is claimed.
+    pub(crate) expected: crate::session_reader::Expected,
+    /// The record the claim path last read of each cell, which its replacement
+    /// carries the two fields of the claim marker from.
+    seen_records: SeenRecords,
+    /// The claim marker's nonce of each cell that this process confirmed, so that
+    /// the wake of a cell whose record still says `claim` does not read the marker
+    /// again. A marker never changes, so a hit is safe; a miss costs one read.
+    confirmed_claims: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The cells whose backfill failed and was logged, so each is logged once.
+    backfill_failed: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The latest shared fleet sample's verdict on the claim marker: the instant
+    /// the sample was taken (wall milliseconds) and whether every live lease in it
+    /// writes the marker. See [`Self::skips_reads_of_fresh_id`].
+    marker_fleet: std::sync::Mutex<(u64, bool)>,
     /// Whether the leases of an ensemble carry the capability, and when that was
     /// read, for which members: at most every [`MARKS_GATE_MS`]. Liveness is not
     /// cached; see `ensemble_live`.
-    marks_gate: std::sync::Mutex<(u64, bool, Vec<String>, u64)>,
+    marks_gate: Arc<std::sync::Mutex<(u64, MarksAnswer)>>,
+    /// The reads of the marks gate: one at a time, in a task of their own with a
+    /// bound, so a stalled read declines its callers and never queues them.
+    marks: Arc<GateReads<MarksAnswer>>,
     /// Whether the node log has an installed ensemble that proves marks now: the
     /// state the ship loop proves with. Set once by the process that owns the log;
     /// without it the stored log record alone decides.
@@ -587,16 +1013,34 @@ pub struct BucketOwnership {
     /// generation (the identity of the lease), whether it can read marks, when
     /// it was read and when it expires. Consulted at ship time; never filled
     /// there.
-    member_caps: std::sync::Mutex<std::collections::HashMap<String, MemberCap>>,
+    member_caps: Arc<std::sync::Mutex<std::collections::HashMap<String, MemberCap>>>,
+    /// When (monotonic ms, 0 for never) the answers of the members were last
+    /// needed: by a grant that asked whether its ensemble can prove a mark, or by
+    /// a round of the ship loop that had marks to carry. The refresh reads only
+    /// while that is recent or a mark waits.
+    cap_need: std::sync::atomic::AtomicU64,
     /// The members of rounds that the ship loop asked about, so that the refresh
     /// reads their leases too.
     wanted_members: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// A pause before each lease read, so a test can make the reads slow.
     #[cfg(test)]
     lease_read_delay: std::sync::Mutex<std::time::Duration>,
+    /// The same before the read of a session chunk on the claim path.
+    #[cfg(test)]
+    chunk_read_delay: std::sync::Mutex<std::time::Duration>,
     /// The same for the capability of every live lease, for the records that an
     /// older build would misread.
-    records_gate: std::sync::Mutex<(u64, bool)>,
+    /// The lowest session format among the live leases, with the time it was read.
+    records_gate: Arc<std::sync::Mutex<(u64, u32)>>,
+    /// The reads of the records gate.
+    records: Arc<GateReads<u32>>,
+    /// How many lists and lease reads the gates made, for the tests of the single
+    /// flight.
+    lease_reads: Arc<AtomicU64>,
+    lease_lists: Arc<AtomicU64>,
+    /// When a session last asked whether it may grant, for the refresh that keeps
+    /// the answer warm. 0: never.
+    last_grant_ask: std::sync::atomic::AtomicU64,
 }
 
 /// How often the fleet directory answered a claim guard, by its answer and by
@@ -830,6 +1274,8 @@ impl BucketOwnership {
         node: String,
         probe_public_key: String,
     ) -> Self {
+        let marks_gate = Arc::new(std::sync::Mutex::new((0, MarksAnswer::default())));
+        let records_gate = Arc::new(std::sync::Mutex::new((0, 0)));
         Self {
             bucket,
             lease_bucket,
@@ -847,13 +1293,26 @@ impl BucketOwnership {
             registry_answers: RegistryAnswers::default(),
             gate_hold: crate::registry_seed::hold(),
             k5: crate::session_reader::K5Plans::default(),
-            marks_gate: std::sync::Mutex::new((0, false, Vec::new(), 0)),
+            expected: crate::session_reader::Expected::default(),
+            seen_records: SeenRecords::default(),
+            confirmed_claims: std::sync::Mutex::default(),
+            backfill_failed: std::sync::Mutex::default(),
+            marker_fleet: std::sync::Mutex::new((0, false)),
+            marks_gate: marks_gate.clone(),
+            marks: Arc::new(GateReads::new(marks_gate)),
             ensemble_live: std::sync::OnceLock::new(),
-            member_caps: std::sync::Mutex::default(),
+            member_caps: Arc::default(),
+            cap_need: std::sync::atomic::AtomicU64::new(0),
             wanted_members: std::sync::Mutex::default(),
             #[cfg(test)]
             lease_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
-            records_gate: std::sync::Mutex::new((0, false)),
+            #[cfg(test)]
+            chunk_read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
+            records_gate: records_gate.clone(),
+            records: Arc::new(GateReads::new(records_gate)),
+            lease_reads: Arc::new(AtomicU64::new(0)),
+            lease_lists: Arc::new(AtomicU64::new(0)),
+            last_grant_ask: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -957,6 +1416,9 @@ impl BucketOwnership {
             nonce: owner.nonce,
             over: owner.over,
             leave: owner.leave,
+            birth: owner.birth,
+            claim: owner.claim,
+            marked: owner.marked,
         };
         let record = OwnerRecord {
             node: (!owner.node.is_empty()).then_some(owner.node),
@@ -967,11 +1429,288 @@ impl BucketOwnership {
         Ok(Some((record, form)))
     }
 
-    /// Whether the bucket holds any LTX for `cell`. LTX exists only under an
-    /// epoch that a claim opened, and the claim writes the ownership record
-    /// first, so LTX proves that a record existed before the listing.
-    pub async fn ltx_exists(&self, cell: &str) -> anyhow::Result<bool> {
-        self.bucket.list_any(&format!("cells/{cell}/ltx")).await
+    /// What the bucket holds under `cells/<cell>/ltx/`: nothing, the claim marker
+    /// only, or LTX. LTX exists only under an epoch that a claim opened, and the
+    /// claim writes the ownership record first, so LTX proves that a record
+    /// existed before the listing. So does the marker, which a first claim
+    /// writes after its record. One listing of at most two objects answers: the
+    /// marker sorts before every epoch prefix, and the first other object ends it.
+    pub async fn ltx_listing(&self, cell: &str) -> anyhow::Result<Listing> {
+        // The first object that is not the marker answers, so a cell with LTX
+        // takes one name of the listing, as it did before the marker.
+        let names = self
+            .bucket
+            .list_names(&format!("cells/{cell}/ltx"), 2, |name| {
+                name != claim_marker::MARKER_NAME
+            })
+            .await?;
+        Ok(Listing::classify(names.iter().map(String::as_str)))
+    }
+
+    fn marker_key(cell: &str) -> String {
+        format!("cells/{cell}/ltx/{}", claim_marker::MARKER_NAME)
+    }
+
+    /// The create-only write of the marker. `true`: it applied.
+    async fn write_marker(&self, cell: &str, nonce: &str, epoch: u64) -> anyhow::Result<bool> {
+        let body = serde_json::to_vec(&MarkerWire {
+            v: 1,
+            nonce,
+            node: &self.node,
+            epoch,
+        })?;
+        Ok(self
+            .bucket
+            .put_cas(&Self::marker_key(cell), body, None)
+            .await?
+            .is_some())
+    }
+
+    fn remember_claim(&self, cell: &str, nonce: &str) {
+        let mut confirmed = self.confirmed_claims.lock().unwrap();
+        if confirmed.len() >= CONFIRMED_CLAIMS_CAP {
+            confirmed.clear();
+        }
+        confirmed.insert(cell.to_string(), nonce.to_string());
+    }
+
+    fn claim_confirmed(&self, cell: &str, nonce: &str) -> bool {
+        self.confirmed_claims
+            .lock()
+            .unwrap()
+            .get(cell)
+            .is_some_and(|confirmed| confirmed == nonce)
+    }
+
+    /// Compare the marker with the nonce of a record's claim. An absent marker is
+    /// written with that nonce, create-only: the claimer of the record stopped
+    /// between its two writes. A failed read or write is an error; the claim is
+    /// then settled by a read, and the check runs again. A claim that this
+    /// process confirmed before is not read again.
+    pub(crate) async fn confirm_marker(
+        &self,
+        cell: &str,
+        nonce: &str,
+        epoch: u64,
+    ) -> anyhow::Result<MarkerCheck> {
+        if self.claim_confirmed(cell, nonce) {
+            return Ok(MarkerCheck::Proven);
+        }
+        crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Read);
+        let read = self.read_marker(&Self::marker_key(cell)).await?;
+        let proven = match claim_marker::confirm(nonce, &read) {
+            claim_marker::Confirm::Proven => true,
+            claim_marker::Confirm::Refuse => false,
+            // `confirm` reads a marker that is there or is not; only the write that
+            // follows can be unsettled, and it is handled there.
+            claim_marker::Confirm::Unsettled => unreachable!("confirm never says so"),
+            claim_marker::Confirm::Finish => {
+                let applied = self.write_marker(cell, nonce, epoch).await?;
+                let after = if applied {
+                    claim_marker::MarkerRead::Absent
+                } else {
+                    self.read_marker(&Self::marker_key(cell)).await?
+                };
+                let finished = claim_marker::finished(nonce, applied, &after);
+                if finished == claim_marker::Confirm::Unsettled {
+                    anyhow::bail!(
+                        "the write of the claim marker of {cell} was rejected and it is absent"
+                    );
+                }
+                let proven = finished == claim_marker::Confirm::Proven;
+                if proven && applied {
+                    crate::storage_counters::marker_event(
+                        crate::storage_counters::MarkerEvent::Finished,
+                    );
+                }
+                proven
+            }
+        };
+        if proven {
+            self.remember_claim(cell, nonce);
+        }
+        Ok(if proven {
+            MarkerCheck::Proven
+        } else {
+            MarkerCheck::Refused
+        })
+    }
+
+    /// The marker of a first claim, written right after its record. The marker
+    /// holds the nonce, or the claim is refused: another claim wrote it.
+    async fn write_claim_marker(
+        &self,
+        cell: &str,
+        nonce: &str,
+        epoch: u64,
+    ) -> anyhow::Result<MarkerCheck> {
+        let applied = self.write_marker(cell, nonce, epoch).await?;
+        let after = if applied {
+            claim_marker::MarkerRead::Absent
+        } else {
+            self.read_marker(&Self::marker_key(cell)).await?
+        };
+        match claim_marker::finished(nonce, applied, &after) {
+            claim_marker::Confirm::Proven => {}
+            claim_marker::Confirm::Unsettled => {
+                anyhow::bail!(
+                    "the write of the claim marker of {cell} was rejected and it is absent"
+                )
+            }
+            _ => return Ok(MarkerCheck::Refused),
+        }
+        if applied {
+            crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Written);
+        }
+        self.remember_claim(cell, nonce);
+        Ok(MarkerCheck::Proven)
+    }
+
+    /// The marker for a record that names neither field, which an older binary
+    /// wrote. What is there already is fine: any marker is a trace of a claim. A
+    /// rejected write is not "it exists" until a read shows an object.
+    async fn backfill_marker(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let applied = self
+            .write_marker(cell, &crate::session_reader::new_nonce(), epoch)
+            .await?;
+        if applied {
+            crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Backfilled);
+        } else if self.read_marker(&Self::marker_key(cell)).await?
+            == claim_marker::MarkerRead::Absent
+        {
+            anyhow::bail!(
+                "the backfill of the claim marker of {cell} was rejected and it is absent"
+            );
+        }
+        Ok(())
+    }
+
+    /// The backfill of a claim over an existing, working cell, which must not stop
+    /// the cell: a failure, or one that outlasts the bound of a step, goes on
+    /// without `marked`, and the next claim tries again. Logged once for each cell.
+    async fn backfill_or_go_on(&self, cell: &str, epoch: u64) -> bool {
+        let done = crate::asyncrt::timeout(
+            crate::session_reader::taker_step_wait(),
+            self.backfill_marker(cell, epoch),
+        )
+        .await;
+        let error = match done {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => "it did not finish in time".to_owned(),
+        };
+        crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::BackfillFailed);
+        let first = {
+            let mut failed = self.backfill_failed.lock().unwrap();
+            if failed.len() >= CONFIRMED_CLAIMS_CAP {
+                failed.clear();
+            }
+            failed.insert(cell.to_owned())
+        };
+        if first {
+            eprintln!(
+                "celld could not write the claim marker of {cell}: {error}; the cell goes on \
+                 without it and the next claim tries again"
+            );
+        }
+        false
+    }
+
+    /// The fleet sample's verdict: at `view_ms`, every live lease writes the marker
+    /// (`open`). A sample that could not be read is `open = false`. The answer is
+    /// the verdict that was in force before.
+    pub fn set_marker_fleet(&self, view_ms: u64, open: bool) -> bool {
+        std::mem::replace(&mut *self.marker_fleet.lock().unwrap(), (view_ms, open)).1
+    }
+
+    /// Whether the latest sample is at most [`MARKER_FLEET_MAX_AGE_MS`] old and
+    /// shows the marker on every live lease.
+    fn marker_fleet_open(&self, now_ms: u64) -> bool {
+        let (view_ms, open) = *self.marker_fleet.lock().unwrap();
+        open && now_ms.saturating_sub(view_ms) <= MARKER_FLEET_MAX_AGE_MS
+    }
+
+    /// Whether the claim of this cell skips the read of its record and the listing
+    /// of its `ltx/` prefix: an id that `newUniqueId` drew in this process less than
+    /// five seconds ago, claimed for the first time, while every live lease writes
+    /// the marker. The id has 128 random bits, so no record can be there but one
+    /// that a claim made in those seconds wrote, and that claim left a marker that
+    /// ours loses against; the create-only write of the record takes the place of
+    /// the read. The id is taken, so a create that was rejected goes the ordinary
+    /// way.
+    ///
+    /// One case is accepted: an older node joins the fleet, claims the id and loses
+    /// its record, all within one sample. Without a recent sample, or with an older
+    /// lease live, the claim reads and lists as it always did. A tagged id has its
+    /// own rules.
+    pub(crate) fn skips_reads_of_fresh_id(&self, cell: &str) -> bool {
+        if crate::session::id_tag_of_scope(cell).is_some() {
+            return false;
+        }
+        let Some(id) = cell
+            .rsplit_once(':')
+            .and_then(|(_, id)| crate::engine_api::decode_durable_object_id(id))
+        else {
+            return false;
+        };
+        if !self.marker_fleet_open(now_ms()) {
+            return false;
+        }
+        let skipped = crate::fresh_ids::take(&id, crate::asyncrt::mono_ms());
+        if skipped {
+            crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Skipped);
+        }
+        skipped
+    }
+
+    /// The session's chunk is the trace of the claim of this record, so the claim
+    /// over it needs no marker.
+    pub(crate) fn note_proof(&self, cell: &str, etag: &str) {
+        self.seen_records.note_proof(cell, etag);
+    }
+
+    async fn read_marker(&self, key: &str) -> anyhow::Result<claim_marker::MarkerRead> {
+        Ok(
+            match load_json::<MarkerWireOwned>(&self.bucket, key).await? {
+                None => claim_marker::MarkerRead::Absent,
+                Some((marker, _)) => claim_marker::MarkerRead::Holds(marker.nonce),
+            },
+        )
+    }
+
+    /// Remember what the claim path read of a record, for the write that
+    /// replaces it.
+    pub(crate) fn note_record_read(
+        &self,
+        cell: &str,
+        record: &OwnerRecord,
+        form: &OwnerForm,
+        confirmed: bool,
+    ) {
+        self.seen_records.set(
+            cell,
+            SeenRecord {
+                etag: record.etag.clone(),
+                epoch: record.epoch,
+                marks: form.marks(),
+                confirmed,
+                proven: false,
+                birth: form.birth,
+                read_ms: crate::asyncrt::mono_ms(),
+            },
+        );
+    }
+
+    /// The refusal of a cell whose marker names another claim: held and logged
+    /// like any lost record.
+    pub(crate) fn refuse_marker(&self, cell: &str) {
+        eprintln!(
+            "celld ownership record lost: {cell}: the claim marker holds another claim; \
+             refusing the cell for {} s. See the ownership record repair in docs/guarantees.md.",
+            LOST_RECORD_RECHECK_MS / 1_000
+        );
+        crate::storage_counters::marker_event(crate::storage_counters::MarkerEvent::Refused);
+        self.hold_lost_record(cell, crate::asyncrt::mono_ms());
     }
 
     /// What the fleet directory says about `cell`, or `None` on a node without
@@ -1003,10 +1742,18 @@ impl BucketOwnership {
         let slot = registry.shadow_slot()?;
         let (verdict, arrived) = tokio::sync::oneshot::channel::<ShadowVerdict>();
         let (this, cell) = (self.clone(), cell.to_owned());
+        let spawned = crate::asyncrt::mono_us();
         crate::asyncrt::spawn(async move {
             let _slot = slot;
+            registry
+                .counters
+                .shadow_start_delay_us
+                .record(crate::asyncrt::mono_us().saturating_sub(spawned));
             let result = registry
-                .lookup(&crate::registry_objects::key_of(&cell))
+                .lookup_as(
+                    &crate::registry_objects::key_of(&cell),
+                    crate::registry::LookupKind::Shadow,
+                )
                 .await;
             tracing::debug!(
                 gets = result.gets,
@@ -1445,8 +2192,8 @@ impl BucketOwnership {
     /// keeps naming whoever it names, and nothing was lost.
     pub async fn release_owner(&self, cell: &str, epoch: u64) -> anyhow::Result<CasOutcome> {
         self.gate_hold.wait().await;
-        let Some(current) = self
-            .resolve_owner(cell, RecordReader::Release { epoch })
+        let Some((current, form)) = self
+            .resolve_owner_form(cell, RecordReader::Release { epoch })
             .await?
         else {
             return Ok(CasOutcome::Rejected);
@@ -1469,6 +2216,10 @@ impl BucketOwnership {
         }
         let key = format!("cells/{cell}/own.json");
         let by = crate::session::current().map(|session| session.tag());
+        // A release writes the fields it read. It never promotes: this process
+        // may not have seen the marker, as after a preserved restart that resumed
+        // a cell that an older binary claimed.
+        let marks = claim_marker::copied(&form.marks());
         let body = serde_json::to_vec(&OwnerWire {
             node: "",
             epoch,
@@ -1476,6 +2227,9 @@ impl BucketOwnership {
             nonce: None,
             over: &[],
             leave: None,
+            birth: false,
+            claim: marks.claim.as_deref(),
+            marked: marks.marked,
         })?;
         match self.bucket.put_cas(&key, body, Some(&current.etag)).await? {
             Some(_) => Ok(CasOutcome::Applied),
@@ -1516,6 +2270,8 @@ impl BucketOwnership {
         }
         // Only `by` changes: the nonce and the nonces it replaced, or the leave
         // nonce, stay, so a reader still judges the record as the form it is.
+        // The two fields of the claim marker stay as they were read.
+        let marks = claim_marker::copied(&form.marks());
         let body = serde_json::to_vec(&OwnerWire {
             node: &self.node,
             epoch,
@@ -1523,6 +2279,9 @@ impl BucketOwnership {
             nonce: form.nonce.as_deref(),
             over: &form.over,
             leave: form.leave.as_deref(),
+            birth: form.birth,
+            claim: marks.claim.as_deref(),
+            marked: marks.marked,
         })?;
         match self.bucket.put_cas(&key, body, Some(&current.etag)).await {
             Ok(applied) => Ok(applied.is_some()),
@@ -1531,6 +2290,71 @@ impl BucketOwnership {
                 .await?
                 .is_some_and(|record| names(&record, to))),
         }
+    }
+
+    /// This node's name.
+    pub(crate) fn node_name(&self) -> &str {
+        &self.node
+    }
+
+    /// The pause a test put before the reads of the claim path.
+    #[cfg(test)]
+    pub(crate) fn read_delay(&self) -> std::time::Duration {
+        *self.chunk_read_delay.lock().unwrap()
+    }
+
+    /// B1, the conditions under which this session may grant an id, read at the
+    /// moment a request first asks for it: the ensemble is open and proves marks,
+    /// and every live lease advertises the format, so the record about to be
+    /// written is read by every live node.
+    ///
+    /// The answer about the leases is at most [`GRANT_LEASES_MAX_AGE_MS`] old (one
+    /// second). While grants are being asked it is kept that fresh in the
+    /// background ([`Self::refresh_grant_gate`]), and the grant reads only that
+    /// answer: if it is older than the bound the grant is not made (the id takes
+    /// the standard path), and never waits on the store. After an idle spell, when
+    /// nothing keeps the answer warm, the first grant reads the leases itself, once.
+    pub(crate) async fn may_grant(&self) -> bool {
+        let now = crate::asyncrt::mono_ms().max(1);
+        let before = self
+            .last_grant_ask
+            .swap(now, std::sync::atomic::Ordering::Relaxed);
+        if !self.marks_allowed().await {
+            return false;
+        }
+        let warm = before != 0 && now.saturating_sub(before) <= GRANT_GATE_KEEP_WARM_MS;
+        if warm {
+            // The age is measured now, after the wait above, not at the ask.
+            let now = crate::asyncrt::mono_ms();
+            let gate = *self.records_gate.lock().unwrap();
+            return gate.0 != 0
+                && now.saturating_sub(gate.0) < GRANT_LEASES_MAX_AGE_MS
+                && gate.1 >= BIRTH_FORMAT;
+        }
+        self.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS)
+            .await
+    }
+
+    /// Keep the answer that a grant reads fresh while grants are being asked: a
+    /// request that finds it older than [`GRANT_LEASES_MAX_AGE_MS`] reads the
+    /// leases itself, a list and one read for each node, which is two round trips
+    /// on the first response of a minted agent. Run every few hundred milliseconds
+    /// by the task that refreshes the members, off the request path. It reads
+    /// nothing when no grant was asked for in the last two seconds, so an idle node
+    /// pays nothing, and the bound of the answer does not change.
+    pub async fn refresh_grant_gate(&self) {
+        let now = crate::asyncrt::mono_ms();
+        let asked = self
+            .last_grant_ask
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if asked == 0 || now.saturating_sub(asked) > GRANT_GATE_KEEP_WARM_MS {
+            return;
+        }
+        let read_at = self.records_gate.lock().unwrap().0;
+        if read_at != 0 && now.saturating_sub(read_at) < GRANT_GATE_REFRESH_AFTER_MS {
+            return;
+        }
+        let _ = self.all_leases_at(BIRTH_FORMAT, 0).await;
     }
 
     /// Whether a `Grant` may be appended now: the node log is open with an
@@ -1555,13 +2379,20 @@ impl BucketOwnership {
     /// lease answers for the very process that the round goes to (the lease's
     /// generation is the member's), `None` when any member has no fresh answer or
     /// another process holds its name now. Reads nothing: the answers come from
-    /// [`Self::refresh_member_capability`], which runs off the ship path.
-    pub fn members_cached_capable(&self, members: &[(String, String)]) -> Option<bool> {
+    /// [`Self::refresh_member_capability`] and from the read that decides a grant
+    /// ([`Self::start_marks_read`]), which both run off the ship path. A round that
+    /// finds none after an idle spell goes without its marks, and whoever queued
+    /// one asks again, as a grant does.
+    ///
+    /// The members must advertise at least `min_format`.
+    pub fn members_cached_at(&self, members: &[(String, String)], min_format: u32) -> Option<bool> {
         {
             let mut wanted = self.wanted_members.lock().unwrap();
             wanted.extend(members.iter().map(|(node, _)| node.clone()));
         }
         let now = crate::asyncrt::mono_ms();
+        self.cap_need
+            .store(now.max(1), std::sync::atomic::Ordering::Relaxed);
         let wall = now_ms();
         let caps = self.member_caps.lock().unwrap();
         let mut all_capable = true;
@@ -1573,7 +2404,7 @@ impl BucketOwnership {
             {
                 return None;
             }
-            all_capable &= cap.capable;
+            all_capable &= cap.format >= min_format && cap.capable;
         }
         Some(all_capable)
     }
@@ -1582,7 +2413,24 @@ impl BucketOwnership {
     /// asked about, together, each under a bound, and keep what they say. Run
     /// periodically by a task of its own, so the ship loop never waits on the
     /// bucket for it.
+    ///
+    /// It reads only while the answers are wanted: a grant asked within
+    /// [`MEMBER_CAP_KEEP_WARM_MS`], a round that had marks to carry, or a mark that
+    /// waits now. A node that grants nothing reads nothing. A grant after an idle
+    /// spell needs no read of this task: the read that decides it
+    /// ([`Self::start_marks_read`]) leaves the members' answers here, as fresh as
+    /// it is itself.
     pub async fn refresh_member_capability(&self) {
+        self.refresh_member_capability_for(crate::session::marks_pending())
+            .await;
+    }
+
+    /// [`Self::refresh_member_capability`], told whether a mark waits.
+    async fn refresh_member_capability_for(&self, mark_waiting: bool) {
+        let need = self.cap_need.load(std::sync::atomic::Ordering::Relaxed);
+        if !member_caps_wanted(need, crate::asyncrt::mono_ms(), mark_waiting) {
+            return;
+        }
         let mut nodes: std::collections::BTreeSet<String> =
             self.wanted_members.lock().unwrap().clone();
         if let Some(log) = &self.own_log.lock().unwrap().1 {
@@ -1604,15 +2452,7 @@ impl BucketOwnership {
             let mut caps = self.member_caps.lock().unwrap();
             match read {
                 Ok(Ok(Some(lease))) => {
-                    caps.insert(
-                        node,
-                        MemberCap {
-                            generation: lease.generation.clone(),
-                            capable: lease_capable(&lease, wall),
-                            read_ms: crate::asyncrt::mono_ms(),
-                            expires_ms: lease.expires_ms,
-                        },
-                    );
+                    caps.insert(node, member_cap(&lease, wall, crate::asyncrt::mono_ms()));
                 }
                 // A lease that is gone, or a read that failed or timed out, leaves
                 // no fresh answer: what was kept goes stale.
@@ -1628,46 +2468,127 @@ impl BucketOwnership {
     /// format, so that a round to them may carry marks. Asked when a grant is
     /// made and again when a round is shipped. The answer is kept for a few
     /// seconds for the same members, never past the soonest expiry it saw.
+    ///
+    /// The leases are read by the same machinery as the records gate (see
+    /// [`Self::all_leases_at`]): a task of its own, one read at a time, with a
+    /// bound of [`RECORDS_READ_TIMEOUT`]. A caller waits for the read for at most
+    /// [`MARKS_WAIT_MS`]. A read that fails, runs past its bound, or is not
+    /// finished by then declines the caller: nothing is granted on it, and no
+    /// caller queues behind another's read.
     pub async fn members_read_marks(&self, ensemble: &[String]) -> bool {
         if ensemble.is_empty() {
             return false;
         }
+        self.cap_need.store(
+            crate::asyncrt::mono_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let ensemble = ensemble.to_vec();
-        let now = crate::asyncrt::mono_ms();
-        {
+        let kept = || {
+            let now = crate::asyncrt::mono_ms();
             let gate = self.marks_gate.lock().unwrap();
-            if gate.0 != 0
+            (gate.0 != 0
                 && now.saturating_sub(gate.0) < MARKS_GATE_MS
-                && gate.2 == ensemble
-                && now_ms() < gate.3
-            {
-                return gate.1;
+                && gate.1.ensemble == ensemble
+                && now_ms() < gate.1.soonest)
+                .then_some(gate.1.allowed)
+        };
+        let judge = |began: u64, answer: MarksAnswer| {
+            // A read for other members says nothing about these.
+            (answer.ensemble == ensemble).then(|| {
+                answer.allowed
+                    && crate::asyncrt::mono_ms().saturating_sub(began) < MARKS_GATE_MS
+                    && now_ms() < answer.soonest
+            })
+        };
+        // A newer read that really found a member wanting beats an older yes.
+        let overrule = |own: &mut MarksAnswer, later: &MarksAnswer| {
+            if later.ensemble == own.ensemble && !later.allowed {
+                own.allowed = false;
             }
-        }
-        // Every member must advertise the format and be live. The answer is kept
-        // for a few seconds, but never past the soonest expiry it saw.
-        let wall = now_ms();
-        let mut allowed = true;
-        let mut soonest = u64::MAX;
-        // The members' leases are read together, not one after the other.
-        let reads = ensemble.iter().map(|member| async move {
-            #[cfg(test)]
-            {
-                let delay = *self.lease_read_delay.lock().unwrap();
-                crate::asyncrt::sleep(delay).await;
-            }
-            load_lease_wire(&self.bucket, member).await
-        });
-        for lease in futures_util::future::join_all(reads).await {
-            match lease {
-                Ok(Some(lease)) if lease_capable(&lease, wall) => {
-                    soonest = soonest.min(lease.expires_ms);
-                }
-                _ => allowed = false,
-            }
-        }
-        *self.marks_gate.lock().unwrap() = (now.max(1), allowed, ensemble, soonest);
-        allowed
+        };
+        self.marks
+            .ask(
+                false,
+                MARKS_WAIT_MS,
+                kept,
+                |seq| self.start_marks_read(seq, ensemble.clone()),
+                overrule,
+                judge,
+            )
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Begin read number `seq` of the marks gate, for `ensemble`, in a task of its
+    /// own. Every member must advertise the format and be live. The answer is
+    /// kept for a few seconds, but never past the soonest expiry it saw.
+    fn start_marks_read(&self, seq: u64, ensemble: Vec<String>) {
+        let (bucket, marks, reads, caps) = (
+            self.bucket.clone(),
+            self.marks.clone(),
+            self.lease_reads.clone(),
+            self.member_caps.clone(),
+        );
+        #[cfg(test)]
+        let delay = *self.lease_read_delay.lock().unwrap();
+        crate::asyncrt::spawn(async move {
+            let began = crate::asyncrt::mono_ms().max(1);
+            let wall = now_ms();
+            // The members' leases are read together, not one after the other.
+            let read = async {
+                let leases = ensemble.iter().map(|member| {
+                    let (bucket, reads) = (&bucket, &reads);
+                    async move {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        // A test makes the read slow here.
+                        #[cfg(test)]
+                        crate::asyncrt::sleep(delay).await;
+                        load_lease_wire(bucket, member).await
+                    }
+                });
+                futures_util::future::join_all(leases).await
+            };
+            let (allowed, soonest, real) =
+                match crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read).await {
+                    Ok(leases) => {
+                        let (mut allowed, mut soonest, mut real) = (true, u64::MAX, true);
+                        for (member, lease) in ensemble.iter().zip(leases) {
+                            // The answers that these reads gave are what the ship
+                            // loop needs for the round that carries the mark, so
+                            // the members' leases are not read a second time for it.
+                            if let Ok(Some(lease)) = &lease {
+                                caps.lock()
+                                    .unwrap()
+                                    .insert(member.clone(), member_cap(lease, wall, began));
+                            }
+                            match lease {
+                                Ok(Some(lease)) if lease_capable(&lease, wall) => {
+                                    soonest = soonest.min(lease.expires_ms);
+                                }
+                                Ok(_) => allowed = false,
+                                Err(_) => {
+                                    allowed = false;
+                                    real = false;
+                                }
+                            }
+                        }
+                        (allowed, soonest, real)
+                    }
+                    Err(_) => (false, u64::MAX, false),
+                };
+            marks.publish(
+                seq,
+                began,
+                MarksAnswer {
+                    allowed,
+                    ensemble,
+                    soonest,
+                },
+                real,
+            );
+        })
+        .detach();
     }
 
     /// Tell the store how to ask whether the node log's ensemble can prove a mark
@@ -1681,39 +2602,78 @@ impl BucketOwnership {
     /// record and would ignore the nonce. The positive answer is cached for
     /// [`MARKS_GATE_MS`] for judging; the write itself asks again with `fresh`.
     pub(crate) async fn all_leases_capable(&self, fresh: bool) -> bool {
-        let now = crate::asyncrt::mono_ms();
-        if !fresh {
+        self.all_leases_at(SESSION_FORMAT, if fresh { 0 } else { MARKS_GATE_MS })
+            .await
+    }
+
+    /// Whether every live lease advertises at least `format`. A lease that cannot
+    /// be read counts as format 0. A kept answer older than `max_age_ms` is read
+    /// again (0 always reads, and takes only a read that began after it arrived).
+    ///
+    /// The leases are read by a task of its own, one read at a time, that
+    /// publishes the answer and the number of the read whatever becomes of the
+    /// callers: a caller that is cancelled or gives up does not take the read with
+    /// it, and the next one finds it published. The read has a bound of its own
+    /// ([`RECORDS_READ_TIMEOUT`]) and publishes format 0 when it is past it.
+    ///
+    /// A caller waits no longer than its own bound: `max_age_ms`, or
+    /// [`RECORDS_FRESH_WAIT_MS`] for one that needs a fresh read. Past it, or when
+    /// the answer it waited for began more than `max_age_ms` before, it declines.
+    /// So an answer that a caller takes began at most `max_age_ms` before it
+    /// returned, and a fresh one began after the caller arrived (compared by the
+    /// number of the read, never by the clock).
+    pub(crate) async fn all_leases_at(&self, format: u32, max_age_ms: u64) -> bool {
+        let fresh = max_age_ms == 0;
+        let wait_ms = if fresh {
+            RECORDS_FRESH_WAIT_MS
+        } else {
+            max_age_ms
+        };
+        let kept = || {
+            let now = crate::asyncrt::mono_ms();
             let gate = self.records_gate.lock().unwrap();
-            if gate.0 != 0 && now.saturating_sub(gate.0) < MARKS_GATE_MS {
-                return gate.1;
-            }
-        }
-        let wall = now_ms();
-        let mut capable = true;
-        match self.bucket.list("nodes/").await {
-            Ok(listed) => {
-                for meta in listed {
-                    let key = meta.location.as_ref();
-                    let Some(node) = key
-                        .rsplit('/')
-                        .next()
-                        .and_then(|name| name.strip_suffix(".json"))
-                    else {
-                        continue;
-                    };
-                    match load_lease_wire(&self.bucket, node).await {
-                        Ok(Some(lease)) if lease.expires_ms > wall => {
-                            capable &= lease_capable(&lease, wall);
-                        }
-                        Ok(_) => {}
-                        Err(_) => capable = false,
-                    }
-                }
-            }
-            Err(_) => capable = false,
-        }
-        *self.records_gate.lock().unwrap() = (now.max(1), capable);
-        capable
+            (gate.0 != 0 && now.saturating_sub(gate.0) < max_age_ms).then_some(gate.1 >= format)
+        };
+        let judge = |began: u64, lowest: u32| {
+            let now = crate::asyncrt::mono_ms();
+            Some((fresh || now.saturating_sub(began) < max_age_ms) && lowest >= format)
+        };
+        // A newer read that really observed a lower format beats this one's.
+        let overrule = |own: &mut u32, later: &u32| *own = (*own).min(*later);
+        self.records
+            .ask(
+                fresh,
+                wait_ms,
+                kept,
+                |seq| self.start_records_read(seq),
+                overrule,
+                judge,
+            )
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Begin read number `seq` of the records gate in a task of its own.
+    fn start_records_read(&self, seq: u64) {
+        let (bucket, records) = (self.bucket.clone(), self.records.clone());
+        let (reads, lists) = (self.lease_reads.clone(), self.lease_lists.clone());
+        #[cfg(test)]
+        let delay = *self.lease_read_delay.lock().unwrap();
+        crate::asyncrt::spawn(async move {
+            let began = crate::asyncrt::mono_ms().max(1);
+            let read = async {
+                // A test makes the read slow here, so that an answer that is kept
+                // never pays it.
+                #[cfg(test)]
+                crate::asyncrt::sleep(delay).await;
+                lowest_lease_format(&bucket, &reads, &lists).await
+            };
+            let (lowest, real) = crate::asyncrt::timeout(RECORDS_READ_TIMEOUT, read)
+                .await
+                .unwrap_or((0, false));
+            records.publish(seq, began, lowest, real);
+        })
+        .detach();
     }
 
     /// What happens to the id of `cell` after its create-only record applied.
@@ -1763,6 +2723,14 @@ impl BucketOwnership {
                 )),
             }
         };
+        // The test knob: announce and confirm a leave for the id that was just
+        // granted, so that the marks of K3 travel the log, the bundles and the
+        // recovery.
+        if granted.is_ok() && session.is_granted(counter) && crate::session::test_leave_marks() {
+            if let Ok((nonce, _proof)) = session.queue_leaving(cell, 1) {
+                let _ = session.queue_left(cell, &nonce);
+            }
+        }
         crate::session::tolerate(session, "grant", granted)
     }
 
@@ -1772,7 +2740,23 @@ impl BucketOwnership {
         cell: &str,
         counter: u64,
     ) -> anyhow::Result<()> {
-        if self.marks_allowed().await {
+        // An id decided as waived at its first request is never granted later
+        // (K4), and an id decided as a birth is granted or not activated: if the
+        // ensemble can no longer prove the mark, that is a failed proof, never a
+        // waive (P2).
+        let birth = session.is_birth(counter);
+        let granting = if session.is_waived(counter) {
+            false
+        } else {
+            birth || self.marks_allowed().await
+        };
+        if birth && !self.marks_allowed().await {
+            if session.fails_closed() {
+                session.mark_pending(counter);
+            }
+            anyhow::bail!("the ensemble can no longer prove the grant of {cell}");
+        }
+        if granting {
             // The grant is held only while the session is open: a session that
             // began its seal has taken its gather, and a bit added now would
             // never reach a chunk.
@@ -1865,8 +2849,19 @@ impl BucketOwnership {
             {
                 self.after_first_record(session, cell).await
             }
-            Ok(_) => Ok(()),
-            Err(_) => {
+            // Another record is there: a create-only write cannot apply over it,
+            // so this session's write never will, and nothing is pending. The id
+            // is read as usual and belongs to whoever wrote that record.
+            Ok(Some(_)) => Ok(()),
+            // The write is not seen now, and it may still land: a create-only write
+            // that was sent and whose answer was lost applies at any later time.
+            // A session whose reads trust its bits cannot let the cell act on a
+            // record that may appear without its grant: the id is left pending for
+            // the life of the session, and every request for it is refused. The
+            // record, if it lands, is a birth-form record that no grant covers,
+            // and a reader treats it as absent (the guard of the standard path).
+            // `shadow` goes on.
+            Ok(None) | Err(_) => {
                 if let Some(counter) = session.own_counter_of_scope(cell) {
                     if session.fails_closed() {
                         session.mark_pending(counter);
@@ -1885,6 +2880,13 @@ impl BucketOwnership {
     ) -> anyhow::Result<CasOutcome> {
         // A node outside the writer rule claims nothing before the gate is closed.
         self.gate_hold.wait().await;
+        // A claim over the record that the reader rules made up (B3: no record yet,
+        // the minting node decides) is over nothing: it writes nothing and is lost,
+        // so the cell is read and judged again.
+        if matches!(&guard, CasGuard::Match(etag) if etag.is_empty()) {
+            return Ok(CasOutcome::Rejected);
+        }
+        let _ = self.expected.check(cell, &guard, epoch);
         let key = format!("cells/{cell}/own.json");
         let session = crate::session::current();
         let by = session.map(|session| session.tag());
@@ -1899,13 +2901,28 @@ impl BucketOwnership {
             if !plan.applies_to(&guard) {
                 return Ok(CasOutcome::Rejected);
             }
-            if let crate::session_store::Read::Found(chunk, _) = crate::session_store::read_chunk(
-                &self.bucket,
-                &plan.tag,
-                plan.counter / crate::session_store::CHUNK,
-            )
-            .await?
-            {
+            // The read is bounded like every step of this path; one that does not
+            // finish loses the claim, and the cell is judged again (and refused if
+            // the bucket is still too slow).
+            let Ok(chunk) =
+                crate::asyncrt::timeout(crate::session_reader::taker_step_wait(), async {
+                    #[cfg(test)]
+                    {
+                        let delay = *self.chunk_read_delay.lock().unwrap();
+                        crate::asyncrt::sleep(delay).await;
+                    }
+                    crate::session_store::read_chunk(
+                        &self.bucket,
+                        &plan.tag,
+                        plan.counter / crate::session_store::CHUNK,
+                    )
+                    .await
+                })
+                .await
+            else {
+                return Ok(CasOutcome::Rejected);
+            };
+            if let crate::session_store::Read::Found(chunk, _) = chunk? {
                 if plan.conflicts_with(chunk.taken.get(&plan.counter)) {
                     return Ok(CasOutcome::Rejected);
                 }
@@ -1914,9 +2931,37 @@ impl BucketOwnership {
         // A first-form record is written only while every live lease advertises
         // the format, asked again now: a lease that changed since the cell was
         // judged turns the claim into one that is judged again.
-        if plan.is_some() && !self.all_leases_capable(true).await {
+        if plan.is_some()
+            && !crate::asyncrt::timeout(
+                crate::session_reader::taker_step_wait(),
+                self.all_leases_capable(true),
+            )
+            .await
+            .unwrap_or(false)
+        {
             return Ok(CasOutcome::Rejected);
         }
+        // A first claim carries a nonce, and writes the marker with it right after
+        // its record, unless the session's chunk is the trace of the claim: a
+        // first-form record (its nonce goes in the taken table) and a granted
+        // birth-form record. A claim over a record carries the two fields as the
+        // rules of `claim_marker` say, after comparing the record's claim with the
+        // marker.
+        let birth = matches!(guard, CasGuard::Absent)
+            && epoch == 1
+            && session.is_some_and(|session| session.is_birth_scope(cell));
+        let marks = match &guard {
+            CasGuard::Absent => Marks {
+                claim: (plan.is_none() && !birth).then(crate::session_reader::new_nonce),
+                marked: false,
+            },
+            CasGuard::Match(etag) => {
+                match self.marks_of_replaced(cell, etag, plan.is_some()).await? {
+                    Some(marks) => marks,
+                    None => return Ok(CasOutcome::Rejected),
+                }
+            }
+        };
         let body = serde_json::to_vec(&OwnerWire {
             node: &self.node,
             epoch,
@@ -1924,6 +2969,9 @@ impl BucketOwnership {
             nonce: plan.as_ref().map(|plan| plan.nonce.as_str()),
             over: plan.as_ref().map_or(&[], |plan| plan.over.as_slice()),
             leave: None,
+            birth,
+            claim: marks.claim.as_deref(),
+            marked: marks.marked,
         })?;
         let etag = match &guard {
             CasGuard::Absent => None,
@@ -1968,17 +3016,40 @@ impl BucketOwnership {
                 // mark fails, the answer is an error and the claim is settled by
                 // a read, which finishes the mark before it returns the record.
                 if let Some(plan) = &plan {
-                    let marked = crate::session_store::mark_taken(
-                        &self.bucket,
-                        &plan.tag,
-                        plan.counter,
-                        &plan.nonce,
+                    // Bounded, and an error when it does not finish: the cell does
+                    // not act, and the settling read finishes the mark.
+                    let marked = crate::asyncrt::timeout(
+                        crate::session_reader::taker_step_wait(),
+                        crate::session_store::mark_taken(
+                            &self.bucket,
+                            &plan.tag,
+                            plan.counter,
+                            &plan.nonce,
+                        ),
                     )
-                    .await?;
+                    .await
+                    .map_err(|_| anyhow::anyhow!("the mark of {cell} did not finish in time"))??;
                     anyhow::ensure!(
                         marked == crate::session_store::Marked::Ours,
                         "the first record of {cell} was marked by another nonce"
                     );
+                }
+                // The marker of a first claim, after its record and before the cell
+                // acts. Bounded, and an error when it does not finish: the cell does
+                // not act, and the read that settles the claim finishes the marker.
+                if let Some(nonce) = marks.claim.as_deref() {
+                    let written = crate::asyncrt::timeout(
+                        crate::session_reader::taker_step_wait(),
+                        self.write_claim_marker(cell, nonce, epoch),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("the claim marker of {cell} did not finish in time")
+                    })??;
+                    if written == MarkerCheck::Refused {
+                        self.refuse_marker(cell);
+                        anyhow::bail!("the claim marker of {cell} holds another claim");
+                    }
                 }
                 // A create-only write is the cell's first claim, at epoch one:
                 // the record exists, and LTX can follow. Queueing the
@@ -2003,6 +3074,78 @@ impl BucketOwnership {
                 Ok(CasOutcome::Applied)
             }
             None => Ok(CasOutcome::Rejected),
+        }
+    }
+
+    /// The two fields of the record that a claim over the record with this etag
+    /// writes: the fields it read, promoted only from a record that says so or
+    /// from a marker that this claim confirmed. A record whose claim the marker
+    /// does not confirm is refused: the error is the claim's answer, and the
+    /// hold makes the read that settles it refuse too. The record is read again
+    /// when the claim path did not leave its read here, and the claim is lost
+    /// when that read finds another record (`None`).
+    async fn marks_of_replaced(
+        &self,
+        cell: &str,
+        etag: &str,
+        first_form: bool,
+    ) -> anyhow::Result<Option<Marks>> {
+        let seen = match self.seen_records.take(cell, etag) {
+            Some(seen) => seen,
+            None => match self.resolve_owner_form(cell, RecordReader::Claim).await? {
+                Some((record, form)) if record.etag == etag => SeenRecord {
+                    etag: record.etag,
+                    epoch: record.epoch,
+                    marks: form.marks(),
+                    confirmed: false,
+                    proven: false,
+                    birth: form.birth,
+                    read_ms: crate::asyncrt::mono_ms(),
+                },
+                _ => return Ok(None),
+            },
+        };
+        if seen.confirmed {
+            return Ok(Some(claim_marker::promoted(&seen.marks, true)));
+        }
+        match claim_marker::need(&seen.marks) {
+            claim_marker::Need::Nothing => Ok(Some(claim_marker::promoted(&seen.marks, false))),
+            // A record that names neither field. The session's chunk may be the
+            // trace of its claim; otherwise an older binary wrote it, and this
+            // claim writes the marker, once for the cell.
+            claim_marker::Need::Backfill => {
+                // An ungranted birth-form record is not a claim that an older
+                // binary made: it can hide one that was lost, and a marker written
+                // before the record is replaced would refuse the cell for ever
+                // beside a record that nothing replaces. The claim over it is a
+                // first claim. A first-form claim leaves the taken entry as its
+                // trace; any other writes its record first, with a nonce, and the
+                // marker after it.
+                if seen.birth && !seen.proven {
+                    return Ok(Some(if first_form {
+                        Marks::default()
+                    } else {
+                        Marks {
+                            claim: Some(crate::session_reader::new_nonce()),
+                            marked: false,
+                        }
+                    }));
+                }
+                let marked = seen.proven || self.backfill_or_go_on(cell, seen.epoch).await;
+                Ok(Some(Marks {
+                    claim: None,
+                    marked,
+                }))
+            }
+            claim_marker::Need::Marker(nonce) => {
+                match self.confirm_marker(cell, &nonce, seen.epoch).await? {
+                    MarkerCheck::Proven => Ok(Some(claim_marker::promoted(&seen.marks, true))),
+                    MarkerCheck::Refused => {
+                        self.refuse_marker(cell);
+                        anyhow::bail!("the claim marker of {cell} holds another claim")
+                    }
+                }
+            }
         }
     }
 
@@ -2041,6 +3184,7 @@ impl BucketOwnership {
             // value. See the field's doc on `NodeLeaseWire`.
             generation: record.generation.clone(),
             load: self.process_load(),
+            claim_marker: true,
             // The CORE's lease writes carry the folded log through
             // UNCHANGED: the full object lives in own_log, written only by
             // the log tier's own core-mediated updates.
@@ -2055,7 +3199,7 @@ impl BucketOwnership {
                     tag: session.tag(),
                     carried: record.tags.iter().skip(1).cloned().collect(),
                     mode: session.mode(),
-                    format: SESSION_FORMAT,
+                    format: LEAVE_FORMAT,
                 }
             }),
         })
@@ -2065,21 +3209,23 @@ impl BucketOwnership {
             CasGuard::Match(etag) => Some(etag.as_str()),
         };
         let started_us = lease_request_started_us();
-        let written = self.lease_bucket.put_cas(&key, body, etag).await;
+        let written = self.lease_bucket.put_cas_verdict(&key, body, etag).await;
         log_lease_request(
             "node_lease_write",
             format_args!("{key}"),
             self.lease_bucket.scheme(),
             started_us,
             match &written {
-                Ok(Some(_)) => LeaseRequestOutcome::Applied,
-                Ok(None) => LeaseRequestOutcome::Rejected,
+                Ok(crate::bucket::CasPut::Applied(_)) => LeaseRequestOutcome::Applied,
+                Ok(crate::bucket::CasPut::Rejected { conflict }) => LeaseRequestOutcome::Rejected {
+                    conflict: *conflict,
+                },
                 Err(error) => LeaseRequestOutcome::Error(error),
             },
         );
-        // `put_cas` folds a clean 412/409 into `Ok(None)`, so every failure
-        // left here either carries a store answer that proves no object was
-        // written, or describes a write that can have committed.
+        // A clean 412/409 arrives as `Rejected`, so every failure left here
+        // either carries a store answer that proves no object was written,
+        // or describes a write that can have committed.
         let applied = written.map_err(|error| {
             if crate::bucket::cas_write_did_not_commit(&error) {
                 LeaseCasError::NotCommitted(error)
@@ -2088,11 +3234,15 @@ impl BucketOwnership {
             }
         })?;
         match applied {
-            Some(etag) => {
+            crate::bucket::CasPut::Applied(etag) => {
                 let _ = self.applied.send((etag.clone(), log_seq));
                 Ok(LeaseCasOutcome::Applied { etag })
             }
-            None => Ok(LeaseCasOutcome::Rejected),
+            // A 409-style conflict keeps the attempted guard: the core
+            // retries it unchanged instead of spending a readback on an
+            // ETag it already holds.
+            crate::bucket::CasPut::Rejected { conflict: true } => Ok(LeaseCasOutcome::Conflict),
+            crate::bucket::CasPut::Rejected { conflict: false } => Ok(LeaseCasOutcome::Rejected),
         }
     }
 
@@ -2128,10 +3278,16 @@ impl BucketOwnership {
 /// are three different operator problems, so the class has to survive to the
 /// log line.
 enum LeaseRequestOutcome<'a> {
-    Found { generation: &'a str },
+    Found {
+        generation: &'a str,
+    },
     Missing,
     Applied,
-    Rejected,
+    /// A clean CAS rejection; `conflict` is the transient 409 kind that a
+    /// same-guard retry may clear.
+    Rejected {
+        conflict: bool,
+    },
     Error(&'a anyhow::Error),
 }
 
@@ -2141,7 +3297,7 @@ impl LeaseRequestOutcome<'_> {
             Self::Found { .. } => "found",
             Self::Missing => "missing",
             Self::Applied => "applied",
-            Self::Rejected => "rejected",
+            Self::Rejected { .. } => "rejected",
             Self::Error(_) => "error",
         }
     }
@@ -2192,6 +3348,10 @@ fn log_lease_request(
         duration_us = crate::asyncrt::mono_us().saturating_sub(started_us),
         generation = match &outcome {
             LeaseRequestOutcome::Found { generation } => Some(*generation),
+            _ => None,
+        },
+        conflict = match &outcome {
+            LeaseRequestOutcome::Rejected { conflict } => Some(*conflict),
             _ => None,
         },
         error = error.as_deref(),
@@ -2362,6 +3522,9 @@ mod session_wire_tests {
             nonce: None,
             over: &[],
             leave: None,
+            birth: false,
+            claim: None,
+            marked: false,
         })
         .unwrap();
         assert_eq!(body, br#"{"node":"n1","epoch":7}"#);
@@ -2372,6 +3535,9 @@ mod session_wire_tests {
             nonce: None,
             over: &[],
             leave: None,
+            birth: false,
+            claim: None,
+            marked: false,
         })
         .unwrap();
         assert_eq!(body, br#"{"node":"n1","epoch":7,"by":"ab"}"#);
@@ -2411,6 +3577,10 @@ mod grant_tests {
     use crate::session::{Mode, Session};
 
     const NODE: &str = "node-a";
+
+    /// The tests that shorten the bound of a claim step share one process-wide
+    /// setting, so they run one at a time.
+    static SHORT_WAIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn world() -> (tempfile::TempDir, Bucket, BucketOwnership) {
         crate::asyncrt::install_test_host_runtime();
@@ -2479,6 +3649,443 @@ mod grant_tests {
         assert!(!ownership.all_leases_capable(false).await);
     }
 
+    /// A build from before the birth-form record ignores `birth` and runs no P3, so
+    /// it must not stand beside a session that grants without a read: a live lease
+    /// that advertises the marks format only closes the grant gate, though it
+    /// still reads marks and first-form records.
+    /// While grants are being asked, the answer about the leases is kept fresh off
+    /// the request path, so a grant does not read the leases itself; with no grant
+    /// asked for a while nothing is read.
+    #[tokio::test]
+    async fn the_grant_gate_is_kept_warm_only_while_grants_are_asked() {
+        let (_dir, bucket, ownership) = world();
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        // The test clock starts at the process: let it pass the refresh age.
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        let stale = crate::asyncrt::mono_ms().saturating_sub(GRANT_LEASES_MAX_AGE_MS + 500);
+        assert!(stale > 0);
+        // Never asked: the refresh reads nothing.
+        *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
+        ownership.refresh_grant_gate().await;
+        assert_eq!(ownership.records_gate.lock().unwrap().0, stale.max(1));
+        // A grant was asked: the refresh reads, and the answer is young again.
+        let _ = ownership.may_grant().await;
+        *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
+        ownership.refresh_grant_gate().await;
+        let read_at = ownership.records_gate.lock().unwrap().0;
+        assert!(read_at > stale.max(1), "refreshed");
+        // A young answer is not read again.
+        ownership.refresh_grant_gate().await;
+        assert_eq!(ownership.records_gate.lock().unwrap().0, read_at);
+        // The refresh sees an older build that appeared: the gate closes.
+        put_lease(&bucket, "a4", &lease(future, Some(SESSION_FORMAT))).await;
+        *ownership.records_gate.lock().unwrap() = (stale.max(1), BIRTH_FORMAT);
+        ownership.refresh_grant_gate().await;
+        assert_eq!(ownership.records_gate.lock().unwrap().1, SESSION_FORMAT);
+    }
+
+    /// Many first requests of minted agents ask for a grant at once, on a node
+    /// whose gates are cold. Each lease is read once for all of them, not once
+    /// for each caller.
+    #[tokio::test]
+    async fn concurrent_grant_asks_on_a_cold_gate_read_each_lease_once() {
+        let (_dir, bucket, ownership) = world();
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into(), "n".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        put_lease(&bucket, "n", &lease(future, Some(BIRTH_FORMAT))).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        // A read takes long enough for every caller to arrive while it is in flight.
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(100);
+        let asks = (0..200).map(|_| ownership.may_grant());
+        futures_util::future::join_all(asks).await;
+        // Two members for the marks gate, and the listing's two leases for the
+        // records gate.
+        let reads = ownership
+            .lease_reads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            reads, 4,
+            "each lease once for each gate, not once per caller"
+        );
+    }
+
+    /// A caller that needs a fresh answer never takes a read that began before it
+    /// arrived, even when both are in the same millisecond.
+    #[tokio::test]
+    async fn a_fresh_ask_does_not_take_a_read_that_began_before_it() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(&bucket, "m", &lease(now_ms() + 60_000, Some(BIRTH_FORMAT))).await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(100);
+        let mut first = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        // The first read has begun.
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let second = ownership.all_leases_at(BIRTH_FORMAT, 0);
+        let (_, _) = futures_util::future::join(first, second).await;
+        assert_eq!(
+            ownership.lease_reads.load(Ordering::Relaxed),
+            2,
+            "the fresh ask reads for itself"
+        );
+    }
+
+    /// Reads run one at a time and a later one can publish before a waiting
+    /// caller is scheduled. The caller takes the answer of the read it waited for,
+    /// not the later read's, which here failed.
+    #[tokio::test]
+    async fn a_caller_takes_the_answer_of_the_read_it_waited_for() {
+        let (_dir, _bucket, ownership) = world();
+        // Read 1 is in flight: the caller waits for it.
+        ownership.records.started.store(1, Ordering::SeqCst);
+        let mut caller = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        assert!(futures_util::poll!(caller.as_mut()).is_pending());
+
+        let began = crate::asyncrt::mono_ms().max(1);
+        ownership.records.publish(1, began, BIRTH_FORMAT, true);
+        ownership.records.publish(2, began, 0, false);
+
+        assert_eq!(
+            ownership.records_gate.lock().unwrap().1,
+            0,
+            "later read failed"
+        );
+        assert!(caller.await, "the first read's answer, not the second's");
+    }
+
+    /// A later read that really answers no (a lease below the format, not a read
+    /// that failed) beats the yes of the read a waiting caller was told to wait
+    /// for: the yes is older than a no that is already published.
+    #[tokio::test]
+    async fn a_real_no_of_a_later_read_beats_the_yes_a_waiter_waited_for() {
+        let (_dir, _bucket, ownership) = world();
+        ownership.records.started.store(1, Ordering::SeqCst);
+        let mut caller = Box::pin(ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS));
+        assert!(futures_util::poll!(caller.as_mut()).is_pending());
+
+        let began = crate::asyncrt::mono_ms().max(1);
+        ownership.records.publish(1, began, BIRTH_FORMAT, true);
+        // Read 2 listed a lease that advertises no format: a real no.
+        ownership.records.publish(2, began, 0, true);
+        assert!(!caller.await, "a newer real no wins");
+    }
+
+    /// Twenty callers ask whether the members read marks while one lease read
+    /// stalls. Every caller declines within its bound, and the read is made once.
+    #[tokio::test]
+    async fn a_stalled_lease_read_declines_every_marks_caller_within_the_bound() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        let ensemble = vec!["m".to_string()];
+        let began = crate::asyncrt::mono_ms();
+        let asks = (0..20).map(|_| ownership.members_read_marks(&ensemble));
+        let answers = crate::asyncrt::timeout(
+            std::time::Duration::from_secs(8),
+            futures_util::future::join_all(asks),
+        )
+        .await
+        .expect("every caller returned within the bound");
+        assert!(
+            answers.iter().all(|answer| !answer),
+            "a stalled read grants"
+        );
+        assert!(crate::asyncrt::mono_ms() - began < 5_000, "bounded");
+        assert_eq!(
+            ownership.lease_reads.load(Ordering::Relaxed),
+            1,
+            "one read for all callers"
+        );
+    }
+
+    /// A caller that needs the answer within a bound does not take a read that
+    /// takes longer: it declines at the bound, and the read still publishes.
+    #[tokio::test]
+    async fn a_caller_does_not_wait_for_a_read_past_its_bound() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(&bucket, "m", &lease(now_ms() + 60_000, Some(BIRTH_FORMAT))).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(1_500);
+        let first = ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS);
+        let second = ownership.all_leases_at(BIRTH_FORMAT, GRANT_LEASES_MAX_AGE_MS);
+        let (reader, waiter) = futures_util::future::join(first, second).await;
+        assert!(!reader && !waiter, "a read past the bound grants nothing");
+        // The read was not lost with its callers.
+        crate::asyncrt::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(ownership.lease_reads.load(Ordering::Relaxed), 1);
+        assert_ne!(ownership.records_gate.lock().unwrap().0, 0, "published");
+    }
+
+    /// One read of a store that is slower than the callers' own timeout, and a
+    /// caller every 100 ms that is cancelled before it ends: the read is not
+    /// cancelled with them, so it publishes, and the callers that come after it
+    /// are answered.
+    #[tokio::test]
+    async fn a_slow_read_publishes_although_every_caller_is_cancelled() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(800);
+        let callers = (0..15).map(|index| {
+            let ownership = &ownership;
+            async move {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(100 * index)).await;
+                crate::asyncrt::timeout(
+                    std::time::Duration::from_millis(500),
+                    ownership.all_leases_capable(true),
+                )
+                .await
+                .is_ok()
+            }
+        });
+        let answered = futures_util::future::join_all(callers).await;
+        assert!(
+            ownership.records_gate.lock().unwrap().0 != 0,
+            "a read published although its callers were cancelled"
+        );
+        // After the arrivals stop a fresh ask is answered, and so is one that takes
+        // what is kept.
+        assert!(ownership.all_leases_capable(true).await);
+        assert!(ownership.all_leases_capable(false).await);
+        let _ = answered;
+    }
+
+    /// A read past its own bound publishes format 0, so the callers decline
+    /// instead of waiting on it.
+    #[tokio::test]
+    async fn a_read_past_its_own_bound_publishes_no() {
+        let (_dir, bucket, ownership) = world();
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        let began = crate::asyncrt::mono_ms();
+        assert!(!ownership.all_leases_capable(false).await);
+        assert!(!ownership.all_leases_capable(true).await);
+        assert!(crate::asyncrt::mono_ms() - began < 8_000);
+        assert_eq!(ownership.records_gate.lock().unwrap().1, 0);
+    }
+
+    /// Callers that take what is kept share one read of the records gate: a
+    /// listing and one read for each lease.
+    #[tokio::test]
+    async fn concurrent_cold_records_reads_make_one_listing() {
+        let (_dir, bucket, ownership) = world();
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(SESSION_FORMAT))).await;
+        put_lease(&bucket, "n", &lease(future, Some(SESSION_FORMAT))).await;
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_millis(100);
+        let asks = (0..200).map(|_| ownership.all_leases_capable(false));
+        for answer in futures_util::future::join_all(asks).await {
+            assert!(answer);
+        }
+        assert_eq!(ownership.lease_lists.load(Ordering::Relaxed), 1);
+        assert_eq!(ownership.lease_reads.load(Ordering::Relaxed), 2);
+    }
+
+    /// The grant path reads only the answer it holds: while grants are being asked,
+    /// a fresh answer is used with no read of the store (a slow store changes
+    /// nothing), and one older than the bound fails closed, also without a read.
+    #[tokio::test]
+    async fn a_warm_grant_gate_reads_nothing_and_a_stale_one_fails_closed() {
+        let (_dir, _bucket, ownership) = world();
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        let future = now_ms() + 60_000;
+        put_lease(&_bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        // The first ask after an idle spell reads the leases itself.
+        assert!(ownership.may_grant().await);
+        // Now grants are being asked, and every read of the store is slow: the
+        // answer that is held is used, and nothing waits.
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        let began = crate::asyncrt::mono_ms();
+        assert!(ownership.may_grant().await, "a fresh answer");
+        assert!(crate::asyncrt::mono_ms() - began < 2_000, "no read");
+        // The answer ages past the bound with nothing refreshing it: the grant is
+        // not made, again without a read.
+        let aged = crate::asyncrt::mono_ms().saturating_sub(GRANT_LEASES_MAX_AGE_MS + 100);
+        *ownership.records_gate.lock().unwrap() = (aged.max(1), BIRTH_FORMAT);
+        let began = crate::asyncrt::mono_ms();
+        assert!(!ownership.may_grant().await, "a stale answer fails closed");
+        assert!(crate::asyncrt::mono_ms() - began < 2_000, "no read");
+        // A fresh answer that says an older build is live also closes it.
+        *ownership.records_gate.lock().unwrap() =
+            (crate::asyncrt::mono_ms().max(1), SESSION_FORMAT);
+        assert!(!ownership.may_grant().await);
+    }
+
+    #[tokio::test]
+    async fn a_live_lease_below_the_birth_format_closes_the_grant_gate() {
+        let (_dir, bucket, ownership) = world();
+        // The test clock starts at the process: let it pass the bound.
+        crate::asyncrt::sleep(std::time::Duration::from_millis(1_700)).await;
+        let future = now_ms() + 60_000;
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        put_lease(&bucket, "m", &lease(future, Some(BIRTH_FORMAT))).await;
+        assert!(ownership.may_grant().await);
+        // A node that reads marks and nonces but not the birth form.
+        put_lease(&bucket, "a4", &lease(future, Some(SESSION_FORMAT))).await;
+        *ownership.records_gate.lock().unwrap() = (0, 0);
+        ownership
+            .last_grant_ask
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!ownership.may_grant().await, "a format-1 member");
+        assert!(
+            ownership.all_leases_capable(true).await,
+            "first-form records are still read by it"
+        );
+        // Its lease ending reopens the gate.
+        bucket.delete("nodes/a4.json").await.unwrap();
+        *ownership.records_gate.lock().unwrap() = (0, 0);
+        ownership
+            .last_grant_ask
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(ownership.may_grant().await);
+        // An older node that starts after the last read closes the gate within
+        // `GRANT_LEASES_MAX_AGE_MS`, not after the five seconds of the judging cache.
+        put_lease(&bucket, "a4", &lease(future, Some(SESSION_FORMAT))).await;
+        let aged = crate::asyncrt::mono_ms().saturating_sub(GRANT_LEASES_MAX_AGE_MS + 500);
+        *ownership.records_gate.lock().unwrap() = (aged.max(1), BIRTH_FORMAT);
+        assert!(
+            !ownership.may_grant().await,
+            "an answer older than a second"
+        );
+    }
+
+    /// A member that advertises the older format reads grants and not leave marks:
+    /// the answer for the format of the leave marks is no, and for the grants yes.
+    #[tokio::test]
+    async fn a_member_of_the_older_format_gets_no_leave_marks() {
+        let (_dir, bucket, ownership) = world();
+        let future = now_ms() + 60_000;
+        put_lease(&bucket, "m", &lease(future, Some(LEAVE_FORMAT))).await;
+        put_lease(&bucket, "old", &lease(future, Some(BIRTH_FORMAT))).await;
+        let members = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), "k".to_string()))
+                .collect()
+        };
+        let both = members(&["m", "old"]);
+        // The first call names the members to read; the refresh reads them.
+        let _ = ownership.members_cached_at(&both, SESSION_FORMAT);
+        ownership.refresh_member_capability().await;
+        assert_eq!(
+            ownership.members_cached_at(&both, SESSION_FORMAT),
+            Some(true)
+        );
+        assert_eq!(
+            ownership.members_cached_at(&both, LEAVE_FORMAT),
+            Some(false),
+            "a format-2 member gets no leave marks"
+        );
+        assert_eq!(
+            ownership.members_cached_at(&members(&["m"]), LEAVE_FORMAT),
+            Some(true)
+        );
+    }
+
+    /// A node that asks for no grant reads no lease for the members' answers, and
+    /// the read that decides a grant leaves those answers fresh, so the first
+    /// grant after an idle spell needs no read of the refresh.
+    #[tokio::test]
+    async fn the_members_answers_are_read_only_while_a_grant_wants_them() {
+        let (_dir, bucket, ownership) = world();
+        *ownership.own_log.lock().unwrap() = (
+            1,
+            Some(NodeLogWire {
+                state: "open".into(),
+                epoch: 1,
+                ensemble: vec!["m".into()],
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            }),
+        );
+        put_lease(
+            &bucket,
+            "m",
+            &lease(now_ms() + 60_000, Some(SESSION_FORMAT)),
+        )
+        .await;
+        let members = vec![("m".to_string(), "k".to_string())];
+        // Idle: nothing was asked, so the refresh reads nothing and no answer is kept.
+        ownership.refresh_member_capability_for(false).await;
+        assert!(ownership.member_caps.lock().unwrap().is_empty());
+        // A grant is decided: its own read leaves the member's answer.
+        assert!(ownership.members_read_marks(&["m".to_string()]).await);
+        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
+        // The grant alone wakes the refresh, which goes on reading for a while. No
+        // round has asked yet: that would wake it as well.
+        ownership.member_caps.lock().unwrap().clear();
+        ownership.refresh_member_capability_for(false).await;
+        assert!(ownership.member_caps.lock().unwrap().contains_key("m"));
+        // A round that carries the mark finds the answer.
+        assert_eq!(
+            ownership.members_cached_at(&members, SESSION_FORMAT),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_refresh_goes_quiet_once_nothing_has_asked_for_a_while() {
+        let ago = MEMBER_CAP_KEEP_WARM_MS;
+        assert!(!member_caps_wanted(0, 1_000_000, false), "never asked");
+        assert!(
+            member_caps_wanted(999_000, 1_000_000, false),
+            "asked lately"
+        );
+        assert!(member_caps_wanted(1_000_000 - ago, 1_000_000, false));
+        assert!(!member_caps_wanted(1_000_000 - ago - 1, 1_000_000, false));
+        assert!(member_caps_wanted(0, 1_000_000, true), "a mark waits");
+    }
+
     /// An ensemble member whose lease has expired cannot prove a mark, however
     /// many tags it carries.
     #[tokio::test]
@@ -2504,7 +4111,7 @@ mod grant_tests {
         .await;
         assert!(ownership.marks_allowed().await);
         // The same member, expired: the cached answer is not reused.
-        *ownership.marks_gate.lock().unwrap() = (0, false, Vec::new(), 0);
+        *ownership.marks_gate.lock().unwrap() = (0, MarksAnswer::default());
         bucket.delete("nodes/m.json").await.unwrap();
         put_lease(
             &bucket,
@@ -2624,6 +4231,91 @@ mod grant_tests {
         assert!(session.is_granted(0), "the grant stays recorded");
     }
 
+    /// The write of a first-form record asks for a fresh read of the leases. When
+    /// that read does not finish in time the write is not sent: the claim is lost
+    /// and judged again, and the request is not held beyond the bound.
+    #[tokio::test]
+    async fn a_first_form_write_is_not_sent_when_the_capability_check_does_not_finish() {
+        let (_dir, _bucket, ownership) = world();
+        let _short = SHORT_WAIT.lock().await;
+        crate::session_reader::TAKER_WAIT_OVERRIDE_MS.store(100, Ordering::SeqCst);
+        *ownership.lease_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        ownership.k5.set(
+            "Agent:cell",
+            crate::session_reader::K5Plan {
+                nonce: "n1".into(),
+                over: Vec::new(),
+                tag: "aa".into(),
+                counter: 0,
+                etag: None,
+            },
+        );
+        let began = crate::asyncrt::mono_ms();
+        let outcome = ownership
+            .cas_owner("Agent:cell", celld_logic::CasGuard::Absent, 2)
+            .await
+            .unwrap();
+        crate::session_reader::TAKER_WAIT_OVERRIDE_MS.store(0, Ordering::SeqCst);
+        assert!(matches!(outcome, celld_logic::CasOutcome::Rejected));
+        assert!(crate::asyncrt::mono_ms() - began < 2_000, "bounded");
+        assert!(
+            ownership
+                .resolve_owner("Agent:cell", RecordReader::Claim)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was written"
+        );
+    }
+
+    /// The read of the chunk that a first-form claim checks before it writes is
+    /// bounded too: a slow one loses the claim and nothing is written.
+    #[tokio::test]
+    async fn a_first_form_write_is_not_sent_when_the_chunk_read_does_not_finish() {
+        let (_dir, _bucket, ownership) = world();
+        let _short = SHORT_WAIT.lock().await;
+        crate::session_reader::TAKER_WAIT_OVERRIDE_MS.store(100, Ordering::SeqCst);
+        *ownership.chunk_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        ownership.k5.set(
+            "Agent:cell",
+            crate::session_reader::K5Plan {
+                nonce: "n1".into(),
+                over: Vec::new(),
+                tag: "aa".into(),
+                counter: 0,
+                etag: None,
+            },
+        );
+        let began = crate::asyncrt::mono_ms();
+        let outcome = ownership
+            .cas_owner("Agent:cell", celld_logic::CasGuard::Absent, 2)
+            .await
+            .unwrap();
+        crate::session_reader::TAKER_WAIT_OVERRIDE_MS.store(0, Ordering::SeqCst);
+        assert!(matches!(outcome, celld_logic::CasOutcome::Rejected));
+        assert!(crate::asyncrt::mono_ms() - began < 2_000, "bounded");
+        assert!(ownership
+            .resolve_owner("Agent:cell", RecordReader::Claim)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A judge that does not finish in time is a timeout with a reason of its own,
+    /// not a lost record.
+    #[tokio::test]
+    async fn a_judge_that_does_not_finish_in_time_is_a_timeout_not_a_lost_record() {
+        let (_dir, _bucket, ownership) = world();
+        let _short = SHORT_WAIT.lock().await;
+        crate::session_reader::TAKER_WAIT_OVERRIDE_MS.store(100, Ordering::SeqCst);
+        *ownership.chunk_read_delay.lock().unwrap() = std::time::Duration::from_secs(30);
+        let other = Session::with_tag(Mode::Shadow, [9; 8], &[]);
+        let scope = scope_of(&other, 0);
+        let verdict = ownership.judge_tagged(&scope, None).await.unwrap();
+        crate::session_reader::TAKER_WAIT_OVERRIDE_MS.store(0, Ordering::SeqCst);
+        assert_eq!(verdict, crate::session_reader::Verdict::TimedOut);
+    }
+
     /// A failed read-back of an ambiguous first record leaves the cell pending in
     /// `read` and `on` and lets `shadow` go on; a read that shows the record
     /// finishes its grant.
@@ -2646,13 +4338,41 @@ mod grant_tests {
                 session.mode()
             );
         }
-        // A record that is another's, or none, decides nothing.
+        // A read-back that finds nothing does not show that the write did not
+        // apply: it may land later. The cell of a session that trusts its bits is
+        // left pending for good; shadow goes on.
         let scope = scope_of(&strict, 1);
         ownership
             .settle_ambiguous_first_record(&strict, &scope, None, Ok(None))
             .await
             .unwrap();
-        assert!(!strict.is_pending_scope(&scope));
+        assert!(
+            strict.is_pending_scope(&scope),
+            "a write that may land later"
+        );
+        let scope = scope_of(&shadow, 1);
+        ownership
+            .settle_ambiguous_first_record(&shadow, &scope, None, Ok(None))
+            .await
+            .unwrap();
+        assert!(!shadow.is_pending_scope(&scope));
+        // Another node's record is there: the create-only write can never apply, so
+        // nothing is pending and the id is read as usual.
+        let scope = scope_of(&strict, 2);
+        let theirs = OwnerRecord {
+            node: Some("other".into()),
+            epoch: 2,
+            etag: "e".into(),
+            by: Some("bb".into()),
+        };
+        ownership
+            .settle_ambiguous_first_record(&strict, &scope, None, Ok(Some(theirs)))
+            .await
+            .unwrap();
+        assert!(
+            !strict.is_pending_scope(&scope),
+            "another record is not a write that may land"
+        );
     }
 
     /// The scope of the id with counter `counter` of `session`.
@@ -2669,3 +4389,7 @@ mod grant_tests {
         format!("Agent:{}", crate::engine_api::durable_object_id_hex(&id))
     }
 }
+
+#[cfg(test)]
+#[path = "ownership_store_marker_tests.rs"]
+mod claim_marker_tests;

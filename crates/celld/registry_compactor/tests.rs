@@ -740,7 +740,7 @@ fn a_range_fits_the_request_timeout_when_every_slot_shares_the_job_rate() {
 mod store {
     use async_trait::async_trait;
     use bytes::Bytes;
-    use futures_util::stream::BoxStream;
+    use futures_util::stream::{BoxStream, StreamExt as _};
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
@@ -907,7 +907,8 @@ mod store {
             }
         }
 
-        /// Hold every read or write of a key that contains `pattern` until `release`.
+        /// Hold every read or write of a key that contains `pattern`, and every
+        /// listing of a prefix that does, until `release`.
         pub(super) fn hold(&self, pattern: &str) {
             self.held
                 .lock()
@@ -1134,8 +1135,24 @@ mod store {
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             let listed = prefix.map(ToString::to_string).unwrap_or_default();
             self.ops.lock().unwrap().push(format!("list {listed}"));
-            self.lists.lock().unwrap().push(listed);
-            self.inner.list(prefix)
+            self.lists.lock().unwrap().push(listed.clone());
+            let gate = self
+                .held
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(pattern, _)| listed.contains(pattern.as_str()))
+                .map(|(_, gate)| gate.clone());
+            let listing = self.inner.list(prefix);
+            let Some(gate) = gate else {
+                return listing;
+            };
+            futures_util::stream::once(async move {
+                gate.acquire().await.expect("the gate stays open").forget();
+                listing
+            })
+            .flatten()
+            .boxed()
         }
 
         async fn list_with_delimiter(
@@ -2370,6 +2387,21 @@ async fn wait_housekeeping(holding: &Holding) {
     .expect("housekeeping finished");
 }
 
+/// Make the next pass write the root even if nothing changed. The clock starts
+/// with the process, so a test that runs alone waits until one beat has passed.
+async fn make_beat_due(node: &Registry, holding: &mut Holding) {
+    crate::asyncrt::sleep(Duration::from_millis(node.cfg.pass_ms * 2)).await;
+    holding.last_root_ms = 0;
+}
+
+/// One whole round of housekeeping. A pass starts a round of its own, and while
+/// that one runs a call does nothing, so it is waited for first.
+async fn housekeep(node: &Arc<Registry>, holding: &mut Holding) {
+    wait_housekeeping(holding).await;
+    node.housekeeping(holding);
+    wait_housekeeping(holding).await;
+}
+
 #[tokio::test]
 async fn a_cell_the_full_table_does_not_track_is_found_by_a_lookup_during_the_wait() {
     let store = memory();
@@ -2908,6 +2940,9 @@ async fn an_empty_partition_is_passed_over_and_the_rotation_moves_on() {
         },
     );
     let mut holding = holder_of(&node).await;
+    // The clock starts with the process: a test that runs alone waits until the
+    // interval since 0 has passed.
+    crate::asyncrt::sleep(Duration::from_millis(node.cfg.base_ms * 2)).await;
     holding.last_base_ms = 0;
     node.schedule(&mut holding);
     wait_jobs_idle(&holding).await;
@@ -3235,9 +3270,14 @@ async fn a_map_a_failed_commit_may_have_written_is_deleted_after_the_grace() {
     let mut holding = holder_of(&node).await;
     register_and_fold(&node, &mut holding, &(0..20).map(cell).collect::<Vec<_>>()).await;
     scripted.lose_next_answer("/map/");
+    // The pass starts a round of housekeeping, and the grace is over at once: hold
+    // the deletes back until the map was seen.
+    scripted.fail_deletes(true);
     let spill = spill_now(&node, &mut holding).await;
     run_job(&node, &mut holding, spill).await;
     assert_eq!(node.counters.jobs_discarded.load(Ordering::Relaxed), 1);
+    // A commit that failed is counted apart from a job whose inputs changed.
+    assert_eq!(node.counters.commits_failed.load(Ordering::Relaxed), 1);
     assert_eq!(
         keys_under(&plain, &objects::maps_root(PREFIX)).await.len(),
         1,
@@ -3247,11 +3287,136 @@ async fn a_map_a_failed_commit_may_have_written_is_deleted_after_the_grace() {
         holding.retired.iter().any(|(key, _)| key.contains("/map/")),
         "and it is kept to be deleted"
     );
-    node.housekeeping(&mut holding);
-    wait_housekeeping(&holding).await;
+    scripted.fail_deletes(false);
+    housekeep(&node, &mut holding).await;
     assert!(keys_under(&plain, &objects::maps_root(PREFIX))
         .await
         .is_empty());
+}
+
+#[tokio::test]
+async fn a_lookup_counts_only_the_deltas_it_read_itself() {
+    let store = memory();
+    let node = registry_on(&store, "node-a");
+    let mut holding = holder_of(&node).await;
+    let reader = registry_on(&store, "reader");
+    register_and_fold(&node, &mut holding, &[cell(1)]).await;
+    // A refresh outside a lookup (the watch loop, the cover poll) loads the delta.
+    assert!(reader.refresh(&Io::default()).await.is_some());
+    let load = |value: &std::sync::atomic::AtomicU64| value.load(Ordering::Relaxed);
+    assert_eq!(load(&reader.counters.delta_loads), 1);
+    assert_eq!(load(&reader.counters.lookup_delta_loads), 0);
+    // The next delta is read by a lookup, and only that one is counted as its own.
+    register_and_fold(&node, &mut holding, &[cell(2)]).await;
+    assert!(matches!(answer(&reader, &cell(2)).await, Answer::Exists(_)));
+    assert_eq!(load(&reader.counters.delta_loads), 2);
+    assert_eq!(load(&reader.counters.lookup_delta_loads), 1);
+}
+
+#[tokio::test]
+async fn a_map_a_commit_replaced_is_deleted_after_the_grace() {
+    let store = memory();
+    let node = registry_with(
+        &store,
+        "node-a",
+        Config {
+            grace_ms: 0,
+            ..config()
+        },
+    );
+    let mut holding = holder_of(&node).await;
+    for round in 0..3_u32 {
+        let cells: Vec<String> = (0..10).map(|index| cell(round * 10 + index)).collect();
+        register_and_fold(&node, &mut holding, &cells).await;
+        let spill = spill_now(&node, &mut holding).await;
+        run_job(&node, &mut holding, spill).await;
+    }
+    assert_eq!(node.counters.spills.load(Ordering::Relaxed), 3);
+    housekeep(&node, &mut holding).await;
+    assert_eq!(
+        keys_under(&store, &objects::maps_root(PREFIX)).await.len(),
+        1,
+        "only the map the root names stays"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_map_is_kept_until_the_root_that_stopped_naming_it_is_written_and_the_grace_passed(
+) {
+    let store = memory();
+    let node = registry_with(
+        &store,
+        "node-a",
+        Config {
+            grace_ms: 600_000,
+            ..config()
+        },
+    );
+    let mut holding = holder_of(&node).await;
+    register_and_fold(&node, &mut holding, &(0..10).map(cell).collect::<Vec<_>>()).await;
+    let first = spill_now(&node, &mut holding).await;
+    run_job(&node, &mut holding, first).await;
+    let replaced = {
+        let (epoch, number) = holding.root.map.expect("the first spill wrote a map");
+        objects::map_key(PREFIX, epoch, number)
+    };
+    register_and_fold(&node, &mut holding, &(10..20).map(cell).collect::<Vec<_>>()).await;
+    // The commit alone: the root still names the old map.
+    let second = spill_now(&node, &mut holding).await;
+    holding.prepared.lock().unwrap().push(second);
+    assert!(node.commit_prepared(&mut holding).await.unwrap());
+    assert!(holding.retire_next.contains(&replaced));
+    assert!(
+        !holding.retired.iter().any(|(key, _)| *key == replaced),
+        "its grace starts at the root write, not at the commit"
+    );
+    assert!(keys_under(&store, &objects::maps_root(PREFIX))
+        .await
+        .contains(&replaced));
+    // The root write that stops naming it starts the grace; the map stays.
+    make_beat_due(&node, &mut holding).await;
+    assert!(node.pass(&mut holding).await.unwrap());
+    assert!(holding.retired.iter().any(|(key, _)| *key == replaced));
+    housekeep(&node, &mut holding).await;
+    assert!(
+        keys_under(&store, &objects::maps_root(PREFIX))
+            .await
+            .contains(&replaced),
+        "a replaced map is not deleted inside the grace"
+    );
+}
+
+#[tokio::test]
+async fn a_forced_job_accepted_by_an_earlier_epoch_is_dropped() {
+    let store = memory();
+    let node = registry_on(&store, "node-a");
+    let mut holding = holder_of(&node).await;
+    register_and_fold(&node, &mut holding, &(0..10).map(cell).collect::<Vec<_>>()).await;
+    // Accepted by an earlier holder of this node.
+    node.forced
+        .lock()
+        .unwrap()
+        .push_back(("spill".to_owned(), 0, holding.epoch + 1));
+    node.schedule(&mut holding);
+    assert!(
+        node.forced.lock().unwrap().is_empty(),
+        "the request is consumed"
+    );
+    assert_eq!(holding.running.load(Ordering::SeqCst), 0);
+    assert!(holding.prepared.lock().unwrap().is_empty());
+    // The same request from this epoch runs.
+    node.forced
+        .lock()
+        .unwrap()
+        .push_back(("spill".to_owned(), 0, holding.epoch));
+    node.schedule(&mut holding);
+    crate::asyncrt::timeout(Duration::from_secs(5), async {
+        while holding.prepared.lock().unwrap().is_empty() {
+            crate::asyncrt::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the forced spill was prepared");
 }
 
 #[tokio::test]
@@ -3968,7 +4133,10 @@ async fn a_seed_is_not_a_job_so_spills_go_on_while_it_lists() {
     scripted.hold("fleet-a/cells");
     holding.last_seed_ms = None;
     register_and_fold(&node, &mut holding, &[cell(1)]).await;
-    crate::asyncrt::timeout(Duration::from_secs(5), async {
+    // The wait ends on the event (the seed's listing started), not on a short
+    // clock: on a host under load a pass and the spawned listing can take longer
+    // than 5 s to meet, and the bound only catches a seed that never starts.
+    crate::asyncrt::timeout(Duration::from_secs(120), async {
         while !holding.seeding.load(Ordering::SeqCst) {
             holding.last_seed_ms = None;
             node.pass(&mut holding).await.unwrap();
@@ -3977,6 +4145,12 @@ async fn a_seed_is_not_a_job_so_spills_go_on_while_it_lists() {
     })
     .await
     .expect("the seed started listing");
+    // A listing that finished would leave a seed, and none would be listed again.
+    crate::asyncrt::sleep(Duration::from_millis(100)).await;
+    assert!(
+        holding.seeding.load(Ordering::SeqCst),
+        "the listing is held"
+    );
     assert_eq!(
         holding.running.load(Ordering::SeqCst),
         0,
@@ -4678,7 +4852,9 @@ async fn every_rejection_of_a_seed_commit_keeps_the_outputs_it_could_not_delete(
     wait_stranded(&holding, std::slice::from_ref(&output)).await;
     holding.stranded.lock().unwrap().clear();
 
-    // 2. A lease cannot be read.
+    // 2. A lease cannot be read. The clock starts with the process, so a test that
+    // runs alone waits until the window since 0 has passed.
+    crate::asyncrt::sleep(Duration::from_millis(node.cfg.lease_ttl_ms * 3)).await;
     *holding.seed_slot.lock().unwrap() = slot(0);
     lease(&plain, "node-x", r#"{"registry":true}"#, far()).await;
     scripted.fail("/nodes/", true);
@@ -4933,4 +5109,34 @@ async fn keys_of_a_background_delete_stay_tracked_while_it_stalls_and_after_its_
     })
     .await
     .expect("confirmed deletes leave the list");
+}
+
+#[tokio::test]
+async fn the_cover_route_says_when_a_write_was_allowed_without_coverage() {
+    // In shadow the wait ends at its bound and the write goes on: `ok` says it
+    // may, `covered` says what is true.
+    let store = memory();
+    let node = registry_with(
+        &store,
+        "node-a",
+        Config {
+            enforce: false,
+            ..config()
+        },
+    );
+    let body = serde_json::json!({ "scope": cell(1) });
+    let (status, text) = crate::registry_api::serve(
+        &node,
+        "POST",
+        "/__registry/cover",
+        &Default::default(),
+        &body,
+    )
+    .await
+    .expect("the cover route");
+    assert_eq!(status, 200);
+    let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["covered"], false, "{reply}");
+    assert_eq!(reply["allowed_uncovered"], true, "{reply}");
 }

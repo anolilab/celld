@@ -206,6 +206,7 @@ mod tests {
             draining: false,
             ingress_only,
             registry_enforced: false,
+            claim_marker: true,
             generation: String::new(),
         }
     }

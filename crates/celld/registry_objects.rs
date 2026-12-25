@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The objects of the birth registry in the bucket, under [`ROOT`]: their keys
 //! and how each is read and written. Every object except the root is
@@ -34,11 +35,47 @@ pub(crate) fn cell_of_ltx_key<'a>(prefix: &str, key: &'a str) -> Option<&'a str>
     (!cell.is_empty() && tail.starts_with("ltx/")).then_some(cell)
 }
 
+/// The cell whose per-cell tree holds `key` as LTX: [`cell_of_ltx_key`] without
+/// the claim marker, which sits under `ltx/` as a trace of a claim and is no LTX.
+/// What the registry is audited against is the cells that have LTX.
+pub(crate) fn cell_of_ltx_object<'a>(prefix: &str, key: &'a str) -> Option<&'a str> {
+    let cell = cell_of_ltx_key(prefix, key)?;
+    let name = key
+        .strip_prefix(prefix)?
+        .strip_prefix("cells/")?
+        .split_once('/')?
+        .1
+        .strip_prefix("ltx/")?;
+    (name != celld_logic::claim_marker::MARKER_NAME).then_some(cell)
+}
+
 /// The key of a cell: the first 16 bytes of the SHA-256 of its scope.
 pub(crate) fn key_of(cell: &str) -> reg::Key {
     Sha256::digest(cell.as_bytes())[..16]
         .try_into()
         .expect("16 bytes of a digest")
+}
+
+/// A key as 32 lowercase hex characters, for the debug routes and the bench.
+pub(crate) fn hex_key(key: &reg::Key) -> String {
+    use std::fmt::Write as _;
+    key.iter()
+        .fold(String::with_capacity(32), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+/// The key of 32 hex characters, or `None`.
+pub(crate) fn parse_key(text: &str) -> Option<reg::Key> {
+    if text.len() != 32 || !text.is_ascii() {
+        return None;
+    }
+    let mut key = [0_u8; 16];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(key)
 }
 
 pub(crate) fn root_dir(prefix: &str) -> String {
@@ -150,13 +187,13 @@ pub(crate) async fn write_root_versioned(
         None => PutMode::Create,
     };
     let key = root_key(prefix);
-    match store
-        .put_opts(
-            &Path::from(key.as_str()),
-            PutPayload::from_bytes(Bytes::from(reg::encode_root(root))),
-            PutOptions::from(mode),
-        )
-        .await
+    match crate::bucket::put_opts_retrying(
+        store,
+        &Path::from(key.as_str()),
+        PutPayload::from_bytes(Bytes::from(reg::encode_root(root))),
+        PutOptions::from(mode),
+    )
+    .await
     {
         Ok(result) => Ok(Some(UpdateVersion {
             e_tag: result.e_tag,

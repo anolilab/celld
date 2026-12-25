@@ -1,4 +1,6 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Clean-sheet celld decision core.
 //!
@@ -12,6 +14,7 @@ pub mod alarm;
 pub mod cache;
 pub mod cell;
 pub mod cell_directory;
+pub mod claim_marker;
 pub mod cron;
 pub mod dead_node_reconciliation;
 pub mod drain;
@@ -19,6 +22,7 @@ pub mod durability;
 pub mod epoch_gc;
 pub mod format;
 pub mod gate;
+pub mod handoff;
 pub mod http;
 pub mod isolate;
 pub mod kv;
@@ -37,6 +41,7 @@ pub mod restore;
 pub mod routing;
 pub mod schedule;
 pub mod session;
+pub mod session_leave;
 pub mod session_take;
 pub mod sqlite;
 pub mod sweep;
@@ -150,6 +155,14 @@ pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 /// A cell whose runtime was recycled for a latched SQL error is not recycled
 /// again for this long; its requests fail with the latch error meanwhile.
 const RECYCLE_BACKOFF_MS: u64 = 5_000;
+
+/// How long a failed start waits before retrying an uncovered restored alarm.
+/// The wake scan rediscovers covered alarms at about this pace; an uncovered
+/// one has no entry to find, so the core re-arms its timer this far out
+/// instead. One reactivation per backoff still heals a transient failure
+/// without traffic, while a start that never succeeds costs one restore per
+/// backoff instead of a hot loop.
+const FAILED_START_ALARM_REARM_MS: u64 = 60_000;
 
 /// The two local upper bounds on reusing an observed remote lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +402,56 @@ struct Barrier {
     followers: Vec<Held>,
 }
 
+/// Gates sharing one bucket-posture ownership read on a cell at an epoch.
+///
+/// # The safety invariant
+///
+/// A bucket proof reveals nothing until an ownership read confirms the
+/// record still names this node at this epoch (docs/guarantees.md "The
+/// acknowledgement rule (RPO=0)"). The read must be ISSUED AFTER the gates'
+/// covering proofs completed: a read issued earlier can predate a takeover
+/// that orphans the prefix the proofs wrote into.
+///
+/// A read's `cover` is its issuing gate's own position, not the `durable`
+/// value the proof reported (the shell's `ltx_repl::await_durable` echoes
+/// the position back anyway: it waits for a sync whose capture began after
+/// the gate's commit and reports no watermark). A gate may join that read
+/// only at a position `<= cover`. Positions are the cell connection's
+/// change fingerprint (`storage.rs`: `total_changes + data_version +
+/// schema_cookie`), which strictly increases with every committing write
+/// and never moves otherwise, and application SQL cannot hold a
+/// transaction open, so a position samples committed state. A joiner at a
+/// position `<= cover` therefore either committed before the issuing gate
+/// did, so the issuer's completed proof captured it, or committed nothing
+/// new. Either way a proof covering it completed before the read was
+/// issued. This depends on that strictness: a position source that can
+/// repeat across a committing write, or a shell that reports a watermark
+/// in another unit, breaks the join rule. A gate past the cover of every
+/// read in flight issues its own read at once, so sharing never delays a
+/// gate: it waits for exactly one read issued after its proof, as it did
+/// when every gate owned its read.
+///
+/// A failed or refused read fails every gate it was answering and resets
+/// the cell exactly as an unshared read did. Fleet proofs never enter a
+/// round. Results for ops already drained (fence, deadline, reset, epoch
+/// change) are ignored, following the versioned-op discipline the rest of
+/// the core uses: settlement always removes the barrier first, so a gate
+/// settles at most once, and completion only settles gates still present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifyRound {
+    cell: CellId,
+    epoch: Epoch,
+    /// The issuing gate's own position. Every member's position is
+    /// `<= cover`, so a proof that captured every member completed before
+    /// the read was issued.
+    cover: u64,
+    /// Gates this read answers, including the issuing gate while it lives.
+    /// The issuing gate's barrier may already be drained (a quiesce cancels
+    /// output gates but leaves alarm gates), so completion settles the live
+    /// members rather than assuming the issuing op is still present.
+    members: Vec<OpId>,
+}
+
 /// One withheld output: which request raised it, and which way it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
@@ -575,6 +638,10 @@ struct HeldNodeLease {
     timer_generation: u64,
 }
 
+/// How many times one renewal may retry a transient store conflict with
+/// the same guard before falling back to the readback.
+const MAX_SAME_GUARD_CONFLICT_RETRIES: u8 = 2;
+
 #[derive(Clone, Debug)]
 struct PendingNodeLease {
     spec: NodeLeaseSpec,
@@ -584,6 +651,8 @@ struct PendingNodeLease {
     /// desired record landed, but must not turn a failed create into an
     /// unbounded read/write loop.
     readback_only: bool,
+    /// Same-guard conflict retries spent on this attempt.
+    conflict_retries: u8,
     /// The monotonic instant `desired.expires_ms` was computed from.
     ///
     /// Authority is bounded by what the *bucket* says, and the bucket says
@@ -686,6 +755,9 @@ struct ShedCut {
     bytes: u64,
     /// The residency the cut was taken at.
     cells: usize,
+    /// Of those, cells still on their way in (`unweighed_cells`): counted as
+    /// occupied, but holding no memory in `bytes` yet.
+    unweighed: usize,
 }
 
 /// All authoritative coordination state for the first vertical slice.
@@ -756,6 +828,15 @@ pub struct State {
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
     barriers: BTreeMap<OpId, Barrier>,
+    /// Bucket-posture ownership reads in flight, keyed by the gate op that
+    /// issued each read (the op its `OwnershipVerified` result carries).
+    /// Concurrent proven gates on one cell and epoch share a read instead of
+    /// issuing one each; see [`VerifyRound`].
+    verify_rounds: BTreeMap<OpId, VerifyRound>,
+    /// The reads in flight per cell and epoch, so a proven gate finds a read
+    /// to join, and a reset or teardown finds the reads to drop, without
+    /// scanning every cell's reads.
+    verify_rounds_by_cell: BTreeMap<(CellId, Epoch), BTreeSet<OpId>>,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
     /// evicted under the gate, and keeps a later write of the same request able
@@ -904,6 +985,12 @@ pub struct State {
     /// Whether the id of a cell is this process's own and names a counter it
     /// never issued: such a cell is never claimed.
     id_unissued: Option<fn(&str) -> bool>,
+    /// Whether the id of a cell is one that this process minted: only this node
+    /// can serve it while its session is open and no record exists, because a
+    /// peer that finds no record forwards the request back (B3). Such a cell is
+    /// never placed on a peer. A draining node refuses it like any inactive cell,
+    /// with a retryable error, until its seal lets a peer judge the cell.
+    minted_here: Option<fn(&str) -> bool>,
     /// The tag and epoch of the record of each cell this process resumed in a
     /// preserved restart. A predecessor's tag names this process only here.
     resumed: BTreeMap<CellId, (String, Epoch)>,
@@ -945,6 +1032,8 @@ impl State {
             admitted_gates: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            verify_rounds: BTreeMap::new(),
+            verify_rounds_by_cell: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -977,6 +1066,7 @@ impl State {
             session_active: None,
             id_tag: None,
             id_unissued: None,
+            minted_here: None,
             resumed: BTreeMap::new(),
         }
     }
@@ -1014,6 +1104,16 @@ impl State {
     /// Refuse to claim a cell for which `unissued` answers true.
     pub fn set_id_unissued(&mut self, unissued: fn(&str) -> bool) {
         self.id_unissued = Some(unissued);
+    }
+
+    /// Serve the cells for which `minted` answers true on this node: they are not
+    /// placed on a peer.
+    pub fn set_minted_here(&mut self, minted: fn(&str) -> bool) {
+        self.minted_here = Some(minted);
+    }
+
+    fn is_minted_here(&self, id: &str) -> bool {
+        self.minted_here.is_some_and(|minted| minted(id))
     }
 
     /// Whether `record` names this process, or a predecessor whose cell this
@@ -1813,6 +1913,63 @@ impl State {
                 Self::validate_held(held, op, barrier, &self.active_requests, &mut held_outputs)?;
             }
         }
+        for (read_op, round) in &self.verify_rounds {
+            let (cell, epoch) = (&round.cell, round.epoch);
+            if round.members.is_empty() {
+                return Err(format!(
+                    "verify read {read_op} for {cell:?} epoch {epoch} answers nothing"
+                ));
+            }
+            if !self
+                .verify_rounds_by_cell
+                .get(&(cell.clone(), epoch))
+                .is_some_and(|reads| reads.contains(read_op))
+            {
+                return Err(format!(
+                    "verify read {read_op} for {cell:?} epoch {epoch} is missing from the per-cell index"
+                ));
+            }
+            for member in &round.members {
+                match self.barriers.get(member) {
+                    // The joining rule keeps every member at or below the
+                    // cover, so its covering proof completed before the read
+                    // was issued.
+                    Some(barrier)
+                        if barrier.cell == *cell
+                            && barrier.epoch == epoch
+                            && barrier.position <= round.cover => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "verify read {read_op} for {cell:?} epoch {epoch} answers {member} past its cover {} or on another cell",
+                            round.cover
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "verify read {read_op} for {cell:?} epoch {epoch} names drained gate {member}"
+                        ));
+                    }
+                }
+            }
+        }
+        for ((cell, epoch), reads) in &self.verify_rounds_by_cell {
+            if reads.is_empty() {
+                return Err(format!(
+                    "empty verify index entry for {cell:?} epoch {epoch}"
+                ));
+            }
+            for read_op in reads {
+                if !self
+                    .verify_rounds
+                    .get(read_op)
+                    .is_some_and(|round| round.cell == *cell && round.epoch == *epoch)
+                {
+                    return Err(format!(
+                        "verify index entry {read_op} for {cell:?} epoch {epoch} names no read"
+                    ));
+                }
+            }
+        }
         for (id, cell) in &self.cells {
             if matches!(cell.alarm, Some(AlarmState::Firing { .. }))
                 && !matches!(cell.phase, Phase::Resident { .. })
@@ -2561,12 +2718,16 @@ impl State {
             desired,
             prior: None,
             readback_only: false,
+            conflict_retries: 0,
             anchor_mono_ms: self.now_mono_ms,
             resume_local: false,
         };
         let op = self.op();
         self.node_authority = NodeAuthority::Reading { op, pending };
-        effects.push(Effect::ReadSelfNodeLease { op });
+        effects.push(Effect::ReadSelfNodeLease {
+            op,
+            authority_expires_ms: None,
+        });
     }
 
     fn fail_initial_node_lease(&mut self, spec: NodeLeaseSpec, effects: &mut Vec<Effect>) {
@@ -2936,6 +3097,7 @@ impl State {
     fn node_lease_cas_completed(
         &mut self,
         op: OpId,
+        now_ms: u64,
         now_mono_ms: u64,
         result: Result<LeaseCasOutcome, Failure>,
         stamped_log_state: Option<crate::log_tier::LogState>,
@@ -2969,7 +3131,37 @@ impl State {
                 record.log_state = stamped_log_state;
                 self.complete_node_lease_write(pending, record, now_mono_ms, effects);
             }
-            Ok(LeaseCasOutcome::Rejected) => {
+            Ok(outcome @ (LeaseCasOutcome::Rejected | LeaseCasOutcome::Conflict)) => {
+                // A transient store conflict (HTTP 409) answers against the
+                // guard just attempted: AWS documents a same-guard retry,
+                // and the readback below costs a full round trip out of the
+                // remaining authority for an ETag the readback would only
+                // re-learn. Renewals retry twice with the same guard, then
+                // fall back to the readback like a lost race; an initial
+                // acquisition (no prior authority) always reads back.
+                if matches!(outcome, LeaseCasOutcome::Conflict)
+                    && pending.conflict_retries < MAX_SAME_GUARD_CONFLICT_RETRIES
+                {
+                    if let Some(prior) = &pending.prior {
+                        // A retry is a write of a future-dated lease with the
+                        // old guard. Once the prior authority is over, by the
+                        // fence's own test, it must not go out: it would
+                        // keep the record looking alive to peers after this
+                        // node has to fence, and block their takeover.
+                        if now_ms >= prior.record.expires_ms
+                            || now_mono_ms.saturating_sub(prior.last_ok_mono_ms)
+                                >= prior.spec.ttl_ms
+                        {
+                            self.fence_node(HaltReason::NodeLeaseExpired, effects);
+                            return;
+                        }
+                        let guard = CasGuard::Match(prior.record.etag.clone());
+                        let mut pending = pending;
+                        pending.conflict_retries += 1;
+                        self.begin_node_lease_write(pending, guard, effects);
+                        return;
+                    }
+                }
                 // A rejected renewal is NOT proof of usurpation: an earlier
                 // AMBIGUOUS renewal can land after its own readback missed
                 // it, and then the ETag moved under our hand (#482 — R2
@@ -2979,13 +3171,20 @@ impl State {
                 // compares against what the shell actually serialized, for
                 // the same reason the ambiguous arm does.
                 let read = self.op();
+                let authority_expires_ms =
+                    pending.prior.as_ref().map(|prior| prior.record.expires_ms);
                 let mut pending = pending;
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
-                effects.push(Effect::ReadSelfNodeLease { op: read });
+                effects.push(Effect::ReadSelfNodeLease {
+                    op: read,
+                    authority_expires_ms,
+                });
             }
             Err(Failure::Ambiguous) => {
                 let read = self.op();
+                let authority_expires_ms =
+                    pending.prior.as_ref().map(|prior| prior.record.expires_ms);
                 let mut pending = pending;
                 pending.readback_only = true;
                 // The readback compares against what the shell actually
@@ -2993,7 +3192,10 @@ impl State {
                 // pre-attempt belief.
                 pending.desired.log_state = stamped_log_state;
                 self.node_authority = NodeAuthority::Reading { op: read, pending };
-                effects.push(Effect::ReadSelfNodeLease { op: read });
+                effects.push(Effect::ReadSelfNodeLease {
+                    op: read,
+                    authority_expires_ms,
+                });
             }
             Err(Failure::Definite) => {
                 if let Some(prior) = pending.prior {
@@ -3279,6 +3481,7 @@ impl State {
                         desired,
                         prior: Some(prior),
                         readback_only: false,
+                        conflict_retries: 0,
                         anchor_mono_ms: now_mono_ms,
                         resume_local: false,
                     },
@@ -3829,10 +4032,16 @@ impl State {
                 );
             }
             Err(_) => {
+                // The re-arm keeps the fired alarm for at-least-once, but the
+                // database may hold the newer state staged behind it, and a
+                // wake entry covers the cell only if it covers that state
+                // too. Until the retry or a later observation settles it,
+                // eviction must not take a cell nothing in the bucket wakes.
+                let staged_uncovered = observed.as_ref().is_some_and(|(_, staged)| !staged);
                 cell.alarm = Some(AlarmState::Armed {
                     at_ms,
                     generation,
-                    covered,
+                    covered: covered && !staged_uncovered,
                 });
                 self.cells.insert(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
@@ -4332,6 +4541,22 @@ impl State {
                 .all(|request| self.handoff_requests.contains(request))
         {
             self.begin_activation(id, cell, Activation::Claim(claim), effects);
+            return;
+        }
+
+        // An id that this node minted and has not recorded is served here: a peer
+        // that took it would find no record and an open session, and forward the
+        // request back, so it would be refused for as long as this node is full.
+        // The cell waits for a slot and sheds one, as a claim does that no peer
+        // can serve.
+        if self.hosts_cells() && self.is_minted_here(id) {
+            self.activate_or_wait(
+                id,
+                cell,
+                Activation::Claim(claim),
+                WhenFull::ShedToAdmit,
+                effects,
+            );
             return;
         }
 
@@ -4841,11 +5066,17 @@ impl State {
                 // A record whose author is no process that this node's lease
                 // carries was written by a predecessor of that node, which the
                 // node recovered before its own install.
-                let unrecovered = lease.as_ref().is_some_and(|lease| {
-                    lease.record.log_state != Some(crate::log_tier::LogState::Sealed)
-                        && (record.node.as_deref() != Some(lease.record.node.as_str())
-                            || session::author_live(record.by.as_deref(), &lease.record.tags))
-                });
+                // The record that the reader rules made up for a cell that has none
+                // (B3: its id's session is not sealed) has an empty etag. Nothing is
+                // written over it, so the gate runs on its node whatever the lease
+                // says, also with no lease at all: the recovery ends with the seal of
+                // the session's header, which is what lets the cell be judged again.
+                let unrecovered = record.etag.is_empty()
+                    || lease.as_ref().is_some_and(|lease| {
+                        lease.record.log_state != Some(crate::log_tier::LogState::Sealed)
+                            && (record.node.as_deref() != Some(lease.record.node.as_str())
+                                || session::author_live(record.by.as_deref(), &lease.record.tags))
+                    });
                 // An ingress-only node leaves the dead owner's log to the
                 // peer that takes the cell.
                 if unrecovered && self.hosts_cells() {
@@ -4921,6 +5152,13 @@ impl State {
             unreachable!()
         };
         match result {
+            // The reader rules refused the cell once the recovery was done: the
+            // answer is final, and the cell is held, not tried again.
+            Err(Failure::Definite) => {
+                cell.owner_log_recovery_attempts = 0;
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
+                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+            }
             Ok(()) => {
                 let Some(epoch) = self.next_writer_epoch(&id, &mut cell, owner.epoch, effects)
                 else {
@@ -5204,6 +5442,16 @@ impl State {
             }
             Err(_) => {
                 cell.restore_failed = true;
+                // The wake of an overdue alarm that failed here left the timer
+                // it pushed (100 ms out) armed: back off as a failed start does.
+                // An alarm that is not due is left alone.
+                if matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms, .. })
+                        if at_ms <= i64::try_from(self.now_ms).unwrap_or(i64::MAX)
+                ) {
+                    self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
+                }
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
                 resume_failed = cell.resume_demand;
@@ -5258,8 +5506,16 @@ impl State {
                 // is left to prove one now, so the record stays with this node
                 // as it does after a failed restore.
                 let swapping = cell.swapping;
-                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
+                // The restore armed the cell's alarm timer just before this
+                // start failed.
+                self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
                 cell.restore_failed |= swapping;
+                // The database this start was to open is still open: the
+                // restore opened it, or the swap's stop left it open, and the
+                // shell's failed start does not close it. Parking the cell
+                // dormant here left it open for good, and the next activation
+                // opened the next epoch beside it. A stop closes it first.
+                self.begin_failed_start_stop(&id, &mut cell, epoch, swapping, effects);
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5269,6 +5525,49 @@ impl State {
             self.settle_local_resume(&id);
         }
         self.pump_capacity(effects);
+    }
+
+    /// A wake of the cell for its alarm failed, in the restore or in the start
+    /// that followed it. A covered alarm stays discoverable through its wake
+    /// entry, so drop the in-process arming: otherwise the overdue timer
+    /// reactivates the cell, the wake fails again, and the cell loops through
+    /// restores without any traffic. An uncovered alarm has no entry for the
+    /// scan to find, so dropping it would leave it undelivered; re-arm it one
+    /// backoff out instead. The bumped generation retires the immediate timer
+    /// the wake left.
+    fn back_off_alarm_after_failed_wake(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(AlarmState::Armed { at_ms, covered, .. }) = cell.alarm else {
+            return;
+        };
+        cell.alarm = None;
+        if covered {
+            return;
+        }
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+        let due_mono_ms =
+            now_mono_ms.saturating_add(u64::try_from(at_ms).unwrap_or(0).saturating_sub(now_ms));
+        cell.alarm = Some(AlarmState::Armed {
+            at_ms,
+            generation,
+            covered,
+        });
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::CellAlarm {
+                cell: id.to_string(),
+                generation,
+            },
+            at_mono_ms: due_mono_ms.max(now_mono_ms.saturating_add(FAILED_START_ALARM_REARM_MS)),
+        });
     }
 
     /// Fail the callers waiting on a runtime start without retiring the start.
@@ -5319,25 +5618,9 @@ impl State {
                 cell.stop_failed = false;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
-            Err(_) => {
-                let next = self.cell_op(&id);
-                set_phase(
-                    &mut self.occupied,
-                    &mut cell,
-                    Phase::Cleaning {
-                        op: next,
-                        epoch,
-                        cause: StopCause::Cleanup,
-                    },
-                );
-                effects.push(Effect::StopRuntime {
-                    op: next,
-                    cell: id.clone(),
-                    epoch,
-                    cause: StopCause::Cleanup,
-                    bounded: false,
-                });
-            }
+            // Prove the database durable and close it before the cell parks
+            // dormant (`runtime_stopped`).
+            Err(_) => self.begin_stop(&id, &mut cell, epoch, StopCause::Cleanup, effects),
         }
         self.cells.insert(id.clone(), cell);
         if completing_resume {
@@ -5481,6 +5764,45 @@ impl State {
         self.cells.insert(id, cell);
     }
 
+    /// Stop a cell whose runtime failed to start, so the database its restore
+    /// or resume opened is closed before the cell parks dormant. A swap
+    /// restart proves it first (see [`StopCause::StartFailed`]), within a
+    /// deadline.
+    fn begin_failed_start_stop(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        after_swap: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        let cause = StopCause::StartFailed { after_swap };
+        self.begin_stop(id, cell, epoch, cause, effects);
+    }
+
+    fn begin_stop(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        cause: StopCause,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.cell_op(id);
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::Cleaning { op, epoch, cause },
+        );
+        effects.push(Effect::StopRuntime {
+            op,
+            cell: id.to_string(),
+            epoch,
+            cause,
+            bounded: matches!(cause, StopCause::StartFailed { after_swap: true }),
+        });
+    }
+
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
         let Some(id) = self.take_cell_op(
             op,
@@ -5506,6 +5828,10 @@ impl State {
             StopCause::Cleanup => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
+            }
+            StopCause::StartFailed { .. } => {
+                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
+                self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
             }
             // `Inactive`, not `Dormant`: the next request re-reads the
             // ownership record. A proof that could not be completed is exactly
@@ -5624,9 +5950,24 @@ impl State {
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
+        if matches!(cause, StopCause::StartFailed { after_swap: true }) {
+            // The swap's restart failed and its database could not be proven
+            // within the deadline: the bucket is down, or the log no longer
+            // continues what was captured. Retrying for ever would hold the
+            // cell's slot, and leaving the database open would let its
+            // background capture publish what a damaged log makes of it. So
+            // the stop goes on as a discard. What was acknowledged and is not
+            // in the bucket stays recorded as an undrained tail, and the next
+            // activation restores from the bucket after folding it. The record
+            // stays with this node (`restore_failed`) until that restore.
+            cell.isolate = None;
+            self.begin_failed_start_stop(&id, &mut cell, epoch, false, effects);
+            self.cells.insert(id, cell);
+            return;
+        }
         assert!(
             matches!(cause, StopCause::Evict { .. }),
-            "only an eviction stop is bounded"
+            "only an eviction stop or a failed swap restart is bounded"
         );
         self.finish_eviction(op, Err(error), effects);
 
@@ -6122,6 +6463,28 @@ impl State {
             self.release_held(owner, Err(RequestError::DurabilityUnproven), effects);
             for follower in gate.followers {
                 self.release_held(follower, Err(RequestError::DurabilityUnproven), effects);
+            }
+        }
+        // Output gates are gone for this cell; alarm gates may survive with a
+        // read still naming them. Prune each read to live barriers so a late
+        // result settles only gates that still wait, and drop a read when
+        // nothing does — its result then releases nothing.
+        let reads: Vec<OpId> = self
+            .verify_rounds_by_cell
+            .iter()
+            .filter(|((cell, _), _)| cell == id)
+            .flat_map(|(_, reads)| reads.iter().copied())
+            .collect();
+        for read_op in reads {
+            let empty = {
+                let barriers = &self.barriers;
+                self.verify_rounds.get_mut(&read_op).is_some_and(|round| {
+                    round.members.retain(|op| barriers.contains_key(op));
+                    round.members.is_empty()
+                })
+            };
+            if empty {
+                self.drop_verify_round(read_op);
             }
         }
     }
@@ -6731,7 +7094,19 @@ impl State {
             // fresh baseline. The band absorbs the jitter of a live sample and
             // decides nothing about what a cut must achieve.
             let rose = sample_bytes > cut.bytes.saturating_add(cut.bytes / 100);
-            if cut_landed && !rose && !self.shedding_can_reach_resume_line(cut, sample_bytes) {
+            // A cell on its way in at the cut whose memory has landed since
+            // hides what the cut gave back: one cell left, one arrived, and
+            // the sample reads flat. Judged on that, the stop held the latch
+            // with no cut left to measure, and nothing changed again. Such a
+            // cut says nothing about yield, so take a fresh one. Admission is
+            // closed while latched, so this re-cuts only as often as cells
+            // already in flight land.
+            let landed_since = self.unweighed_cells() < cut.unweighed;
+            if cut_landed
+                && !rose
+                && !landed_since
+                && !self.shedding_can_reach_resume_line(cut, sample_bytes)
+            {
                 return;
             }
         }
@@ -6743,8 +7118,27 @@ impl State {
             metric,
             bytes: sample_bytes,
             cells: load.resident_cells,
+            unweighed: self.unweighed_cells(),
         });
         self.shed_toward_floor(effects);
+    }
+
+    /// Cells that count as occupied but are still on their way in:
+    /// acquiring, restoring or starting, before their database and heap are
+    /// open, so a memory sample holds nothing of theirs yet.
+    fn unweighed_cells(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| {
+                matches!(
+                    cell.phase,
+                    Phase::Acquiring { dormant: false, .. }
+                        | Phase::ReconcilingAcquire { dormant: false, .. }
+                        | Phase::Restoring { .. }
+                        | Phase::Starting { .. }
+                )
+            })
+            .count()
     }
 
     /// Is there a heap this walk down can still take back whole?
@@ -6906,6 +7300,14 @@ impl State {
     /// to it are in doubt, and re-reading durable state is how they are
     /// discarded.
     fn reset_cell(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
+        // The sweep below removes every barrier for this cell and epoch, so
+        // the reads they share go with them: a late result finds no read and
+        // releases nothing.
+        if let Some(reads) = self.verify_rounds_by_cell.remove(&(id.to_string(), epoch)) {
+            for read_op in reads {
+                self.verify_rounds.remove(&read_op);
+            }
+        }
         if !matches!(
             self.cells.get(id).map(|cell| &cell.phase),
             Some(Phase::Resident { epoch: current }) if *current == epoch
@@ -7156,6 +7558,10 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
+        // Every barrier is drained below, so no round has anything left to
+        // answer: a late read result finds no round and releases nothing.
+        self.verify_rounds.clear();
+        self.verify_rounds_by_cell.clear();
         for (_, gate) in std::mem::take(&mut self.barriers) {
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing
@@ -7298,6 +7704,8 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::AlarmBegun { now_mono_ms, .. }
         | Event::AlarmFinished { now_mono_ms, .. }
         | Event::LoadSampled { now_mono_ms, .. }
+        | Event::RestoreCompleted { now_mono_ms, .. }
+        | Event::RuntimeStarted { now_mono_ms, .. }
         | Event::RuntimeBroken { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
@@ -7348,12 +7756,18 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.read_self_node_lease(op, now_ms, now_mono_ms, result, &mut effects),
         Event::NodeLeaseCasCompleted {
             op,
+            now_ms,
             now_mono_ms,
             result,
             stamped_log_state,
-        } => {
-            state.node_lease_cas_completed(op, now_mono_ms, result, stamped_log_state, &mut effects)
-        }
+        } => state.node_lease_cas_completed(
+            op,
+            now_ms,
+            now_mono_ms,
+            result,
+            stamped_log_state,
+            &mut effects,
+        ),
         Event::LocalCellsRead { result } => state.local_cells_read(result, &mut effects),
         Event::TimerFired {
             timer,
@@ -7465,12 +7879,15 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::OwnerReleased { op, result } => state.owner_released(op, result, &mut effects),
         Event::SuccessorAdopted { op, result } => state.successor_adopted(op, result, &mut effects),
-        Event::RestoreCompleted { op, result } => state.restore_completed(op, result, &mut effects),
+        Event::RestoreCompleted { op, result, .. } => {
+            state.restore_completed(op, result, &mut effects)
+        }
         Event::RuntimeStarted {
             op,
             isolate,
             generation,
             result,
+            ..
         } => state.runtime_started(op, isolate, generation, result, &mut effects),
         Event::GenerationChanged {
             generation,
@@ -7715,6 +8132,8 @@ fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
 #[cfg(test)]
 mod absent_log_tests;
 #[cfg(test)]
+mod alarm_coverage_model;
+#[cfg(test)]
 mod alarm_tests;
 #[cfg(test)]
 mod dead_owner_tests;
@@ -7729,7 +8148,13 @@ mod explorer;
 #[cfg(test)]
 mod failed_restore_tests;
 #[cfg(test)]
+mod failed_start_alarm_tests;
+#[cfg(test)]
+mod failed_start_tests;
+#[cfg(test)]
 mod fence_confirming_tests;
+#[cfg(test)]
+mod handoff_tests;
 #[cfg(test)]
 mod imminent_alarm_tests;
 #[cfg(test)]
@@ -7741,9 +8166,15 @@ mod lazy_birth_scenarios;
 #[cfg(test)]
 mod lazy_birth_tests;
 #[cfg(test)]
+mod lease_conflict_tests;
+#[cfg(test)]
+mod output_gate_tests;
+#[cfg(test)]
 mod ownership_model;
 #[cfg(test)]
 mod ownership_model_tests;
+#[cfg(test)]
+mod renewal_readback_tests;
 #[cfg(test)]
 mod reset_tests;
 #[cfg(test)]
@@ -7751,9 +8182,13 @@ mod scripted;
 #[cfg(test)]
 mod second_release_tests;
 #[cfg(test)]
+mod session_leave_tests;
+#[cfg(test)]
 mod session_take_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod shed_recut_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

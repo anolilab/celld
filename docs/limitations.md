@@ -42,7 +42,29 @@ APIs, and Wrangler configuration.
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing
   a cursor stay allowed, so the unwinding leaves nothing open. Work a client
-  hang-up leaves in `waitUntil` is not ended, so it keeps its access.
+  hang-up leaves in `waitUntil` is not ended, so it keeps its access. It is ended
+  by a time limit instead, counted from the moment celld released the reply
+  to the client, with a `background_budget_forced` log line. An HTTP fetch to a
+  Worker and a Worker entrypoint RPC call get `CELLD_BACKGROUND_BUDGET_S`
+  (default 30, the Workers limit). A Durable Object may run far longer, so a
+  Durable Object fetch or RPC call, a queue batch, an inbound email, a
+  WebSocket message and an alarm get `CELLD_HANDLER_BUDGET_S`. A tail delivery
+  to a Worker named in `tail_consumers` ends after 30 s from its start, or at
+  that budget if it is shorter; a `tail()` that a Dynamic Worker names in
+  `WorkerCode.tails` is an ordinary call, bounded by the handler budget and not
+  by 30 s. An event that loads a Dynamic Worker with `tails` must outlive the
+  child, whose report exists only after the child's own `waitUntil` work has
+  ended, so all of its `waitUntil` work, not only the delivery, gets the longer
+  of `CELLD_HANDLER_BUDGET_S` and `CELLD_BACKGROUND_BUDGET_S` plus 5 s, counted
+  from its answer, whatever kind of event it is. At the defaults that is the
+  handler budget, as for any other event. An answer that carries a streamed body, a
+  WebSocket the request asked for, or a Durable Object RPC reply with a stream
+  or stub has no limit but the work itself, and that exemption is not withdrawn
+  when the stream ends, the client leaves or the host refuses the upgrade. A
+  method's own `waitUntil` work that a plain RPC reply waits for is not covered.
+  An answered event whose `waitUntil` work
+  waits only on a promise another request resolves stays alive until that
+  request settles it or its limit runs out.
   An isolate remembers the ids of the last 262144 events it ended; a
   continuation of an event that completed normally is never refused. Past that
   many in one isolate, the continuations of older events are refused as well,
@@ -125,12 +147,80 @@ and its value.
   Azure App Service or Azure Container Apps does not work. Use a workload
   identity or a storage account key there.
 
+## Isolate memory
+
+- An isolate holds at most `CELLD_V8_EXTERNAL_LIMIT_MB` of `ArrayBuffer`
+  memory, four times its V8 heap limit by default. An allocation past it throws
+  a `RangeError`, and a buffer that celld builds for the Worker, such as a request
+  body, is refused the same way. A refused row of a SQL statement that writes
+  with `RETURNING` reports that the write was applied.
+- The limit does not cover resizable `ArrayBuffer`s, growable
+  `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
+  pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
+  that grows through them.
+
 ## WebSockets
 
 - An outbound Durable Object WebSocket keeps its cell resident. It closes when
   the cell moves to another node, so the application must store the
   connection intent and reconnect.
 - A node limits the resident cells and outbound WebSockets.
+- A client that stops reading is given up on once celld has to end the
+  connection, and only then. Two events start the clock:
+  - The queue for the client passes 16 MiB. From that moment the client has to
+    take what is queued, the 1011 close included.
+  - The client closes. Then the frame celld is writing, the frames queued
+    behind it and the close echo have to go out.
+
+  In both cases celld ends the connection when the connection accepts no byte
+  for 5 s, or when 60 s have passed since the queue passed 16 MiB or since the
+  close, whichever comes first. If both happened, the earlier one starts the 60
+  s. The wait for the frame in flight and the frames and echo behind it share
+  those 60 s, and so does the time the cell's close handler takes. A frame that
+  the connection takes at once is still written when the 60 s are over.
+  When a limit runs out, celld drops the connection without finishing the frame
+  or the close, and the client sees 1006. The cell's close handler runs either
+  way.
+- What counts as a byte that the connection accepts depends on the host. On
+  Linux the kernel reports a socket writable only after a large part of its send
+  buffer, which grows to megabytes, is free, so a client that reads at 150 KiB/s
+  would show no accepted byte for tens of seconds. celld therefore limits the
+  unsent bytes of every connection that carries an `Upgrade` request, on every
+  listener (a WebSocket and a peer tunnel), and of an outbound WebSocket, also
+  under TLS, to 128 KiB (`TCP_NOTSENT_LOWAT`), whatever the host's
+  `net.ipv4.tcp_notsent_lowat` is. Each byte that the client's window lets
+  through then lets the next write through. In a local test on Linux with the
+  kernel's default for that setting, a client that closed during a frame and
+  read at 50, 150, 250 KiB/s and 1 MiB/s, frames that it takes about 50 s or
+  less to read, got them whole and with a clean close, and a client that read
+  nothing after it had closed was given up on 5.2 s later. Without the limit
+  the same clients at 150 KiB/s, 250 KiB/s and 1 MiB/s were cut off. The limit
+  has a floor, because the kernel lets a write through in steps and the client's
+  window grows in steps too: a client that reads below about 30 KiB/s over a
+  network with 100 ms of round trip, and below about 100 KiB/s for a client on
+  the same host with a receive buffer of 1 to 2 MiB, can show 5 s without a byte
+  while it is still reading, and is given up on. A reverse proxy on the same
+  machine is such a client. A client that reads in bursts more than 5 s apart
+  can be given up on as well, and one that reads too slowly to finish inside the
+  60 s is given up on at the end of them.
+  On other systems celld sets no such limit and counts the writes that the
+  kernel accepts. This was not measured there.
+- A WebSocket that lives on another node is served through the peer tunnel. The
+  node that owns the cell applies the limits above to the tunnel. The node that
+  the client connected to copies bytes between the client and the tunnel and has
+  no limit of its own, so a client that stops reading holds that copy until the
+  owner ends the socket.
+- A ping from the client is answered between frames, never in the middle of
+  one, and celld keeps only the newest unanswered ping, as RFC 6455 section
+  5.5.3 allows. A frame the client is slow to take therefore never delays
+  reading its later messages, a close among them, and a burst of pings does
+  not lengthen any limit above.
+- Without either event there is no time limit. A client that stops reading in
+  the middle of a frame, with less than 16 MiB queued, keeps the connection
+  and the registration until it reads again or goes away. This includes a
+  cell that closes the socket first: its close waits behind the frame that is
+  stuck, and nothing bounds that wait until the queue passes 16 MiB. This is
+  the same as before and is not bounded yet.
 
 ## Platforms
 

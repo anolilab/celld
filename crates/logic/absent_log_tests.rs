@@ -141,11 +141,12 @@ fn a_session_whose_lease_was_sealed_under_it_fences_itself() {
     shell.send(Event::NodeLeaseCasCompleted {
         op: renewal,
         now_mono_ms: now,
+        now_ms: now,
         result: Ok(LeaseCasOutcome::Rejected),
         stamped_log_state: None,
     });
     let read = shell.expect("a readback", |effect| match effect {
-        Effect::ReadSelfNodeLease { op } => Some(*op),
+        Effect::ReadSelfNodeLease { op, .. } => Some(*op),
         _ => None,
     });
 

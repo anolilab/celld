@@ -199,3 +199,141 @@ fn check(
     );
     1
 }
+
+/// P3: a birth-form record that no grant covers is replaced only over a cell
+/// without LTX; with LTX the record was created over a lost one and is refused.
+/// A birth-form record that a grant covers, or any other take, is not touched.
+#[test]
+fn a_birth_form_record_without_a_grant_is_refused_over_a_cell_with_ltx() {
+    let replace = prod::Take::FirstOverRecord { epoch: 2 };
+    assert_eq!(prod::birth_guard(replace.clone(), true, false), replace);
+    assert!(matches!(
+        prod::birth_guard(replace.clone(), true, true),
+        prod::Take::Refuse(_)
+    ));
+    assert_eq!(
+        prod::birth_guard(replace.clone(), false, true),
+        replace,
+        "not a birth record"
+    );
+    let plain = prod::Take::Plain { epoch: 2 };
+    assert_eq!(
+        prod::birth_guard(plain.clone(), true, true),
+        plain,
+        "granted: a plain takeover"
+    );
+}
+
+mod compare_with_on_tests {
+    use crate::session::LeftEntry;
+    use crate::session_take::*;
+
+    fn rec(form: Form) -> Rec {
+        Rec {
+            by_minter: true,
+            epoch: 1,
+            form,
+            nonce: "n".into(),
+            over: Vec::new(),
+            leave: "l".into(),
+            released: false,
+        }
+    }
+
+    fn chunk(granted: bool, left: Option<LeftEntry>) -> ChunkCell {
+        ChunkCell {
+            unknown: false,
+            granted,
+            taken: None,
+            left,
+        }
+    }
+
+    fn agreement(mode: Mode, rec: Option<&Rec>, chunk: &ChunkCell) -> Agreement {
+        let hdr = Hdr { mode, lost: false };
+        compare_with_on(&View {
+            rec,
+            hdr: Some(&hdr),
+            chunk: Some(chunk),
+            author_live: false,
+            placed: false,
+        })
+    }
+
+    #[test]
+    fn a_plain_record_or_a_new_cell_reads_the_same_in_every_mode() {
+        for mode in [Mode::Shadow, Mode::Read, Mode::On] {
+            assert_eq!(
+                agreement(mode, Some(&rec(Form::Plain)), &chunk(true, None)),
+                Agreement::Same,
+                "{mode:?}"
+            );
+            assert_eq!(
+                agreement(mode, None, &chunk(false, None)),
+                Agreement::Same,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_granted_id_without_a_record_differs_by_design_below_on() {
+        for mode in [Mode::Shadow, Mode::Read] {
+            assert_eq!(
+                agreement(mode, None, &chunk(true, None)),
+                Agreement::ByDesign,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            agreement(Mode::On, None, &chunk(true, None)),
+            Agreement::Same
+        );
+    }
+
+    #[test]
+    fn a_leave_form_record_under_a_header_that_writes_none_is_a_mismatch() {
+        let left = LeftEntry {
+            epoch: 1,
+            nonces: vec!["l".into()],
+            done: None,
+        };
+        for mode in [Mode::Shadow, Mode::Read] {
+            assert_eq!(
+                agreement(
+                    mode,
+                    Some(&rec(Form::Leave)),
+                    &chunk(true, Some(left.clone()))
+                ),
+                Agreement::Mismatch,
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// P3 with the claim marker: a cell that holds only the marker is refused as a
+/// cell with LTX is, with the same line.
+#[test]
+fn a_birth_form_record_is_refused_over_a_cell_with_only_a_claim_marker() {
+    use crate::claim_marker::Listing;
+    let replace = prod::Take::FirstOverRecord { epoch: 2 };
+    assert_eq!(
+        prod::birth_guard_listed(replace.clone(), true, Listing::Empty),
+        replace
+    );
+    assert_eq!(
+        prod::birth_guard_listed(replace.clone(), true, Listing::MarkerOnly),
+        prod::Take::Refuse("a birth-form record over a claimed cell")
+    );
+    assert_eq!(
+        prod::birth_guard_listed(replace.clone(), true, Listing::Ltx),
+        prod::birth_guard(replace.clone(), true, true),
+        "the same line for LTX, the one that docs/guarantees.md quotes"
+    );
+    assert_eq!(
+        prod::birth_guard_listed(replace.clone(), false, Listing::MarkerOnly),
+        replace,
+        "not a birth record"
+    );
+}

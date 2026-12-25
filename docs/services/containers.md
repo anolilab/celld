@@ -342,8 +342,9 @@ count against `max_instances`. A start over the cap fails, and the node logs
   process of another user are not reached. The environment variable
   `CELLD_EXEC` is reserved, and an `env` that names it throws.
 - On macOS, the node reaches a container through a published port, so the image
-  must declare the port with `EXPOSE`. `enableInternet: false` has no effect on
-  macOS.
+  must declare the port with `EXPOSE`. celld publishes each exposed TCP port on
+  127.0.0.1 only: the container is reachable from the machine, not from its
+  network. `enableInternet: false` has no effect on macOS.
 - The container bridges carry no IPv6 address, and the fence rejects the IPv6
   link-local and unique-local ranges as well.
 - A move of an object to another node stops its container, so the first

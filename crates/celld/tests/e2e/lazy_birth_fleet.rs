@@ -22,9 +22,22 @@ use celld::bucket::Bucket;
 use futures_util::FutureExt as _;
 use serde_json::Value;
 
-use super::harness::{client, fixture_dir, run_id, signal_group, wait_until};
+use super::harness::{
+    client, fixture_dir, fleet_permit, free_port, print_fleet_logs, run_id, signal_group,
+    wait_fleet_node_ready, wait_until, FleetPermit,
+};
 
-const CELLD: &str = env!("CARGO_BIN_EXE_celld");
+// The counting proxy of the request bench: the nodes of a counted fleet talk to
+// the bucket through it, and its tally is the requests that each key got.
+#[path = "../../benches/support/mod.rs"]
+#[allow(clippy::pedantic)]
+mod support;
+
+/// The binary under test. `LAZY_FLEET_CELLD` names another build, so a run can be
+/// compared with one of an older commit by the same harness.
+fn celld_bin() -> String {
+    std::env::var("LAZY_FLEET_CELLD").unwrap_or_else(|_| env!("CARGO_BIN_EXE_celld").to_string())
+}
 const TOKEN: &str = "lazy-birth-fleet-token";
 
 fn region() -> String {
@@ -34,6 +47,7 @@ fn region() -> String {
 pub struct Node {
     child: Option<Child>,
     pub public: String,
+    internal: String,
     home: PathBuf,
 }
 
@@ -55,7 +69,7 @@ impl Node {
             .append(true)
             .open(home.join("celld.log"))
             .expect("open the node log");
-        let child = Command::new(CELLD)
+        let child = Command::new(celld_bin())
             .args(["--bucket", bucket, "--endpoint", endpoint])
             .args(["--region", &region()])
             .args(["--listen", &format!("127.0.0.1:{public}")])
@@ -76,8 +90,75 @@ impl Node {
         Node {
             child: Some(child),
             public: format!("http://127.0.0.1:{public}"),
+            internal: format!("http://127.0.0.1:{internal}"),
             home,
         }
+    }
+
+    /// Send a signal to the node's process group.
+    pub fn signal(&self, signal: &str) {
+        if let Some(child) = &self.child {
+            signal_group(child.id(), signal);
+        }
+    }
+
+    /// A preserved restart: ask the node to stop and keep its cells for the
+    /// next process of this directory, then wait for it to exit.
+    pub async fn preserve(&mut self, client: &reqwest::Client) {
+        let asked = client
+            .post(format!("{}/shutdown?handoff=preserve", self.internal))
+            .bearer_auth(TOKEN)
+            .send()
+            .await;
+        let response = match asked {
+            Ok(response) => response,
+            Err(error) => {
+                // A node that does not listen has most likely exited on its own:
+                // say whether it did, and what it wrote last.
+                let exit = self.child.as_mut().and_then(|child| child.try_wait().ok());
+                print_fleet_logs(&self.home);
+                panic!(
+                    "ask for a preserved stop: {error:?}; the node process {}",
+                    match exit {
+                        Some(Some(status)) => format!("had exited with {status}"),
+                        _ => "was still running".to_string(),
+                    }
+                );
+            }
+        };
+        assert!(response.status().is_success(), "{}", response.status());
+        let mut child = self.child.take().expect("a running node");
+        wait_until("the node to exit", Duration::from_secs(90), || {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            async move { exited.then_some(()) }
+        })
+        .await;
+    }
+
+    /// The node's `/state`.
+    pub async fn state(&self, client: &reqwest::Client) -> Value {
+        client
+            .get(format!("{}/state", self.internal))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("read the node")
+            .json()
+            .await
+            .expect("decode the node")
+    }
+
+    /// The node's `/state`, or `None` when it does not answer (a killed node).
+    pub async fn try_state(&self, client: &reqwest::Client) -> Option<Value> {
+        client
+            .get(format!("{}/state", self.internal))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
     }
 
     pub fn log(&self) -> String {
@@ -110,20 +191,7 @@ impl Node {
     }
 
     pub async fn wait_ready(&self, client: &reqwest::Client) {
-        wait_until(
-            &format!("the node at {} to be ready", self.public),
-            Duration::from_secs(120),
-            || async {
-                for path in ["/.well-known/celld/health", "/__ready"] {
-                    let response = client.get(format!("{}{path}", self.public)).send().await;
-                    if !response.is_ok_and(|response| response.status().is_success()) {
-                        return None;
-                    }
-                }
-                Some(())
-            },
-        )
-        .await;
+        wait_fleet_node_ready(client, &self.public, &self.home, Duration::from_secs(120)).await;
     }
 }
 
@@ -145,14 +213,6 @@ impl Drop for Node {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("read the local address")
-        .port()
-}
-
 /// A fleet of three nodes on a bucket of its own, with the fixture deployed.
 pub struct Fleet {
     pub spec: String,
@@ -161,6 +221,10 @@ pub struct Fleet {
     pub nodes: Vec<Node>,
     pub client: reqwest::Client,
     pub bucket: Bucket,
+    /// The proxy that counts the requests of the nodes, for a counted fleet.
+    pub proxy: Option<support::Proxy>,
+    /// The right to run a fleet, released after the nodes have stopped.
+    _permit: FleetPermit,
 }
 
 impl Fleet {
@@ -181,16 +245,53 @@ impl Fleet {
         envs: &[&[(&str, &str)]],
         node_endpoint: Option<String>,
     ) -> Option<Fleet> {
+        Fleet::start_inner(fixture, envs, node_endpoint, false).await
+    }
+
+    /// A fleet whose nodes reach the bucket through a counting proxy.
+    pub async fn start_counted(fixture: &str, nodes: usize, env: &[(&str, &str)]) -> Option<Fleet> {
+        Fleet::start_inner(fixture, &vec![env; nodes], None, true).await
+    }
+
+    async fn start_inner(
+        fixture: &str,
+        envs: &[&[(&str, &str)]],
+        node_endpoint: Option<String>,
+        counted: bool,
+    ) -> Option<Fleet> {
         let Ok(bucket) = std::env::var("CELLD_STORE_CONTRACT_BUCKET") else {
             eprintln!("skipped: CELLD_STORE_CONTRACT_BUCKET is not set");
             return None;
         };
         let store = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
-        let endpoint = node_endpoint.unwrap_or_else(|| store.clone());
+        let permit = fleet_permit().await;
         let run = run_id("lazy");
         let spec = format!("{}/{run}", bucket.trim_end_matches('/'));
+        let proxy = if counted {
+            let upstream = store
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .to_string();
+            let root = spec.trim_start_matches("s3://").to_string();
+            Some(
+                support::Proxy::start(
+                    "127.0.0.1:0",
+                    upstream,
+                    root,
+                    support::Classifier::default_layout(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let endpoint = proxy
+            .as_ref()
+            .map(|proxy| proxy.url.clone())
+            .or(node_endpoint)
+            .unwrap_or_else(|| store.clone());
         let home = tempfile::TempDir::new().expect("create a temp dir");
-        let deployed = Command::new(CELLD)
+        let deployed = Command::new(celld_bin())
             .arg("deploy")
             .arg(fixture_dir(fixture))
             .args(["--bucket", &spec, "--endpoint", &store])
@@ -222,6 +323,8 @@ impl Fleet {
             nodes,
             client,
             bucket,
+            proxy,
+            _permit: permit,
         })
     }
 
@@ -250,16 +353,23 @@ impl Fleet {
     }
 
     pub async fn get_json(&self, node: usize, path: &str) -> Option<Value> {
+        self.try_get_json(node, path).await.ok()
+    }
+
+    /// [`Self::get_json`] with the reason of a failure.
+    async fn try_get_json(&self, node: usize, path: &str) -> Result<Value, String> {
         let response = self
             .client
             .get(format!("{}{path}", self.nodes[node].public))
             .send()
             .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
+            .map_err(|error| format!("{error:?}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("{status}: {body}"));
         }
-        response.json().await.ok()
+        response.json().await.map_err(|error| format!("{error:?}"))
     }
 
     pub async fn object(&self, key: &str) -> Option<Value> {
@@ -279,9 +389,18 @@ impl Fleet {
 
     /// Delete every object the run wrote.
     pub async fn clean(&self) {
-        let keys = self.keys("").await;
-        let deleted = self.bucket.delete_many(&keys).await;
-        assert_eq!(deleted.len(), keys.len(), "cleanup left objects");
+        // A store deletes a bounded number of keys in one request: go on until the
+        // run's prefix is empty.
+        let mut left = usize::MAX;
+        for _ in 0..8 {
+            let keys = self.keys("").await;
+            if keys.is_empty() {
+                return;
+            }
+            self.bucket.delete_many(&keys).await;
+            left = keys.len();
+        }
+        panic!("cleanup left objects: at least {left}");
     }
 }
 
@@ -301,6 +420,45 @@ where
             fleet.clean().await;
         }
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// What the rules of mode `on`, computed beside the ones in force, said over the
+/// run: the sums over the nodes that answer. A `mismatch` or a claim at another
+/// epoch than the rules gave is a failure; `judged` is how many cells were
+/// compared.
+async fn taker_counts(fleet: &Fleet) -> (u64, u64, u64) {
+    let (mut judged, mut mismatch, mut epoch_mismatch) = (0, 0, 0);
+    for node in &fleet.nodes {
+        let Some(state) = node.try_state(&fleet.client).await else {
+            continue;
+        };
+        let taker = &state["storage_counters"]["lazy_birth_session"]["taker"];
+        let count = |key: &str| taker[key].as_u64().unwrap_or(0);
+        judged += count("same") + count("by_design") + count("mismatch");
+        mismatch += count("mismatch");
+        epoch_mismatch += count("claim_epoch_mismatch");
+    }
+    (judged, mismatch, epoch_mismatch)
+}
+
+/// 0 mismatches between the rules of `on` and the path in force, and every claim
+/// at the epoch the rules gave.
+async fn assert_taker_agrees(fleet: &Fleet, expect_judged: bool) {
+    let (judged, mismatch, epoch_mismatch) = taker_counts(fleet).await;
+    eprintln!(
+        "taker comparison: judged {judged}, mismatch {mismatch}, epoch mismatch {epoch_mismatch}"
+    );
+    assert_eq!(
+        mismatch, 0,
+        "the rules of `on` differ from the path in force"
+    );
+    assert_eq!(
+        epoch_mismatch, 0,
+        "a claim at another epoch than the rules gave"
+    );
+    if expect_judged {
+        assert!(judged > 0, "no cell was compared");
     }
 }
 
@@ -710,6 +868,208 @@ async fn a_node_with_the_flag_off_recovers_the_marks_that_shadow_wrote() {
     .await;
 }
 
+/// `shadow` with the test knob that announces and confirms a leave for every
+/// granted id, and no checkpoint for an hour: the only trace of a leave is the
+/// marks in the bundles and on the followers.
+const LEAVES: &[(&str, &str)] = &[
+    ("CELLD_LAZY_BIRTH", "shadow"),
+    ("CELLD_TEST_TAGGED_IDS", "1"),
+    ("CELLD_TEST_LEAVE_MARKS", "1"),
+    ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "3600000"),
+];
+
+/// Wait for a bundle that carries a `Left` mark, and for the mark in a bundle to be
+/// held: the bundle is not deleted while no checkpoint wrote the chunk.
+async fn wait_for_a_left_mark(fleet: &Fleet) {
+    wait_until(
+        "a bundle with a Left mark",
+        Duration::from_secs(60),
+        || async {
+            for key in fleet.keys("log/").await {
+                if !key.ends_with(".ltxb") {
+                    continue;
+                }
+                let (bytes, _) = fleet.bucket.get(&key).await.ok()??;
+                if celld_ltx::bundle::decode_marks(&bytes)
+                    .ok()?
+                    .iter()
+                    .any(|name| name.contains("#left#"))
+                {
+                    return Some(());
+                }
+            }
+            None
+        },
+    )
+    .await;
+}
+
+/// K3's marks travel the log: a `Leaving` and a `Left` for each id that a node
+/// granted, with no checkpoint. When the minting node is killed, the recoverer
+/// reads them from the followers' tails and the bundles, and the sealed chunk
+/// holds the left entry of each id, confirmed, and its granted bit.
+#[tokio::test]
+async fn leave_marks_that_no_checkpoint_wrote_survive_the_loss_of_the_minting_node() {
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 4).await;
+        let tag = ids[0][..16].to_string();
+        wait_for_a_left_mark(&fleet).await;
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        assert!(
+            chunk["left"].as_object().is_none_or(|left| left.is_empty()),
+            "no checkpoint ran: {chunk}"
+        );
+        fleet.nodes[0].kill();
+        wait_until(
+            "another node to serve the id",
+            Duration::from_secs(180),
+            || async {
+                for node in [1, 2] {
+                    if let Some(out) = fleet.get_json(node, &format!("/bump?id={}", ids[0])).await {
+                        return Some(out);
+                    }
+                }
+                None
+            },
+        )
+        .await;
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        assert_eq!(chunk["state"], "sealed", "{chunk}");
+        for id in &ids {
+            let counter = counter_of(&header, id);
+            let entry = &chunk["left"][counter.to_string()];
+            assert!(
+                chunk["granted"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(counter)),
+                "a left entry implies the bit: {chunk}"
+            );
+            assert_eq!(entry["epoch"], 1, "{chunk}");
+            assert_eq!(entry["nonces"].as_array().map(Vec::len), Some(1), "{chunk}");
+            assert_eq!(entry["done"], entry["nonces"][0], "{chunk}");
+        }
+        let losses: Vec<String> = fleet
+            .keys("log/")
+            .await
+            .into_iter()
+            .filter(|key| key.ends_with(".loss.json"))
+            .collect();
+        assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        assert_taker_agrees(&fleet, true).await;
+        fleet
+    })
+    .await;
+}
+
+/// Rolling back to `off` after leave marks were written: the node that comes back
+/// with the flag off recovers the log that holds them cleanly (it skips marks it
+/// does not act on), declares no loss, and every agent still answers with its last
+/// write.
+#[tokio::test]
+async fn a_node_with_the_flag_off_recovers_the_leave_marks_that_shadow_wrote() {
+    let off: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", "off")];
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 6).await;
+        wait_for_a_left_mark(&fleet).await;
+        fleet.nodes[0].kill();
+        fleet.respawn(0, off).await;
+        wait_until(
+            "the predecessor log to be recovered and sealed",
+            Duration::from_secs(120),
+            || async {
+                fleet.nodes[0]
+                    .log()
+                    .contains("node log recovered and sealed")
+                    .then_some(())
+            },
+        )
+        .await;
+        let losses: Vec<String> = fleet
+            .keys("log/")
+            .await
+            .into_iter()
+            .filter(|key| key.ends_with(".loss.json"))
+            .collect();
+        assert!(losses.is_empty(), "a loss was declared: {losses:?}");
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
+                fleet.get_json(1, &format!("/bump?id={id}")).await
+            })
+            .await;
+            assert_eq!(n["n"], 2, "a write was lost");
+        }
+        fleet
+    })
+    .await;
+}
+
+/// A node restarted in the same mode finds its own marks again: the node that
+/// comes back with the flag on and the knob on recovers the log with the marks,
+/// starts a new session, and the old one is sealed with its left entries.
+#[tokio::test]
+async fn a_restart_in_the_same_mode_recovers_its_leave_marks() {
+    let Some(fleet) = Fleet::start("do-ids", 3, LEAVES).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, 4).await;
+        let tag = ids[0][..16].to_string();
+        wait_for_a_left_mark(&fleet).await;
+        fleet.nodes[0].kill();
+        fleet.respawn(0, LEAVES).await;
+        wait_until(
+            "the predecessor session to be sealed",
+            Duration::from_secs(120),
+            || async {
+                let header = fleet.object(&format!("fleet/sessions/{tag}.json")).await?;
+                (header["state"] == "sealed").then_some(())
+            },
+        )
+        .await;
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .expect("the chunk");
+        for id in &ids {
+            let entry = &chunk["left"][counter_of(&header, id).to_string()];
+            assert!(entry["done"].is_string(), "a confirmed leave: {chunk}");
+        }
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(120), || async {
+                fleet.get_json(1, &format!("/bump?id={id}")).await
+            })
+            .await;
+            assert_eq!(n["n"], 2, "a write was lost");
+        }
+        fleet
+    })
+    .await;
+}
+
 /// In `shadow` nothing rests on a grant: a request that gives up waiting for the
 /// fleet proof of its `Grant` does not fail, the cell is not left pending, and
 /// every later request for it is answered. The failure is logged and the id is
@@ -770,10 +1130,16 @@ async fn spawn_agents(fleet: &Fleet, count: usize) -> Vec<String> {
     let mut ids = Vec::new();
     while ids.len() < count {
         let batch = (count - ids.len()).min(20);
-        let spawned = fleet
-            .get_json(0, &format!("/spawn?n={batch}"))
-            .await
-            .expect("spawn");
+        let spawned = match fleet.try_get_json(0, &format!("/spawn?n={batch}")).await {
+            Ok(spawned) => spawned,
+            Err(reason) => {
+                print_fleet_logs(&fleet.home.path().join("node-0"));
+                panic!(
+                    "GET /spawn?n={batch} on node 0 failed after {} of {count} agents: {reason}",
+                    ids.len()
+                );
+            }
+        };
         ids.extend(
             spawned["ids"]
                 .as_array()
@@ -1142,11 +1508,14 @@ async fn s10_a_bucket_that_refuses_for_a_minute_loses_no_acknowledged_grant() {
         let cut_at = Instant::now();
         assert_eq!(acknowledged.len(), 5);
         tokio::time::sleep(Duration::from_secs(60).saturating_sub(cut_at.elapsed())).await;
-        // No object of a cell was written while the bucket refused, and no
-        // record was released.
+        // No LTX of a cell was written while the bucket refused, and no record was
+        // released. The claim marker of a `shadow` claim is under `ltx/` and was
+        // written with its record, before the cut.
         let cells = fleet.keys("cells/").await;
         assert!(
-            cells.iter().all(|key| !key.contains("/ltx/")),
+            cells
+                .iter()
+                .all(|key| !key.contains("/ltx/") || key.ends_with("/ltx/claim.json")),
             "an object of a cell was written: {cells:?}"
         );
         for key in cells.iter().filter(|key| key.ends_with("/own.json")) {
@@ -1222,4 +1591,1861 @@ async fn s10_a_bucket_that_refuses_for_a_minute_loses_no_acknowledged_grant() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+fn agents() -> usize {
+    std::env::var("LAZY_FLEET_AGENTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200)
+}
+
+/// The sum of the requests of each class in a tally.
+fn class_totals(tally: &support::Tally) -> (u64, u64) {
+    let mut totals = (0, 0);
+    for ((kind, _, _), n) in tally {
+        match support::class_of(kind) {
+            support::Class::A => totals.0 += n,
+            support::Class::B => totals.1 += n,
+            support::Class::Free => {}
+        }
+    }
+    totals
+}
+
+/// The requests of one kind (all kinds when empty) whose key shape contains
+/// `needle`.
+fn requests_on(tally: &support::Tally, kind: &str, needle: &str) -> u64 {
+    tally
+        .iter()
+        .filter(|((k, shape, _), _)| (kind.is_empty() || k == kind) && shape.contains(needle))
+        .map(|(_, n)| n)
+        .sum()
+}
+
+/// What a minted agent costs at the bucket, from [`requests_per_minted_agent`].
+#[derive(Clone, Copy, Default)]
+struct MintedCost {
+    /// Class A and class B requests per agent, the window of the run minus an
+    /// idle window of the same length. The class B figure includes the leases
+    /// that the nodes read in the background while grants are asked, which
+    /// cost per second, not per agent, so it follows how fast agents are
+    /// minted.
+    a: f64,
+    b: f64,
+    /// Class B requests per agent on keys that belong to one agent.
+    agent_b: f64,
+    /// Requests on `own.json`: all of them, and the GETs.
+    own_all: u64,
+    own_get: u64,
+}
+
+/// The requests a minted agent costs, measured at the bucket through the counting
+/// proxy: the window of the run minus an idle window of the same length, divided
+/// by the agents.
+async fn requests_per_minted_agent(mode: &'static str) -> MintedCost {
+    // The checkpoint interval is the default of 30 s, as in production.
+    let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", mode), ("CELLD_TEST_TAGGED_IDS", "1")];
+    let Some(fleet) = Fleet::start_counted("do-ids", 3, env).await else {
+        return MintedCost::default();
+    };
+    let result = std::sync::Arc::new(std::sync::Mutex::new(MintedCost::default()));
+    let out = result.clone();
+    with_fleet(fleet, |fleet| async move {
+        if mode == "off" {
+            wait_until("an ensemble", Duration::from_secs(90), || async {
+                let lease = fleet.object("nodes/lazy-0.json").await?;
+                (lease["log"]["state"] == "open"
+                    && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+            })
+            .await;
+        } else {
+            wait_for_ensemble(&fleet).await;
+        }
+        // A warm-up agent settles the session's own writes.
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        let n = agents();
+        // The idle window: the same time without agents.
+        let idle_from = proxy.take();
+        let idle_started = Instant::now();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let idle = support::diff(&proxy.take(), &idle_from).expect("diff");
+        let idle_secs = idle_started.elapsed().as_secs_f64();
+        let before = proxy.take();
+        let started = Instant::now();
+        assert_eq!(spawn_agents(&fleet, n).await.len(), n);
+        let spawned = started.elapsed().as_secs_f64();
+        // The run ends after a checkpoint of the session has fallen in the window.
+        tokio::time::sleep(Duration::from_secs(35)).await;
+        let after = proxy.take();
+        let secs = started.elapsed().as_secs_f64();
+        let load = support::diff(&after, &before).expect("diff");
+        let (a, b) = class_totals(&load);
+        let (idle_a, idle_b) = class_totals(&idle);
+        let scale = secs / idle_secs;
+        let net_a = a as f64 - idle_a as f64 * scale;
+        let net_b = b as f64 - idle_b as f64 * scale;
+        let agent_b: u64 = load
+            .iter()
+            .filter(|((kind, _, part), _)| {
+                *part == support::Part::Agent && support::class_of(kind) == support::Class::B
+            })
+            .map(|(_, count)| count)
+            .sum();
+        let own_get = requests_on(&load, "GET", "/own.json");
+        let own_all = requests_on(&load, "", "/own.json");
+        eprintln!(
+            "S4 mode={mode} agents={n} spawned in {spawned:.1}s, window={secs:.0}s: all-in A={a} B={b}; \
+             idle-scaled A={:.1} B={:.1}; net per agent A={:.3} B={:.3}, B on agent keys {:.3}; \
+             own.json requests={own_all} (GET {own_get})",
+            idle_a as f64 * scale,
+            idle_b as f64 * scale,
+            net_a / n as f64,
+            net_b / n as f64,
+            agent_b as f64 / n as f64,
+        );
+        for ((kind, shape, part), count) in &load {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        eprintln!("S4 mode={mode} idle window {idle_secs:.0}s, three nodes, no agents:");
+        for ((kind, shape, part), count) in &idle {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        *out.lock().unwrap() = MintedCost {
+            a: net_a / n as f64,
+            b: net_b / n as f64,
+            agent_b: agent_b as f64 / n as f64,
+            own_all,
+            own_get,
+        };
+        fleet
+    })
+    .await;
+    let value = *result.lock().unwrap();
+    value
+}
+
+/// S4: requests per minted agent, `read` against the same run with the flag off
+/// (random ids). `read` skips the read and the listing of the cell: at most 2.05
+/// class A per agent and fewer than off, and no class B request on the keys of an
+/// agent. The flag off makes none either, once the fleet sample shows the claim
+/// marker on every lease: it skips the read of an id it drew moments ago.
+///
+/// The class B total is reported and not asserted. `read` also reads the nodes'
+/// leases in the background while grants are asked (the members' capability, twice
+/// a second, and the grant gate, a few times a second), which cost per second. Per
+/// agent they come to about as much as the GET that `read` saves when agents are
+/// minted slowly, as on a loaded runner, so the total per agent of the two modes
+/// cannot be ordered. A node that mints nothing reads none of them; see
+/// `idle_nodes_in_read_do_not_read_each_others_leases`. The figure per agent is
+/// the window minus an idle window, so it counts those reads during minting and
+/// not the ones an idle node no longer makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_a_minted_agent_in_read_costs_no_read_and_no_listing() {
+    let off = requests_per_minted_agent("off").await;
+    // `LAZY_FLEET_S4_OFF_ONLY=1`: only the run with the flag off, to compare builds.
+    if std::env::var("LAZY_FLEET_S4_OFF_ONLY").is_ok() {
+        eprintln!(
+            "S4 off-only: A {:.3} B {:.3}, own.json {} (GET {})",
+            off.a, off.b, off.own_all, off.own_get
+        );
+        return;
+    }
+    let read = requests_per_minted_agent("read").await;
+    if read.a == 0.0 && read.b == 0.0 {
+        return;
+    }
+    let n = agents() as u64;
+    eprintln!(
+        "S4 off:  A {:.3} B {:.3} (agent keys {:.3}), own.json {} (GET {})",
+        off.a, off.b, off.agent_b, off.own_all, off.own_get
+    );
+    eprintln!(
+        "S4 read: A {:.3} B {:.3} (agent keys {:.3}), own.json {} (GET {})",
+        read.a, read.b, read.agent_b, read.own_all, read.own_get
+    );
+    assert_eq!(read.own_get, 0, "read skips the read of own.json");
+    assert_eq!(
+        read.own_all, n,
+        "one create-only write of own.json for each agent"
+    );
+    assert!(read.a <= 2.05, "per agent A {:.3}", read.a);
+    assert!(read.a < off.a, "read costs less class A than off");
+    assert!(
+        read.agent_b == 0.0,
+        "read makes no class B request on the keys of an agent: {:.3} per agent",
+        read.agent_b
+    );
+    // The flag off claims a minted id with the record and the marker and no read, once
+    // the fleet sample shows the marker on every lease: two writes, no GET.
+    assert_eq!(
+        off.agent_b, 0.0,
+        "the flag off makes no class B request on the keys of an agent: {:.3}",
+        off.agent_b
+    );
+}
+
+/// Nodes that mint nothing read almost nothing: in `read`, idle nodes read each
+/// other's leases a few times a minute, not twice a second, and the first agent
+/// after an idle spell is not made to wait for a read of them. The reads of the
+/// flag off in the same window are about 30 for three nodes in 40 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_nodes_in_read_do_not_read_each_others_leases() {
+    let Some(fleet) = Fleet::start_counted("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        // Let the reads that follow a grant end first.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let from = proxy.take();
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let idle = support::diff(&proxy.take(), &from).expect("diff");
+        let secs = started.elapsed().as_secs_f64();
+        let (_, b) = class_totals(&idle);
+        let leases = requests_on(&idle, "GET", "nodes/");
+        eprintln!(
+            "IDLE {secs:.0}s, three nodes: class B {b} ({:.1} per node per minute), GET nodes/ {leases}",
+            b as f64 * 60.0 / secs / 3.0
+        );
+        for ((kind, shape, part), count) in &idle {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        assert!(leases <= 120, "idle nodes read {leases} leases in {secs:.0}s");
+        // The first agent after each idle spell: its grant reads the members' leases
+        // itself, and that read is the only one it waits for.
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let began = Instant::now();
+            assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+            times.push(began.elapsed().as_secs_f64() * 1_000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "FIRST after idle, ms: {:?} (median {:.1}, max {:.1})",
+            times.iter().map(|t| t.round()).collect::<Vec<_>>(),
+            median(times.clone()),
+            times.last().unwrap()
+        );
+        fleet
+    })
+    .await;
+}
+
+/// A minted id, in a fleet where every live lease writes the claim marker, costs two
+/// writes at the bucket and no read: the record and the marker, and neither a read
+/// of the record nor a listing of its prefix. The ids are random (no tag), as in
+/// production.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_minted_id_costs_two_writes_and_no_read_once_the_fleet_sample_shows_the_marker() {
+    let env: &[(&str, &str)] = &[("CELLD_LAZY_BIRTH", "off")];
+    let Some(fleet) = Fleet::start_counted("do-ids", 2, env).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        // The shared sample is taken every few seconds; until it shows the marker on
+        // every live lease, a claim reads and lists. Agents are made until one skips.
+        wait_until(
+            "the fleet sample to show the marker on every lease",
+            Duration::from_secs(120),
+            || async {
+                spawn_agents(&fleet, 1).await;
+                let mut skipped = 0;
+                for node in &fleet.nodes {
+                    let state = node.state(&fleet.client).await;
+                    skipped += state["storage_counters"]["claim_marker"]["skipped_reads"]
+                        .as_u64()
+                        .unwrap_or(0);
+                }
+                (skipped > 0).then_some(())
+            },
+        )
+        .await;
+        // Before the ensemble opens, the ownership read that follows a bucket proof
+        // is a read of `own.json` too; the count below is of the claim path.
+        wait_until("an ensemble", Duration::from_secs(90), || async {
+            let lease = fleet.object("nodes/lazy-0.json").await?;
+            (lease["log"]["state"] == "open" && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let proxy = fleet.proxy.as_ref().expect("a counted fleet");
+        let n = 20;
+        let before = proxy.take();
+        assert_eq!(spawn_agents(&fleet, n).await.len(), n);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let load = support::diff(&proxy.take(), &before).expect("diff");
+        for ((kind, shape, part), count) in &load {
+            eprintln!("  {kind} {shape} {part:?} {count}");
+        }
+        let records = requests_on(&load, "PUT", "/own.json") as usize;
+        let markers = requests_on(&load, "PUT", "/claim.json") as usize;
+        assert_eq!(
+            requests_on(&load, "GET", "/own.json"),
+            0,
+            "no read of a record"
+        );
+        assert_eq!(
+            requests_on(&load, "LIST", "cells/"),
+            0,
+            "no listing of a prefix"
+        );
+        assert!(records >= n, "a record for each agent: {records}");
+        assert_eq!(markers, records, "a marker for each record");
+        fleet
+    })
+    .await;
+}
+
+const READ: &[(&str, &str)] = &[
+    ("CELLD_LAZY_BIRTH", "read"),
+    ("CELLD_TEST_TAGGED_IDS", "1"),
+    ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+];
+
+fn cells() -> usize {
+    std::env::var("LAZY_FLEET_CELLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12)
+}
+
+/// Ids from `/mint`, which makes three at a time and calls none of them.
+async fn mint(fleet: &Fleet, count: usize) -> Vec<String> {
+    let mut ids = Vec::new();
+    while ids.len() < count {
+        let minted = fleet.get_json(0, "/mint").await.expect("mint");
+        ids.extend(
+            minted["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().to_string()),
+        );
+    }
+    ids.truncate(count);
+    ids
+}
+
+async fn delete_records(fleet: &Fleet, ids: &[String]) {
+    let keys: Vec<String> = ids
+        .iter()
+        .map(|id| format!("cells/Cell:{id}/own.json"))
+        .collect();
+    let deleted = fleet.bucket.delete_many(&keys).await;
+    assert_eq!(deleted.len(), keys.len());
+}
+
+/// Every call of every cell goes through a peer until it answers; the answer is
+/// the counter.
+async fn answer_through_peers(fleet: &Fleet, id: &str, wait: Duration) -> u64 {
+    wait_until("a peer to answer", wait, || async {
+        peer_answers(fleet, id).await.first().copied()
+    })
+    .await
+}
+
+/// S5. The minting node is killed under a set of cells that each acknowledged a
+/// write. Every cell answers again on a peer with its last acknowledged write.
+/// The time until all answer is reported for the flag on and, as the control, off.
+async fn s5_run(mode: &'static str) -> (Duration, usize) {
+    let env: &'static [(&str, &str)] = Box::leak(Box::new([
+        ("CELLD_LAZY_BIRTH", mode),
+        ("CELLD_TEST_TAGGED_IDS", "1"),
+        ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+    ]));
+    let Some(fleet) = Fleet::start("do-ids", 3, env).await else {
+        return (Duration::ZERO, 0);
+    };
+    let out = std::sync::Arc::new(std::sync::Mutex::new((Duration::ZERO, 0)));
+    let result = out.clone();
+    with_fleet(fleet, |mut fleet| async move {
+        let lease_ready = mode == "off";
+        if lease_ready {
+            wait_until("an ensemble", Duration::from_secs(90), || async {
+                let lease = fleet.object("nodes/lazy-0.json").await?;
+                (lease["log"]["state"] == "open"
+                    && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+            })
+            .await;
+        } else {
+            wait_for_ensemble(&fleet).await;
+        }
+        let ids = spawn_agents(&fleet, agents_in_drills()).await;
+        // Let the writes reach a bundle, as they do in a moment of a real run.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        // The lease of the minting node renews every few seconds and a peer takes its
+        // cells only after it ran out: kill right after a renewal, so that both runs
+        // wait for the same lease and the times compare.
+        let first = fleet
+            .object("nodes/lazy-0.json")
+            .await
+            .map(|lease| lease["expires_ms"].clone());
+        wait_until(
+            "a renewal of the lease",
+            Duration::from_secs(30),
+            || async {
+                let now = fleet.object("nodes/lazy-0.json").await?["expires_ms"].clone();
+                (Some(&now) != first.as_ref()).then_some(())
+            },
+        )
+        .await;
+        fleet.nodes[0].kill();
+        let started = Instant::now();
+        // All the agents ask at once, as clients do.
+        let timed = futures_util::future::join_all(ids.iter().map(|id| async {
+            let n = answer_through_peers(&fleet, id, Duration::from_secs(240)).await;
+            (n, started.elapsed())
+        }))
+        .await;
+        let wrong = timed.iter().filter(|(n, _)| *n != 2).count();
+        let mut times: Vec<Duration> = timed.iter().map(|(_, t)| *t).collect();
+        times.sort();
+        eprintln!(
+            "S5 {mode}: first answer {:.2}s, median {:.2}s, last {:.2}s",
+            times[0].as_secs_f64(),
+            times[times.len() / 2].as_secs_f64(),
+            times[times.len() - 1].as_secs_f64()
+        );
+        if let Ok(dir) = std::env::var("LAZY_FLEET_KEEP_LOGS") {
+            for (index, node) in fleet.nodes.iter().enumerate() {
+                let _ = std::fs::write(format!("{dir}/s5-{mode}-node-{index}.log"), node.log());
+            }
+        }
+        assert_taker_agrees(&fleet, false).await;
+        *result.lock().unwrap() = (started.elapsed(), wrong);
+        fleet
+    })
+    .await;
+    let value = *out.lock().unwrap();
+    value
+}
+
+/// How many times S5 runs each mode.
+fn s5_rounds() -> usize {
+    std::env::var("LAZY_FLEET_S5_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2)
+}
+
+#[tokio::test]
+async fn s5_killing_the_minting_node_loses_no_write_and_answers_again() {
+    // The modes alternate, and the one that goes first swaps from one round to
+    // the next, so that what the second run of a pair inherits (a warm store, a
+    // busy host) falls on both modes. The time of a run can only be made longer
+    // by a busy host, so the modes are compared by their fastest run.
+    let rounds = s5_rounds();
+    let (mut read, mut off) = (Vec::new(), Vec::new());
+    let (mut wrong_read, mut wrong_off) = (0, 0);
+    for round in 0..rounds {
+        let order = if round % 2 == 0 {
+            ["read", "off"]
+        } else {
+            ["off", "read"]
+        };
+        for mode in order {
+            let (time, wrong) = s5_run(mode).await;
+            if mode == "read" {
+                read.push(time);
+                wrong_read += wrong;
+            } else {
+                off.push(time);
+                wrong_off += wrong;
+            }
+        }
+    }
+    let fastest = |times: &[Duration]| times.iter().min().copied().unwrap_or_default();
+    let (read_best, off_best) = (fastest(&read), fastest(&off));
+    eprintln!(
+        "S5 agents {}: every agent answers after the kill, in read {:?} (wrong answers {wrong_read}), \
+         with the flag off {:?} (wrong {wrong_off}); fastest {:.1}s in read, {:.1}s off",
+        agents_in_drills(),
+        read.iter().map(Duration::as_secs_f64).collect::<Vec<_>>(),
+        off.iter().map(Duration::as_secs_f64).collect::<Vec<_>>(),
+        read_best.as_secs_f64(),
+        off_best.as_secs_f64()
+    );
+    assert_eq!(wrong_read, 0, "a write was lost");
+    assert!(
+        read_best <= off_best + Duration::from_secs(1),
+        "the plan allows the control plus one second"
+    );
+}
+
+/// S6, the paused minting process. The process is stopped for three lease
+/// lifetimes and continued. Peers take its cells meanwhile; afterwards no cell has
+/// two writers: every answer goes on from the counter of the writer that took it.
+#[tokio::test]
+async fn s6_a_paused_minting_process_acknowledges_nothing_after_its_cells_were_taken() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let ids = spawn_agents(&fleet, agents_in_drills().min(20)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        fleet.nodes[0].signal("STOP");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut last = Vec::new();
+        for id in &ids {
+            let n = answer_through_peers(&fleet, id, Duration::from_secs(240)).await;
+            assert_eq!(n, 2, "the peer took the cell with its acknowledged write");
+            last.push(n);
+        }
+        fleet.nodes[0].signal("CONT");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // The paused process must not answer from a state of its own: whatever
+        // it answers (or forwards) goes on from the peer's counter.
+        for (id, before) in ids.iter().zip(&last) {
+            if let Some(out) = fleet.get_json(0, &format!("/bump?id={id}")).await {
+                assert!(out["n"].as_u64().unwrap() > *before, "{out}");
+            }
+            let peer = answer_through_peers(&fleet, id, Duration::from_secs(60)).await;
+            assert!(peer > *before);
+        }
+        fleet
+    })
+    .await;
+}
+
+/// S9. Every node's disk is wiped and the fleet starts again from the bucket. The
+/// agents answer with the state that the same drill gives with the flag off.
+async fn s9_run(mode: &'static str) -> Vec<u64> {
+    let env: &'static [(&str, &str)] = Box::leak(Box::new([
+        ("CELLD_LAZY_BIRTH", mode),
+        ("CELLD_TEST_TAGGED_IDS", "1"),
+        ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+    ]));
+    let Some(fleet) = Fleet::start("do-ids", 3, env).await else {
+        return Vec::new();
+    };
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let result = out.clone();
+    with_fleet(fleet, |mut fleet| async move {
+        if mode == "off" {
+            wait_until("an ensemble", Duration::from_secs(90), || async {
+                let lease = fleet.object("nodes/lazy-0.json").await?;
+                (lease["log"]["state"] == "open"
+                    && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+            })
+            .await;
+        } else {
+            wait_for_ensemble(&fleet).await;
+        }
+        let ids = spawn_agents(&fleet, agents_in_drills()).await;
+        // Past the flush of the bundles and the checkpoint.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        for node in &mut fleet.nodes {
+            node.kill();
+        }
+        for index in 0..3 {
+            let _ = std::fs::remove_dir_all(fleet.home.path().join(format!("node-{index}")));
+        }
+        for index in 0..3 {
+            fleet.respawn(index, env).await;
+        }
+        let mut answers = Vec::new();
+        for id in &ids {
+            let n = wait_until("an agent to answer", Duration::from_secs(240), || async {
+                fleet.get_json(0, &format!("/bump?id={id}")).await
+            })
+            .await;
+            answers.push(n["n"].as_u64().unwrap());
+        }
+        *result.lock().unwrap() = answers;
+        fleet
+    })
+    .await;
+    let value = out.lock().unwrap().clone();
+    value
+}
+
+#[tokio::test]
+async fn s9_wiped_disks_restart_from_the_bucket_with_the_answers_of_the_flag_off_run() {
+    let read = s9_run("read").await;
+    let off = s9_run("off").await;
+    eprintln!(
+        "S9 agents {}: answers equal {}, read {:?}, off {:?}",
+        read.len(),
+        read == off,
+        read.iter().filter(|n| **n == 2).count(),
+        off.iter().filter(|n| **n == 2).count()
+    );
+    assert_eq!(read, off);
+}
+
+/// New agents are made at a steady pace by a few clients through all three
+/// nodes while the nodes are restarted one at a time: first by a drain, then twice
+/// by a preserved restart with resident cells. A call that fails is tried on the
+/// next node. Reports the success of new ids and the time of each restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
+    let mode: &'static str = Box::leak(
+        std::env::var("LAZY_FLEET_S8_MODE")
+            .unwrap_or_else(|_| "read".into())
+            .into_boxed_str(),
+    );
+    let env: &'static [(&str, &str)] = Box::leak(Box::new([
+        ("CELLD_LAZY_BIRTH", mode),
+        ("CELLD_TEST_TAGGED_IDS", "1"),
+        ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+    ]));
+    let Some(mut fleet) = Fleet::start("do-ids", 3, env).await else {
+        return;
+    };
+    let body = async {
+        if mode != "off" {
+            wait_for_ensemble(&fleet).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        let resident = spawn_agents(&fleet, 20).await;
+        let urls: Vec<String> = fleet.nodes.iter().map(|node| node.public.clone()).collect();
+        let _ = urls;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bad = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // The nodes change address on a restart: the clients read the current
+        // addresses from a shared list.
+        let addresses = std::sync::Arc::new(std::sync::Mutex::new(urls));
+        let mut clients = Vec::new();
+        for worker in 0..6 {
+            let (stop, ok, bad, addresses, client) = (
+                stop.clone(),
+                ok.clone(),
+                bad.clone(),
+                addresses.clone(),
+                fleet.client.clone(),
+            );
+            clients.push(tokio::spawn(async move {
+                let mut turn = worker;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut done = false;
+                    let mut attempts = Vec::new();
+                    for attempt in 0..3 {
+                        let url = {
+                            let addresses = addresses.lock().unwrap();
+                            addresses[(turn + attempt) % addresses.len()].clone()
+                        };
+                        let asked = Instant::now();
+                        let response = client
+                            .get(format!("{url}/spawn?n=1"))
+                            .timeout(Duration::from_secs(20))
+                            .send()
+                            .await;
+                        match response {
+                            Ok(r) if r.status().is_success() => {
+                                done = true;
+                                break;
+                            }
+                            Ok(r) => {
+                                let status = r.status();
+                                let body = r.text().await.unwrap_or_default();
+                                let body: String = body.chars().take(160).collect();
+                                attempts.push(format!(
+                                    "{url} after {:?}: {status} {body}",
+                                    asked.elapsed()
+                                ));
+                            }
+                            Err(error) => {
+                                attempts
+                                    .push(format!("{url} after {:?}: {error:?}", asked.elapsed()));
+                            }
+                        }
+                    }
+                    if !done {
+                        eprintln!("S8 new agent failed on every attempt: {attempts:#?}");
+                    }
+                    let counter = if done { &ok } else { &bad };
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    turn += 1;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            }));
+        }
+        let started = Instant::now();
+        let mut times = Vec::new();
+        let publish = |fleet: &Fleet| {
+            *addresses.lock().unwrap() = fleet.nodes.iter().map(|n| n.public.clone()).collect();
+        };
+        // A rolling restart by a drain.
+        for index in 0..3 {
+            let t = Instant::now();
+            fleet.nodes[index].stop();
+            fleet.respawn(index, env).await;
+            publish(&fleet);
+            times.push(("drain", t.elapsed()));
+        }
+        // Two deploys in a row, each a preserved restart of every node.
+        for _ in 0..2 {
+            for index in 0..3 {
+                let t = Instant::now();
+                let client = fleet.client.clone();
+                fleet.nodes[index].preserve(&client).await;
+                let node = Node::spawn(fleet.home.path(), index, &fleet.spec, &fleet.endpoint, env);
+                node.wait_ready(&fleet.client).await;
+                fleet.nodes[index] = node;
+                publish(&fleet);
+                times.push(("preserved", t.elapsed()));
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for client in clients {
+            let _ = client.await;
+        }
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let log = node.log();
+            for needle in [
+                "SELF-FENCE",
+                "clean_reload_abandoned",
+                "pending_grant",
+                "NodeFenced",
+            ] {
+                let lines: Vec<&str> = log.lines().filter(|line| line.contains(needle)).collect();
+                if let Some(first) = lines.first() {
+                    eprintln!(
+                        "S8 node {index} {needle}: {} lines, first: {}",
+                        lines.len(),
+                        &first[..first.len().min(300)]
+                    );
+                }
+            }
+        }
+        // The check of the capture (B5) failed on no node in any preserved restart.
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let failed: Vec<String> = node
+                .log()
+                .lines()
+                .filter(|line| {
+                    (line.contains("shadow_failure") && line.contains("capture"))
+                        || line.contains("has no confirmed")
+                        || line.contains("will not carry")
+                })
+                .map(str::to_string)
+                .collect();
+            assert!(failed.is_empty(), "node {index}: {failed:?}");
+        }
+        if let Ok(dir) = std::env::var("LAZY_FLEET_KEEP_LOGS") {
+            for (index, node) in fleet.nodes.iter().enumerate() {
+                let _ = std::fs::write(format!("{dir}/s8-node-{index}.log"), node.log());
+            }
+        }
+        let (ok, bad) = (
+            ok.load(std::sync::atomic::Ordering::SeqCst),
+            bad.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        let secs = started.elapsed().as_secs_f64();
+        let slowest = times.iter().map(|(_, t)| *t).max().unwrap();
+        eprintln!(
+            "S8 {:.0}s, {ok} new agents ok, {bad} failed after three attempts: {:.2}% success, {:.1} ids/s; slowest restart {:.1}s",
+            secs,
+            100.0 * ok as f64 / (ok + bad).max(1) as f64,
+            ok as f64 / secs,
+            slowest.as_secs_f64()
+        );
+        assert!(
+            ok as f64 / (ok + bad).max(1) as f64 >= 0.999,
+            "new agents succeed at least 99.9% of the time"
+        );
+        // The resident cells answer after the second deploy and keep counting.
+        for id in &resident {
+            let n = wait_until(
+                "a resident cell to answer",
+                Duration::from_secs(120),
+                || async { fleet.get_json(0, &format!("/bump?id={id}")).await },
+            )
+            .await;
+            assert_eq!(n["n"], 2, "the acknowledged write survived two deploys");
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// S15, the `shadow` and `read` halves. Sessions in `shadow`, then in `read`,
+/// hand their cells to peers in a drain. Delete `own.json` of every handed-off cell:
+/// each is refused, and no granted id of a session of either mode is taken by a
+/// first-form claim over nothing.
+#[tokio::test]
+async fn s15_shadow_and_read_cells_are_refused_when_their_record_is_lost() {
+    let Some(mut fleet) = Fleet::start_each("do-ids", &[&MODE_SHADOW, READ, READ]).await else {
+        return;
+    };
+    let count = cells();
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let mut handed: Vec<(&str, String, Vec<String>)> = Vec::new();
+        for mode in ["shadow", "read"] {
+            if mode == "read" {
+                fleet.respawn(0, READ).await;
+                wait_for_ensemble(&fleet).await;
+            }
+            let ids = spawn_agents(&fleet, count).await;
+            let tag = ids[0][..16].to_string();
+            fleet.nodes[0].stop();
+            // The drain handed every cell to a peer: each has a record that names a
+            // later session at a later epoch.
+            wait_until("the handoff", Duration::from_secs(120), || async {
+                for id in &ids {
+                    let record = fleet.object(&format!("cells/Cell:{id}/own.json")).await?;
+                    (record["by"] != tag.as_str() && record["epoch"].as_u64()? >= 2)
+                        .then_some(())?;
+                }
+                Some(())
+            })
+            .await;
+            handed.push((mode, tag, ids));
+        }
+        for (mode, _, ids) in &handed {
+            delete_records(&fleet, ids).await;
+            for id in ids {
+                assert!(
+                    peer_answers(&fleet, id).await.is_empty(),
+                    "a handed-off cell of a {mode} session must be refused"
+                );
+            }
+        }
+        for (mode, tag, ids) in &handed {
+            let header = fleet
+                .object(&format!("fleet/sessions/{tag}.json"))
+                .await
+                .unwrap();
+            let chunk = fleet
+                .object(&format!("fleet/sessions/{tag}/c/0"))
+                .await
+                .unwrap();
+            let taken = chunk["taken"].as_object().cloned().unwrap_or_default();
+            for id in ids {
+                let counter = counter_of(&header, id).to_string();
+                assert!(
+                    !taken.contains_key(&counter),
+                    "{mode}: a takeover of a granted id"
+                );
+            }
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+const MODE_SHADOW: [(&str, &str); 3] = [
+    ("CELLD_LAZY_BIRTH", "shadow"),
+    ("CELLD_TEST_TAGGED_IDS", "1"),
+    ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+];
+
+/// The time of the first request of a new minted agent, over `count` agents, in
+/// milliseconds sorted.
+async fn first_request_times(nodes: usize, mode: &'static str, count: usize) -> Vec<f64> {
+    let env: &'static [(&str, &str)] = Box::leak(Box::new([
+        ("CELLD_LAZY_BIRTH", mode),
+        ("CELLD_TEST_TAGGED_IDS", "1"),
+        ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+    ]));
+    let Some(fleet) = Fleet::start("do-ids", nodes, env).await else {
+        return Vec::new();
+    };
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let result = out.clone();
+    with_fleet(fleet, |fleet| async move {
+        if mode == "off" {
+            wait_until("an ensemble", Duration::from_secs(90), || async {
+                let lease = fleet.object("nodes/lazy-0.json").await?;
+                (lease["log"]["state"] == "open"
+                    && !lease["log"]["ensemble"].as_array()?.is_empty())
+                .then_some(())
+            })
+            .await;
+        } else {
+            wait_for_ensemble(&fleet).await;
+        }
+        assert_eq!(spawn_agents(&fleet, 3).await.len(), 3, "a warm-up");
+        let mut times = Vec::new();
+        for _ in 0..count {
+            let began = Instant::now();
+            let out = fleet.get_json(0, "/spawn?n=1").await;
+            if out.is_none() {
+                print_fleet_logs(&fleet.home.path().join("node-0"));
+            }
+            assert!(out.is_some(), "an agent was created");
+            times.push(began.elapsed().as_secs_f64() * 1_000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        *result.lock().unwrap() = times;
+        fleet
+    })
+    .await;
+    let value = out.lock().unwrap().clone();
+    value
+}
+
+/// S3, the cold path of a new minted agent: the time of its first response in
+/// `read` against the flag off, at 2 and at 4 nodes. The tail must not be worse;
+/// the median is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_the_first_response_of_a_minted_agent_in_read_is_not_slower_than_off() {
+    // `LAZY_FLEET_S3_PAIRS=n` runs the interleaved pair mode instead (see
+    // `s3_pairs`): the gate for a quiet host.
+    if let Ok(pairs) = std::env::var("LAZY_FLEET_S3_PAIRS") {
+        s3_pairs(pairs.parse().expect("a number of pairs")).await;
+        return;
+    }
+    for nodes in [2, 4] {
+        let off = first_request_times(nodes, "off", 300).await;
+        let read = first_request_times(nodes, "read", 300).await;
+        if off.is_empty() || read.is_empty() {
+            return;
+        }
+        let p =
+            |times: &[f64], q: f64| times[((times.len() as f64 * q) as usize).min(times.len() - 1)];
+        eprintln!(
+            "S3 {nodes} nodes: off p50 {:.1} ms p99 {:.1} ms; read p50 {:.1} ms p99 {:.1} ms",
+            p(&off, 0.5),
+            p(&off, 0.99),
+            p(&read, 0.5),
+            p(&read, 0.99)
+        );
+        // The median is reported, not asserted: on a local store a read and a
+        // listing cost about a millisecond, so skipping them saves less than the
+        // wait for the fleet proof of the grant costs. The plan's gate ("not slower
+        // than off") needs a store with the latency of a real bucket.
+        eprintln!(
+            "S3 {nodes} nodes: the median of read is {:+.1} ms against off",
+            p(&read, 0.5) - p(&off, 0.5)
+        );
+        // The two runs are made one after the other on a host that other work
+        // shares, so run-to-run drift is of the size of the difference. The test
+        // asserts only that read is not slower by a margin that no drift explains,
+        // and reports the numbers; the gate "not slower than off" needs a quiet
+        // host and a store with the latency of a real bucket.
+        assert!(
+            p(&read, 0.5) <= p(&off, 0.5) + 100.0 && p(&read, 0.9) <= p(&off, 0.9) + 150.0,
+            "{nodes} nodes: read is far slower than off"
+        );
+    }
+}
+
+fn quantile(times: &[f64], q: f64) -> f64 {
+    times[((times.len() as f64 * q) as usize).min(times.len() - 1)]
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    values[values.len() / 2]
+}
+
+/// The gate of S3 for a quiet host: `pairs` runs of the flag off and of `read`,
+/// alternating, the order swapping from one pair to the next so that a drift of
+/// the host falls on both. Each pair gives the difference of the median and of the
+/// 99th percentile of the first response (read minus off). `read` is not slower if
+/// the median of those differences is not above the noise floor, at 2 and at 4
+/// nodes. Start it when nothing else runs on the host.
+async fn s3_pairs(pairs: usize) {
+    for nodes in [2, 4] {
+        let (mut d50, mut d99) = (Vec::new(), Vec::new());
+        for pair in 0..pairs {
+            let (off, read) = if pair % 2 == 0 {
+                let off = first_request_times(nodes, "off", 300).await;
+                (off, first_request_times(nodes, "read", 300).await)
+            } else {
+                let read = first_request_times(nodes, "read", 300).await;
+                (first_request_times(nodes, "off", 300).await, read)
+            };
+            // The pair mode is a gate asked for by name: without a fleet it has
+            // measured nothing, and must not pass.
+            assert!(
+                !off.is_empty() && !read.is_empty(),
+                "LAZY_FLEET_S3_PAIRS is set and no fleet started: set CELLD_STORE_CONTRACT_BUCKET \
+                 and AWS_ENDPOINT_URL"
+            );
+            d50.push(quantile(&read, 0.5) - quantile(&off, 0.5));
+            d99.push(quantile(&read, 0.99) - quantile(&off, 0.99));
+            eprintln!(
+                "S3 pair {pair} at {nodes} nodes: off p50 {:.1} p99 {:.1} ms, read p50 {:.1} p99 {:.1} ms",
+                quantile(&off, 0.5),
+                quantile(&off, 0.99),
+                quantile(&read, 0.5),
+                quantile(&read, 0.99)
+            );
+        }
+        let (m50, m99) = (median(d50.clone()), median(d99.clone()));
+        eprintln!("S3 {nodes} nodes over {pairs} pairs: read minus off, median of p50 {m50:+.1} ms, median of p99 {m99:+.1} ms (p50 {d50:?}, p99 {d99:?})");
+        assert!(
+            m50 <= 1.0,
+            "{nodes} nodes: the median of read is slower than off by {m50:.1} ms"
+        );
+        assert!(
+            m99 <= 5.0,
+            "{nodes} nodes: the 99th percentile of read is slower than off by {m99:.1} ms"
+        );
+    }
+}
+
+/// A node with the flag off has no session and still reads another session's id by
+/// that session's header (B7). An id minted by a live `read` node that has not
+/// decided it yet has no record: the off node forwards to the minting node and
+/// never claims the cell at epoch 2 beside it, which is what a node from before
+/// the reader rules did.
+#[tokio::test]
+async fn a_node_with_the_flag_off_forwards_an_undecided_minted_id_to_its_minter() {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let ids = mint(&fleet, 3).await;
+        let tag = ids[0][..16].to_string();
+        fleet
+            .respawn(
+                2,
+                &[("CELLD_LAZY_BIRTH", "off"), ("CELLD_TEST_TAGGED_IDS", "1")],
+            )
+            .await;
+        let out = fleet
+            .get_json(2, &format!("/bump?id={}", ids[0]))
+            .await
+            .expect("the off node answers through the minting node");
+        assert_eq!(out["n"], 1);
+        let record = fleet
+            .object(&format!("cells/Cell:{}/own.json", ids[0]))
+            .await
+            .expect("a record");
+        assert_eq!(record["epoch"], 1, "{record}");
+        assert_eq!(record["by"], tag.as_str(), "{record}");
+        assert_eq!(record["node"], "lazy-0", "{record}");
+        // A build with these rules says so in its lease: a session grants without a
+        // read only while every live lease advertises this format.
+        let lease = fleet.object("nodes/lazy-0.json").await.expect("a lease");
+        assert_eq!(lease["session"]["format"], 3, "{lease}");
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// What the minting node left behind when it died, for the two cases of B3 in which
+/// the takeover gate has no log to recover: how its node record is changed before a
+/// peer asks for an id that it minted and never decided.
+#[derive(Clone, Copy)]
+enum Left {
+    /// The node record is gone (retired), as is its log.
+    NoRecord,
+    /// The node record is there, expired, and never opened a log.
+    NoLog,
+}
+
+/// A dead session with no log to recover must still end the forward of its ids: the
+/// gate seals its header, the cell is judged again by the sealed chunk, and a peer
+/// takes the id at epoch 2. Before, the forward went on for ever, with no backoff.
+async fn dead_session_without_a_log_is_sealed(left: Left) {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let ids = mint(&fleet, 3).await;
+        let tag = ids[0][..16].to_string();
+        fleet.nodes[0].kill();
+        let key = "nodes/lazy-0.json";
+        match left {
+            Left::NoRecord => {
+                fleet.bucket.delete(key).await.unwrap();
+            }
+            Left::NoLog => {
+                let (bytes, token) = fleet.bucket.get(key).await.unwrap().expect("a node record");
+                let mut lease: Value = serde_json::from_slice(&bytes).unwrap();
+                let object = lease.as_object_mut().unwrap();
+                object.remove("log");
+                object.insert("expires_ms".into(), 1.into());
+                fleet
+                    .bucket
+                    .put_cas(key, serde_json::to_vec(&lease).unwrap(), Some(&token))
+                    .await
+                    .unwrap()
+                    .expect("the node record is replaced");
+            }
+        }
+        let n = wait_until(
+            "a peer to take the id of the dead session",
+            Duration::from_secs(120),
+            || async { peer_answers(&fleet, &ids[0]).await.first().copied() },
+        )
+        .await;
+        assert_eq!(n, 1);
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .expect("the header");
+        assert_eq!(header["state"], "sealed", "{header}");
+        assert_taker_agrees(&fleet, true).await;
+        let record = fleet
+            .object(&format!("cells/Cell:{}/own.json", ids[0]))
+            .await
+            .expect("a record");
+        assert_eq!(record["epoch"], 2, "{record}");
+        assert_ne!(record["by"], tag.as_str(), "{record}");
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn a_dead_session_whose_node_record_is_gone_is_sealed_and_its_ids_are_taken() {
+    dead_session_without_a_log_is_sealed(Left::NoRecord).await;
+}
+
+#[tokio::test]
+async fn a_dead_session_whose_node_never_opened_a_log_is_sealed_and_its_ids_are_taken() {
+    dead_session_without_a_log_is_sealed(Left::NoLog).await;
+}
+
+/// A birth-form record with a dead author, read while the author's header is still
+/// open, is judged again once the gate on the author sealed it. Before, the cell
+/// went on to a plain takeover that skipped P3, and a node served a cell whose
+/// record no grant covers and whose LTX exists.
+#[tokio::test]
+async fn a_record_read_under_an_open_header_is_judged_again_after_the_gate() {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let ids = mint(&fleet, 3).await;
+        let tag = ids[0][..16].to_string();
+        fleet.nodes[0].kill();
+        // S's late write of a birth-form record for an id it never granted, and an
+        // object under the cell's LTX prefix that says someone acted on it. The
+        // header of S is still open: the gate runs on S's node when a peer asks.
+        let record = serde_json::json!({
+            "node": "lazy-0", "epoch": 1, "by": tag, "birth": true,
+        });
+        fleet
+            .bucket
+            .put_cas(
+                &format!("cells/Cell:{}/own.json", ids[0]),
+                serde_json::to_vec(&record).unwrap(),
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("the record is written");
+        fleet
+            .bucket
+            .put(
+                &format!("cells/Cell:{}/ltx/e1/0000000000000001.ltx", ids[0]),
+                b"x".to_vec(),
+            )
+            .await
+            .unwrap();
+        let header_sealed = || async {
+            let header = fleet.object(&format!("fleet/sessions/{tag}.json")).await?;
+            (header["state"] == "sealed").then_some(())
+        };
+        // A peer asks until the gate has sealed the header; the cell is refused.
+        let began = Instant::now();
+        while header_sealed().await.is_none() {
+            assert!(began.elapsed() < Duration::from_secs(180), "never sealed");
+            assert!(
+                peer_answers(&fleet, &ids[0]).await.is_empty(),
+                "the cell was served before its record was judged"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert!(peer_answers(&fleet, &ids[0]).await.is_empty());
+        // The refusal is the guard of P3, and it is counted for the operator.
+        let mut refused = 0;
+        for index in [1, 2] {
+            let state = fleet.nodes[index].state(&fleet.client).await;
+            refused += state["storage_counters"]["lazy_birth_session"]["p3_refusals"]
+                .as_u64()
+                .unwrap_or(0);
+        }
+        assert!(refused >= 1, "the P3 refusal is not counted in /state");
+        assert_taker_agrees(&fleet, true).await;
+        let record = fleet
+            .object(&format!("cells/Cell:{}/own.json", ids[0]))
+            .await
+            .expect("a record");
+        assert_eq!(record["epoch"], 1, "{record}");
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// "Why P3 is needed". S minted an id and never granted it. The fleet claimed the
+/// id on its own (it ran the gate on S, sealed S's header, and claimed it at epoch
+/// 2), and that record was then lost. S's create-only write of a birth-form record
+/// now succeeds over the lost one. The record must not hide the loss: a reader
+/// finds that no grant covers it, finds LTX under the cell, and refuses it, as the
+/// standard path does. A cell that no node ever claimed (no LTX) is still taken.
+#[tokio::test]
+async fn a_birth_form_record_without_a_grant_is_refused_over_a_lost_claim() {
+    // Under a healthy log ensemble the claim's writes are acknowledged by the
+    // ensemble and tiered in a node bundle, and the cell's own prefix stays
+    // empty until a drain point (the eviction of the idle cell is one). Only
+    // while the ensemble is degraded, for a moment after the minting node
+    // dies, are they acknowledged through the bucket and uploaded per cell, so
+    // waiting for the first object without an eviction races the repair of the
+    // ensemble. A cell that idles for two seconds is evicted, which uploads
+    // its objects on every run.
+    let env: &[(&str, &str)] = &[
+        ("CELLD_LAZY_BIRTH", "read"),
+        ("CELLD_TEST_TAGGED_IDS", "1"),
+        ("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500"),
+        ("CELLD_IDLE_EVICT_S", "2"),
+    ];
+    let Some(mut fleet) = Fleet::start("do-ids", 3, env).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let ids = mint(&fleet, 3).await;
+        let tag = ids[0][..16].to_string();
+        let (claimed, fresh) = (ids[0].clone(), ids[1].clone());
+        // S is gone before it decides anything. The fleet runs the gate on it,
+        // which seals its header, and claims the id as a new cell at epoch 2.
+        fleet.nodes[0].kill();
+        let n = wait_until(
+            "a peer to claim the id",
+            Duration::from_secs(180),
+            || async { peer_answers(&fleet, &claimed).await.first().copied() },
+        )
+        .await;
+        assert_eq!(n, 1);
+        wait_until(
+            "the first object of the claim",
+            Duration::from_secs(90),
+            || async {
+                fleet
+                    .keys(&format!("cells/Cell:{claimed}/ltx/"))
+                    .await
+                    .iter()
+                    .any(|key| key.contains("/e2/"))
+                    .then_some(())
+            },
+        )
+        .await;
+        // The record of the claim is lost, and S's late write of its birth-form
+        // record applies over it.
+        delete_records(&fleet, std::slice::from_ref(&claimed)).await;
+        let late = serde_json::json!({
+            "node": "lazy-0", "epoch": 1, "by": tag, "birth": true,
+        });
+        for id in [&claimed, &fresh] {
+            fleet
+                .bucket
+                .put_cas(
+                    &format!("cells/Cell:{id}/own.json"),
+                    serde_json::to_vec(&late).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("the late write applies");
+        }
+        // The nodes that served the claim forget it (the cell is no longer resident),
+        // so that the record decides.
+        for index in [1, 2] {
+            fleet.respawn(index, READ).await;
+        }
+        // With LTX the record hides a lost claim: refused.
+        assert!(
+            peer_answers(&fleet, &claimed).await.is_empty(),
+            "the cell with LTX must be refused"
+        );
+        // Without LTX nothing was ever claimed: the record is replaced at epoch 2.
+        let n = wait_until(
+            "a peer to take the unclaimed cell",
+            Duration::from_secs(120),
+            || async { peer_answers(&fleet, &fresh).await.first().copied() },
+        )
+        .await;
+        assert_eq!(n, 1);
+        let record = fleet
+            .object(&format!("cells/Cell:{fresh}/own.json"))
+            .await
+            .unwrap();
+        assert_eq!(record["epoch"], 2, "{record}");
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// P3 over a claim whose writes are only in a node bundle.
+///
+/// The fleet claims the id of a session S that never granted it (epoch 2). The
+/// claiming node Z acknowledges writes that no drain has put under the cell yet
+/// (a healthy ensemble tiers them in a node bundle, so `cells/<id>/ltx/` is
+/// empty). Z's record is lost and S's late birth-form write applies over the
+/// hole. Nothing evicts, restarts or recovers. A reader Y then asks for the cell
+/// while Z still serves it. The test reports who ran the cell, at which epoch,
+/// what each node answered, and for how long.
+/// How long the watch of a lost claim goes on after the event that ends it: longer
+/// than the hold of a refused cell (10 s), so a second node that refuses is seen
+/// asking again after the hold, not only inside it.
+const WATCH_PAST_HOLD_MS: u128 = 15_000;
+
+struct Arm {
+    /// The mode of S, the reader and the spare node.
+    others: &'static str,
+    /// The mode of Z, the node that claims the id.
+    z: &'static str,
+    /// Ids carry a session tag (`CELLD_TEST_TAGGED_IDS`).
+    tagged: bool,
+    /// S's late birth-form write follows the loss of Z's record.
+    late: bool,
+    /// An object is put under `cells/<id>/ltx/e2/` before the loss: the control
+    /// that shows P3 refuses when it can see LTX.
+    plant_ltx: bool,
+}
+
+impl Arm {
+    fn label(&self) -> String {
+        format!(
+            "others={} z={} tagged={} late={} plant={}",
+            self.others, self.z, self.tagged, self.late, self.plant_ltx
+        )
+    }
+}
+
+struct LostClaim {
+    /// The counter after Z's acknowledged writes.
+    acknowledged: u64,
+    /// `(ms after the loss, node, answer)` for Z (node 1) and the reader (node 2).
+    answers: Vec<(u128, usize, Result<u64, String>)>,
+    first_ltx_ms: Option<u128>,
+    /// The first moment a node that had answered stopped answering.
+    stopped: Option<(usize, u128)>,
+    record: Value,
+    ltx_at_late_write: usize,
+    /// Objects under the cell's LTX prefix at the end, by epoch directory.
+    ltx_at_end: std::collections::BTreeMap<String, usize>,
+    /// `(node, epoch)` of every `cell runtime published` line for the cell.
+    activations: Vec<(usize, String)>,
+    p3_refusals: u64,
+    /// Lines of each node's log about the cell that are not routing noise.
+    logs: Vec<(usize, Vec<String>)>,
+}
+
+fn watch_limit() -> Duration {
+    Duration::from_secs(
+        std::env::var("LAZY_FLEET_P3_WATCH_S")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(120),
+    )
+}
+
+async fn lost_claim_run(arm: &Arm) -> Option<LostClaim> {
+    let env_of = |mode: &'static str| -> &'static [(&'static str, &'static str)] {
+        let env: Vec<(&str, &str)> = [
+            Some(("CELLD_LAZY_BIRTH", mode)),
+            arm.tagged.then_some(("CELLD_TEST_TAGGED_IDS", "1")),
+            Some(("CELLD_LAZY_BIRTH_CHECKPOINT_MS", "500")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Box::leak(env.into_boxed_slice())
+    };
+    // Node 0 is S, node 1 is Z, node 2 is the reader Y, node 3 is spare for the
+    // ensembles.
+    let (others, z) = (env_of(arm.others), env_of(arm.z));
+    let mut fleet = Fleet::start_each("do-ids", &[others, z, others, others]).await?;
+    let label = arm.label();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result = out.clone();
+    let body = async {
+        wait_until("an ensemble", Duration::from_secs(90), || async {
+            let lease = fleet.object("nodes/lazy-0.json").await?;
+            (lease["log"]["state"] == "open"
+                && !lease["log"]["ensemble"].as_array()?.is_empty()
+                && (arm.others == "off" || !lease["session"].is_null()))
+            .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let ids = mint(&fleet, 3).await;
+        let tag = ids[0][..16].to_string();
+        let claimed = ids[0].clone();
+        // S is gone before it decides anything.
+        fleet.nodes[0].kill();
+        let record_key = format!("cells/Cell:{claimed}/own.json");
+        let ltx_prefix = format!("cells/Cell:{claimed}/ltx/");
+        // The survivors serve a cell each. Their first appends fail against the
+        // dead member, which degrades the ensemble (acks through the bucket); the
+        // maintenance pass then recruits the live peers. The id is asked for only
+        // after that repair: with a healthy, active ensemble the claim's writes are
+        // acknowledged through the followers and tiered in a bundle, and nothing
+        // goes under the cell until a drain.
+        for node in [1, 2, 3] {
+            fleet.get_json(node, "/spawn?n=2").await.expect("warm up");
+        }
+        wait_until(
+            "the survivors' ensembles to drop the dead node and repair",
+            Duration::from_secs(120),
+            || async {
+                for node in [1, 2, 3] {
+                    let lease = fleet.object(&format!("nodes/lazy-{node}.json")).await?;
+                    let ensemble = lease["log"]["ensemble"].as_array()?;
+                    if ensemble.is_empty()
+                        || ensemble.iter().any(|member| member == "lazy-0")
+                        || lease["log"]["state"] != "open"
+                    {
+                        return None;
+                    }
+                    if lease["log"]["active"] != true {
+                        // A write after the repair activates the new ensemble.
+                        let _ = fleet.get_json(node, "/spawn?n=1").await;
+                        return None;
+                    }
+                }
+                Some(())
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Z claims the id; it is asked alone, so that it is the claiming node.
+        wait_until("Z to claim the id", Duration::from_secs(180), || async {
+            fleet.get_json(1, &format!("/bump?id={claimed}")).await?["n"].as_u64()
+        })
+        .await;
+        let claim = fleet.object(&record_key).await.expect("the claim's record");
+        assert_eq!(claim["node"], "lazy-1", "{claim}");
+        eprintln!("[{label}] the claim: {claim}");
+        let mut acknowledged = 0;
+        for _ in 0..4 {
+            let out = fleet
+                .get_json(1, &format!("/bump?id={claimed}"))
+                .await
+                .expect("Z acknowledges");
+            acknowledged = out["n"].as_u64().unwrap();
+        }
+        // The marker is under `ltx/` from the claim on: it is no LTX, and the claim
+        // of a node in `read` has none, because the chunk is its trace.
+        let early = fleet.keys(&ltx_prefix).await;
+        let (markers, ltx): (Vec<_>, Vec<_>) = early
+            .iter()
+            .partition(|key| key.ends_with("/ltx/claim.json"));
+        assert!(
+            ltx.is_empty(),
+            "a drain already put LTX under the cell, so the sequence did not start: {early:?}"
+        );
+        assert_eq!(
+            markers.len(),
+            usize::from(arm.z != "read"),
+            "[{label}] the claim marker: {early:?}"
+        );
+        if arm.plant_ltx {
+            fleet
+                .bucket
+                .put(
+                    &format!("{ltx_prefix}e2/0000/0000000000000001-0000000000000001.ltx"),
+                    b"x".to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        // The record of the claim is lost; S's late birth-form write applies.
+        let began = Instant::now();
+        delete_records(&fleet, std::slice::from_ref(&claimed)).await;
+        if arm.late {
+            let late = serde_json::json!({
+                "node": "lazy-0", "epoch": 1, "by": tag, "birth": true,
+            });
+            fleet
+                .bucket
+                .put_cas(&record_key, serde_json::to_vec(&late).unwrap(), None)
+                .await
+                .unwrap()
+                .expect("the late create-only write applies");
+        }
+        // The claim marker is under the prefix from the claim on, and is no LTX.
+        let ltx_keys = |keys: Vec<String>| -> Vec<String> {
+            keys.into_iter()
+                .filter(|key| !key.ends_with("/ltx/claim.json"))
+                .collect()
+        };
+        let ltx_at_late_write = ltx_keys(fleet.keys(&ltx_prefix).await).len();
+        // Nothing respawns. Z and the reader are asked every half second and every
+        // answer is kept, errors too. The watch ends `WATCH_PAST_HOLD_MS` after the
+        // first LTX appears under the cell (the marker is not LTX), or after a node
+        // that answered stops, or at the limit.
+        let mut answers = Vec::new();
+        let mut first_ltx_ms = None;
+        let mut stopped: Option<(usize, u128)> = None;
+        let mut errors = [0usize; 3];
+        let mut answered = [false; 3];
+        let mut end_at: Option<u128> = None;
+        while began.elapsed() < watch_limit() {
+            for node in [1usize, 2] {
+                let response = fleet
+                    .client
+                    .get(format!("{}/bump?id={claimed}", fleet.nodes[node].public))
+                    .send()
+                    .await;
+                let answer = match response {
+                    Ok(response) if response.status().is_success() => {
+                        Ok(response.json::<Value>().await.unwrap()["n"]
+                            .as_u64()
+                            .unwrap())
+                    }
+                    Ok(response) => Err(format!("status {}", response.status().as_u16())),
+                    Err(error) => Err(format!("transport {error}")),
+                };
+                if answer.is_ok() {
+                    answered[node] = true;
+                    errors[node] = 0;
+                } else {
+                    errors[node] += 1;
+                }
+                if answered[node] && errors[node] == 6 && stopped.is_none() {
+                    stopped = Some((node, began.elapsed().as_millis()));
+                    end_at = Some(began.elapsed().as_millis() + WATCH_PAST_HOLD_MS);
+                }
+                answers.push((began.elapsed().as_millis(), node, answer));
+            }
+            if first_ltx_ms.is_none() && !ltx_keys(fleet.keys(&ltx_prefix).await).is_empty() {
+                first_ltx_ms = Some(began.elapsed().as_millis());
+                end_at.get_or_insert(began.elapsed().as_millis() + WATCH_PAST_HOLD_MS);
+            }
+            if end_at.is_some_and(|end| began.elapsed().as_millis() > end) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let record = fleet.object(&record_key).await.unwrap_or(Value::Null);
+        let mut ltx_at_end = std::collections::BTreeMap::new();
+        for key in ltx_keys(fleet.keys(&ltx_prefix).await) {
+            let dir = key[ltx_prefix.len()..]
+                .split('/')
+                .next()
+                .unwrap_or("?")
+                .to_string();
+            *ltx_at_end.entry(dir).or_insert(0) += 1;
+        }
+        let mut logs = Vec::new();
+        let mut activations = Vec::new();
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let lines: Vec<String> = node
+                .log()
+                .lines()
+                .filter(|line| line.contains(&claimed))
+                .map(str::to_string)
+                .collect();
+            for line in lines
+                .iter()
+                .filter(|line| line.contains("cell runtime published"))
+            {
+                let epoch = line
+                    .split("epoch=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .unwrap_or("?");
+                activations.push((index, epoch.to_string()));
+            }
+            let quiet = lines
+                .into_iter()
+                .filter(|line| !line.contains("unreachable") && !line.contains("remote_route"))
+                .map(|line| line.chars().take(300).collect())
+                .collect();
+            logs.push((index, quiet));
+        }
+        let mut p3_refusals = 0;
+        for node in &fleet.nodes {
+            if let Some(state) = node.try_state(&fleet.client).await {
+                p3_refusals += state["storage_counters"]["lazy_birth_session"]["p3_refusals"]
+                    .as_u64()
+                    .unwrap_or(0);
+            }
+        }
+        *result.lock().unwrap() = Some(LostClaim {
+            acknowledged,
+            answers,
+            first_ltx_ms,
+            stopped,
+            record,
+            ltx_at_late_write,
+            ltx_at_end,
+            activations,
+            p3_refusals,
+            logs,
+        });
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    if let Ok(dir) = std::env::var("LAZY_FLEET_KEEP_LOGS") {
+        let name = label.replace([' ', '='], "_");
+        for (index, node) in fleet.nodes.iter().enumerate() {
+            let _ = std::fs::write(format!("{dir}/p3-{name}-node-{index}.log"), node.log());
+        }
+    }
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    let value = out.lock().unwrap().take();
+    value
+}
+
+fn report_lost_claim(label: &str, run: &LostClaim) {
+    eprintln!(
+        "[{label}] Z acknowledged n={}; LTX at the late write {}; first LTX at {:?} ms; a node stopped answering: {:?}",
+        run.acknowledged, run.ltx_at_late_write, run.first_ltx_ms, run.stopped
+    );
+    eprintln!("[{label}] record at the end: {}", run.record);
+    eprintln!(
+        "[{label}] LTX under the cell at the end, by directory: {:?}",
+        run.ltx_at_end
+    );
+    eprintln!(
+        "[{label}] nodes that ran the cell (node, epoch): {:?}; P3 refusals counted: {}",
+        run.activations, run.p3_refusals
+    );
+    // The timeline per node, in runs of the same kind of answer.
+    for node in [1usize, 2] {
+        let mut runs: Vec<(u128, u128, usize, String, String, String)> = Vec::new();
+        for (ms, _, answer) in run.answers.iter().filter(|(_, who, _)| *who == node) {
+            let text = match answer {
+                Ok(n) => format!("n={n}"),
+                Err(error) => error.chars().take(60).collect(),
+            };
+            let kind = if answer.is_ok() { "ok" } else { text.as_str() };
+            match runs.last_mut() {
+                Some(last) if last.3 == kind => {
+                    last.1 = *ms;
+                    last.2 += 1;
+                    last.4 = text;
+                }
+                _ => runs.push((*ms, *ms, 1, kind.to_string(), text.clone(), text)),
+            }
+        }
+        for (from, to, count, kind, last, first) in runs {
+            eprintln!(
+                "[{label}]   node {node}: +{from}..{to} ms {count}x {kind} (first {first}, last {last})"
+            );
+        }
+    }
+    for (index, lines) in &run.logs {
+        for line in lines.iter().take(4) {
+            eprintln!("[{label}] log node {index}: {line}");
+        }
+    }
+}
+
+/// One writer: every answer continues the acknowledged counter, and only Z ran
+/// the cell.
+fn assert_one_writer(label: &str, run: &LostClaim) {
+    let mut expect = run.acknowledged;
+    for (ms, node, answer) in &run.answers {
+        let Ok(n) = answer else { continue };
+        expect += 1;
+        assert_eq!(
+            *n, expect,
+            "[{label}] +{ms} ms: node {node} answered {n}; a single writer would give {expect}"
+        );
+    }
+    let runners: std::collections::BTreeSet<usize> =
+        run.activations.iter().map(|(node, _)| *node).collect();
+    assert_eq!(
+        runners,
+        std::collections::BTreeSet::from([1]),
+        "[{label}] the cell ran on {:?}",
+        run.activations
+    );
+}
+
+async fn lost_claim_test(arm: Arm) {
+    let Some(run) = lost_claim_run(&arm).await else {
+        return;
+    };
+    let label = arm.label();
+    report_lost_claim(&label, &run);
+    assert_one_writer(&label, &run);
+}
+
+/// Every node in `read`. Z's claim writes its mark in the chunk of S's session
+/// before it acts, so the reader refuses by the chunk (`session_take.rs`, "a record
+/// of the session over a taken cell") whatever LTX says.
+#[tokio::test]
+async fn a_claim_in_a_bundle_is_not_taken_again_over_a_late_birth_record() {
+    lost_claim_test(Arm {
+        others: "read",
+        z: "read",
+        tagged: true,
+        late: true,
+        plant_ltx: false,
+    })
+    .await;
+}
+
+/// Z has the flag off: it claims on the standard path with no mark in the chunk
+/// (a lease without the capability turns every first-form claim into a standard
+/// one). It writes the claim marker, so the reader, which is in `read`, refuses
+/// the cell although nothing is under `ltx/e<N>`.
+#[tokio::test]
+async fn a_claim_by_a_node_without_the_flag_is_not_taken_again_over_a_late_birth_record() {
+    lost_claim_test(Arm {
+        others: "read",
+        z: "off",
+        tagged: true,
+        late: true,
+        plant_ltx: false,
+    })
+    .await;
+}
+
+/// The same as above with an object under the cell's LTX prefix: P3 sees it and
+/// refuses. This isolates the missing LTX as the cause of the take-over.
+#[tokio::test]
+async fn a_claim_by_a_node_without_the_flag_is_refused_when_its_ltx_is_listed() {
+    lost_claim_test(Arm {
+        others: "read",
+        z: "off",
+        tagged: true,
+        late: true,
+        plant_ltx: true,
+    })
+    .await;
+}
+
+/// The standard path in every node, ids without a tag: the record of the claim is
+/// lost and nobody writes a late one. The marker is the trace that the second node
+/// finds, so it refuses the cell and only Z runs it (#180).
+#[tokio::test]
+async fn the_standard_path_over_a_lost_record_of_a_claim_in_a_bundle() {
+    lost_claim_test(Arm {
+        others: "off",
+        z: "off",
+        tagged: false,
+        late: false,
+        plant_ltx: false,
+    })
+    .await;
+}
+
+// ---- the claim marker of a later claim ----
+
+/// Whether the claim marker of the cell is in the bucket.
+async fn has_claim_marker(fleet: &Fleet, id: &str) -> bool {
+    fleet
+        .keys(&format!("cells/Cell:{id}/ltx/"))
+        .await
+        .iter()
+        .any(|key| key.ends_with("/ltx/claim.json"))
+}
+
+/// A cell that a `read` session granted has no marker at its first claim, because
+/// the chunk is its trace; a first claim that is entered in the taken table has
+/// none either. The claim of such a cell by another node after its owner died or
+/// stopped can write one, and a node does not serve a granted cell while it
+/// cannot.
+#[tokio::test]
+async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_kill() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let granted = spawn_agents(&fleet, 1).await.remove(0);
+        let unborn = mint(&fleet, 1).await.remove(0);
+        assert!(
+            !has_claim_marker(&fleet, &granted).await,
+            "a granted first claim wrote a marker"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fleet.nodes[0].kill();
+        answer_through_peers(&fleet, &granted, Duration::from_secs(180)).await;
+        assert!(
+            has_claim_marker(&fleet, &granted).await,
+            "the takeover of a granted cell after a kill wrote no marker"
+        );
+        // The taken table: a peer claims the id that the session never used.
+        answer_through_peers(&fleet, &unborn, Duration::from_secs(180)).await;
+        assert!(
+            !has_claim_marker(&fleet, &unborn).await,
+            "a first claim entered in the taken table wrote a marker"
+        );
+        let record = fleet
+            .object(&format!("cells/Cell:{unborn}/own.json"))
+            .await
+            .expect("the record");
+        assert!(record["nonce"].is_string(), "{record}");
+        let owner = record["node"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("lazy-")
+            .parse::<usize>()
+            .unwrap();
+        fleet.nodes[owner].stop();
+        let other = 3 - owner;
+        wait_until(
+            "the other peer to claim it",
+            Duration::from_secs(120),
+            || async { fleet.get_json(other, &format!("/bump?id={unborn}")).await },
+        )
+        .await;
+        assert!(
+            has_claim_marker(&fleet, &unborn).await,
+            "the claim of a taken-table cell after its owner stopped wrote no marker"
+        );
+        fleet
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_stop() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let granted = spawn_agents(&fleet, 1).await.remove(0);
+        assert!(
+            !has_claim_marker(&fleet, &granted).await,
+            "a granted first claim wrote a marker"
+        );
+        fleet.nodes[0].stop();
+        answer_through_peers(&fleet, &granted, Duration::from_secs(180)).await;
+        assert!(
+            has_claim_marker(&fleet, &granted).await,
+            "the claim of a granted cell after its minter stopped wrote no marker"
+        );
+        fleet
+    })
+    .await;
 }

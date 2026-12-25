@@ -391,6 +391,16 @@ async fn retire_dead_node(bucket: &Bucket, node: &str, now_ms: u64) -> anyhow::R
         bucket.put_cas(&key, tombstone, Some(&etag)).await?;
         return Ok(false);
     }
+    // A record with no log is deleted outright, and a session whose lease is
+    // missing is judged by what it left under `log/<node>/`. Leftovers of
+    // earlier generations are declared (never deleted: nothing here proves
+    // they were recovered) so the retired lease does not turn them into a
+    // silent seal; the record parks while its own generation holds objects.
+    if !crate::node_log::settle_leftover_generations(bucket, node, record.generation(), &etag)
+        .await?
+    {
+        return Ok(false);
+    }
     // No conditional delete in object_store: fence with a CAS tombstone
     // (`expires_ms: 0`, still a dead record), then delete. A crash between
     // the two leaves a record that still reads as dead and retires on the
@@ -484,6 +494,41 @@ mod boot_address_retirement_tests {
                 .unwrap();
             assert!(retire_dead_node(&bucket, "dead", 1_000_000).await.unwrap());
             assert!(address_is_live(&bucket).await);
+        });
+    }
+
+    // A record with no log parks while its own generation holds objects, but
+    // an earlier generation's leftovers do not pin it: they are declared and
+    // kept, and the record retires, so a dead node does not stay listed.
+    #[test]
+    fn leftovers_of_an_earlier_generation_do_not_pin_a_logless_lease() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let bucket = crate::dev::open_local_bucket(&dir.path().join("store.db")).unwrap();
+            bucket.put("nodes/dead.json", lease(1, "g3")).await.unwrap();
+            bucket
+                .put("log/dead/g3/bundle/e1-1.ltxb", vec![7u8; 8])
+                .await
+                .unwrap();
+            assert!(!retire_dead_node(&bucket, "dead", 1_000_000).await.unwrap());
+            assert!(bucket.get("nodes/dead.json").await.unwrap().is_some());
+            bucket.delete("log/dead/g3/bundle/e1-1.ltxb").await.unwrap();
+
+            bucket
+                .put("log/dead/g2/bundle/e1-1.ltxb", vec![7u8; 8])
+                .await
+                .unwrap();
+            let mut gc = DeadNodeGc::default();
+            gc.run_pass(&bucket, 1_000_000).await;
+            gc.run_pass(&bucket, 1_000_000).await;
+            assert!(bucket.get("nodes/dead.json").await.unwrap().is_none());
+            // Never deleted without proof, and the loss is on record.
+            assert!(bucket
+                .get("log/dead/g2/bundle/e1-1.ltxb")
+                .await
+                .unwrap()
+                .is_some());
+            assert!(bucket.get("log/dead/g2.loss.json").await.unwrap().is_some());
         });
     }
 

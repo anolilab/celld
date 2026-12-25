@@ -1,9 +1,13 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // CompressionStream / DecompressionStream -- WHATWG Compression Streams,
 // each a TransformStream over one stateful native zlib stream
 // (__zlib_stream_new / push / end / drop). Output streams chunk by chunk
 // as input is written; the terminal block arrives from flush() when the
-// writable side closes. A cancelled or aborted stream drops its native
-// state instead of leaking it.
+// writable side closes. The native state is released on that flush, on
+// cancel or abort, on a failed transform, and, for a stream abandoned
+// mid-flight, by a FinalizationRegistry once the transformer, which both
+// sides keep alive, is collected. The isolate's table also goes when the
+// isolate does, and caps how many streams can be live at once.
 //
 // Compiled on first access (see LAZY_GLOBALS); a bundle that never names
 // either global never pays for this file.
@@ -21,28 +25,51 @@ function bytes(chunk) {
     'ArrayBufferView).');
 }
 
+// Releases the native stream of a collected transformer. Ids are never
+// reused, so a release after flush or cancel already freed it is a no-op.
+// Created with the first stream, not when this file compiles.
+let registry;
+
 function make(format, decompress) {
   format = String(format);
   if (format !== 'gzip' && format !== 'deflate' &&
       format !== 'deflate-raw')
     throw new TypeError(
       `Unsupported compression format: '${format}'`);
-  const id = __zlib_stream_new(format, decompress);
-  const ts = new TransformStream({
+  let id;
+  // The TransformStream's readable and writable sides both close over this
+  // object, so it is collectable exactly when neither side is reachable.
+  const transformer = {
     transform(chunk, controller) {
-      const out = __zlib_stream_push(id, bytes(chunk));
-      if (out.byteLength) controller.enqueue(out);
+      try {
+        const out = __zlib_stream_push(id, bytes(chunk));
+        if (out.byteLength) controller.enqueue(out);
+      } catch (e) {
+        __zlib_stream_drop(id);
+        throw e;
+      }
     },
     flush(controller) {
       const out = __zlib_stream_end(id);
       if (out.byteLength) controller.enqueue(out);
     },
     cancel() { __zlib_stream_drop(id); },
-  });
+  };
+  const ts = new TransformStream(transformer);
   // Workerd's compression streams are internal streams: a
   // pending read() rejects with the cancel reason instead
   // of resolving {done: true}.
   ts.readable._cancelRejectsReads = true;
+  // Last, so nothing after it can throw and strand the native stream.
+  // Throws a RangeError when the isolate holds too many.
+  id = __zlib_stream_new(format, decompress);
+  try {
+    registry ??= new FinalizationRegistry(__zlib_stream_drop);
+    registry.register(transformer, id);
+  } catch (e) {
+    __zlib_stream_drop(id);
+    throw e;
+  }
   return ts;
 }
 

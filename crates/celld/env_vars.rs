@@ -234,8 +234,10 @@ pub fn validate() -> anyhow::Result<()> {
     for name in [
         "CELLD_CELL_DIRECTORY_SHADOW",
         "CELLD_CLOUD",
+        "CELLD_REGISTRY_DEBUG_API",
         "CELLD_LTX_COMPACTION",
         "CELLD_LTX_PAGED",
+        "CELLD_LTX_TRIM_SUPERSEDED",
         "CELLD_RESUME_DORMANT_LOCAL",
         "CELLD_TRUST_FORWARDED_HEADERS",
         "CELLD_UNSAFE_PUBLIC_ADVERTISE",
@@ -245,6 +247,10 @@ pub fn validate() -> anyhow::Result<()> {
 
     for name in [
         "CELLD_ACTIVATIONS",
+        // Bounds `waitUntil` work after a plain Worker's reply only (HTTP
+        // fetch, entrypoint RPC); Durable Object, queue, email, tail,
+        // WebSocket message and alarm events keep `CELLD_HANDLER_BUDGET_S`.
+        "CELLD_BACKGROUND_BUDGET_S",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
@@ -266,6 +272,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_PLACEMENT_WEIGHT",
         "CELLD_RELEASES",
         "CELLD_RETIRE_DEADLINE_S",
+        "CELLD_TEE_STALL_MS",
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",
         "CELLD_WAKER_TICK_MS",
@@ -356,6 +363,12 @@ pub fn validate() -> anyhow::Result<()> {
     if let Some(megabytes) = positive::<usize>("CELLD_V8_HEAP_LIMIT_MB")? {
         if megabytes.checked_mul(1024 * 1024).is_none() {
             bail!("CELLD_V8_HEAP_LIMIT_MB is too large: {megabytes}");
+        }
+    }
+
+    if let Some(megabytes) = positive::<usize>("CELLD_V8_EXTERNAL_LIMIT_MB")? {
+        if megabytes.checked_mul(1024 * 1024).is_none() {
+            bail!("CELLD_V8_EXTERNAL_LIMIT_MB is too large: {megabytes}");
         }
     }
 

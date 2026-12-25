@@ -20,7 +20,14 @@ The [hello example](../../examples/hello) returns a text response from a
   `tail_consumers`; see [Tail Workers](#tail-workers).
 - `env` holds the bindings that the Wrangler configuration declares.
 - `ctx.waitUntil(promise)` keeps the isolate alive for the promise after the
-  response goes to the client.
+  response goes to the client. celld ends the work 30 s after the reply leaves
+  for an HTTP fetch and an entrypoint RPC call (`CELLD_BACKGROUND_BUDGET_S`),
+  and at the handler budget for other events, a Durable Object included. An
+  event that loads a [Dynamic Worker](dynamic-workers.md) with `tails` keeps all
+  its `waitUntil` work for the longer of the handler budget and the background
+  budget plus 5 s, so the child's report is delivered after the child ends.
+  A `tail()` named in `WorkerCode.tails` is bounded by the handler budget; only
+  a Worker named in `tail_consumers` has the 30 s delivery limit.
 
 Read the
 [handlers documentation](https://developers.cloudflare.com/workers/runtime-apis/handlers/)

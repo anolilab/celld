@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The node's replication engine behind one engine-neutral handle.
 
@@ -83,6 +84,9 @@ impl Replication {
             prior: spec.prior.clone(),
         };
         let activated = self.ltx.activate_with(options, allow_paged).await?;
+        // Older live-named epochs of this cell are superseded now; pruning
+        // them needs the bucket, so it runs after the activation is done.
+        self.ltx.spawn_prune_superseded(cell, spec.epoch);
         Ok((activated.path, activated.restored, activated.vfs))
     }
 
@@ -106,8 +110,31 @@ impl Replication {
         self.ltx.local_cells()
     }
 
-    pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
-        self.ltx.prune_stale_live(keep)
+    /// Sweep superseded live-named epochs once, in the background. Call it
+    /// only after the node's lease is installed, when boot recovery is over.
+    pub fn start_boot_epoch_sweep(&self) {
+        self.ltx.spawn_boot_epoch_sweep();
+    }
+
+    pub(crate) async fn stop_after_failed_start(
+        &self,
+        cell: &str,
+        epoch: u64,
+        prove: bool,
+    ) -> anyhow::Result<()> {
+        self.ltx.stop_after_failed_start(cell, epoch, prove).await
+    }
+
+    pub async fn prepare_for_reload<F, Fut>(
+        &self,
+        keep: &BTreeSet<(String, u64)>,
+        stop: F,
+    ) -> anyhow::Result<usize>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        self.ltx.prepare_for_reload(keep, stop).await
     }
 
     /// Copy the exact published epoch into a private read-only snapshot.

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<title>celld social card</title>
+<style>
+  @font-face {
+    font-family: "Instrument Sans";
+    font-weight: 100 900;
+    src: url("../node_modules/@fontsource-variable/instrument-sans/files/instrument-sans-latin-wght-normal.woff2") format("woff2");
+  }
+  html, body { margin: 0; }
+  body { width: 1200px; height: 630px; background: #14130f; color: #efede6; font-family: "Instrument Sans", sans-serif; position: relative; overflow: hidden; }
+  .t { position: absolute; left: 80px; top: 120px; width: 600px; }
+  .name { color: #f08a4b; font-size: 34px; font-weight: 700; letter-spacing: -0.02em; }
+  h1 { font-size: 74px; line-height: 1.05; letter-spacing: -0.03em; font-weight: 600; margin: 24px 0 0; }
+  p { font-size: 30px; line-height: 1.35; color: #a9a597; margin: 28px 0 0; }
+  svg { position: absolute; left: 700px; top: 110px; }
+</style>
+<body>
+  <div class="t">
+    <div class="name">celld</div>
+    <h1>Durable Objects on your own machines.</h1>
+    <p>State in a bucket you own.</p>
+  </div>
+  <svg width="440" height="420" viewBox="0 0 520 390" fill="none">
+    <g stroke="#35332b" stroke-width="1.5" fill="#1b1a15">
+      <rect x="20" y="30" width="140" height="70" rx="10"/>
+      <rect x="190" y="30" width="140" height="70" rx="10"/>
+      <rect x="360" y="30" width="140" height="70" rx="10"/>
+    </g>
+    <g stroke="#f08a4b" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="3 14">
+      <path d="M90 100C90 190 260 180 260 262"/>
+      <path d="M260 100V262"/>
+      <path d="M430 100C430 190 260 180 260 262"/>
+    </g>
+    <g stroke="#f08a4b" stroke-width="2" fill="#1b1a15">
+      <path d="M170 285v62a90 18 0 0 0 180 0v-62"/>
+      <ellipse cx="260" cy="285" rx="90" ry="18"/>
+    </g>
+    <circle cx="260" cy="285" r="4" fill="#f08a4b"/>
+  </svg>
+</body>
+</html>

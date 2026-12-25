@@ -10,6 +10,16 @@ celld is licensed under the Apache License 2.0; see LICENSE. Code adapted
 from Tokio is under the MIT License; see the header of
 crates/celld/tokio_select.rs.
 
+Cello
+-----
+
+Parts of the s3bench benchmark (crates/celld/benches/s3bench.rs and
+crates/celld/benches/s3bench/) are adapted from the s3bench tool of Cello
+(https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., under the
+Apache License 2.0: the workload definitions, the key-family and billing-class
+rules, the accounting tests, and how each runtime is started in S3-backed
+cluster mode. The code is rewritten in Rust.
+
 Third-party software
 --------------------
 
