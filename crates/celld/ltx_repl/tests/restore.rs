@@ -158,6 +158,9 @@ fn a_restore_at_an_epoch_far_above_the_newest_prefix_restores_the_data_and_wakes
             .await
             .expect("eviction at epoch 7");
 
+        // A replicator that never served the cell, so the restore reads the
+        // bucket and no local file of the eviction.
+        let rig = rig_over(&rig);
         let woken = 7 + REPAIR_DISTANCE + 1;
         let next = rig
             .ltx
