@@ -3234,3 +3234,96 @@ async fn the_standard_path_over_a_lost_record_of_a_claim_in_a_bundle() {
     })
     .await;
 }
+
+// ---- the claim marker of a later claim ----
+
+/// Whether the claim marker of the cell is in the bucket.
+async fn has_claim_marker(fleet: &Fleet, id: &str) -> bool {
+    fleet
+        .keys(&format!("cells/Cell:{id}/ltx/"))
+        .await
+        .iter()
+        .any(|key| key.ends_with("/ltx/claim.json"))
+}
+
+/// A cell that a `read` session granted has no marker at its first claim, because
+/// the chunk is its trace; a first claim that is entered in the taken table has
+/// none either. The claim of such a cell by another node after its owner died or
+/// stopped can write one, and a node does not serve a granted cell while it
+/// cannot.
+#[tokio::test]
+async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_kill() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let granted = spawn_agents(&fleet, 1).await.remove(0);
+        let unborn = mint(&fleet, 1).await.remove(0);
+        assert!(
+            !has_claim_marker(&fleet, &granted).await,
+            "a granted first claim wrote a marker"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        fleet.nodes[0].kill();
+        answer_through_peers(&fleet, &granted, Duration::from_secs(180)).await;
+        assert!(
+            has_claim_marker(&fleet, &granted).await,
+            "the takeover of a granted cell after a kill wrote no marker"
+        );
+        // The taken table: a peer claims the id that the session never used.
+        answer_through_peers(&fleet, &unborn, Duration::from_secs(180)).await;
+        assert!(
+            !has_claim_marker(&fleet, &unborn).await,
+            "a first claim entered in the taken table wrote a marker"
+        );
+        let record = fleet
+            .object(&format!("cells/Cell:{unborn}/own.json"))
+            .await
+            .expect("the record");
+        assert!(record["nonce"].is_string(), "{record}");
+        let owner = record["node"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("lazy-")
+            .parse::<usize>()
+            .unwrap();
+        fleet.nodes[owner].stop();
+        let other = 3 - owner;
+        wait_until(
+            "the other peer to claim it",
+            Duration::from_secs(120),
+            || async { fleet.get_json(other, &format!("/bump?id={unborn}")).await },
+        )
+        .await;
+        assert!(
+            has_claim_marker(&fleet, &unborn).await,
+            "the claim of a taken-table cell after its owner stopped wrote no marker"
+        );
+        fleet
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_stop() {
+    let Some(fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    with_fleet(fleet, |mut fleet| async move {
+        wait_for_ensemble(&fleet).await;
+        let granted = spawn_agents(&fleet, 1).await.remove(0);
+        assert!(
+            !has_claim_marker(&fleet, &granted).await,
+            "a granted first claim wrote a marker"
+        );
+        fleet.nodes[0].stop();
+        answer_through_peers(&fleet, &granted, Duration::from_secs(180)).await;
+        assert!(
+            has_claim_marker(&fleet, &granted).await,
+            "the claim of a granted cell after its minter stopped wrote no marker"
+        );
+        fleet
+    })
+    .await;
+}

@@ -1373,6 +1373,70 @@ mod birth_guard {
         );
     }
 
+    /// A granted birth-form record of a working cell, read while the header of its
+    /// dead session was still open, so that no proof was noted for the read, as the
+    /// takeover after a kill does. The claim over it is a first claim, and its
+    /// marker's write fails: the claim fails and so does every read that settles
+    /// it, while the marker cannot be written. Nothing is lost: the data is where it
+    /// was, and the cell serves again once the marker can be written.
+    #[tokio::test]
+    async fn a_granted_cell_whose_proof_was_not_read_waits_for_its_marker() {
+        let rig = rig();
+        let (_session, scope, record, form) = read_birth(&rig, 0xe1).await;
+        put_at(
+            &rig,
+            &scope,
+            "ltx/e1/0000/0001-0001.ltx",
+            "acknowledged data",
+        )
+        .await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        bucket.note_record_read(&scope, &record, &form, false);
+        for _ in 0..50 {
+            rig.shaped
+                .fail_put
+                .lock()
+                .unwrap()
+                .push("ltx/claim.json".into());
+        }
+        let claim = bucket
+            .cas_owner(&scope, CasGuard::Match(record.etag.clone()), 2)
+            .await;
+        assert!(
+            claim.is_err(),
+            "the claim fails while the marker cannot be written"
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&rig.text(&format!("cells/{scope}/own.json")).await.unwrap())
+                .unwrap();
+        assert!(
+            after["claim"].is_string(),
+            "written as a first claim: {after}"
+        );
+        for _ in 0..3 {
+            assert!(
+                node.read_owner_for_claim(&scope).await.is_err(),
+                "the read that settles it fails too"
+            );
+        }
+        assert!(
+            rig.text(&format!("cells/{scope}/ltx/claim.json"))
+                .await
+                .is_none(),
+            "no marker, and no loss declared"
+        );
+        assert!(!bucket.lost_record_held(&scope, crate::asyncrt::mono_ms()));
+        // The marker can be written again: the read that settles the claim finishes it.
+        rig.shaped.fail_put.lock().unwrap().clear();
+        let settled = node.read_owner_for_claim(&scope).await.unwrap().unwrap();
+        assert_eq!(settled.epoch, 2);
+        assert!(rig
+            .text(&format!("cells/{scope}/ltx/claim.json"))
+            .await
+            .is_some());
+    }
+
     /// With a first-form plan the taken entry is the trace: neither field, no
     /// marker.
     #[tokio::test]
