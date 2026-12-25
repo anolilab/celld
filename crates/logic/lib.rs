@@ -5499,8 +5499,14 @@ impl State {
                 // The restore armed the cell's alarm timer just before this
                 // start failed.
                 self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
-                set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 cell.restore_failed |= swapping;
+                // The database this start was to open is still open: the
+                // restore opened it, or the swap's stop left it open, and the
+                // shell's failed start does not close it. Parking the cell
+                // dormant here left it open for good, and the next activation
+                // opened the next epoch beside it. A cleanup stop proves it
+                // durable and closes it first, as a failed publish does.
+                self.begin_cleanup(&id, &mut cell, epoch, effects);
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5603,25 +5609,7 @@ impl State {
                 cell.stop_failed = false;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
-            Err(_) => {
-                let next = self.cell_op(&id);
-                set_phase(
-                    &mut self.occupied,
-                    &mut cell,
-                    Phase::Cleaning {
-                        op: next,
-                        epoch,
-                        cause: StopCause::Cleanup,
-                    },
-                );
-                effects.push(Effect::StopRuntime {
-                    op: next,
-                    cell: id.clone(),
-                    epoch,
-                    cause: StopCause::Cleanup,
-                    bounded: false,
-                });
-            }
+            Err(_) => self.begin_cleanup(&id, &mut cell, epoch, effects),
         }
         self.cells.insert(id.clone(), cell);
         if completing_resume {
@@ -5763,6 +5751,32 @@ impl State {
             }
         }
         self.cells.insert(id, cell);
+    }
+
+    /// Stop a cell whose runtime failed to start or publish with a cleanup
+    /// stop, which proves its database durable and closes it before the cell
+    /// parks dormant (`runtime_stopped`).
+    fn begin_cleanup(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.cell_op(id);
+        let cause = StopCause::Cleanup;
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::Cleaning { op, epoch, cause },
+        );
+        effects.push(Effect::StopRuntime {
+            op,
+            cell: id.to_string(),
+            epoch,
+            cause,
+            bounded: false,
+        });
     }
 
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
@@ -8059,6 +8073,8 @@ mod explorer;
 mod failed_restore_tests;
 #[cfg(test)]
 mod failed_start_alarm_tests;
+#[cfg(test)]
+mod failed_start_tests;
 #[cfg(test)]
 mod fence_confirming_tests;
 #[cfg(test)]

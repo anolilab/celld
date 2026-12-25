@@ -106,13 +106,28 @@ impl Run {
                 _ => None,
             })
             .expect("a runtime start");
-        self.feed(Event::RuntimeStarted {
+        let mut effects = self.feed(Event::RuntimeStarted {
             now_mono_ms: self.clock,
             op,
             isolate: None,
             generation: 0,
             result: Err(Failure::Definite),
-        })
+        });
+        // The failed start stops the runtime to close its database before the
+        // cell parks dormant.
+        let stop = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StopRuntime {
+                    op,
+                    cause: StopCause::Cleanup,
+                    ..
+                } => Some(*op),
+                _ => None,
+            })
+            .expect("a failed start stops the runtime");
+        effects.extend(self.feed(Event::RuntimeStopped { op: stop }));
+        effects
     }
 
     fn fire(&mut self, timer: Timer) -> Vec<Effect> {
