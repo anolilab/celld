@@ -146,6 +146,11 @@ struct SyncInfo {
     snapshotting: bool,
     /// Reason for the snapshot, for logging and diagnostics.
     reason: String,
+    /// The log is shorter than the captured position and still has the salts
+    /// it was captured under. Its capture continues from the header, which is
+    /// right after a checkpoint of ours (the salts move) and wrong after a cut
+    /// (the frames that remain are older than what was captured).
+    cut_log: bool,
 }
 
 /// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
@@ -1101,6 +1106,50 @@ impl Db {
         self.sync_with_verify_hook(None, false, true)
     }
 
+    /// The error of a capture that cannot continue the captured position: the
+    /// reason `verify` found, with the positions that show where the log and
+    /// the captured chain part.
+    fn continuity_break(
+        &mut self,
+        reason: &str,
+        captured: TXID,
+        last: &LastL0Header,
+        wal_size: i64,
+    ) -> Error {
+        let (salt1, salt2) = self.wal_header_bytes().map_or((0, 0), |header| {
+            (be_u32(&header[16..]), be_u32(&header[20..]))
+        });
+        Error::ContinuityBreak(format!(
+            "{reason}: captured through txid {} at log offset {} with salt {:08x}/{:08x}, \
+             the log holds {wal_size} bytes with salt {salt1:08x}/{salt2:08x}",
+            captured.0,
+            last.wal_offset + last.wal_size,
+            last.wal_salt1,
+            last.wal_salt2,
+        ))
+    }
+
+    /// A capture that may only extend the captured position needs a log with a
+    /// header it can read. The self-heal that follows rewrites a missing or
+    /// short log and one with an invalid header, which would put a new log
+    /// under a database that has captured frames.
+    fn require_readable_log(&mut self) -> Result<()> {
+        let pos = self.pos()?;
+        if pos.txid == TXID(0) {
+            return Ok(());
+        }
+        let readable = self.wal_file_size()? >= WAL_HEADER_SIZE as i64
+            && self
+                .wal_header_bytes()
+                .is_ok_and(|header| matches!(be_u32(&header[0..]), 0x377f_0682 | 0x377f_0683));
+        if readable {
+            return Ok(());
+        }
+        let (last, _) = self.last_l0_header(pos.txid)?;
+        let wal_size = self.wal_file_size()?;
+        Err(self.continuity_break("the log has no readable header", pos.txid, &last, wal_size))
+    }
+
     /// `sync` for the capture that precedes a handoff: it skips the
     /// time-based checkpoint. That checkpoint only bounds the WAL of a
     /// database that keeps running, and its sealing write commits a txid
@@ -1123,6 +1172,9 @@ impl Db {
         continuing: bool,
     ) -> Result<()> {
         self.last_sync_timing = SyncTiming::default();
+        if continuing {
+            self.require_readable_log()?;
+        }
         let phase = crate::host::telemetry_us();
         // Self-heal: recreate the control tables if something swept them out
         // of `sqlite_schema` from under the replicator — without them every
@@ -1179,6 +1231,13 @@ impl Db {
         self.last_sync_timing.verify_us = crate::host::telemetry_us().saturating_sub(phase);
         // The first capture of a database has no reason: it is a snapshot by
         // nature. Every later restart from a snapshot names one.
+        if continuing && info.cut_log {
+            return Err(Error::ContinuityBreak(
+                "the log is shorter than the captured position under the salts it was \
+                 captured with"
+                    .to_string(),
+            ));
+        }
         if continuing && info.snapshotting && !info.reason.is_empty() {
             return Err(Error::ContinuityBreak(info.reason));
         }
@@ -1234,6 +1293,8 @@ impl Db {
                 self.synced_to_wal_end = false;
 
                 let wal_hdr = self.wal_header_bytes()?;
+                info.cut_log = be_u32(&wal_hdr[16..]) == hdr.wal_salt1
+                    && be_u32(&wal_hdr[20..]) == hdr.wal_salt2;
                 info.offset = WAL_HEADER_SIZE as i64;
                 info.salt1 = be_u32(&wal_hdr[16..]);
                 info.salt2 = be_u32(&wal_hdr[20..]);

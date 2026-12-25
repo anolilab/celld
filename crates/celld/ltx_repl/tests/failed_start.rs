@@ -234,6 +234,16 @@ mod damaged_log {
         FirstOn,
         /// The header of the last frame alone.
         LastFrameHeader,
+        /// The log cut short in place, keeping this many frames of its
+        /// length (a quarter, a half, three quarters, all but one, none). The
+        /// last capture reached the end of the log, so a shorter log looks like
+        /// a checkpoint of our own, except that the salts did not move.
+        CutTo(u64, u64),
+        /// The log cut to its header, or to nothing.
+        CutToHeader,
+        CutToNothing,
+        /// The header of the log zeroed.
+        HeaderZeroed,
     }
 
     async fn proving_a_damaged_log(damage: Damage) {
@@ -264,6 +274,12 @@ mod damaged_log {
             }
             Damage::FirstOn => file.write_all_at(&vec![0; (length - HEADER) as usize], HEADER),
             Damage::LastFrameHeader => file.write_all_at(&[0; 24], frame_at(frames - 1)),
+            Damage::CutTo(numerator, denominator) => {
+                file.set_len(frame_at(frames * numerator / denominator))
+            }
+            Damage::CutToHeader => file.set_len(HEADER),
+            Damage::CutToNothing => file.set_len(0),
+            Damage::HeaderZeroed => file.write_all_at(&[0; 32], 0),
         }
         .expect("damage the log");
         drop(file);
@@ -331,6 +347,41 @@ mod damaged_log {
     #[test]
     fn a_log_whose_last_frame_header_is_damaged_fails_the_proof() {
         run(proving_a_damaged_log(Damage::LastFrameHeader));
+    }
+
+    #[test]
+    fn a_log_cut_to_a_quarter_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::CutTo(1, 4)));
+    }
+
+    #[test]
+    fn a_log_cut_to_a_half_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::CutTo(1, 2)));
+    }
+
+    #[test]
+    fn a_log_cut_to_three_quarters_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::CutTo(3, 4)));
+    }
+
+    #[test]
+    fn a_log_cut_by_its_last_frame_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::CutTo(11, 12)));
+    }
+
+    #[test]
+    fn a_log_cut_to_its_header_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::CutToHeader));
+    }
+
+    #[test]
+    fn a_log_cut_to_nothing_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::CutToNothing));
+    }
+
+    #[test]
+    fn a_log_whose_header_is_zeroed_fails_the_proof() {
+        run(proving_a_damaged_log(Damage::HeaderZeroed));
     }
 
     /// A frame committed after the last capture was never acknowledged. Its

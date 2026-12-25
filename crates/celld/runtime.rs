@@ -1662,6 +1662,15 @@ impl RuntimeManager {
                 }
             }
         };
+        if matches!(mode, StopMode::FailedStart { .. }) {
+            // The root and its facets, before the first proof: a facet is
+            // proven after its root, and nothing may capture it from a damaged
+            // log in between.
+            replication.ltx().capture_continuing_only(cell, epoch);
+            for facet in self.facets.resident(cell, epoch) {
+                replication.ltx().capture_continuing_only(&facet, epoch);
+            }
+        }
         self.facets
             .stop_root(
                 cell,

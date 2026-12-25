@@ -3635,6 +3635,17 @@ impl LtxRepl {
         Ok(())
     }
 
+    /// From now on every capture of this cell, the workers' of the node loops
+    /// too, may only extend the captured position. The stop of a failed start
+    /// says so for the cell and its facets before the first proof begins, so
+    /// that no capture between the failed start and the removal of a handle
+    /// restarts from a snapshot of a damaged log.
+    pub(crate) fn capture_continuing_only(&self, cell: &str, epoch: u64) {
+        if let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)) {
+            handle.continuing_only.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Close this cell after a runtime start failed, and keep nothing of it.
     ///
     /// After a restore or a resume (`prove` false) the application never ran at
@@ -3655,9 +3666,7 @@ impl LtxRepl {
         epoch: u64,
         prove: bool,
     ) -> anyhow::Result<()> {
-        if let Some(handle) = self.cells.lock().unwrap().get(&(cell.to_string(), epoch)) {
-            handle.continuing_only.store(true, Ordering::SeqCst);
-        }
+        self.capture_continuing_only(cell, epoch);
         if prove {
             // A log that no longer matches the last captured file would make
             // the capture restart from a snapshot of what SQLite reads of it,
@@ -6178,7 +6187,12 @@ async fn bundle_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    if db.sync().is_err() {
+                    let synced = if handle.continuing_only.load(Ordering::SeqCst) {
+                        db.sync_continuing()
+                    } else {
+                        db.sync()
+                    };
+                    if synced.is_err() {
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
@@ -6500,7 +6514,11 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.sync();
+                    let synced = if handle.continuing_only.load(Ordering::SeqCst) {
+                        db.sync_continuing()
+                    } else {
+                        db.sync()
+                    };
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
