@@ -7165,6 +7165,35 @@ impl Worker {
             .unwrap_or(f64::NAN)
     }
 
+    /// Run the timers of `origin` that are due, as the event the host starts
+    /// for the cell does, for a test: the cell is made resident first.
+    #[cfg(test)]
+    pub(crate) fn timer_wake_for_test(&mut self, origin: &str) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let name = v8::String::new(tc, origin).unwrap();
+        let recv = v8::undefined(tc).into();
+        let resident = internal_function(tc, "__residentForTest").expect("hook");
+        resident.call(tc, recv, &[name.into()]);
+        let lost = inner.runtime_state.take_lost_timers(origin);
+        let lost: Vec<v8::Local<v8::Value>> = lost
+            .into_iter()
+            .map(|op| v8::Number::new(tc, op as f64).into())
+            .collect();
+        let lost = v8::Array::new_with_elements(tc, &lost);
+        let wake = internal_function(tc, "__timerWake").expect("hook");
+        wake.call(tc, recv, &[name.into(), lost.into()]);
+        tc.perform_microtask_checkpoint();
+    }
+
     /// How many collections the backing-store budget has bought, for a test.
     #[cfg(test)]
     pub(crate) fn external_nudges_for_test(&self) -> Option<usize> {
@@ -10015,7 +10044,14 @@ fn op_rpc_signal_wait(
     // work is live, but a listener alone is not pending application work. An
     // ordinary handler op pins every successful Durable Object event until
     // the source aborts, including events unrelated to the retained signal.
-    let id = asyncrt::enqueue_unrefed(rpc_signal_wait(signal, subscription));
+    // The source of a timeout signal aborts it with no one's action, so a
+    // call that waits for one is not hung.
+    let wait = rpc_signal_wait(signal, subscription);
+    let id = if args.get(1).boolean_value(scope) {
+        asyncrt::enqueue_unrefed_timer(wait)
+    } else {
+        asyncrt::enqueue_unrefed(wait)
+    };
     let promise = promise_for(scope, id);
     if let Some(object) = promise.to_object(scope) {
         let key = v8::String::new(scope, "__celldRpcSignalSubscription").unwrap();

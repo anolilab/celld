@@ -1,4 +1,4 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 const HOUR = 60 * 60 * 1000;
 
@@ -10,6 +10,15 @@ const aborted = (signal) =>
   signal.aborted
     ? Promise.resolve()
     : new Promise((resolve) => signal.addEventListener("abort", resolve));
+
+// An entrypoint of the Worker's own isolate that waits for the signal it is
+// handed and nothing else.
+export class Waiter extends WorkerEntrypoint {
+  async wait(signal) {
+    await aborted(signal);
+    return "aborted";
+  }
+}
 
 // An object that makes `AbortSignal.timeout` signals in one call and uses them
 // in another, or leaves them behind.
@@ -102,12 +111,15 @@ export class Holder extends DurableObject {
 const holder = (env, name) => env.HOLDER.get(env.HOLDER.idFromName(name));
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const [, route, name] = url.pathname.split("/");
     switch (route) {
       case "__ready":
         return new Response("ready");
+      // A timeout signal handed to an entrypoint call that waits for it.
+      case "entry-signal":
+        return new Response(await ctx.exports.Waiter.wait(AbortSignal.timeout(300)));
       // Something that answers only when it is aborted.
       case "slow":
         await new Promise((resolve) => setTimeout(resolve, 20000));

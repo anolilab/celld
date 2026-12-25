@@ -66,8 +66,16 @@ fn begin(worker: &mut Worker, url: &str, request_id: u128) -> (InFlight, Reply, 
         reply,
     };
     let (entry, started) = worker.turn_begin(job, None);
-    let started = started.len();
-    (entry.expect("request starts"), receive, started)
+    let count = started.len();
+    // A driver holds the ops of the event it drives until it ends, and a timer
+    // op that is dropped reports itself lost.
+    HELD_OPS.with_borrow_mut(|held| held.extend(started));
+    (entry.expect("request starts"), receive, count)
+}
+
+thread_local! {
+    /// The ops of the entries [`begin`] started, held for the test's thread.
+    static HELD_OPS: std::cell::RefCell<Vec<Op>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// [`begin`], with the ops the first turn started.
@@ -353,6 +361,8 @@ fn the_timers_that_ended_events_leave_stay_bounded() {
                 );
                 hang_up(&mut worker, &mut entry);
                 drop(entry);
+                // The driver drops the ops of the event it ended.
+                HELD_OPS.with_borrow_mut(Vec::clear);
             }
             elapsed.push(began.elapsed());
         }
@@ -736,5 +746,114 @@ fn a_rehomed_interval_does_not_hold_the_event_that_runs_it() {
         let next = settle_all(&mut worker, &mut b, ops, &runtime);
         assert_eq!(next.len(), 1, "the next round is armed");
         assert!(!b.has_refed_ops(), "a later round holds B open");
+    });
+}
+
+const OBJECT_TIMERS: &str = r#"
+export default {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    // A timeout signal whose listener counts, left behind by an event that
+    // answers at once.
+    if (path === "/signal") {
+      AbortSignal.timeout(100).addEventListener("abort", () => {
+        globalThis.aborted = (globalThis.aborted ?? 0) + 1;
+      });
+      return Response.json({ armed: true });
+    }
+    // One that nothing waits on, and that is due in an hour.
+    if (path === "/hour") {
+      AbortSignal.timeout(3600000);
+      return Response.json({ armed: true });
+    }
+    // A handler that waits for a timeout signal and nothing else.
+    if (path === "/wait-signal") {
+      await new Promise((resolve) => {
+        AbortSignal.timeout(3600000).addEventListener("abort", resolve);
+      });
+    }
+    if (path === "/state") return Response.json({ aborted: globalThis.aborted ?? 0 });
+    return Response.json({});
+  },
+};
+"#;
+
+/// A timeout signal that an object's event left behind runs at its deadline,
+/// when the object wakes for it, though no event of the object took it. One
+/// that is not due stays.
+#[test]
+fn an_object_runs_the_timeout_signals_that_came_due_while_it_had_no_event() {
+    on_engine_thread(|| {
+        let mut worker = load(OBJECT_TIMERS, "object-wake");
+        drop(fetch(&mut worker, "/signal"));
+        drop(fetch(&mut worker, "/hour"));
+        assert_eq!(fetch(&mut worker, "/state")["aborted"], 0);
+        assert_eq!(waiting_timers(&mut worker), 0, "nothing reported them yet");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        worker.timer_wake_for_test(CELL);
+        assert_eq!(fetch(&mut worker, "/state")["aborted"], 1);
+        assert_eq!(waiting_timers(&mut worker), 1, "the hour-long one waits");
+        // Nothing is due now, so a second wake runs nothing.
+        worker.timer_wake_for_test(CELL);
+        assert_eq!(fetch(&mut worker, "/state")["aborted"], 1);
+    });
+}
+
+/// The same, for a stateless Worker: its timeout ends with its request.
+#[test]
+fn a_stateless_workers_timeout_signal_ends_with_its_request() {
+    on_thread_of(None, || {
+        let mut worker = load(OBJECT_TIMERS, "stateless-signal");
+        drop(fetch(&mut worker, "/signal"));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        worker.timer_wake_for_test("");
+        assert_eq!(fetch(&mut worker, "/state")["aborted"], 0);
+        assert_eq!(waiting_timers(&mut worker), 0);
+    });
+}
+
+/// A timer of a stateless request that hung up is not given to another one.
+#[test]
+fn a_stateless_timer_whose_request_hung_up_is_not_kept_for_another() {
+    on_thread_of(None, || {
+        let mut worker = load(SHARED_TIMER, "stateless-timer");
+        let (mut a, _reply_a, _) = begin(&mut worker, "http://test/start", 7201);
+        let (mut b, mut reply_b, _) = begin(&mut worker, "http://test/join", 7202);
+        hang_up(&mut worker, &mut a);
+        drop(a);
+        let ops = worker.turn_poll(&mut b);
+        assert!(ops.is_empty(), "the timer was armed again for B");
+        assert_eq!(waiting_timers(&mut worker), 0);
+        assert!(reply_b.try_recv().is_err());
+    });
+}
+
+/// An event that waits only for a timer sleeps until it is due, as for a
+/// referenced timer: it does not enter the isolate to look every few
+/// milliseconds, and it still ends at its limit.
+#[test]
+fn an_event_that_waits_only_for_a_timer_sleeps_until_its_limit() {
+    on_engine_thread(|| {
+        let mut worker = load(OBJECT_TIMERS, "waits-for-timer");
+        let (mut entry, _reply, ops) = begin_ops(&mut worker, "http://test/wait-signal", 7301);
+        assert_eq!(ops.len(), 1);
+        assert!(!entry.has_refed_ops());
+        assert!(entry.only_timers());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let began = Instant::now();
+        let woke = runtime.block_on(crate::runtime::first_wake_for_test(
+            ops,
+            &mut entry,
+            std::time::Duration::from_millis(300),
+        ));
+        assert_eq!(woke, "expired", "it woke for something before its limit");
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(280),
+            "it woke after {:?}",
+            began.elapsed()
+        );
     });
 }

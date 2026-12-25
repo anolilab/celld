@@ -1459,6 +1459,11 @@ __celld.__rehomeTimers = (origin, lostOps) => {
   }
   if (__droppedTimers > 0) __reportOrphans(origin);
 };
+// Makes a cell resident for the host's test of `__timerWake`, which no
+// Durable Object class stands behind there.
+__celld.__residentForTest = (origin) => {
+  __cell.instances[origin] = {};
+};
 // The object runs the waiting timers of its own that are due, in an event of
 // its own, when no live event took them first. The rest keep waiting, and the
 // host is told when the next one is due.
@@ -1487,6 +1492,9 @@ __celld.__timerWake = (origin, lostOps) => {
 // Durable Object keeps it past its event: the object runs it at its deadline,
 // and a call it makes later can wait on its signal. A stateless Worker's ends
 // with its request, which no other request can wait on.
+// The signals `AbortSignal.timeout` made, here and over RPC. A call that waits
+// for one is not hung: it fires without anyone's action.
+const __timeoutSignals = new WeakSet();
 const __abortAfter = (controller, ms) => {
   const abort = () => {
     try {
@@ -4759,7 +4767,7 @@ const __rpcSignalReasonIn = (bytes) => {
 const __rpcSignalSubscribe = (receiver) => {
   const signal = receiver.signal.deref();
   if (signal === undefined) return false;
-  const pending = __rpc_signal_wait(receiver.id);
+  const pending = __rpc_signal_wait(receiver.id, receiver.timeout);
   receiver.subscription = pending.__celldRpcSignalSubscription;
   pending.then((reason) => {
     const target = receiver.signal.deref();
@@ -4790,6 +4798,7 @@ const __liftSignal = (signal) => {
     }
   }
   const marker = { "__celld$sig": meta.id, a: signal.aborted };
+  if (__timeoutSignals.has(signal)) marker.t = true;
   if (signal.aborted) marker.r = __rpcSignalReasonOut(signal.reason);
   return marker;
 };
@@ -5065,6 +5074,7 @@ const __reviveSignal = (marker, id) => {
   const controller = new AbortController();
   const signal = controller.signal;
   __rpcSignalMeta.set(signal, { id });
+  if (marker.t) __timeoutSignals.add(signal);
   if (marker.a) {
     controller.abort(__rpcSignalReasonIn(marker.r));
     return controller.signal;
@@ -5074,7 +5084,13 @@ const __reviveSignal = (marker, id) => {
     receivers = new Set();
     __rpcSignalReceivers.set(id, receivers);
   }
-  const receiver = { id, signal: new WeakRef(signal), subscription: null };
+  const receiver = {
+    id,
+    signal: new WeakRef(signal),
+    subscription: null,
+    // Whether the source is a timeout, which aborts it by itself.
+    timeout: marker.t === true,
+  };
   receivers.add(receiver);
   __rpcSignalSubscribe(receiver);
   return signal;
@@ -10949,6 +10965,7 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
+      __timeoutSignals.add(c.signal);
       __abortAfter(c, ms);
       return c.signal;
     }

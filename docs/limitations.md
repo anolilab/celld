@@ -37,29 +37,31 @@ APIs, and Wrangler configuration.
   client that hung up), the operations it still had pending are rejected with
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
-  rejects, not waits for ever. A `setTimeout` or `setInterval` callback of the
-  ended event never runs before its deadline. The timer waits, and a live
-  event of the same cell (any stateless request, for stateless code) arms it
-  again for the time it has left from the first turn it takes while it still
-  has work to do, so a promise built on it settles for whoever else awaits it.
-  The callback runs in the async context it was made in, as that event's
-  work, but it does not keep that event open: if the event ends first, even as
-  the timer fires, the next live event arms it again. A request that has done
-  its work does not take them, and a cell with no running event runs none, so a
-  timer can settle after its deadline, when every live event of the cell is
-  parked on an operation of its own. A stateless callback runs with the
-  budgets of the request that takes it. A cell keeps at most 1024 such timers,
-  and an isolate 16384; past that the oldest are dropped and the node logs
-  `orphaned_timers_dropped`. A timer of an object that was evicted never runs
-  after the object wakes. A timer that a Durable Object event's own
-  continuation starts after that event ended never fires. A stateless Worker's
-  code has no such continuation to check, so a timer it starts under an ended
-  request is held like the others and runs for the next live request. An
-  operation that cannot keep an event alive, such as a retained container exec
-  read, is dropped with the event and not rejected, since its holder
-  subscribes again in a later event; `container.monitor()` is rejected, as
-  every other operation is. A write the ended event had not committed is not
-  acknowledged. The handlers that rejection runs cannot write: a storage
+  rejects, not waits for ever. The timers of a Durable Object (`setTimeout`,
+  `setInterval` and `AbortSignal.timeout`) do not end with their event: the
+  object keeps them, and their callbacks never run before their deadline. At
+  its deadline a timer runs from a live event of the object that has work in
+  hand, which arms it again for the time it has left, and otherwise in an event
+  of the object's own. Either way it runs in the async context it was made in,
+  with the budgets of the event that runs it, and it does not keep that event
+  open or extend the time its `waitUntil` work may take. A timer holds no
+  isolate, admission slot or generation, and does not keep the object loaded: an
+  object that is evicted or moves to another node drops its timers, and they
+  never run after it wakes. An `AbortSignal.timeout` is such a timer, and it
+  holds nothing at all: it lets an answered event end, and any call, listener
+  or `fetch` that later uses the signal still sees it abort. A timer that a
+  continuation of an ended event starts never fires. A stateless Worker keeps no
+  timer past its request: its callbacks do not run for another request, and
+  a promise built on one stays pending for whoever awaits it. An object keeps at
+  most 1024 timers whose events ended, and an isolate 16384; past that the oldest
+  are dropped and the node logs `orphaned_timers_dropped`. A timer can run a
+  little after its deadline when the isolate is busy. A timeout signal passed
+  to an entrypoint call of the same Worker (`ctx.exports`) is not mistaken for
+  one that can never settle. An operation that cannot keep an event alive, such
+  as a retained container exec read, is dropped with the event and not
+  rejected, since its holder subscribes again in a later event;
+  `container.monitor()` is rejected, as every other operation is. A write the
+  ended event had not committed is not acknowledged. The handlers that rejection runs cannot write: a storage
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing
   a cursor stay allowed, so the unwinding leaves nothing open. Work a client

@@ -91,3 +91,11 @@ async fn a_bare_hour_signal_does_not_keep_an_object_from_being_evicted() {
     })
     .await;
 }
+
+/// A timeout signal handed to an entrypoint call of the Worker's own isolate
+/// that waits for it and nothing else: the call is not hung, the signal fires.
+#[tokio::test]
+async fn an_entrypoint_call_waiting_for_a_timeout_signal_it_was_handed_is_not_hung() {
+    let server = server().await;
+    assert_eq!(server.get_text("/entry-signal").await, "aborted");
+}

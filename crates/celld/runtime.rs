@@ -2527,6 +2527,24 @@ async fn drive_worker(
     entry.abandon();
 }
 
+/// What the driver of an event with `started` for ops wakes for first, for a
+/// test.
+#[cfg(test)]
+pub(crate) async fn first_wake_for_test(
+    started: Vec<js::Op>,
+    entry: &mut js::InFlight,
+    budget: Duration,
+) -> &'static str {
+    let mut ops = Ops::new();
+    adopt(&mut ops, started);
+    match wake(&mut ops, entry, budget, None).await {
+        Wake::Op(..) => "op",
+        Wake::Poll => "poll",
+        Wake::Expired => "expired",
+        _ => "other",
+    }
+}
+
 /// What next moves a suspended request.
 enum Wake {
     /// One of its own ops finished.
