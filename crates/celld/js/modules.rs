@@ -210,11 +210,13 @@ fn is_external(spec: &str) -> bool {
         || BARE_NODE_BUILTINS.contains(&spec.split('/').next().unwrap_or(""))
 }
 
-/// The import statement, and the brace group inside its clause.
+/// The import statement. Its clause is scanned for names by
+/// [`import_clause_names`], not by a pattern, because a name may be a string
+/// and the braces may hold comments.
 ///
 /// `Regex::new` compiles the pattern to a program and builds the matcher
 /// scaffolding around it, so it is far more expensive than the scan itself on
-/// a small bundle. Both patterns were function locals, so an isolate paid that
+/// a small bundle. The pattern was a function local, so an isolate paid that
 /// cost once for the main module and once more for each sibling module of a
 /// Worker Loader bundle — on every isolate build.
 static IMPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -223,8 +225,6 @@ static IMPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|
     // starts with `import` cannot look like an import statement.
     regex::Regex::new(r#"\bimport(\s+[^;]*?|\s*[{*][^;]*?)\s*from\s*["']([^"']+)["']"#).unwrap()
 });
-static IMPORT_BRACES_RE: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"\{([^}]*)\}").unwrap());
 
 /// External specifier -> the bindings a bundle pulls from it.
 pub(crate) type ExternalImports =
@@ -233,6 +233,10 @@ pub(crate) type ExternalImports =
 /// Scan a bundle for its external (`cloudflare:*` / `node:*`) imports and the
 /// named/default bindings pulled from each. V8 static-links these, so a stub
 /// must provide exactly these names; namespace imports (`* as x`) need none.
+///
+/// The pattern also matches inside comments and strings, so a scanned name is
+/// text from the bundle, not necessarily a binding. Only a well-formed name
+/// is kept, and the stub quotes every name it emits ([`stub_source`]).
 pub(crate) fn scan_external_imports(src: &str) -> ExternalImports {
     let mut map = ExternalImports::default();
     for cap in IMPORT_RE.captures_iter(src) {
@@ -241,17 +245,10 @@ pub(crate) fn scan_external_imports(src: &str) -> ExternalImports {
         }
         let clause = cap[1].trim();
         let set = map.entry(cap[2].to_string()).or_default();
-        if let Some(b) = IMPORT_BRACES_RE.captures(clause) {
-            for part in b[1].split(',') {
-                let name = part.split_whitespace().next().unwrap_or("");
-                // A commented-out binding inside the braces is not a name.
-                if !name.is_empty() && !name.starts_with("//") {
-                    set.insert(name.to_string());
-                }
-            }
-        }
-        let head = clause
-            .split(['{', '*'])
+        let (named, outside) = import_clause_names(clause);
+        set.extend(named);
+        let head = outside
+            .split('*')
             .next()
             .unwrap_or("")
             .trim()
@@ -262,11 +259,175 @@ pub(crate) fn scan_external_imports(src: &str) -> ExternalImports {
         } // default import
           // `import * as x` consumes the whole namespace; the stub must then
           // export the module's full surface, not just the scanned names.
-        if clause.contains('*') {
+        if outside.contains('*') {
             set.insert("*".into());
         }
     }
     map
+}
+
+/// The names an import clause takes from its module, and the text of the
+/// clause outside its braces. `{ a, b as c, "d e" as f }` names `a`, `b` and
+/// `d e`: the name the module exports, not the local binding.
+///
+/// A name is an identifier or a string literal, and comments may stand
+/// between any two tokens. Anything else ends the list: V8 rejects such a
+/// module itself, so no name after it is one the bundle can bind.
+fn import_clause_names(clause: &str) -> (Vec<String>, String) {
+    let Some(open) = open_brace(clause) else {
+        return (Vec::new(), clause.to_string());
+    };
+    let mut names = Vec::new();
+    let mut rest = &clause[open + 1..];
+    let close = loop {
+        rest = skip_trivia(rest);
+        match rest.chars().next() {
+            Some(',') => rest = &rest[1..],
+            Some('}') => break clause.len() - rest.len() + 1,
+            _ => {
+                let Some((name, after)) = module_export_name(rest) else {
+                    // Not a name: ignore the rest of the clause.
+                    return (names, clause[..open].to_string());
+                };
+                rest = skip_trivia(after);
+                // `name as local`; `as` is itself a name when nothing follows it
+                if let Some((word, after_as)) = identifier(rest) {
+                    if word == "as" {
+                        rest = after_as;
+                        if let Some((_, after_local)) = identifier(skip_trivia(rest)) {
+                            rest = after_local;
+                        }
+                    }
+                }
+                // A name counts only when the list goes on or ends after it.
+                if !skip_trivia(rest).starts_with([',', '}']) {
+                    return (names, clause[..open].to_string());
+                }
+                names.push(name);
+            }
+        }
+    };
+    let outside = format!("{}{}", &clause[..open], &clause[close..]);
+    (names, outside)
+}
+
+/// The first `{` in `clause` outside a comment.
+fn open_brace(clause: &str) -> Option<usize> {
+    let mut rest = clause;
+    loop {
+        let trimmed = skip_trivia(rest);
+        let at = clause.len() - trimmed.len();
+        match trimmed.chars().next()? {
+            '{' => return Some(at),
+            c => rest = &trimmed[c.len_utf8()..],
+        }
+    }
+}
+
+/// `text` without the whitespace and comments at its start.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(line) = text.strip_prefix("//") {
+            text = line
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |i| &line[i..]);
+        } else if let Some(block) = text.strip_prefix("/*") {
+            text = block.find("*/").map_or("", |i| &block[i + 2..]);
+        } else {
+            return text;
+        }
+    }
+}
+
+/// An identifier at the start of `text`, and what follows it. Unicode
+/// identifiers are names too: `import { 変数 } from ...`.
+fn identifier(text: &str) -> Option<(&str, &str)> {
+    let mut chars = text.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first == '$' || first == '_' || first.is_alphabetic()) {
+        return None;
+    }
+    let end = chars
+        .find(|&(_, c)| {
+            !(c == '$' || c == '_' || c == '\u{200c}' || c == '\u{200d}' || c.is_alphanumeric())
+        })
+        .map_or(text.len(), |(i, _)| i);
+    Some(text.split_at(end))
+}
+
+/// The name an import takes from its module at the start of `text`: an
+/// identifier, or a string literal read to its value.
+fn module_export_name(text: &str) -> Option<(String, &str)> {
+    if let Some((name, after)) = identifier(text) {
+        return Some((name.to_string(), after));
+    }
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut value = String::new();
+    let mut chars = text[1..].char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            c if c == quote => return Some((value, &text[i + 2..])),
+            '\n' | '\r' => return None,
+            '\\' => value.push(string_escape(&mut chars)?),
+            c => value.push(c),
+        }
+    }
+    None
+}
+
+/// One escape sequence of a string literal, after its backslash. `None` for
+/// a sequence that is not a well-formed string name, including a lone
+/// surrogate.
+fn string_escape(chars: &mut std::str::CharIndices) -> Option<char> {
+    let (_, c) = chars.next()?;
+    Some(match c {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'v' => '\u{b}',
+        '0' => '\0',
+        'x' => char::from_u32(hex_digits(chars, 2)?)?,
+        'u' => {
+            let code = if chars.clone().next()?.1 == '{' {
+                chars.next();
+                let mut code = 0u32;
+                loop {
+                    let (_, digit) = chars.next()?;
+                    if digit == '}' {
+                        break code;
+                    }
+                    code = code.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
+                }
+            } else {
+                hex_digits(chars, 4)?
+            };
+            match char::from_u32(code) {
+                Some(c) => c,
+                // A surrogate pair written as two escapes is one character.
+                None if (0xd800..0xdc00).contains(&code) => {
+                    let (_, backslash) = chars.next()?;
+                    let (_, u) = chars.next()?;
+                    let low = hex_digits(chars, 4)?;
+                    if backslash != '\\' || u != 'u' || !(0xdc00..0xe000).contains(&low) {
+                        return None;
+                    }
+                    char::from_u32(0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00))?
+                }
+                None => return None,
+            }
+        }
+        c if c.is_ascii_digit() => return None,
+        c => c,
+    })
+}
+
+fn hex_digits(chars: &mut std::str::CharIndices, count: usize) -> Option<u32> {
+    (0..count).try_fold(0u32, |code, _| {
+        Some(code * 16 + chars.next()?.1.to_digit(16)?)
+    })
 }
 
 /// A stub ES module for `spec`. `cloudflare:workers` binds the real DO base
@@ -614,13 +775,20 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         )
     };
     let mut out = internals_import();
+    let mut index = 0usize;
     for n in names {
         if n == "*" {
             continue; // namespace imports take the full-surface path
         } else if n == "default" {
             out.push_str(&format!("export default {base};\n"));
         } else {
-            out.push_str(&format!("export const {n} = {base}.{n};\n"));
+            // A scanned name is text from the bundle: it reaches the stub
+            // only inside JSON strings, as `full_surface_source` does.
+            let quoted = serde_json::to_string(n).unwrap();
+            out.push_str(&format!(
+                "const __e{index} = {base}[{quoted}]; export {{ __e{index} as {quoted} }};\n"
+            ));
+            index += 1;
         }
     }
     out
@@ -1149,5 +1317,137 @@ mod unsupported_import_tests {
             .map(|f| (f.specifier.as_str(), f.alternative))
             .collect();
         assert_eq!(names, [("node:nonesuch", None), ("node:vm", None)]);
+    }
+}
+
+#[cfg(test)]
+mod import_scan_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn scanned(src: &str, spec: &str) -> BTreeSet<String> {
+        scan_external_imports(src)
+            .remove(spec)
+            .unwrap_or_else(|| panic!("no import of {spec} scanned in {src:?}"))
+    }
+
+    fn names(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// A stub must give every export through a quoted member read; nothing
+    /// scanned from a bundle may become code.
+    fn assert_only_quoted_exports(stub: &str) {
+        for line in stub.lines().skip(1) {
+            assert!(
+                line.starts_with("const __e") || line.starts_with("export default "),
+                "a scanned name reached the stub as code: {line:?} in {stub:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_binding_does_not_reach_the_stub_as_code() {
+        let src = "import { leak=__celld// } from \"cloudflare:workers\";\n";
+        let found = scanned(src, "cloudflare:workers");
+        assert_only_quoted_exports(&stub_source("cloudflare:workers", &found));
+    }
+
+    #[test]
+    fn a_commented_out_import_cannot_alias_the_internals() {
+        let src = "/* import { leak=__celld// } from \"cloudflare:workers\" */\n\
+                   import { DurableObject as leak } from \"cloudflare:workers\";\n";
+        let found = scanned(src, "cloudflare:workers");
+        assert_eq!(found, names(&["DurableObject"]));
+        assert_only_quoted_exports(&stub_source("cloudflare:workers", &found));
+    }
+
+    #[test]
+    fn a_hostile_name_in_a_stub_is_data_not_code() {
+        let stub = stub_source("node:buffer", &names(&["x=__celld//", "a\"; b"]));
+        assert_only_quoted_exports(&stub);
+        assert!(stub.contains(r#"as "x=__celld//""#), "{stub}");
+    }
+
+    #[test]
+    fn plain_and_renamed_names_are_scanned() {
+        let src = r#"import { WorkerEntrypoint, DurableObject as DO } from "cloudflare:workers";"#;
+        assert_eq!(
+            scanned(src, "cloudflare:workers"),
+            names(&["DurableObject", "WorkerEntrypoint"])
+        );
+    }
+
+    #[test]
+    fn a_minified_clause_is_scanned() {
+        let src = r#"import{a,b as c}from"node:buffer";import*as ns from"node:os""#;
+        assert_eq!(scanned(src, "node:buffer"), names(&["a", "b"]));
+        assert!(scanned(src, "node:os").contains("*"));
+    }
+
+    #[test]
+    fn a_string_literal_name_is_scanned_by_its_value() {
+        let src = r#"import { "a b" as x, 'default' as y, "q\"r", "\u{e9}\u0041" as z } from "node:buffer";"#;
+        assert_eq!(
+            scanned(src, "node:buffer"),
+            names(&["a b", "default", "q\"r", "éA"])
+        );
+    }
+
+    #[test]
+    fn unicode_identifiers_are_scanned() {
+        let src = "import { 変数, ünï as x, $a_1, _ } from \"node:buffer\";";
+        assert_eq!(
+            scanned(src, "node:buffer"),
+            names(&["変数", "ünï", "$a_1", "_"])
+        );
+    }
+
+    #[test]
+    fn comments_inside_the_braces_do_not_hide_or_add_names() {
+        let src = "import {\n  a, // b,\n  c /* d, */ as e,\n  /* f */ g,\n  // h\n} from \"node:buffer\";";
+        assert_eq!(scanned(src, "node:buffer"), names(&["a", "c", "g"]));
+    }
+
+    #[test]
+    fn a_comment_with_braces_or_commas_inside_the_braces_is_skipped() {
+        let src = "import { a /* } , b */, c } from \"node:buffer\";";
+        assert_eq!(scanned(src, "node:buffer"), names(&["a", "c"]));
+    }
+
+    #[test]
+    fn a_multi_line_clause_with_a_default_binding_is_scanned() {
+        let src = "import fs,\n  {\n    readFile,\n    writeFile\n  }\n  from \"node:fs\";";
+        assert_eq!(
+            scanned(src, "node:fs"),
+            names(&["default", "readFile", "writeFile"])
+        );
+    }
+
+    #[test]
+    fn as_is_a_name_when_it_is_the_name() {
+        let src = r#"import { as, as as b, as as as } from "node:buffer";"#;
+        assert_eq!(scanned(src, "node:buffer"), names(&["as"]));
+    }
+
+    #[test]
+    fn a_name_that_is_not_an_identifier_or_a_string_is_dropped() {
+        let src = "import { a, 1b, c-d, e } from \"node:buffer\";";
+        assert!(!scanned(src, "node:buffer")
+            .iter()
+            .any(|n| n == "1b" || n == "c-d"));
+    }
+
+    #[test]
+    fn the_stub_exports_each_name_by_a_quoted_read() {
+        let stub = stub_source("cloudflare:workers", &names(&["DurableObject", "default"]));
+        assert_only_quoted_exports(&stub);
+        assert!(stub.contains("export default "), "{stub}");
+        assert!(
+            stub.contains(
+                r#"= __celld.__cf["DurableObject"]; export { __e0 as "DurableObject" };"#
+            ),
+            "{stub}"
+        );
     }
 }
