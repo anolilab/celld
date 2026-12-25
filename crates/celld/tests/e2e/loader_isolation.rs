@@ -279,3 +279,36 @@ async fn a_refused_websocket_dial_fires_error_then_close_once_each() {
     assert_eq!(events[1]["code"], 1006, "{result}");
     assert_eq!(events[1]["wasClean"], false, "{result}");
 }
+
+#[tokio::test]
+async fn the_body_of_a_refused_upgrade_is_read_whole_or_fails_with_a_reason() {
+    let external = CountingListener::start().await;
+    let server = Server::start("loader-isolation", &[]).await;
+    let base = format!("http://127.0.0.1:{}", external.port);
+    let small = loaded(
+        &server,
+        "default",
+        "upgrade-body",
+        &[("url", &format!("{base}/hello"))],
+    )
+    .await;
+    assert_eq!(small["ok"], true, "{small}");
+    assert_eq!(small["length"], 5, "{small}");
+    // Past 1 MiB the body is not kept: the status stays, and reading it fails
+    // instead of answering empty.
+    let big = loaded(
+        &server,
+        "default",
+        "upgrade-body",
+        &[("url", &format!("{base}/big"))],
+    )
+    .await;
+    assert_eq!(big["ok"], false, "{big}");
+    assert_eq!(big["status"], 200, "{big}");
+    assert!(
+        big["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("longer than 1048576 bytes")),
+        "{big}"
+    );
+}

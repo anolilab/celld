@@ -489,6 +489,7 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__vfs_write",
     "__vfs_stat",
     "__wait_until",
+    "__wait_until_tail_delivery",
     "__wait_until_active",
     "__event_depth",
     "__als_get",

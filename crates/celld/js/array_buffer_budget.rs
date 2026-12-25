@@ -52,7 +52,7 @@ use std::sync::Arc;
 ///
 /// Four times the heap leaves room for everything one request legitimately holds
 /// at once (a 64 MiB request body or `/tmp` read, a 32 MiB WebSocket message, a
-/// 32 MiB decompression output, and a copy of any of them) and still bounds one
+/// decompression output, and a copy of any of them) and still bounds one
 /// isolate to five heap limits in total. The Cloudflare Workers isolate limit is
 /// 128 MB for heap and buffers together.
 pub(super) const EXTERNAL_LIMIT_HEAP_MULTIPLE: usize = 4;

@@ -124,7 +124,7 @@ unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 
-- An RPC stub cannot cross an isolate boundary.
+- An RPC stub or stream cannot cross an isolate boundary.
 - An `AbortSignal` in a Durable Object RPC call does not cross a node boundary.
 - A remote RPC retries only when the failed peer attempt did not start the
   method. Use a stable operation ID for an application retry.
@@ -138,11 +138,18 @@ unavailable.
   `DecompressionStream` objects. The constructor past that throws a
   `RangeError`. A stream is released when it ends, errors, or is cancelled or
   aborted, and when it is garbage collected.
+- A decompression call, `node:zlib` or a `DecompressionStream` push, produces at
+  most 128 MiB, or what the isolate has left of its backing-store budget if that
+  is less. Past it the call throws a `RangeError` and a stream ends. A
+  `DecompressionStream` that outputs more in total, over many pushes, is not
+  limited.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
-- An outbound Worker socket closes when its event and `waitUntil` work end. A
-  socket returned in the response stays open.
+- An outbound Worker socket closes when its event and `waitUntil` work end,
+  including when celld ends that work at its time limit
+  (`CELLD_BACKGROUND_BUDGET_S` or `CELLD_HANDLER_BUDGET_S`). A socket returned
+  in the response stays open.
 - Each isolate-polled input queue has a 1 MiB budget for non-terminal frames. A
   message larger than 1 MiB uses the complete budget.
 - A caller that holds a Durable Object's socket from another isolate can have

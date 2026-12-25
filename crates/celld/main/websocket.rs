@@ -965,11 +965,19 @@ pub(crate) async fn outbound_websocket_task(
         );
     }
     let timeout = std::time::Duration::from_secs(10);
-    let connected = tokio::time::timeout(
-        timeout,
-        celld::ws_client::connect_for_worker(&url, handshake),
-    )
-    .await;
+    let connected = if want_response {
+        tokio::time::timeout(
+            timeout,
+            celld::ws_client::connect_for_worker(&url, handshake),
+        )
+        .await
+    } else {
+        tokio::time::timeout(
+            timeout,
+            celld::ws_client::connect_for_worker_discarding_body(&url, handshake),
+        )
+        .await
+    };
     let connection = match connected {
         Ok(Ok(connection)) => connection,
         Ok(Err(celld::ws_client::Error::Declined(declined))) if want_response => {
@@ -986,6 +994,7 @@ pub(crate) async fn outbound_websocket_task(
                     })
                     .collect(),
                 body: declined.body,
+                body_error: declined.body_error,
             };
             let _ = reply.send(Ok(celld::js::OutboundWsOpen {
                 protocol: None,
