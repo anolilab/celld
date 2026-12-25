@@ -2029,9 +2029,11 @@ impl SetAside {
 /// The rows already reported, so that a row read again on every pass (a retained
 /// bundle is scanned on each collection tick) is counted and logged once. The
 /// set is bounded: past the bound a row is reported each time it is read.
-static NOTED_SET_ASIDE: std::sync::Mutex<
-    std::collections::BTreeSet<(String, Option<u64>, u64, u64)>,
-> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static NOTED_SET_ASIDE: std::sync::Mutex<std::collections::BTreeSet<NotedRow>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Where a row was read, its sequence, its cell epoch and its txid.
+type NotedRow = (String, Option<u64>, u64, u64);
 
 /// The most rows remembered as reported.
 const MAX_NOTED_SET_ASIDE: usize = 4096;
