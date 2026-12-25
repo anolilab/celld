@@ -37,8 +37,68 @@ APIs, and Wrangler configuration.
   client that hung up), the operations it still had pending are rejected with
   the reason it was ended, and an operation a stale continuation of it starts
   is rejected too. A promise that another event holds for that work therefore
-  rejects, not waits for ever. A write the ended event had not committed is
-  not acknowledged. The handlers that rejection runs cannot write: a storage
+  rejects, not waits for ever. The timers of a Durable Object (`setTimeout`,
+  `setInterval` and `AbortSignal.timeout`), and of a facet, do not end with
+  their event: the object keeps them, and their callbacks never run before
+  their deadline. A live event of the object that has work in hand takes the
+  timers due within the next second, and arms them again for the time they have
+  left, unless it holds the object's input gate or waits in its line for it (a
+  callback would join its transaction or block). Any other timer runs at its
+  deadline in an event of the object's own, which waits for the gate as every
+  event does, and what it writes before it answers opens the durability barrier
+  a WebSocket lifecycle handler's write does; what a callback writes after an
+  `await` is gated as a later request's is. A live event that has taken a timer
+  and then opens a transaction can have the callback's write rolled back with
+  it, as on a platform where the callback runs in that event. A callback runs in the async context it was made in,
+  with the budgets of the event that runs it, and its timer does not keep that
+  event open or extend the time its `waitUntil` work may take. Timers due
+  together run in the order they were made. A timer holds no isolate,
+  admission slot or generation. It does not keep the object loaded either, and
+  here it differs from the platform, where a pending timer can keep an object
+  from being evicted for up to 15 minutes: an object that is evicted or moves
+  to another node drops its timers, and they never run after it wakes, while
+  an object that stays loaded runs them, so an interval left behind runs until
+  the object leaves the node (idle eviction is off unless `CELLD_IDLE_EVICT_S`
+  is set). The same holds when `ctx.abort()`, a failed `blockConcurrencyWhile`
+  or a constructor that throws drops the instance: the timers it made never run
+  for the next one. Only the timers whose event has ended go then. A call that
+  is still running on a timer of its own goes on, as on an object that was not
+  reset, and what it arms from then on is the old instance's: it stops with the
+  call, and does not run for the next instance. The instance is the one the
+  event was given (the one being built, for work a constructor starts), and
+  rides on the async context of the event's code, so it goes with the last of
+  that code; work that no event of the object started, a call back into it
+  through a stub, arms for the instance that is current. A timer that is already
+  running when its instance is reset runs until the event that holds it ends,
+  and an interval holds an answered event open, as it does on a node without
+  this change; it ends with the object's eviction or the node's leaving. An `AbortSignal.timeout` is such
+  a timer, and it holds nothing at all: it lets an answered event end, and any call, listener or
+  `fetch` that later uses the signal still sees it abort. A timer that a
+  continuation of an ended event starts never fires. A stateless Worker keeps no
+  timer past its request: its callbacks do not run for another request, and a
+  promise built on one stays pending for whoever awaits it. An object keeps at
+  most 1024 timers whose events ended, and an isolate 16384 (a quarter more
+  between two counts); past that the timers that are not due go, the timeout
+  signals' first and the oldest first, and a timer that is due goes last, and
+  the node logs `orphaned_timers_dropped`. What events that end in their first
+  turn leave is counted every 256 timers armed, so up to 255 more can be kept
+  between two counts. A wake of an object is no use of it, so a timer left
+  behind does not put off its idle eviction, and a wake that arrives while the
+  object is being evicted is refused, and asked for again once it is not. An
+  interval that goes on writing keeps its object in memory all the same: each
+  round's write is on the output gate until it is durable, a write that is on
+  the gate keeps its request active, and a cell with an active request is not
+  evicted, so rounds that come faster than the store proves them are never
+  idle. At most 8 rounds of one interval run at once: the object skips a round of its own
+  that finds the limit, with a warning, and an interval whose callback never
+  settles stops itself and nothing else. A timer can run a little after its
+  deadline when the isolate is busy. A timeout signal passed to an entrypoint
+  call of the same Worker (`ctx.exports`) is not mistaken for one that can never
+  settle. An operation that cannot keep an event alive, such as a retained
+  container exec read, is dropped with the event and not rejected, since its
+  holder subscribes again in a later event; `container.monitor()` is rejected,
+  as every other operation is. A write the
+  ended event had not committed is not acknowledged. The handlers that rejection runs cannot write: a storage
   or SQL call there throws the same reason, and an operation they start is
   rejected. Rolling back an open transaction, dropping queued puts and closing
   a cursor stay allowed, so the unwinding leaves nothing open. Work a client
@@ -158,6 +218,33 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
+  with "Worker exceeded memory limit", and its isolate is reset: it runs no
+  script again, and it is replaced (a Worker Loader's Worker is built again for
+  the next call). Every Durable Object that shared the isolate restarts on a
+  fresh one with what it had committed, not only the one that overran. What a
+  neighbour had open in a transaction rolls back whole, and the events that were
+  running in the isolate end with "Durable Object's isolate exceeded its memory
+  limit and was reset". The object that overran waits for the restart back-off
+  of five seconds if it overruns again within it; its neighbours do not wait.
+  An object is not placed apart from the ones it shares an isolate with because
+  it overran before.
+- A script that is ended for its CPU limit inside a Durable Object, or a facet,
+  has the object's open transaction rolled back and its instance discarded, and
+  so has any other transaction that no asynchronous callback is waiting in, such
+  as one of another object whose code the stopped event was running. The
+  isolate and the other objects in it go on, and so do the concurrency blocks
+  and transactions that neighbours hold. An object whose script is stopped while
+  it is being constructed has no instance to discard, so it restarts.
+- The caller of a script that was stopped is told which limit it was: "Worker
+  exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
+  objects of an isolate that was reset for its heap, "Durable Object's isolate
+  exceeded its memory limit and was reset". A Durable Object that overruns the
+  heap limit is not catchable by the script, as in Workers; a caller that
+  reaches it through a stub sees it as an `Error`.
+- The heap limit is raised by about one more limit while the script is ended. A
+  single heap allocation larger than that room is not covered: V8 refuses it
+  itself, and the node process stops.
 
 ## WebSockets
 

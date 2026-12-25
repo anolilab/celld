@@ -4772,6 +4772,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         operation_deadline_ms: celld::actor::operation_deadline_ms()?,
         follower: follower.clone(),
     };
+    celld::runtime::set_timer_wake_app(app.clone());
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a
@@ -4968,8 +4969,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     {
         let tx = app.tx.clone();
         tokio::spawn(async move {
-            while let Some((cell, instance)) = broken_rx.recv().await {
-                let _ = tx.send(Message::RuntimeBroken { cell, instance });
+            while let Some((cell, instance, backoff)) = broken_rx.recv().await {
+                let _ = tx.send(Message::RuntimeBroken {
+                    cell,
+                    instance,
+                    backoff,
+                });
             }
         });
     }

@@ -70,7 +70,7 @@ fn throw_zlib_error(
     text: String,
     type_error: bool,
 ) {
-    let message = v8::String::new(scope, &text).unwrap();
+    let message = v8::String::new(scope, &text).unwrap_or_else(|| v8::String::empty(scope));
     let exception = if error.downcast_ref::<OutputLimit>().is_some() {
         v8::Exception::range_error(scope, message)
     } else if type_error {
@@ -311,7 +311,18 @@ pub(super) fn op_zlib_stream_new(
         scope.throw_exception(exception);
         return;
     }
-    let stream = ZlibStream::new(&format, decompress).expect("JS validated the compression format");
+    let Some(stream) = ZlibStream::new(&format, decompress) else {
+        let message = super::v8_strings::message_string(
+            scope,
+            &format!(
+                "Unsupported compression format: '{}'",
+                format.chars().take(64).collect::<String>()
+            ),
+        );
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
     streams.next += 1;
     let id = streams.next;
     streams.live.insert(id, stream);

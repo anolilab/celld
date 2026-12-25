@@ -86,6 +86,25 @@ struct TurnScheduler {
 
 struct TurnPermit<'a>(&'a TurnScheduler);
 
+/// A place in line. Dropped before it was granted, it leaves a closed sender
+/// that `release` skips. Dropped after the grant and before it was polled
+/// again, it owns the active token and has to pass it on.
+struct TurnWaiter<'a> {
+    scheduler: &'a TurnScheduler,
+    receive: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Drop for TurnWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some(mut receive) = self.receive.take() {
+            receive.close();
+            if receive.try_recv().is_ok() {
+                self.scheduler.release();
+            }
+        }
+    }
+}
+
 impl TurnScheduler {
     async fn acquire(&self, lane: TurnLane) -> TurnPermit<'_> {
         let receive = {
@@ -104,9 +123,14 @@ impl TurnScheduler {
             }
         };
         if let Some(receive) = receive {
-            // Cancellation leaves a closed sender in this lane. `release`
-            // skips it, so a dropped waiter cannot strand the active token.
-            let _ = receive.await;
+            let mut waiter = TurnWaiter {
+                scheduler: self,
+                receive: Some(receive),
+            };
+            if let Some(receive) = &mut waiter.receive {
+                let _ = receive.await;
+            }
+            waiter.receive = None;
         }
         TurnPermit(self)
     }
@@ -195,6 +219,9 @@ pub struct Slot {
     /// The slot holds a Worker Loader's Worker, so the facets it runs belong
     /// to the root that started them rather than to this isolate.
     loaded_worker: bool,
+    /// What builds this Worker again when its isolate was reset, for a loaded
+    /// Worker. Weak: the loader's entry owns it.
+    rebuild: Option<std::sync::Weak<js::LoadedRebuild>>,
     /// Cells whose realm lives in this isolate. Not a count of live work: a
     /// cell stays until it is evicted or handed to another node, which is
     /// why `retire` refuses an isolate holding any.
@@ -215,6 +242,10 @@ pub struct Slot {
     /// drivers register on the bell below; a serving one reads this flag
     /// and nothing else.
     superseded: AtomicBool,
+    /// Set once, by the isolate itself, when its script was stopped for the
+    /// heap limit and it was reset. Read with `deadline_forced`, which it sets,
+    /// to say why the events it still holds are ended.
+    memory_reset: AtomicBool,
     /// Rung by the pool when the deadline passes, for the events that wait
     /// with nothing to sample a flag. See [`Pool::force_retired`].
     retire_bell: Arc<tokio::sync::Notify>,
@@ -319,16 +350,29 @@ impl Slot {
         Affiliation(self.clone())
     }
 
+    /// Whether a cell is resident in this isolate. The pool frees an isolate
+    /// only when none is, so a holder of an affiliation that sees one can enter
+    /// the isolate; one that sees none must not, for it may be freed already.
+    pub(crate) fn has_cells(&self) -> bool {
+        self.cells.load(Ordering::Relaxed) > 0
+    }
+
     /// A slot holding a Worker Loader's Worker.
-    pub(crate) fn loaded_worker(worker: js::Worker) -> Arc<Self> {
-        Self::outside_pool(worker, true)
+    pub(crate) fn loaded_worker(
+        worker: js::Worker,
+        rebuild: std::sync::Weak<js::LoadedRebuild>,
+    ) -> Arc<Self> {
+        Self::outside_pool(worker, Some(rebuild))
     }
 
     /// A slot holding a Worker outside a placement pool.
     ///
     /// A dynamic Worker owns exactly one isolate, so it needs no
     /// admission, growth, or retirement policy.
-    fn outside_pool(worker: js::Worker, loaded_worker: bool) -> Arc<Self> {
+    fn outside_pool(
+        worker: js::Worker,
+        loaded: Option<std::sync::Weak<js::LoadedRebuild>>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Slot {
             me: me.clone(),
             id: 0,
@@ -340,12 +384,14 @@ impl Slot {
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
             reclaim: None,
-            loaded_worker,
+            loaded_worker: loaded.is_some(),
+            rebuild: loaded,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
             deadline_forced: AtomicBool::new(false),
             superseded: AtomicBool::new(false),
+            memory_reset: AtomicBool::new(false),
             retire_bell: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -417,6 +463,32 @@ impl Slot {
         }
         reclaim.notify_one();
         true
+    }
+
+    /// Have the loader build this Worker again, for a loaded Worker whose
+    /// isolate was reset. Does nothing for a pooled one, which `condemn`
+    /// replaces.
+    pub(crate) fn replace_loaded_worker(&self) {
+        if let Some(rebuild) = self.rebuild.as_ref().and_then(std::sync::Weak::upgrade) {
+            rebuild.replace();
+        }
+    }
+
+    /// End the events this isolate still holds: its script was stopped for the
+    /// heap limit and it takes no script again. The drivers read the flags
+    /// where they read their own cancellation and sample it every tick, and the
+    /// bell wakes the ones that wait on it at once.
+    pub(crate) fn reset_events(&self) {
+        self.memory_reset.store(true, Ordering::Relaxed);
+        self.deadline_forced.store(true, Ordering::Relaxed);
+        self.superseded.store(true, Ordering::Relaxed);
+        self.retire_bell.notify_waiters();
+    }
+
+    /// Whether the isolate was reset for its heap, so its events end with that
+    /// reason rather than a deployment's.
+    pub(crate) fn memory_reset(&self) -> bool {
+        self.memory_reset.load(Ordering::Relaxed)
     }
 
     /// The node-wide identity of this slot's currently installed V8 heap.
@@ -592,7 +664,7 @@ impl Pool {
     /// produced sixteen isolates under load — the breach scaled with offered
     /// concurrency, and the configured limit was met only when serialised.
     fn grow(&self, cap: Option<usize>) -> Result<Arc<Slot>> {
-        let worker = (self.build)()?;
+        let worker = self.build_on_its_own_stack()?;
         let mut slots = self.slots.write().expect("pool poisoned");
         let live = slots.iter().filter(|slot| !slot.is_retiring()).count();
         if cap.is_some_and(|cap| live >= cap) {
@@ -618,12 +690,14 @@ impl Pool {
             freed: self.freed.clone(),
             reclaim: Some(self.reclaim.clone()),
             loaded_worker: false,
+            rebuild: None,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
             // An isolate grown after the deadline is past it from the start.
             deadline_forced: AtomicBool::new(self.deadline_forced.load(Ordering::Relaxed)),
             superseded: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
+            memory_reset: AtomicBool::new(false),
             retire_bell: self.retire_bell.clone(),
         });
         if let Some(id) = reusable {
@@ -633,6 +707,26 @@ impl Pool {
         }
         tracing::info!(isolate = %heap_id, slot = id, total = slots.len(), "isolate started");
         Ok(slot)
+    }
+
+    /// Run the build on a thread of its own, and wait for it. V8 allows a script
+    /// a fixed distance from the top of the thread's stack, and the bootstrap and
+    /// the script's modules run during the build. The caller can be far down its
+    /// own stack (a binding call that an event of another isolate makes grows the
+    /// pool from inside that event's poll), where nothing is left of it.
+    fn build_on_its_own_stack(&self) -> Result<js::Worker> {
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        std::thread::scope(|scope| {
+            let build = std::thread::Builder::new()
+                .name("isolate-build".into())
+                .spawn_scoped(scope, || {
+                    let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                    (self.build)()
+                })?;
+            build
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     fn resolve(&self, placement: Placement, cap: Option<usize>) -> Result<Arc<Slot>> {
@@ -940,6 +1034,26 @@ const _: fn() = || {
 pub(crate) mod tests {
     use super::*;
 
+    /// A waiter can be dropped after its turn was granted and before it is
+    /// polled again: the turn passes to the next one in line.
+    #[tokio::test]
+    async fn a_waiter_dropped_after_its_grant_passes_the_turn_on() {
+        let scheduler = TurnScheduler::default();
+        let first = scheduler.acquire(TurnLane::Stateless).await;
+        use std::future::Future as _;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut second = Box::pin(scheduler.acquire(TurnLane::Stateless));
+        let mut third = Box::pin(scheduler.acquire(TurnLane::Stateless));
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        assert!(third.as_mut().poll(&mut context).is_pending());
+        drop(first);
+        drop(second);
+        assert!(
+            third.as_mut().poll(&mut context).is_ready(),
+            "the turn was lost"
+        );
+    }
+
     pub(crate) fn pool() -> Pool {
         pool_running("export default { fetch() { return new Response('ok'); } };")
     }
@@ -967,6 +1081,34 @@ pub(crate) mod tests {
 
     pub(crate) fn grown(pool: &Pool) -> Arc<Slot> {
         pool.grow(None).expect("isolate")
+    }
+
+    /// Run `then` with more of the stack used than V8 allows a script.
+    #[inline(never)]
+    fn far_down_the_stack<T>(frames: usize, then: impl FnOnce() -> T) -> T {
+        let used = std::hint::black_box([0_u8; 16 * 1024]);
+        let out = if frames == 0 {
+            then()
+        } else {
+            far_down_the_stack(frames - 1, Box::new(then) as Box<dyn FnOnce() -> T>)
+        };
+        std::hint::black_box(&used);
+        out
+    }
+
+    /// The caller of a pool can be the poll of another isolate's event, with most
+    /// of its thread's stack used. The new isolate starts all the same.
+    #[test]
+    fn an_isolate_starts_when_the_caller_is_far_down_its_stack() {
+        let pool = pool();
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                far_down_the_stack(128, || pool.grow(None).map(|_| ()).expect("isolate"));
+            })
+            .expect("a thread")
+            .join()
+            .expect("the isolate started");
     }
 
     #[tokio::test(flavor = "multi_thread")]

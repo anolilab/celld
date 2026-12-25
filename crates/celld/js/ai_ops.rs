@@ -10,6 +10,7 @@
 //! which trusts the bundled roots only.
 //! A call is a subrequest, and it waits on the output gate like a `fetch`.
 
+use super::v8_strings::return_string;
 use super::*;
 
 thread_local! {
@@ -64,7 +65,7 @@ pub(super) fn op_ai_run(
     };
     let client = CLIENT.with(|client| client.clone());
     let gate = egress_gate_request(&context, celld_logic::Channel::Fetch);
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let timeout = fetch_timeout();
     let id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
@@ -150,5 +151,5 @@ pub(super) fn op_ai_redact(
         Ok(Some(config)) => config.redact(&text),
         _ => text,
     };
-    rv.set(v8::String::new(scope, &text).unwrap().into());
+    return_string(scope, &mut rv, &text);
 }

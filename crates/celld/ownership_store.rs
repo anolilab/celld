@@ -3035,32 +3035,16 @@ impl BucketOwnership {
                     );
                 }
                 // The marker of a first claim, after its record and before the cell
-                // acts. Bounded, and an error when it does not finish: the cell does
-                // not act, and the read that settles the claim finishes the marker.
-                if let Some(nonce) = marks.claim.as_deref() {
-                    let written = crate::asyncrt::timeout(
-                        crate::session_reader::taker_step_wait(),
-                        self.write_claim_marker(cell, nonce, epoch),
-                    )
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("the claim marker of {cell} did not finish in time")
-                    })??;
-                    if written == MarkerCheck::Refused {
-                        self.refuse_marker(cell);
-                        anyhow::bail!("the claim marker of {cell} holds another claim");
-                    }
-                }
-                // A create-only write is the cell's first claim, at epoch one:
-                // the record exists, and LTX can follow. Queueing the
-                // registration now lets the cell's first LTX write find its
-                // segment already written. A claim whose answer was lost, or
-                // that reaches LTX another way, registers when it writes.
-                if matches!(guard, CasGuard::Absent) && epoch == 1 {
-                    if let Some(session) = session {
-                        self.after_first_record(session, cell).await?;
-                    }
-                }
+                // acts, and the session's step of a first record at epoch one: the
+                // evidence that it was open when the record applied, or the grant.
+                self.settle_applied_claim(
+                    session,
+                    cell,
+                    epoch,
+                    matches!(guard, CasGuard::Absent) && epoch == 1,
+                    marks.claim.as_deref(),
+                )
+                .await?;
                 if matches!(guard, CasGuard::Absent) {
                     if let Some(directory) = &self.cell_directory {
                         directory.register_at_claim(cell);
@@ -3075,6 +3059,60 @@ impl BucketOwnership {
             }
             None => Ok(CasOutcome::Rejected),
         }
+    }
+
+    /// What follows a claim whose record applied: the marker of a first claim, and
+    /// the session's step (`after_first_record`) for the first record of an id of
+    /// the session.
+    ///
+    /// The marker is bounded, and an error when it does not finish: the cell does
+    /// not act, and the read that settles the claim finishes the marker. The
+    /// session's step runs whatever became of the marker, because the cell can act
+    /// on this record only with the evidence that the step gathers: a header read
+    /// that says open after the write, or the grant. Without it, the read that
+    /// settles the claim would activate a cell that a sealed session could have
+    /// lost. The marker's error is returned after the step; an error of the step
+    /// wins, since it is what holds the cell. A marker that holds another claim
+    /// keeps its refusal and its hold.
+    async fn settle_applied_claim(
+        &self,
+        session: Option<&crate::session::Session>,
+        cell: &str,
+        epoch: u64,
+        first_record: bool,
+        nonce: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let marker = match nonce {
+            None => Ok(()),
+            Some(nonce) => match crate::asyncrt::timeout(
+                crate::session_reader::taker_step_wait(),
+                self.write_claim_marker(cell, nonce, epoch),
+            )
+            .await
+            {
+                Err(_) => Err(anyhow::anyhow!(
+                    "the claim marker of {cell} did not finish in time"
+                )),
+                Ok(Err(error)) => Err(error),
+                Ok(Ok(MarkerCheck::Refused)) => {
+                    self.refuse_marker(cell);
+                    Err(anyhow::anyhow!(
+                        "the claim marker of {cell} holds another claim"
+                    ))
+                }
+                Ok(Ok(MarkerCheck::Proven)) => Ok(()),
+            },
+        };
+        // A create-only write is the cell's first claim, at epoch one: the record
+        // exists, and LTX can follow. Queueing the registration now lets the cell's
+        // first LTX write find its segment already written. A claim whose answer
+        // was lost, or that reaches LTX another way, registers when it writes.
+        if first_record {
+            if let Some(session) = session {
+                self.after_first_record(session, cell).await?;
+            }
+        }
+        marker
     }
 
     /// The two fields of the record that a claim over the record with this etag

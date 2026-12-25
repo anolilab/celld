@@ -1414,7 +1414,7 @@ pub(super) fn host_import_module_dynamically<'s>(
             let caught = tc.exception();
             tc.reset();
             let exception = caught.unwrap_or_else(|| {
-                let message = v8::String::new(tc, &error.to_string()).unwrap();
+                let message = super::v8_strings::message_string(tc, &error.to_string());
                 v8::Exception::error(tc, message)
             });
             resolver.reject(tc, exception);

@@ -661,6 +661,14 @@ pub enum Event {
         cell: CellId,
         now_mono_ms: u64,
     },
+    /// The request of a timer the object runs in an event of its own. It is
+    /// routed as any request is, and is no use of the object: it does not put
+    /// off the object's idle eviction, at its start or at its end.
+    TimerWakeRequestAt {
+        request: RequestId,
+        cell: CellId,
+        now_mono_ms: u64,
+    },
     /// Reserve an idle resident isolate for a top-level Worker request. The
     /// shell falls back to the stateless pool when no resident is available;
     /// choosing and pinning a resident is lifecycle policy and therefore
@@ -899,6 +907,11 @@ pub enum Event {
     RuntimeBroken {
         cell: CellId,
         now_mono_ms: u64,
+        /// The restart counts toward the cell's back-off, so a second report
+        /// inside it waits. False for a cell that restarts because its
+        /// isolate was reset for another cell's sake: it did nothing, so it
+        /// neither waits nor makes its own next restart wait.
+        backoff: bool,
     },
     Published {
         op: OpId,
