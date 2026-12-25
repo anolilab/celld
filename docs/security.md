@@ -584,17 +584,18 @@ call from growing the process:
 
 | What | Limit | Past it |
 | --- | --- | --- |
-| Decompressed output of one `node:zlib` call or `DecompressionStream` push | 32 MiB, or what the isolate has left of its backing-store budget | `RangeError`; a stream ends |
-| Parser threads of `HTMLRewriter` | 32 per isolate, 512 per node | `RangeError` from `transform()`; a thread that cannot start is the same error |
+| Decompressed output of one `node:zlib` call or `DecompressionStream` push | 128 MiB, or what the isolate has left of its backing-store budget | `RangeError`; a stream ends |
+| Parser threads of `HTMLRewriter` | 256 per script and generation, Workers it loaded through a Worker Loader included, and 512 per node | `RangeError` from `transform()` at once, without waiting; a thread that cannot start is the same error |
 | Output of one PBKDF2 derivation | 1 MiB | `RangeError` |
 | Output of HKDF | 255 times the digest's length, checked before it is allocated | the usual `OperationError` |
-| Body of a refused WebSocket upgrade a Worker reads | 1 MiB; none is read if the Worker did not ask for the response | an empty body |
+| Body of a refused WebSocket upgrade a Worker reads | 1 MiB; none is read if the Worker did not ask for the response | the status and headers arrive, and reading the body throws a `TypeError` that names the limit |
 
 SQLite runs in defensive mode on every connection that runs Worker SQL. A
 Worker cannot write the shadow tables of an FTS5 or vec0 table, and it cannot
-rename a virtual table, which would leave vec0 bound to tables the Worker made.
-A table that is dropped and made again as an ordinary one stays unrenamable
-until its cell reopens. `TRUSTED_SCHEMA` stays on, so triggers and views keep
+rename a vec0 table, which would leave it bound to tables the Worker made. An
+FTS5 table renames its own shadow tables, so it can be renamed, which is the
+last step of the usual rebuild. A vec0 table that is dropped and made again as
+an ordinary one stays unrenamable until its cell reopens. `TRUSTED_SCHEMA` stays on, so triggers and views keep
 calling the functions they call today.
 
 A request path that holds an ASCII control byte names no asset, and a `_redirects`
@@ -607,9 +608,10 @@ published port, the port is published on 127.0.0.1 only.
 ### Upgrading: limits
 
 The next release (placeholder: the version that ships this note) enforces these
-limits inside each node. A script that decompressed more than 32 MiB in one
-call, derived more than 1 MiB with PBKDF2, or opened more than 32 HTMLRewriters
-at once now gets a `RangeError`; each limit is above what the corresponding API
-needs for ordinary use. A cell that has a virtual table renamed in a migration
-must create the new table and copy its rows. Nothing crosses nodes, so a rolling
+limits inside each node. A script that decompressed more than 128 MiB in one
+call, derived more than 1 MiB with PBKDF2, or ran more than 256 HTMLRewriter
+parser threads at once (per script and generation, Workers it loaded included)
+now gets a `RangeError`; each limit is above what the corresponding API needs
+for ordinary use. A cell that renames a vec0 table in a migration must create
+the new table and copy its rows. Nothing crosses nodes, so a rolling
 upgrade has no mixed-version window.

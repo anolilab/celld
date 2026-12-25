@@ -1721,6 +1721,10 @@ pub(super) fn op_webcrypto_hmac_sign(
     webcrypto_return_bytes(scope, rv, &signature);
 }
 
+/// The most bytes one PBKDF2 call derives: 1 MiB, far past any key a caller
+/// uses and small enough that a direct call cannot ask for gigabytes.
+const MAX_KDF_OUTPUT: usize = 1 << 20;
+
 /// PBKDF2 (RFC 2898) for node:crypto, over the `pbkdf2` crate.
 ///
 /// This was a hand-rolled loop, justified in its own comment as avoiding an
@@ -1731,10 +1735,6 @@ pub(super) fn op_webcrypto_hmac_sign(
 /// allocated a `Vec` on every one of the 100,000-plus iterations a real
 /// caller asks for; the crate primes one HMAC and clones the primed state per
 /// iteration, which is about twice as fast.
-/// The most bytes one PBKDF2 call derives: 1 MiB, far past any key a caller
-/// uses and small enough that a direct call cannot ask for gigabytes.
-const MAX_KDF_OUTPUT: usize = 1 << 20;
-
 fn pbkdf2_kdf<D: hmac::EagerHash>(
     password: &[u8],
     salt: &[u8],

@@ -6879,9 +6879,6 @@ impl Worker {
             .map(|state| state.external_nudges.load(Ordering::Relaxed))
     }
 
-    /// Collect objects left by cell adoption after an isolate becomes full.
-    /// The pool calls this when completed adoptions reach the resident limit,
-    /// because collecting after every adoption slows activation.
     /// Run a snippet in this isolate with the internals bound as `__celld`
     /// and the host ops as parameters, the position of code that holds them.
     /// Answers what it returned, or the exception it threw, as text.
@@ -6903,6 +6900,9 @@ impl Worker {
         }
     }
 
+    /// Collect objects left by cell adoption after an isolate becomes full.
+    /// The pool calls this when completed adoptions reach the resident limit,
+    /// because collecting after every adoption slows activation.
     pub(crate) fn settle_heap(&mut self) {
         let (mut locker, _cells) = self.lock();
         settle_isolate_heap(&mut locker);
