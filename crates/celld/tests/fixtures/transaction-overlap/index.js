@@ -643,9 +643,19 @@ export class Stale extends DurableObject {
           this.ctx.abort("inside a transaction");
         });
         return new Response("not reached");
+      case "/stale/abort-in-nested-transaction":
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("uncommitted-outer", 1);
+          await t.transaction(async (inner) => {
+            await inner.put("uncommitted", 1);
+            this.ctx.abort("inside a nested transaction");
+          });
+        });
+        return new Response("not reached");
       case "/stale/read":
         return Response.json({
           uncommitted: (await this.ctx.storage.get("uncommitted")) ?? null,
+          outer: (await this.ctx.storage.get("uncommitted-outer")) ?? null,
         });
       case "/stale/write": {
         // A write of the object that was reset must not reach this one.

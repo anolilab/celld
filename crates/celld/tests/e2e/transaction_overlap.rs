@@ -705,3 +705,14 @@ async fn an_abort_inside_a_transaction_leaves_nothing_uncommitted_to_the_replace
     let state: Value = server.get_json("/stale/read").await;
     assert_eq!(state["uncommitted"], Value::Null, "{state}");
 }
+
+/// The same inside a nested transaction: the outermost one is rolled back, not
+/// only the layer the abort came from.
+#[tokio::test]
+async fn an_abort_inside_a_nested_transaction_rolls_back_every_layer() {
+    let server = start_nest().await;
+    let _ = fetch_text(&server, "/stale/abort-in-nested-transaction").await;
+    let state: Value = server.get_json("/stale/read").await;
+    assert_eq!(state["uncommitted"], Value::Null, "{state}");
+    assert_eq!(state["outer"], Value::Null, "{state}");
+}

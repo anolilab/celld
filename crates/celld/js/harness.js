@@ -3307,19 +3307,34 @@ class DurableObjectState {
       __actorBreak(this._scope, error);
   }
   // The transaction open on this object's connection, if any, which the
-  // replacement of an aborted object would read through and commit.
+  // replacement of an aborted object would read through and commit. The
+  // outermost layer rolls back, and every layer under it is marked done, so
+  // none commits or rolls back again.
   _rollBackOpenTransaction() {
     const root = this.storage._transactionRoot;
-    const control = (root._activeTransaction ?? root._activeSyncTransaction)
+    let control = (root._activeTransaction ?? root._activeSyncTransaction)
       ?._transactionControl;
-    if (!control || control.rolledBack || control.committed) return;
-    control.rollback();
-    control.rolledBack = true;
+    if (!control) return;
+    const layers = [];
+    for (; control; control = control.parent) layers.push(control);
+    const outermost = layers.at(-1);
+    if (outermost.committed || outermost.rollbackPerformed) return;
+    outermost.rollback();
+    for (const layer of layers) {
+      layer.rolledBack = true;
+      layer.rollbackPerformed = true;
+    }
   }
   abort(reason) {
     if (this._aborted) return;
-    this._rollBackOpenTransaction();
     this._aborted = true;
+    // A rollback that fails is logged, and the abort goes on: it is what ends
+    // the object.
+    try {
+      this._rollBackOpenTransaction();
+    } catch (rollbackError) {
+      this.storage._abortAfterFailedRollback(rollbackError, reason);
+    }
     this._rejectResetWaiters();
     __storage_cancel_pending_puts(this._scope);
     const instance = __cell.instances[this._scope];
