@@ -146,6 +146,11 @@ struct SyncInfo {
     snapshotting: bool,
     /// Reason for the snapshot, for logging and diagnostics.
     reason: String,
+    /// The log is shorter than the captured position and still has the salts
+    /// it was captured under. Its capture continues from the header, which is
+    /// right after a checkpoint of ours (the salts move) and wrong after a cut
+    /// (the frames that remain are older than what was captured).
+    cut_log: bool,
 }
 
 /// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
@@ -1085,7 +1090,64 @@ impl Db {
     /// Ported from `DB.Sync` (db.go:994-1056). The public entry point of the
     /// capture loop. This function is synchronous as described in the module docs.
     pub fn sync(&mut self) -> Result<()> {
-        self.sync_with_verify_hook(None, true)
+        self.sync_with_verify_hook(None, true, false)
+    }
+
+    /// `sync` for a capture that must only extend what was already captured.
+    ///
+    /// The ordinary capture restarts from a full snapshot of the database
+    /// whenever the WAL no longer matches the last captured file (a log
+    /// overwritten or truncated by another process), and that snapshot is what
+    /// SQLite makes of the damaged log. A caller that is about to prove
+    /// acknowledged rows and drop the file cannot let the snapshot replace
+    /// them, so here a continuity break is an error and nothing is written.
+    /// The checkpoints are skipped too: they can seal a snapshot of their own.
+    pub fn sync_continuing(&mut self) -> Result<()> {
+        self.sync_with_verify_hook(None, false, true)
+    }
+
+    /// The error of a capture that cannot continue the captured position: the
+    /// reason `verify` found, with the positions that show where the log and
+    /// the captured chain part.
+    fn continuity_break(
+        &mut self,
+        reason: &str,
+        captured: TXID,
+        last: &LastL0Header,
+        wal_size: i64,
+    ) -> Error {
+        let (salt1, salt2) = self.wal_header_bytes().map_or((0, 0), |header| {
+            (be_u32(&header[16..]), be_u32(&header[20..]))
+        });
+        Error::ContinuityBreak(format!(
+            "{reason}: captured through txid {} at log offset {} with salt {:08x}/{:08x}, \
+             the log holds {wal_size} bytes with salt {salt1:08x}/{salt2:08x}",
+            captured.0,
+            last.wal_offset + last.wal_size,
+            last.wal_salt1,
+            last.wal_salt2,
+        ))
+    }
+
+    /// A capture that may only extend the captured position needs a log with a
+    /// header it can read. The self-heal that follows rewrites a missing or
+    /// short log and one with an invalid header, which would put a new log
+    /// under a database that has captured frames.
+    fn require_readable_log(&mut self) -> Result<()> {
+        let pos = self.pos()?;
+        if pos.txid == TXID(0) {
+            return Ok(());
+        }
+        let readable = self.wal_file_size()? >= WAL_HEADER_SIZE as i64
+            && self
+                .wal_header_bytes()
+                .is_ok_and(|header| matches!(be_u32(&header[0..]), 0x377f_0682 | 0x377f_0683));
+        if readable {
+            return Ok(());
+        }
+        let (last, _) = self.last_l0_header(pos.txid)?;
+        let wal_size = self.wal_file_size()?;
+        Err(self.continuity_break("the log has no readable header", pos.txid, &last, wal_size))
     }
 
     /// `sync` for the capture that precedes a handoff: it skips the
@@ -1096,7 +1158,7 @@ impl Db {
     /// size-based checkpoints still run. A handoff that is cancelled keeps
     /// `synced_since_checkpoint`, so the next ordinary sync checkpoints.
     pub fn sync_before_close(&mut self) -> Result<()> {
-        self.sync_with_verify_hook(None, false)
+        self.sync_with_verify_hook(None, false, false)
     }
 
     /// `sync` with an optional hook that runs between `verify` and the
@@ -1107,8 +1169,12 @@ impl Db {
         &mut self,
         hook: Option<Box<dyn FnOnce()>>,
         timed_checkpoint: bool,
+        continuing: bool,
     ) -> Result<()> {
         self.last_sync_timing = SyncTiming::default();
+        if continuing {
+            self.require_readable_log()?;
+        }
         let phase = crate::host::telemetry_us();
         // Self-heal: recreate the control tables if something swept them out
         // of `sqlite_schema` from under the replicator — without them every
@@ -1124,16 +1190,18 @@ impl Db {
             crate::host::telemetry_us().saturating_sub(schema_done);
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
-        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook)?;
+        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook, continuing)?;
 
         // Track that data was synced for time-based checkpoint decisions.
         if synced {
             self.synced_since_checkpoint = true;
         }
 
-        let phase = crate::host::telemetry_us();
-        self.checkpoint_if_needed(orig_wal_size, new_wal_size, timed_checkpoint)?;
-        self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
+        if !continuing {
+            let phase = crate::host::telemetry_us();
+            self.checkpoint_if_needed(orig_wal_size, new_wal_size, timed_checkpoint)?;
+            self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
+        }
 
         // Recompute the cached position (kept for parity with db.go:1037-1041).
         let _ = self.pos()?;
@@ -1146,7 +1214,11 @@ impl Db {
     /// Ported from `DB.verifyAndSync` (db.go:1058-1090). Returns
     /// `(orig_wal_size, new_wal_size, synced)` where the sizes are the **logical**
     /// WAL offset (`WALOffset+WALSize` of the last LTX), not file size (#997).
-    fn verify_and_sync(&mut self, between: Option<Box<dyn FnOnce()>>) -> Result<(i64, i64, bool)> {
+    fn verify_and_sync(
+        &mut self,
+        between: Option<Box<dyn FnOnce()>>,
+        continuing: bool,
+    ) -> Result<(i64, i64, bool)> {
         // Use the last synced WAL offset as the logical size for checkpoint
         // decisions; on the first sync fall back to file size (db.go:1062-1069).
         let mut orig_wal_size = self.last_synced_wal_offset;
@@ -1157,6 +1229,18 @@ impl Db {
         let phase = crate::host::telemetry_us();
         let info = self.verify()?;
         self.last_sync_timing.verify_us = crate::host::telemetry_us().saturating_sub(phase);
+        // The first capture of a database has no reason: it is a snapshot by
+        // nature. Every later restart from a snapshot names one.
+        if continuing && info.cut_log {
+            return Err(Error::ContinuityBreak(
+                "the log is shorter than the captured position under the salts it was \
+                 captured with"
+                    .to_string(),
+            ));
+        }
+        if continuing && info.snapshotting && !info.reason.is_empty() {
+            return Err(Error::ContinuityBreak(info.reason));
+        }
         if let Some(between) = between {
             between();
         }
@@ -1209,6 +1293,8 @@ impl Db {
                 self.synced_to_wal_end = false;
 
                 let wal_hdr = self.wal_header_bytes()?;
+                info.cut_log = be_u32(&wal_hdr[16..]) == hdr.wal_salt1
+                    && be_u32(&wal_hdr[20..]) == hdr.wal_salt2;
                 info.offset = WAL_HEADER_SIZE as i64;
                 info.salt1 = be_u32(&wal_hdr[16..]);
                 info.salt2 = be_u32(&wal_hdr[20..]);
@@ -2076,7 +2162,7 @@ impl Db {
 
         // Copy the end of the WAL before the checkpoint to capture as much as
         // possible (db.go:1823-1826).
-        self.verify_and_sync(None)?;
+        self.verify_and_sync(None, false)?;
 
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let pre_checkpoint_frame_n = if self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
@@ -2152,7 +2238,7 @@ impl Db {
                 };
                 self.sync_inner(info)?;
             } else {
-                self.verify_and_sync(None)?;
+                self.verify_and_sync(None, false)?;
             }
             Ok(())
         })();
@@ -2217,7 +2303,7 @@ impl Db {
                 // Commits can land between the earlier sync and acquisition of
                 // the barrier. This second sync seals them before the
                 // checkpoint.
-                self.verify_and_sync(None)?;
+                self.verify_and_sync(None, false)?;
             }
             if let Some(hook) = hook {
                 hook();
@@ -2671,7 +2757,7 @@ pub mod internal {
     /// read — the only window in which a WAL change can reach the
     /// previous-frame check without `verify` seeing it first.
     pub fn sync_with_verify_hook(db: &mut Db, hook: impl FnOnce() + 'static) -> Result<()> {
-        db.sync_with_verify_hook(Some(Box::new(hook)), true)
+        db.sync_with_verify_hook(Some(Box::new(hook)), true, false)
     }
 
     pub fn wal_journal_mode(db: &Db) -> Result<String> {

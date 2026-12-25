@@ -333,6 +333,21 @@ fn a_swap_whose_restart_fails_during_a_drain_keeps_the_record() {
         !releases_owner(&effects, "a"),
         "the record was released with the cell's tail unproven: {effects:?}"
     );
+    // The database is proven and closed before the cell parks, and the record
+    // stays with this node after that too.
+    let stop = shell.expect("the proving stop", |effect| match effect {
+        Effect::StopRuntime {
+            op,
+            cause: StopCause::StartFailed { after_swap: true },
+            ..
+        } => Some(*op),
+        _ => None,
+    });
+    let effects = shell.send(Event::RuntimeStopped { op: stop });
+    assert!(
+        !releases_owner(&effects, "a"),
+        "the record was released after the proving stop: {effects:?}"
+    );
     assert!(matches!(
         shell.state.phase("a"),
         Some(Phase::Dormant { .. })

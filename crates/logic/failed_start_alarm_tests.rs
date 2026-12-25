@@ -98,7 +98,9 @@ impl Run {
         })
     }
 
-    fn fail_start(&mut self, held: &[Effect]) -> Vec<Effect> {
+    /// Fail the start and leave the stop it causes unanswered. The stop is an
+    /// effect the shell completes later, so it can outlast the re-arm.
+    fn fail_start_leaving_the_stop(&mut self, held: &[Effect]) -> Vec<Effect> {
         let op = held
             .iter()
             .find_map(|effect| match effect {
@@ -113,6 +115,29 @@ impl Run {
             generation: 0,
             result: Err(Failure::Definite),
         })
+    }
+
+    /// The stop a failed start asked for.
+    fn start_failed_stop(effects: &[Effect]) -> OpId {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StopRuntime {
+                    op,
+                    cause: StopCause::StartFailed { .. },
+                    ..
+                } => Some(*op),
+                _ => None,
+            })
+            .expect("a failed start stops the runtime")
+    }
+
+    /// Fail the start and complete its stop, which parks the cell dormant.
+    fn fail_start(&mut self, held: &[Effect]) -> Vec<Effect> {
+        let mut effects = self.fail_start_leaving_the_stop(held);
+        let stop = Self::start_failed_stop(&effects);
+        effects.extend(self.feed(Event::RuntimeStopped { op: stop }));
+        effects
     }
 
     fn fire(&mut self, timer: Timer) -> Vec<Effect> {
@@ -357,5 +382,35 @@ fn a_retry_waits_a_full_backoff_after_the_failed_start() {
     assert!(
         due >= NOW_MS + 12_000 + BACKOFF_MS,
         "the retry fires no sooner than {BACKOFF_MS} ms after the failure: {due}"
+    );
+}
+
+/// The stop that closes the database is still running when the re-armed timer
+/// can fire. The alarm must survive that:
+/// the timer finds the cell stopping, tries again shortly, and reactivates the
+/// cell once the stop has parked it.
+#[test]
+fn an_uncovered_alarm_outlives_a_stop_that_is_still_running() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(false);
+    let effects = run.fail_start_leaving_the_stop(&held);
+    let stop = Run::start_failed_stop(&effects);
+    let rearmed = run.timers[1].0.clone();
+
+    run.clock = NOW_MS + BACKOFF_MS;
+    let timers = run.timers.len();
+    let during = run.fire(rearmed);
+    assert!(
+        !reactivates(&during),
+        "a cell that is still stopping was reactivated: {during:?}"
+    );
+    assert_eq!(run.timers.len(), timers + 1, "the timer tries again");
+    let (retry, _) = run.timers.last().cloned().expect("the retry");
+
+    run.feed(Event::RuntimeStopped { op: stop });
+    let after = run.fire(retry);
+    assert!(
+        reactivates(&after),
+        "the alarm was lost while the stop was running: {after:?}"
     );
 }

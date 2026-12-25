@@ -366,12 +366,15 @@ impl FacetStreams {
     /// it succeeds instead of returning: the facet's handoff snapshot is what
     /// carries its acknowledged tail into the bucket, and a stop that failed
     /// would let the caller restart a root whose stream is gone. The actor's
-    /// release loop has no overall timeout for the same reason.
+    /// release loop has no overall timeout for the same reason, except for a
+    /// stop that has a deadline (`deadline_mono_ms`, the proof of a swap
+    /// restart): the retry ends there and the error is returned.
     pub(crate) async fn stop_root<R, F, FF>(
         &self,
         root: &str,
         epoch: u64,
         root_resident: bool,
+        deadline_mono_ms: Option<u64>,
         stop_root: impl FnOnce(Vec<String>) -> R,
         mut stop_facet: F,
     ) -> anyhow::Result<()>
@@ -395,6 +398,19 @@ impl FacetStreams {
         for facet in self.stopping(root, epoch) {
             let mut delay = FACET_STOP_RETRY_FIRST;
             while let Err(error) = stop_facet(facet.clone()).await {
+                // A stop with a deadline gives up at it, and the caller
+                // decides what follows. The facets still resident stay
+                // `stopping`, so that a later stop finds them.
+                let refused = error
+                    .downcast_ref::<crate::replication::ProofRefused>()
+                    .is_some();
+                if deadline_mono_ms
+                    .is_some_and(|deadline| refused || crate::asyncrt::mono_ms() >= deadline)
+                {
+                    return Err(error.context(format!(
+                        "the stop of facet {facet} of {root} epoch {epoch} reached its deadline"
+                    )));
+                }
                 tracing::warn!(
                     root,
                     epoch,
@@ -864,6 +880,7 @@ mod tests {
             "root",
             1,
             false,
+            None,
             |_| async { Ok(()) },
             |_| async { Ok(()) },
         ));
@@ -903,6 +920,7 @@ mod tests {
             "root",
             1,
             true,
+            None,
             |open| async {
                 *seen.lock().unwrap() = open;
                 Ok(())
@@ -915,6 +933,51 @@ mod tests {
         stop.await.unwrap();
         let target = crate::engine_api::facet_cell("root", &target);
         assert!(seen.lock().unwrap().contains(&target));
+    }
+
+    /// The stop of a facet is retried for ever once its root has stopped,
+    /// except under a deadline, where the retry ends and the error comes back.
+    #[tokio::test]
+    async fn a_facet_stop_that_keeps_failing_is_given_up_at_its_deadline() {
+        crate::asyncrt::install_test_host_runtime();
+        let (streams, directory) = streams();
+        let path = |cell: &str, _: u64| directory.path().join(cell.replace('/', "_")).join("db");
+        let local = |cell: &str| directory.path().join(cell.replace('/', "_"));
+        let (source, target) = (vec!["a".to_string()], vec!["b".to_string()]);
+        let from = path(&crate::engine_api::facet_cell("root", &source), 1);
+        crate::asyncrt::fs()
+            .create_dir_all(from.parent().unwrap())
+            .unwrap();
+        database(&from, 3);
+        streams
+            .clone_facet(None, path, local, no_proof, "root", 1, &source, &target)
+            .await
+            .unwrap();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let deadline = crate::asyncrt::mono_ms() + 300;
+
+        let stopped = crate::asyncrt::timeout(
+            std::time::Duration::from_secs(10),
+            streams.stop_root(
+                "root",
+                1,
+                false,
+                Some(deadline),
+                |_| async { Ok(()) },
+                |_| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Err(anyhow!("the bucket is down")) }
+                },
+            ),
+        )
+        .await
+        .expect("the stop was retried past its deadline");
+
+        let error = stopped.expect_err("the stop gave up");
+        assert!(format!("{error:#}").contains("deadline"), "{error:#}");
+        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        // The facet is still listed, so a later stop finds it.
+        assert_eq!(streams.stopping("root", 1).len(), 2);
     }
 
     #[tokio::test]
@@ -947,6 +1010,7 @@ mod tests {
             "root",
             1,
             false,
+            None,
             |_| async { Ok(()) },
             |_| async { Ok(()) },
         ));
