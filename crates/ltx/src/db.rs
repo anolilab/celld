@@ -1172,8 +1172,7 @@ impl Db {
                 wal_size,
             ));
         };
-        self.require_chain_to_captured_offset(pos.txid, valid_end, salt)?;
-        Ok(())
+        self.require_chain_to_captured_offset(pos.txid, valid_end, salt)
     }
 
     /// Say that this database was reopened after a close that celld proved
