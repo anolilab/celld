@@ -33,6 +33,12 @@ const hostValues = {
   blob: () => new Blob(["x"]),
   file: () => new File(["x"], "x.txt"),
   signal: () => new AbortController().signal,
+  // A key whose prototype was taken away is still a key.
+  keyWithoutPrototype: async () => {
+    const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+    Object.setPrototypeOf(key, null);
+    return key;
+  },
 };
 
 export class Box extends DurableObject {

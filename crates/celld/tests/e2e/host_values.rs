@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use super::harness::Server;
 
-const HOSTS: [&str; 11] = [
+const HOSTS: [&str; 12] = [
+    "keyWithoutPrototype",
     "key",
     "readable",
     "writable",

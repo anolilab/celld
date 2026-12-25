@@ -5299,9 +5299,9 @@ const __doStubMeta = new WeakMap();
 let __nextStubId = 1;
 // What a marker carries to say which isolate minted the stub it names: sixteen
 // random bytes the node drew from the operating system once, and a count of
-// isolates. `Math.random()` would not do: a script can read enough of its
-// output to compute the next, and so write a marker that names a stub it was
-// never given. Set once by the host as the harness installs.
+// isolates. The name comes from the operating system, not from a generator
+// the script can also read, so a script cannot compute it. Set once by the
+// host as the harness installs.
 let __stubIsolate = "";
 __celld.__setStubIsolate = (id) => { __stubIsolate = id; };
 // The prefix of the keys the runtime writes into a value it sends: a script's
@@ -12221,8 +12221,14 @@ __celld.__parseFormData = (bytes, contentType) => {
       },
     );
   };
+  const __FORM_DATA_NOT_STORED =
+    'Could not serialize object of type "FormData". This type does not support serialization.';
   globalThis.FormData = class FormData {
-    constructor() { this._entries = []; }
+    constructor() {
+      this._entries = [];
+      // On the form itself, so one whose prototype was taken away is refused too.
+      __host_type(this, __FORM_DATA_NOT_STORED);
+    }
     append(name, value, filename) {
       this._entries.push(
         [String(name), __formDataValue(value, filename)]);

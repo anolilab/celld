@@ -744,8 +744,8 @@ that holds a binding:
   the bounds of a message, a batch and a delay hold. An entry that breaks one is
   refused with a `QUEUE_ERROR`, and so is the whole batch it came in. A
   dead-letter transfer is checked the same way.
-- Storage, a Queue message of content type `v8`, an RPC call to another isolate
-  and a WebSocket attachment refuse an object that celld owns (a `CryptoKey`, a
+- Storage, a Queue message of content type `v8` and an RPC call to another isolate
+  refuse an object that celld owns (a `CryptoKey`, a
   stream, a `Request`, a `Response`, `Headers`, `FormData`, a `Blob`, an
   `AbortSignal`) with a `DataCloneError` that names the type. The object is not
   written as an empty one, and nothing is stored. workerd stores a `Blob`,

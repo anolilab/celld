@@ -19,6 +19,14 @@ const hostValues = {
   writable: () => new WritableStream(),
   transform: () => new TransformStream(),
   formData: () => new FormData(),
+  // A key whose prototype was taken away, and an object that only has a key's
+  // prototype: the first is still a key, the second never was one.
+  keyWithoutPrototype: async () => {
+    const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+    Object.setPrototypeOf(key, null);
+    return key;
+  },
+  keyShapedObject: () => Object.create(CryptoKey.prototype),
   signal: () => new AbortController().signal,
 };
 

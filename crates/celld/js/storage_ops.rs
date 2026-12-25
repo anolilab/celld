@@ -913,9 +913,10 @@ fn host_type_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Priv
     v8::Private::for_api(scope, Some(name))
 }
 
-/// `__host_type(prototype, mark)`: with a message for `mark`, instances of the
-/// class whose prototype this is, and of its subclasses, are refused by the
-/// storage serializer with a `DataCloneError` that says it. With `false` the
+/// `__host_type(target, mark)`: with a message for `mark`, `target` is refused
+/// by the storage serializer with a `DataCloneError` that says it, and so is
+/// every object that has it for a prototype, which makes a class's prototype
+/// mark all its instances and those of its subclasses. With `false` the
 /// prototype ends the search: nothing above it is a class the runtime owns,
 /// which keeps a plain object to one step. Called by the harness while it
 /// loads, before any script runs.
@@ -939,18 +940,15 @@ pub(super) fn op_host_type(
     prototype.set_private(scope, key, mark);
 }
 
-/// The refusal that applies to `object`, found by walking its prototype chain
-/// for the mark. An instance carries no mark of its own, and a proxy is never
-/// asked: it would run the script's trap, and it ends the walk.
+/// The refusal that applies to `object`, found by looking at the object and
+/// then at each prototype above it. A proxy is never asked: it would run the
+/// script's trap, and it ends the walk.
 fn host_type_refusal<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     key: v8::Local<v8::Private>,
     object: v8::Local<'s, v8::Object>,
 ) -> Option<v8::Local<'s, v8::String>> {
-    if object.is_proxy() {
-        return None;
-    }
-    let mut current = object.get_prototype(scope)?;
+    let mut current: v8::Local<v8::Value> = object.into();
     while let Ok(candidate) = v8::Local::<v8::Object>::try_from(current) {
         if candidate.is_proxy() {
             return None;
@@ -1001,17 +999,15 @@ pub(super) fn op_clone_host(
     prototype.set_private(scope, key, mark);
 }
 
-/// The mark of the class `object` is an instance of: a function, or `null`.
-/// None for any other object, and for a proxy, which is never asked.
+/// The mark of `object` or of the first prototype above it that has one: a
+/// function, or `null`. None for any other object, and for a proxy, which is
+/// never asked.
 fn clone_host_mark<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     key: v8::Local<v8::Private>,
     object: v8::Local<'s, v8::Object>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    if object.is_proxy() {
-        return None;
-    }
-    let mut current = object.get_prototype(scope)?;
+    let mut current: v8::Local<v8::Value> = object.into();
     while let Ok(candidate) = v8::Local::<v8::Object>::try_from(current) {
         if candidate.is_proxy() {
             return None;
