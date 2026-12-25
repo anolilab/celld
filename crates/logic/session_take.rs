@@ -5,6 +5,7 @@
 //! stands. A test pins it to the model over every combination of a small
 //! domain.
 
+use crate::claim_marker::Listing;
 use crate::session::LeftEntry;
 
 /// The mode in the session's header: it decides what a reader does, not the
@@ -115,10 +116,29 @@ pub fn decide(view: &View) -> Take {
 /// rules would replace it by a first-form record and the cell has LTX under its
 /// prefix, the record was created over a lost one and is refused instead.
 pub fn birth_guard(take: Take, birth: bool, ltx_exists: bool) -> Take {
+    birth_guard_listed(
+        take,
+        birth,
+        if ltx_exists {
+            Listing::Ltx
+        } else {
+            Listing::Empty
+        },
+    )
+}
+
+/// [`birth_guard`] with the three answers of the listing: the claim marker is a
+/// trace of a claim as LTX is, so a cell that holds only the marker is refused
+/// the same way, with a reason that says which trace it found.
+pub fn birth_guard_listed(take: Take, birth: bool, listing: Listing) -> Take {
     match take {
-        Take::FirstOverRecord { .. } if birth && ltx_exists => {
-            Take::Refuse("a birth-form record over a cell that has LTX")
-        }
+        Take::FirstOverRecord { .. } if birth => match listing {
+            Listing::Empty => take,
+            Listing::MarkerOnly => {
+                Take::Refuse("a birth-form record over a cell that has a claim marker")
+            }
+            Listing::Ltx => Take::Refuse("a birth-form record over a cell that has LTX"),
+        },
         other => other,
     }
 }
