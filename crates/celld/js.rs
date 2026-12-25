@@ -11272,7 +11272,7 @@ pub struct IoContext {
     body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
     /// Tees of unowned sources this request made; their copies become orphans
     /// when it ends.
-    unowned_tees: Mutex<Vec<(Arc<TeeSkewBudget>, (u64, u64))>>,
+    unowned_tees: Mutex<Vec<UnownedTee>>,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -11930,6 +11930,9 @@ impl IoContext {
         self.unowned_tees.lock().unwrap().push((budget, ids));
     }
 }
+
+/// A tee of an unowned source: its budget and the ids of its two copies.
+type UnownedTee = (Arc<TeeSkewBudget>, (u64, u64));
 
 /// A Worker socket lives and dies with its request, exactly as it does on
 /// Cloudflare. Closing it here rather than at each of the drive loops' exits
