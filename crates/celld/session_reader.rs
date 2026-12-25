@@ -102,6 +102,18 @@ impl K5Plans {
     }
 }
 
+/// How many times a record that changed under the birth-form guard is judged
+/// again before the read fails, without a hold, and the next request tries again.
+const BIRTH_REJUDGES: usize = 2;
+
+/// One judgement of a record.
+enum Round {
+    Done(Verdict),
+    /// The record read again after the guard's listing is another record, or
+    /// none: the new one is judged.
+    Changed(Option<(OwnerRecord, OwnerForm)>),
+}
+
 /// What the claim path does next.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -164,6 +176,47 @@ impl BucketOwnership {
     ) -> anyhow::Result<Verdict> {
         #[cfg(test)]
         crate::asyncrt::sleep(self.read_delay()).await;
+        let mut judged = record.map(|(record, form)| (record.clone(), form.clone()));
+        for _ in 0..=BIRTH_REJUDGES {
+            let round = self
+                .judge_tagged_once(cell, judged.as_ref().map(|(record, form)| (record, form)))
+                .await?;
+            match round {
+                Round::Done(verdict) => return Ok(verdict),
+                // The record changed under the guard: it is judged again.
+                Round::Changed(record) => judged = record,
+            }
+        }
+        // It kept changing. Nothing is known to be lost, so this is no refusal and
+        // no hold: the read fails like any failed read, and the next request judges
+        // the cell again.
+        anyhow::bail!(
+            "the record of {cell} changed under the birth-form guard {BIRTH_REJUDGES} times"
+        )
+    }
+
+    /// One judgement of the record as it is read. The birth-form guard reads the
+    /// record again after its listing; a record that changed is the answer
+    /// `Round::Changed`, and the caller judges the new one.
+    async fn judge_tagged_once(
+        &self,
+        cell: &str,
+        record: Option<(&OwnerRecord, &OwnerForm)>,
+    ) -> anyhow::Result<Round> {
+        let mut changed = None;
+        let verdict = self.judge_tagged_inner(cell, record, &mut changed).await?;
+        Ok(match changed {
+            Some(record) => Round::Changed(record),
+            None => Round::Done(verdict),
+        })
+    }
+
+    async fn judge_tagged_inner(
+        &self,
+        cell: &str,
+        record: Option<(&OwnerRecord, &OwnerForm)>,
+        changed: &mut Option<Option<(OwnerRecord, OwnerForm)>>,
+    ) -> anyhow::Result<Verdict> {
         // The rules run in every mode of this build, and in a process with no
         // session at all (`off`, or a `shadow` session that was given up): they
         // follow what another session's header says, never the reader's own flag
@@ -329,9 +382,24 @@ impl BucketOwnership {
         // A birth-form record that no grant covers is also held to the guard of the
         // standard path: the strictest of the two rules decides (P3).
         let verdict = match (&verdict, record) {
-            (Take::FirstOverRecord { .. }, Some((_, form))) if form.birth => {
-                let exists = self.ltx_exists(cell).await?;
-                let guarded = take::birth_guard(verdict, true, exists);
+            (Take::FirstOverRecord { .. }, Some((judged, form))) if form.birth => {
+                // The trace of a claim is the marker or LTX. The record was read
+                // before the listing, so a claim that another node made in
+                // between would show in the listing and be reported as lost: the
+                // record is read again, and only an unchanged record is refused.
+                let listing = self.ltx_listing(cell).await?;
+                if listing.claimed() {
+                    let again = self
+                        .resolve_owner_form(cell, crate::ownership_store::RecordReader::ClaimReread)
+                        .await?;
+                    if again.as_ref().map(|(record, _)| record.etag.as_str())
+                        != Some(judged.etag.as_str())
+                    {
+                        *changed = Some(again);
+                        return Ok(Verdict::TimedOut);
+                    }
+                }
+                let guarded = take::birth_guard_listed(verdict, true, listing);
                 if matches!(guarded, Take::Refuse(_)) {
                     session::note_p3_refusal();
                 }
