@@ -15,10 +15,28 @@ type Reply = tokio::sync::oneshot::Receiver<Result<HttpResponse, anyhow::Error>>
 
 /// Runs `test` on a thread created after V8 initialised: the protection-key
 /// access an isolate needs is inherited at thread creation.
+///
+/// The entries these tests drive are stateless, and a stateless Worker's timer
+/// ends with its request. A timer is kept by the cell its event belongs to, so
+/// the events of this thread are given one: a stand-in for a Durable Object,
+/// whose timers the harness and the host keep the same way.
 fn on_engine_thread(test: impl FnOnce() + Send + 'static) {
+    on_thread_of(Some(CELL), test);
+}
+
+/// The cell the events of [`on_engine_thread`] belong to.
+const CELL: &str = "Cell:test";
+
+/// [`on_engine_thread`], where the events belong to `origin`, or to no cell.
+fn on_thread_of(origin: Option<&'static str>, test: impl FnOnce() + Send + 'static) {
     crate::runtime::init_v8();
     crate::asyncrt::install_test_host_runtime();
-    std::thread::spawn(test).join().expect("engine thread");
+    std::thread::spawn(move || {
+        TEST_TIMER_ORIGIN.with_borrow_mut(|slot| *slot = origin.map(str::to_string));
+        test();
+    })
+    .join()
+    .expect("engine thread");
 }
 
 fn load(script: &str, name: &str) -> Worker {

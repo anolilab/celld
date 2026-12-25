@@ -1875,10 +1875,11 @@ impl RuntimeManager {
             // it does after a fetch answers. Waiting for it here held the
             // core in `AlarmState::Firing` until the leftover I/O ended or the
             // operation deadline expired the firing, so an `alarm()` that left
-            // one pending timer — what `AbortSignal.timeout` leaves behind
-            // after its fetch finished — delayed every re-arm by up to
-            // `CELLD_OPERATION_DEADLINE_MS`, and the core booked a handler
-            // that succeeded as a stuck one (denoland/celld#228).
+            // one pending `setTimeout` behind (an `AbortSignal.timeout` no
+            // longer does: it cannot keep an event alive) delayed every
+            // re-arm by up to `CELLD_OPERATION_DEADLINE_MS`, and the core
+            // booked a handler that succeeded as a stuck one
+            // (denoland/celld#228).
             Ok((alarm, wrote)) => {
                 watch_detached_alarm_drive(drive, &cell, op);
                 Ok((alarm, self.alarm_covered(&cell, alarm), wrote))
@@ -2936,7 +2937,7 @@ async fn wake(
         // the reason this driver stops polling the isolate. A retained signal
         // listener otherwise hides the empty-op path that lets a loopback
         // entry make progress, and both events wait on each other forever.
-        let only_unrefed = !ops.is_empty() && !entry.has_refed_ops();
+        let only_unrefed = !ops.is_empty() && !entry.has_refed_ops() && !entry.only_timers();
         let capped = if entry.cancellable() || only_unrefed {
             left.min(CANCELLATION_TICK)
         } else {
@@ -3549,6 +3550,30 @@ fn report_alarm_moves(
     }
 }
 
+/// Run the timers of a cell that came due while no event of it was live, in an
+/// event of their own. The caller holds no claim on the isolate while it waits
+/// for the deadline, so the isolate may have been freed by then, and the cell
+/// released from it: the claim is taken here, and the harness ignores a cell
+/// that is no longer resident (`__timerWake`).
+pub(crate) async fn run_timer_wake(slot: std::sync::Weak<crate::pool::Slot>, cell: String) {
+    let Some(slot) = slot.upgrade() else {
+        return;
+    };
+    let affiliation = slot.affiliate();
+    if slot.is_freed() {
+        return;
+    }
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    drive_cell(
+        affiliation,
+        CellJob::TimerWake { scope: cell, reply },
+        None,
+        None,
+    )
+    .await;
+    drop(receive);
+}
+
 /// Drive one cell event to completion, one turn at a time.
 ///
 /// The same loop as `drive`, and deliberately so: what makes a cell event
@@ -3708,6 +3733,7 @@ async fn drive_cell_inner(
             CellJob::WsOpen { .. } => "celld.ws_open",
             CellJob::WsMessage { .. } => "celld.ws_message",
             CellJob::WsClosed { .. } => "celld.ws_close",
+            CellJob::TimerWake { .. } => "celld.timer_wake",
         };
         let method = match &job {
             CellJob::Fetch { method, .. } => Some(crate::telemetry::http_method_label(method)),

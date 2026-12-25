@@ -511,7 +511,10 @@ impl OpLifetime {
     /// Whether an op of this lifetime runs only while its event does, without
     /// keeping it alive.
     pub(crate) fn is_unrefed(self) -> bool {
-        matches!(self, Self::Unrefed | Self::UnrefedSettled | Self::UnrefedTimer)
+        matches!(
+            self,
+            Self::Unrefed | Self::UnrefedSettled | Self::UnrefedTimer
+        )
     }
 
     /// Whether ending the event drops an op of this lifetime, where it rejects

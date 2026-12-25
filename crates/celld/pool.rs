@@ -319,6 +319,12 @@ impl Slot {
         Affiliation(self.clone())
     }
 
+    /// Whether the pool already freed this slot's isolate. A holder of an
+    /// affiliation can trust a `false`: nothing frees an isolate that has one.
+    pub(crate) fn is_freed(&self) -> bool {
+        self.worker.try_lock().is_ok_and(|worker| worker.is_none())
+    }
+
     /// A slot holding a Worker Loader's Worker.
     pub(crate) fn loaded_worker(worker: js::Worker) -> Arc<Self> {
         Self::outside_pool(worker, true)

@@ -1288,15 +1288,17 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
-// Timers whose event ended before their deadline, by the cell and the id the
-// caller holds. A timer op belongs to the event that armed it and is rejected
-// when that event ends, but its callback must not run before its deadline, and
-// a promise built on it must not wait for ever. The record stays until the
-// timer fires or is cleared. From the first turn of a live event of the same
-// cell (`__rehomeTimers`) its timer is armed again for the time it has left,
-// and again if that event ends first. Until a live event runs, the timer
-// waits. A cell keeps at most `__MAX_ORPHANED_TIMERS` of them; past that the
-// oldest is dropped and its callback never runs.
+// Timers of a Durable Object whose event ended before their deadline, by the
+// cell and the id the caller holds. A timer op belongs to the event that armed
+// it and is rejected, or dropped, when that event ends, but its callback must
+// not run before its deadline, and a promise built on it must not wait for
+// ever. The record stays until the timer fires or is cleared, and the object
+// runs it: from the first turn of a live event of the same cell
+// (`__rehomeTimers`) its timer is armed again for the time it has left, and
+// again if that event ends first. If no event takes it, the object runs it at
+// its deadline in an event of its own (`__timerWake`). A cell keeps at most
+// `__orphanCaps.cell` of them; past that the oldest is dropped and its callback
+// never runs. A stateless Worker keeps none: its timer ends with its request.
 const __orphanCaps = { cell: 1024, total: 16384 };
 // Lowers the caps; reachable only from the host, which a test uses.
 __celld.__setOrphanCaps = (cell, total) => {
@@ -1353,6 +1355,16 @@ const __enforceOrphanCaps = (origin) => {
     __dropTimer(__waitingAll.values().next().value);
   }
 };
+// How long until the first waiting timer of a cell is due, or -1 for none.
+const __earliestLeft = (origin) => {
+  const timers = __waiting.get(origin);
+  if (timers === undefined) return -1;
+  let earliest = Infinity;
+  for (const timer of timers.values()) {
+    if (timer.deadline < earliest) earliest = timer.deadline;
+  }
+  return Math.max(0, earliest - __timer_now());
+};
 // One call to the host for all the timers an event orphans, not one each.
 const __orphanedOrigins = new Set();
 let __orphanReportQueued = false;
@@ -1367,7 +1379,12 @@ const __reportOrphans = (origin) => {
     let dropped = __droppedTimers;
     __droppedTimers = 0;
     for (const reported of __orphanedOrigins) {
-      __timers_orphaned(reported, dropped, __waiting.get(reported)?.size ?? 0);
+      __timers_orphaned(
+        reported,
+        dropped,
+        __waiting.get(reported)?.size ?? 0,
+        __earliestLeft(reported),
+      );
       dropped = 0;
     }
     __orphanedOrigins.clear();
@@ -1397,7 +1414,9 @@ const __runInTimerFrame = (captured, fn) => {
   }
 };
 const __orphanTimer = (timer) => {
-  if (__stale(timer)) {
+  // A stateless Worker's timer ends with its request, and so does a timer of
+  // an earlier residency of the cell.
+  if (timer.origin === "" || __stale(timer)) {
     __armedAgain.delete(timer.op);
     __timers.delete(timer.id);
     return;
@@ -1414,7 +1433,8 @@ const __clearTimer = (id) => {
   __timers.delete(id);
   __timer_cancel(armed);
 };
-__celld.__rehomeTimers = (origin, lostOps) => {
+// The ops the host says were lost with their event wait again.
+const __absorbLostTimers = (lostOps) => {
   for (const op of lostOps) {
     const timer = __armedAgain.get(op);
     if (timer === undefined || __timers.get(timer.id) !== op) continue;
@@ -1425,6 +1445,9 @@ __celld.__rehomeTimers = (origin, lostOps) => {
     }
     __addWaiting(timer);
   }
+};
+__celld.__rehomeTimers = (origin, lostOps) => {
+  __absorbLostTimers(lostOps);
   __enforceOrphanCaps(origin);
   const waiting = __waiting.get(origin);
   if (waiting !== undefined) {
@@ -1435,61 +1458,118 @@ __celld.__rehomeTimers = (origin, lostOps) => {
   }
   if (__droppedTimers > 0) __reportOrphans(origin);
 };
-globalThis.setTimeout = (cb, ms, ...a) => {
+// The object runs the waiting timers of its own that are due, in an event of
+// its own, when no live event took them first. The rest keep waiting, and the
+// host is told when the next one is due.
+__celld.__timerWake = (origin, lostOps) => {
+  // The cell may have left this isolate while the host slept.
+  if (__cell.instances[origin] === undefined) return;
+  __absorbLostTimers(lostOps);
+  __enforceOrphanCaps(origin);
+  const now = __timer_now();
+  for (const timer of [...(__waiting.get(origin)?.values() ?? [])]) {
+    if (timer.deadline > now) continue;
+    __removeWaiting(timer);
+    if (__stale(timer)) {
+      __timers.delete(timer.id);
+      continue;
+    }
+    try {
+      timer.fire();
+    } catch (error) {
+      __reportHandlerError("timer callback", error);
+    }
+  }
+  if (__waiting.has(origin) || __droppedTimers > 0) __reportOrphans(origin);
+};
+// A timer that cannot keep its event alive, for `AbortSignal.timeout`. A
+// Durable Object keeps it past its event: the object runs it at its deadline,
+// and a call it makes later can wait on its signal. A stateless Worker's ends
+// with its request, which no other request can wait on.
+const __abortAfter = (controller, ms) => {
+  const abort = () => {
+    try {
+      controller.abort(new DOMException(
+        "The operation was aborted due to timeout", "TimeoutError",
+      ));
+    } catch (error) {
+      // The signal is aborted already; the listener's error is not dropped.
+      __reportHandlerError("AbortSignal.timeout abort listener", error);
+    }
+  };
+  if (__timer_origin() === "") {
+    __op_timer(__timer_alloc(), ms | 0, true, "").then(abort, () => {});
+    return;
+  }
+  __startTimeout(abort, ms, [], true);
+};
+const __startTimeout = (cb, ms, a, unrefed) => {
   const id = __timer_alloc();
   const origin = __timer_origin();
   const delay = ms | 0;
-  const deadline = __timer_now() + delay;
   const frame = __als_get();
   const timer = {
     id,
     origin,
     generation: __generationOf(origin),
     op: id,
-    rearm: (at) => arm(__timer_alloc(), Math.max(0, deadline - __timer_now()), at),
-  };
-  // `at` names the cell whose live event arms the timer again, and is
-  // undefined for the first arming.
-  const arm = (op, left, at) => {
-    timer.op = op;
-    __timers.set(id, op);
-    if (at !== undefined) __armedAgain.set(op, timer);
-    __op_timer(op, left, at !== undefined, at).then(() => {
-      if (__timers.get(id) !== op) return;
+    deadline: __timer_now() + delay,
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at),
+    // The callback, once the sleep ended or the object ran the timer itself.
+    fire: () => {
       __forgetTimer(id);
       __timers.delete(id);
       __runInTimerFrame(frame, () => cb(...a));
+    },
+  };
+  // `at` names the cell whose live event runs the timer unreferenced, so that
+  // it cannot keep that event open, and is undefined for a referenced timer.
+  const arm = (op, left, at) => {
+    timer.op = op;
+    __timers.set(id, op);
+    if (at) __armedAgain.set(op, timer);
+    __op_timer(op, left, at !== undefined, at ?? "").then(() => {
+      if (__timers.get(id) !== op) return;
+      timer.fire();
     }, () => {
       // The op died with its event, not at its deadline.
       if (__timers.get(id) !== op) return;
       __orphanTimer(timer);
     });
   };
-  arm(id, delay);
+  arm(id, delay, unrefed ? origin : undefined);
   return id;
 };
+globalThis.setTimeout = (cb, ms, ...a) => __startTimeout(cb, ms, a, false);
 globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
   const origin = __timer_origin();
   const delay = ms | 0;
-  let deadline = __timer_now() + delay;
   const frame = __als_get();
   const timer = {
     id,
     origin,
     generation: __generationOf(origin),
     op: id,
+    deadline: __timer_now() + delay,
     // Whether the rounds are armed again for a live event, and for which cell.
     at: undefined,
-    rearm: (at) => arm(__timer_alloc(), Math.max(0, deadline - __timer_now()), at),
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at),
+    // One round the object runs itself, as no live event took the timer: the
+    // next round waits as this one did.
+    fire: () => {
+      timer.deadline = __timer_now() + delay;
+      __addWaiting(timer);
+      __runInTimerFrame(frame, () => cb(...a));
+    },
   };
   const arm = (armed, left, at) => {
     __armedAgain.delete(timer.op);
     timer.op = armed;
     timer.at = at;
     __timers.set(id, armed);
-    if (at !== undefined) __armedAgain.set(armed, timer);
-    __op_timer(armed, left, at !== undefined, at).then(() => {
+    if (at) __armedAgain.set(armed, timer);
+    __op_timer(armed, left, at !== undefined, at ?? "").then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
@@ -1500,7 +1580,7 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // callback would undo it. A round armed again for a live event keeps
       // every later round unreferenced, or the interval would hold that
       // event open; its deadline is this round's, not the first.
-      deadline = __timer_now() + delay;
+      timer.deadline = __timer_now() + delay;
       arm(__timer_alloc(), delay, timer.at);
       __runInTimerFrame(frame, () => cb(...a));
     }, () => {
@@ -10866,9 +10946,7 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
-      setTimeout(() => c.abort(new DOMException(
-        "The operation was aborted due to timeout", "TimeoutError",
-      )), ms);
+      __abortAfter(c, ms);
       return c.signal;
     }
     static any(signals) {

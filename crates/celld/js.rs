@@ -540,6 +540,12 @@ pub enum CellJob {
         /// another event's critical section is not handler time.
         started: Option<tokio::sync::oneshot::Sender<()>>,
     },
+    /// The object runs the timers of its own that came due while no event of
+    /// it was live (see `ActorRuntimeState::schedule_timer_wake`).
+    TimerWake {
+        scope: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+    },
 }
 
 impl CellJob {
@@ -551,7 +557,8 @@ impl CellJob {
             | CellJob::WsOpen { scope, .. }
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
-            | CellJob::Alarm { scope, .. } => scope,
+            | CellJob::Alarm { scope, .. }
+            | CellJob::TimerWake { scope, .. } => scope,
         }
     }
 
@@ -590,6 +597,7 @@ impl CellJob {
             CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
             CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::TimerWake { reply, .. } => drop(reply.send(Err(error))),
         }
     }
 }
@@ -2433,6 +2441,21 @@ enum EgressPolicy {
     Broker(OutboundBroker),
 }
 
+/// A timer op armed again for a live event, and what the host needs to hand it
+/// back.
+struct RehomedTimerOp {
+    origin: String,
+    timer_id: u64,
+    /// Set once the sleep has finished, though its result may not be delivered.
+    done: Arc<AtomicBool>,
+}
+
+/// The sleeper set for a cell's earliest waiting timer. Dropping it ends it.
+struct TimerWake {
+    at: Instant,
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
@@ -2460,10 +2483,16 @@ struct ActorRuntimeState {
     /// The timer ops armed again for a live event, by the op the host runs, with
     /// the cell and the id the harness knows them by. An event that ends
     /// without delivering one hands it back, finished or not.
-    rehomed_timer_ops: std::sync::Mutex<HashMap<u64, (String, u64)>>,
+    rehomed_timer_ops: std::sync::Mutex<HashMap<u64, RehomedTimerOp>>,
     /// How many entries `rehomed_timer_ops` holds, so the common case of none
     /// costs no lock when an op ends.
     rehomed_timer_count: AtomicUsize,
+    /// The sleepers that run a cell's waiting timers at their deadline, one per
+    /// cell, at the earliest. A timer whose event ended belongs to its object,
+    /// and the object runs it though no event of it is live.
+    timer_wakes: std::sync::Mutex<HashMap<String, TimerWake>>,
+    /// The isolate this state belongs to, so a wake can enter it again.
+    slot: OnceLock<std::sync::Weak<crate::pool::Slot>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2590,29 +2619,106 @@ impl ActorRuntimeState {
 
     /// An event that ends hands back the timers armed again whose ops it
     /// drops without delivering them, finished or not: the callback is still
-    /// owed.
-    fn hand_back_rehomed_timer_ops(&self, ids: impl Iterator<Item = u64>) {
+    /// owed. One that had finished sleeping is due now; one that had not
+    /// reports its own deadline when its sleep is dropped (`TimerGuard`).
+    fn hand_back_rehomed_timer_ops(self: &Arc<Self>, ids: impl Iterator<Item = u64>) {
         if self.rehomed_timer_count.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
-        let mut lost = self.orphaned_timers.lock().unwrap();
-        for id in ids {
-            if let Some((origin, timer_id)) = rehomed.remove(&id) {
-                self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
-                lost.entry(origin).or_default().push(timer_id);
+        let mut due = Vec::new();
+        {
+            let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
+            let mut lost = self.orphaned_timers.lock().unwrap();
+            for id in ids {
+                if let Some(op) = rehomed.remove(&id) {
+                    self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
+                    if op.done.load(Ordering::Acquire) {
+                        due.push(op.origin.clone());
+                    }
+                    lost.entry(op.origin).or_default().push(op.timer_id);
+                }
             }
+        }
+        for origin in due {
+            self.schedule_timer_wake(&origin, Instant::now());
         }
     }
 
     /// A cell's residency ended: nothing of its timers outlives it.
     fn forget_cell_timers(&self, origin: &str) {
         self.orphaned_timers.lock().unwrap().remove(origin);
+        self.timer_wakes.lock().unwrap().remove(origin);
         let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
         let before = rehomed.len();
-        rehomed.retain(|_, (cell, _)| cell != origin);
+        rehomed.retain(|_, op| op.origin != origin);
         self.rehomed_timer_count
             .fetch_sub(before - rehomed.len(), Ordering::Relaxed);
+    }
+
+    /// The timer ops of `origin` that were lost with their events, taken for
+    /// the event that runs what is due.
+    fn take_lost_timers(&self, origin: &str) -> Vec<u64> {
+        self.orphaned_timers
+            .lock()
+            .unwrap()
+            .remove(origin)
+            .unwrap_or_default()
+    }
+
+    /// Remember the isolate the running turn belongs to.
+    fn note_slot(&self) {
+        if self.slot.get().is_none() {
+            if let Some(slot) = crate::pool::current_slot() {
+                let _ = self.slot.set(Arc::downgrade(&slot));
+            }
+        }
+    }
+
+    /// Run `origin`'s waiting timers at `at`, in an event of its own, if no
+    /// earlier wake is already set for it. The sleeper holds no claim on the
+    /// isolate and no admission: it neither keeps the object from being
+    /// evicted nor holds a slot, and it ends with the residency
+    /// (`forget_cell_timers`). A turn that cannot say which isolate it is in
+    /// (a test's) sets no wake.
+    fn schedule_timer_wake(self: &Arc<Self>, origin: &str, at: Instant) {
+        if origin.is_empty() {
+            return;
+        }
+        let Some(slot) = self.slot.get().cloned() else {
+            return;
+        };
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut wakes = self.timer_wakes.lock().unwrap();
+            if wakes.get(origin).is_some_and(|wake| wake.at <= at) {
+                return;
+            }
+            // Dropping the earlier wake's sender ends its sleeper.
+            wakes.insert(
+                origin.to_string(),
+                TimerWake {
+                    at,
+                    _cancel: cancel,
+                },
+            );
+        }
+        let state = self.clone();
+        let origin = origin.to_string();
+        crate::asyncrt::spawn(async move {
+            crate::asyncrt::select! {
+                _ = tokio::time::sleep_until(at.into()) => {}
+                _ = &mut cancelled => return,
+            }
+            {
+                let mut wakes = state.timer_wakes.lock().unwrap();
+                if wakes.get(&origin).is_none_or(|wake| wake.at != at) {
+                    return;
+                }
+                wakes.remove(&origin);
+            }
+            crate::runtime::run_timer_wake(slot, origin).await;
+        })
+        .detach();
     }
 
     fn io_context(&self, id: u64) -> Option<Arc<IoContext>> {
@@ -3842,6 +3948,13 @@ impl InFlight {
         !self.timer_ops.is_empty()
     }
 
+    /// Whether every operation this event has is a timer. It then waits for
+    /// the soonest one to end, as for a referenced timer, and needs no look in
+    /// between: nothing else it holds can move it.
+    pub(crate) fn only_timers(&self) -> bool {
+        self.ops == self.timer_ops
+    }
+
     /// Whether an operation can keep this event alive.
     pub(crate) fn has_refed_ops(&self) -> bool {
         self.ops != self.unrefed_ops
@@ -4214,7 +4327,7 @@ impl InFlight {
             }
         }
         for (id, _, lifetime) in handed {
-            if lifetime == asyncrt::OpLifetime::Unrefed {
+            if lifetime.dropped_with_event() {
                 dropped.push(id);
             } else {
                 rejected.push(id);
@@ -4272,7 +4385,9 @@ impl InFlight {
         // An unreferenced op dies with its subscribing event by design: its
         // holder subscribes again in a later event, and rejecting it would
         // settle that holder for good.
-        if lifetime == asyncrt::OpLifetime::Unrefed {
+        if lifetime.dropped_with_event() {
+            self.runtime_state
+                .hand_back_rehomed_timer_ops(std::iter::once(id));
             self.runtime_state.promises.lock().unwrap().remove(&id);
             return;
         }
@@ -4295,7 +4410,9 @@ impl InFlight {
         let handed = self.context.close_handed_ops();
         let found = !handed.is_empty();
         for (id, _, lifetime) in handed {
-            if lifetime == asyncrt::OpLifetime::Unrefed {
+            if lifetime.dropped_with_event() {
+                self.runtime_state
+                    .hand_back_rehomed_timer_ops(std::iter::once(id));
                 self.runtime_state.promises.lock().unwrap().remove(&id);
             } else {
                 resolve_res(tc, id, Err(ENDED_EVENT_OP.to_string()));
@@ -6171,6 +6288,23 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                     .ok_or_else(|| anyhow!("wsClosed threw"))
             })
         }
+        CellJob::TimerWake { scope, reply } => {
+            let lost = actor_runtime_state(tc).take_lost_timers(&scope);
+            start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+                let f = internal_function(tc, "__timerWake")?;
+                let lost: Vec<v8::Local<v8::Value>> = lost
+                    .into_iter()
+                    .map(|op| v8::Number::new(tc, op as f64).into())
+                    .collect();
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::Array::new_with_elements(tc, &lost).into(),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("timerWake threw"))
+            })
+        }
         CellJob::Alarm {
             request_id,
             scope,
@@ -6292,12 +6426,6 @@ fn deliver(
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
     entry.retained_ops.remove(&op);
-    entry
-        .runtime_state
-        .rehomed_timer_ops
-        .lock()
-        .unwrap()
-        .remove(&op);
     entry.timer_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
@@ -10528,39 +10656,55 @@ fn op_timer(
         }
         table.insert(timer_id, cancel_tx);
     }
-    // A timer armed again after its first event ended (the third argument)
-    // runs for whichever event is live, and must not hold that event open
-    // until its deadline. If that event ends first, the timer is lost with it,
-    // so the guard says so and the next live event of the cell arms it again.
-    let rehomed = args.get(2).boolean_value(scope);
-    let origin = rehomed.then(|| args.get(3).to_rust_string_lossy(scope));
+    // An unreferenced timer (the third argument) cannot keep its event alive,
+    // and is dropped with it: an `AbortSignal.timeout`, and a timer armed again
+    // after its first event ended, which runs for whichever event is live. A
+    // Durable Object keeps it past its event (`origin` names the object): if
+    // the event ends first the timer is lost with it, the guard says so, and
+    // the object runs it at its deadline, from a live event if one takes it
+    // sooner. A stateless Worker's timer ends with its request.
+    let unrefed = args.get(2).boolean_value(scope);
+    let origin = args.get(3).to_rust_string_lossy(scope);
+    let tracked = unrefed && !origin.is_empty();
+    let state = actor_runtime_state(scope);
+    if tracked {
+        state.note_slot();
+    }
+    let done = Arc::new(AtomicBool::new(false));
     let guard = TimerGuard {
         timer_id,
-        rehomed: origin
-            .clone()
-            .map(|origin| (origin, actor_runtime_state(scope))),
-        done: false,
+        deadline: Instant::now() + std::time::Duration::from_millis(ms),
+        rehomed: tracked.then(|| (origin.clone(), state.clone())),
+        done: done.clone(),
     };
     let wait = async move {
-        let mut guard = guard;
+        let guard = guard;
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        guard.done = true;
+        guard.done.store(true, Ordering::Release);
         Ok(String::new())
     };
-    let id = if let Some(origin) = origin {
-        let id = asyncrt::enqueue_unrefed(wait);
-        let state = actor_runtime_state(scope);
-        if state
-            .rehomed_timer_ops
-            .lock()
-            .unwrap()
-            .insert(id, (origin, timer_id))
-            .is_none()
-        {
-            state.rehomed_timer_count.fetch_add(1, Ordering::Relaxed);
+    let id = if unrefed {
+        let id = asyncrt::enqueue_unrefed_timer(wait);
+        if tracked {
+            if state
+                .rehomed_timer_ops
+                .lock()
+                .unwrap()
+                .insert(
+                    id,
+                    RehomedTimerOp {
+                        origin,
+                        timer_id,
+                        done,
+                    },
+                )
+                .is_none()
+            {
+                state.rehomed_timer_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         id
     } else {
@@ -10578,25 +10722,29 @@ fn timer_delay_ms(left: f64) -> u64 {
 
 /// What the end of a timer op leaves to do. Its cancel entry is not removed
 /// here, which would take the process-wide table once per timer when an event
-/// ends: the table sweeps closed entries as it grows. One armed
-/// again for a live event also reports, if it is dropped before it fired, that
-/// its op was lost, and to which cell's next live event it goes.
+/// ends: the table sweeps closed entries as it grows. A timer an object keeps
+/// also reports, if its op is dropped before it fired, that the op was lost,
+/// and sets the wake that runs it at its deadline.
 struct TimerGuard {
     timer_id: u64,
+    deadline: Instant,
     rehomed: Option<(String, Arc<ActorRuntimeState>)>,
-    done: bool,
+    done: Arc<AtomicBool>,
 }
 
 impl Drop for TimerGuard {
     fn drop(&mut self) {
-        if let (Some((origin, state)), false) = (self.rehomed.take(), self.done) {
+        if let (Some((origin, state)), false) =
+            (self.rehomed.take(), self.done.load(Ordering::Acquire))
+        {
             state
                 .orphaned_timers
                 .lock()
                 .unwrap()
-                .entry(origin)
+                .entry(origin.clone())
                 .or_default()
                 .push(self.timer_id);
+            state.schedule_timer_wake(&origin, self.deadline);
         }
     }
 }
@@ -10614,17 +10762,36 @@ fn op_timer_now(
     rv.set(v8::Number::new(scope, elapsed.as_secs_f64() * 1000.0).into());
 }
 
-/// The cell the running event belongs to, or the empty string for stateless
-/// code. `__timer_origin()` names where a timer must be armed again if its
-/// event ends first.
+/// The cell an event belongs to, or the empty string for stateless code. A
+/// timer of a cell is kept by it when its event ends first; a stateless
+/// Worker's is not.
+fn timer_origin(context: &IoContext) -> String {
+    #[cfg(test)]
+    if let Some(origin) = TEST_TIMER_ORIGIN.with_borrow(Clone::clone) {
+        return origin;
+    }
+    current_cell_event(context)
+        .map(|frame| frame.storage)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the events of this thread belong to a cell for the timers' sake,
+    /// where a test drives a stateless entry without one.
+    pub(crate) static TEST_TIMER_ORIGIN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `__timer_origin()` names where a timer must be kept if its event ends
+/// first.
 fn op_timer_origin(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let origin = current_reaction_or_untracked_io_context(scope)
-        .and_then(|context| current_cell_event(&context))
-        .map(|frame| frame.storage)
+        .map(|context| timer_origin(&context))
         .unwrap_or_default();
     let origin = v8::String::new(scope, &origin).unwrap();
     rv.set(origin.into());
@@ -10641,8 +10808,10 @@ fn op_timers_forget(
     actor_runtime_state(scope).forget_cell_timers(&origin);
 }
 
-/// `__timers_orphaned(origin, dropped, waiting)`: a timer lost its event before its deadline.
-/// The next turn of a live event of that cell arms it again.
+/// `__timers_orphaned(origin, dropped, waiting, left)`: timers lost their event
+/// before their deadline, `waiting` of the cell's are left, and the earliest of
+/// them is due in `left` milliseconds. A live event of the cell arms them again,
+/// and if none has by then the cell runs them at that time.
 fn op_timers_orphaned(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10659,12 +10828,21 @@ fn op_timers_orphaned(
     }
     // Nothing waits in a cell whose timers were all dropped, so it has no entry.
     if args.get(2).integer_value(scope).unwrap_or(0) > 0 {
-        actor_runtime_state(scope)
+        let state = actor_runtime_state(scope);
+        state
             .orphaned_timers
             .lock()
             .unwrap()
-            .entry(origin)
+            .entry(origin.clone())
             .or_default();
+        let left = args.get(3).number_value(scope).unwrap_or(-1.0);
+        if left >= 0.0 {
+            state.note_slot();
+            state.schedule_timer_wake(
+                &origin,
+                Instant::now() + std::time::Duration::from_millis(timer_delay_ms(left)),
+            );
+        }
     }
 }
 
@@ -10684,9 +10862,7 @@ fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
     {
         return;
     }
-    let origin = current_cell_event(&entry.context)
-        .map(|frame| frame.storage)
-        .unwrap_or_default();
+    let origin = timer_origin(&entry.context);
     let Some(lost) = entry
         .runtime_state
         .orphaned_timers
@@ -10696,6 +10872,14 @@ fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
     else {
         return;
     };
+    // They run for this event now, and a wake of the cell's own is not needed
+    // unless this event ends first, which sets it again.
+    entry
+        .runtime_state
+        .timer_wakes
+        .lock()
+        .unwrap()
+        .remove(&origin);
     let Ok(function) = internal_function(tc, "__rehomeTimers") else {
         return;
     };
