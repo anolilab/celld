@@ -4930,16 +4930,17 @@ mod recycle_tests {
     }
 
     /// Each statement of a `sql_exec` batch has its own bound. Each statement
-    /// here is inside it (a 200 ms prepare against 300 ms); together they are
-    /// not.
+    /// here is well inside it (a 600 ms prepare against 1700 ms, a gap that a
+    /// paused or loaded process does not close); together they are not (1800
+    /// ms), and a delay only makes the total longer.
     #[test]
     fn a_sql_exec_batch_has_a_bound_per_statement() {
         let cells = Cells::default();
         let _installed = cells.install();
         let dir = tempfile::tempdir().unwrap();
-        limit(Some(300), None);
+        limit(Some(1700), None);
         open_in(&dir, "cell.sqlite", "batch-bound");
-        slow_prepare("typeof", std::time::Duration::from_millis(200));
+        slow_prepare("typeof", std::time::Duration::from_millis(600));
         let batch = format!("{SLOW_TO_PREPARE}; {SLOW_TO_PREPARE}; {SLOW_TO_PREPARE};");
         sql_exec("batch-bound", &batch, &[]).expect("a statement within its bound was interrupted");
         close("batch-bound");
