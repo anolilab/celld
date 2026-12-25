@@ -890,6 +890,54 @@ fn loss_record(
     })
 }
 
+/// Fold the rows one member returned into what recovery gathers: its marks
+/// into `granted_marks`, its rows into `gathered`, by cell. A row that names no
+/// cell is never made into a key: it is set aside, listed in `left_out` with
+/// the member, and the rest of the member's rows are gathered.
+fn gather_member_rows(
+    member: &str,
+    rows: Vec<Entry>,
+    gathered: &mut BTreeMap<(String, u64, u64), Vec<u8>>,
+    granted_marks: &mut BTreeSet<String>,
+    left_out: &mut Vec<(String, SetAside)>,
+) {
+    let (usable, aside) = split_set_aside(rows);
+    left_out.extend(aside.into_iter().map(|row| (member.to_string(), row)));
+    for entry in usable {
+        if entry.is_mark() {
+            granted_marks.insert(entry.cell);
+            continue;
+        }
+        gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
+    }
+}
+
+/// Write the record of the rows recovery of `dead`'s `epoch` set aside, beside
+/// the log record and next to its loss records. It is no session data: the
+/// scans that find a surviving session and the garbage collections read only
+/// the `bundle/` and `recovered/` keys under a session.
+async fn write_set_aside_record(
+    bucket: &Bucket,
+    dead: &str,
+    epoch: u64,
+    recorded_by: &str,
+    left_out: &[(String, SetAside)],
+) -> anyhow::Result<()> {
+    bucket
+        .put(
+            &format!("log/{dead}.e{epoch}.set-aside.json"),
+            serde_json::to_vec(&set_aside_record(
+                dead,
+                epoch,
+                crate::ownership_store::now_ms(),
+                recorded_by,
+                left_out,
+            ))?,
+        )
+        .await?;
+    Ok(())
+}
+
 /// The record of rows recovery set aside because they name no cell: which
 /// member returned each, and enough of it to find it. The names are escaped
 /// and cut short, and the rows' bytes are not kept.
@@ -906,7 +954,7 @@ fn set_aside_record(
         "recorded_at_ms": recorded_at_ms,
         "recorded_by": recorded_by,
         "note": "rows that name no cell were returned by a member and left out of this \
-                 recovery; every other row was applied",
+                 recovery; recovery applies every other row",
         "rows": left_out
             .iter()
             .map(|(member, row)| serde_json::json!({
@@ -6750,45 +6798,13 @@ impl NodeLogManager {
                         "recovery discarded rows of a fragment other than the one it is recovering"
                     );
                 }
-                // A row that names no cell is never made into a key: it is set
-                // aside, and the rest of the member's rows are gathered.
-                let (usable, aside) = split_set_aside(fate.entries);
-                for row in aside {
-                    left_out.push((member.to_string(), row));
-                }
-                for entry in usable {
-                    if entry.is_mark() {
-                        granted_marks.insert(entry.cell);
-                        continue;
-                    }
-                    gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
-                }
-            }
-            // Those rows are acknowledged writes that this recovery cannot
-            // apply. The seal goes ahead with every other row, but it is not
-            // a clean one: a permanent record beside the log record lists
-            // what was left out, as the loss record does for a lost witness.
-            if !left_out.is_empty() {
-                error!(
-                    dead,
-                    epoch = record.epoch,
-                    rows = left_out.len(),
-                    "recovery sealed this log without {} row(s) that name no cell; \
-                     they are listed in its set-aside record",
-                    left_out.len()
+                gather_member_rows(
+                    member,
+                    fate.entries,
+                    &mut gathered,
+                    &mut granted_marks,
+                    &mut left_out,
                 );
-                self.bucket
-                    .put(
-                        &format!("log/{dead}.e{}.set-aside.json", record.epoch),
-                        serde_json::to_vec(&set_aside_record(
-                            dead,
-                            record.epoch,
-                            now,
-                            &self.node,
-                            &left_out,
-                        ))?,
-                    )
-                    .await?;
             }
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
@@ -6834,6 +6850,25 @@ impl NodeLogManager {
                     "declared bounded loss: no complete true witness for an active log; \
                      recovery record written"
                 );
+            }
+            // Those rows are acknowledged writes that this recovery cannot
+            // apply. The seal goes ahead with every other row, but it is not
+            // a clean one: a permanent record beside the log record lists
+            // what was left out, as the loss record does for a lost witness.
+            // It is written only once the pass is past the checks that can
+            // refuse to seal, so a pass that refuses leaves no record of a
+            // seal that did not happen.
+            if !left_out.is_empty() {
+                error!(
+                    dead,
+                    epoch = record.epoch,
+                    rows = left_out.len(),
+                    "recovery will seal this log without {} row(s) that name no cell; \
+                     they are listed in its set-aside record",
+                    left_out.len()
+                );
+                write_set_aside_record(&self.bucket, dead, record.epoch, &self.node, &left_out)
+                    .await?;
             }
             // The dead leader's un-drained bundles are bucket-durable
             // coverage that recovery folds into the per-cell prefixes —
@@ -10134,6 +10169,87 @@ mod boot_addr_recovery_tests {
         assert!(fate.undecided(false, true, false));
     }
 
+    /// A member whose tail holds [good, bad, good] is still a complete witness,
+    /// and recovery gathers the two good rows and sets the bad one aside.
+    #[test]
+    fn a_member_tail_with_one_bad_row_is_a_witness_and_its_other_rows_are_gathered() {
+        let bad = |seq: u64| Entry {
+            cell: "../evil".into(),
+            ..entry(seq)
+        };
+        let transport = Script::new()
+            .on("m:1", SEAL, seal(0, 3, EPOCH))
+            .on(
+                "m:1",
+                TAIL,
+                tail(0, 3, true, EPOCH, vec![entry(1), bad(2), entry(3)]),
+            )
+            .transport();
+        let fate = probe_all(&transport, &candidates(&["m:1"], false));
+        assert!(fate.witness, "the member's tail still covers its range");
+        assert!(!fate.undecided(false, true, false));
+        let mut gathered = BTreeMap::new();
+        let mut marks = BTreeSet::new();
+        let mut left_out = Vec::new();
+        gather_member_rows("m", fate.entries, &mut gathered, &mut marks, &mut left_out);
+        let keys: Vec<_> = gathered.keys().cloned().collect();
+        assert_eq!(
+            keys,
+            [("c".to_string(), 1, 1), ("c".to_string(), 1, 3)],
+            "the two good rows land, and nothing is keyed by the bad name"
+        );
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].0, "m");
+        assert_eq!(left_out[0].1.seq, 2);
+    }
+
+    /// The record lands beside the log record, and neither a scan for a
+    /// surviving session nor a garbage collection reads it.
+    #[test]
+    fn the_set_aside_record_is_no_session_data_and_is_not_collected() {
+        run_store(async {
+            let (_dir, bucket) = store();
+            let (_, aside) = split_set_aside(vec![Entry {
+                cell: "../evil".into(),
+                ..entry(2)
+            }]);
+            write_set_aside_record(
+                &bucket,
+                "dead/gen1",
+                7,
+                "node-b",
+                &[("m".to_string(), aside[0].clone())],
+            )
+            .await
+            .unwrap();
+            let (bytes, _) = bucket
+                .get("log/dead/gen1.e7.set-aside.json")
+                .await
+                .unwrap()
+                .expect("the record is written");
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["rows"][0]["seq"], 2);
+            assert!(surviving_objects(&bucket, "dead").await.unwrap().is_empty());
+            seal_absent_log(&bucket, "dead").await.unwrap();
+            assert!(
+                bucket
+                    .get("log/dead/gen1.loss.json")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no session data survives, so no loss is declared"
+            );
+            assert!(
+                bucket
+                    .get("log/dead/gen1.e7.set-aside.json")
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "sealing leaves the record"
+            );
+        });
+    }
+
     #[test]
     fn an_incomplete_fragment_at_every_address_is_conclusive() {
         let transport = Script::new()
@@ -10741,6 +10857,94 @@ mod fragment_gc_tests {
         for seq in 1..=end {
             std::fs::write(dir.join(format!("{seq}.entry")), b"x").unwrap();
         }
+    }
+
+    /// Three acknowledged rows on a follower's disk, the middle one under a
+    /// name that is no cell, written as a release without the check could have.
+    fn three_rows_with_one_bad() -> Vec<Entry> {
+        let row = |seq: u64, cell: &str| Entry {
+            seq,
+            cell: cell.to_string(),
+            cell_epoch: 1,
+            txid: seq,
+            bytes: vec![seq as u8],
+        };
+        vec![row(1, "C:one"), row(2, "../evil"), row(3, "C:three")]
+    }
+
+    fn follower_state(end: u64) -> FollowerState {
+        FollowerState {
+            fragment_epoch: 6,
+            base: 0,
+            end,
+            sealed_to: end,
+        }
+    }
+
+    fn assert_tail_keeps_every_row(tail: &TailResp) {
+        assert!(
+            tail.range.complete,
+            "one bad row must not make the tail incomplete"
+        );
+        assert_eq!(
+            tail.entries.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn a_follower_tail_reads_a_batch_file_with_one_bad_row_whole() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FollowerStore::new(dir.path(), None, "f1");
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            std::fs::create_dir_all(&fragment).unwrap();
+            let state = follower_state(3);
+            std::fs::write(
+                fragment.join("state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                fragment.join("1-3.batch"),
+                encode_committed_batch(state, &three_rows_with_one_bad()),
+            )
+            .unwrap();
+            let tail = store
+                .tail(&TailReq {
+                    leader: "dead/gen2".to_string(),
+                })
+                .await
+                .unwrap();
+            assert_tail_keeps_every_row(&tail);
+        });
+    }
+
+    #[test]
+    fn a_follower_tail_reads_entry_files_with_one_bad_row_whole() {
+        crate::asyncrt::install_test_host_runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FollowerStore::new(dir.path(), None, "f1");
+            let fragment = dir.path().join("peerlog/dead/gen2");
+            std::fs::create_dir_all(&fragment).unwrap();
+            std::fs::write(
+                fragment.join("state.json"),
+                serde_json::to_vec(&follower_state(3)).unwrap(),
+            )
+            .unwrap();
+            for row in three_rows_with_one_bad() {
+                let mut bytes = Vec::new();
+                encode_entry(&row, &mut bytes);
+                std::fs::write(fragment.join(format!("{}.entry", row.seq)), bytes).unwrap();
+            }
+            let tail = store
+                .tail(&TailReq {
+                    leader: "dead/gen2".to_string(),
+                })
+                .await
+                .unwrap();
+            assert_tail_keeps_every_row(&tail);
+        });
     }
 
     fn entries(dir: &std::path::Path) -> usize {
