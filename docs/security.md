@@ -587,10 +587,13 @@ write the same name itself. celld checks the target on the host:
   Durable Object stub stands for, are read through primitives it captured at
   start-up, so a script that replaces `WeakMap.prototype.get`, `set` or `has`
   does not receive them.
-- A call that names a loaded Worker by id reaches only a Worker that the
-  calling isolate loaded; any other number is an unknown Worker. The assets
-  binding serves the script's own assets, and a Queue dispatch leaves the cell
-  of the queue it names.
+- A call that names a loaded Worker by id, including the Worker that runs a
+  facet, reaches only a Worker that the calling isolate loaded; any other
+  number is an unknown Worker. The assets binding serves the script's own
+  assets, and a Queue dispatch leaves the cell of the queue it names.
+- The id of a call that an `AbortSignal` can cancel, and of a timer, belongs to
+  the isolate that made it: another isolate's cancel leaves the call running,
+  and an id another isolate has armed cannot be armed again.
 
 ### Upgrading: declared services and buckets
 
@@ -641,7 +644,9 @@ and the reply are read as they are, and recovery sets that row aside. It logs an
 error, counts the row, builds no path or key from the name, and applies every
 other row. The seal goes ahead, but it is not reported as one that left nothing
 out: a permanent record, `log/<leader>.e<epoch>.set-aside.json`, lists each row
-that was set aside and the member that returned it.
+that was set aside and the member or bundle that returned it. Rows of a retained
+bundle are held to the same check; a bundle that carries such a row is kept, not
+collected. The count is the metric `celld_log_rows_set_aside_total`.
 
 ## Cell ownership
 
