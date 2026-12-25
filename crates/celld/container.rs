@@ -2857,9 +2857,17 @@ fn processes() -> &'static Mutex<HashMap<u64, Arc<ExecProcess>>> {
     PROCESSES.get_or_init(Default::default)
 }
 
+/// A process id: random and below 2^53, so a number a caller holds names no
+/// process but its own.
 fn next_exec_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("secure random generation");
+        let id = u64::from_le_bytes(bytes) & ((1 << 53) - 1);
+        if id != 0 && !processes().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
 }
 
 pub fn process(id: u64) -> Option<Arc<ExecProcess>> {

@@ -277,6 +277,12 @@ class CelldBodyStream extends ReadableStream {
     return super._cancel(reason);
   }
 }
+// The host stream behind a body stream, kept where no script can write it: a
+// property of the stream would be one a script could set to name another
+// stream. Only a stream this constructor made has an entry.
+const __hostStreamIds = new WeakMap();
+const __hostStreamId = (stream) => __weakGet(__hostStreamIds, stream);
+__celld.__hostStreamId = __hostStreamId;
 class CelldHttpBodyStream extends ReadableStream {
   constructor(streamId) {
     const id = Number(streamId);
@@ -290,14 +296,14 @@ class CelldHttpBodyStream extends ReadableStream {
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
-    this.__celldStreamId = id;
+    __weakSet(__hostStreamIds, this, id);
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
     this._locked = true;
     this._disturbed = true;
     const [left, right] = JSON.parse(
-      __http_stream_tee(this.__celldStreamId),
+      __http_stream_tee(__hostStreamId(this)),
     );
     return [
       new CelldHttpBodyStream(left),
@@ -695,7 +701,7 @@ const __subrequestBody = async (req, absent = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
-  const streamId = req.body?.__celldStreamId;
+  const streamId = __hostStreamId(req.body);
   if (streamId === undefined) {
     req.bodyUsed = true;
     return { body: await req._consume(), streamId: undefined };
@@ -6030,9 +6036,7 @@ class DurableObjectNamespace {
         // local cell and collects it only to sign a cross-node frame. A held
         // body -- or a stream with no host id -- crosses as its bytes.
         const bodyStreamId =
-          req._bodyBytes === null && req.body && req.body.__celldStreamId !== undefined
-            ? req.body.__celldStreamId
-            : undefined;
+          req._bodyBytes === null ? __hostStreamId(req.body) : undefined;
         const body_ = bodyStreamId !== undefined
           ? new Uint8Array()
           : req._bodyBytes === null
@@ -12982,9 +12986,9 @@ __celld.__readResponse = (r) => {
     }
   }
   const bodyStreamId = r._bodyBytes === null
-    ? typeof r.body?.__celldStreamId === "number" &&
+    ? typeof __hostStreamId(r.body) === "number" &&
         !r.__celldRequestControllers
-      ? r.body.__celldStreamId
+      ? __hostStreamId(r.body)
       : __bridgeResponseStream(
         r.body,
         r.__celldRequestControllers,
