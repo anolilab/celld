@@ -340,8 +340,10 @@ async fn read_record(
     record: OwnerRecord,
     form: crate::ownership_store::OwnerForm,
 ) -> Result<OwnerRecord, Failure> {
-    // A birth-form record of this process's own session: the session granted the id
-    // before it wrote the record, so its chunk is the trace of the claim.
+    // A birth-form record of this process's own session. Its grant follows the
+    // record and is proven before the cell acts (`after_first_record`), so the
+    // chunk is the trace of the claim, and the claim over it needs no marker. A
+    // record of another session is judged by its chunk in `judge_tagged`.
     if form.birth
         && crate::session::current().is_some_and(|session| Some(session.tag()) == record.by)
     {

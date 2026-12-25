@@ -2791,6 +2791,11 @@ async fn a_birth_form_record_without_a_grant_is_refused_over_a_lost_claim() {
 /// hole. Nothing evicts, restarts or recovers. A reader Y then asks for the cell
 /// while Z still serves it. The test reports who ran the cell, at which epoch,
 /// what each node answered, and for how long.
+/// How long the watch of a lost claim goes on after the event that ends it: longer
+/// than the hold of a refused cell (10 s), so a second node that refuses is seen
+/// asking again after the hold, not only inside it.
+const WATCH_PAST_HOLD_MS: u128 = 15_000;
+
 struct Arm {
     /// The mode of S, the reader and the spare node.
     others: &'static str,
@@ -2966,11 +2971,17 @@ async fn lost_claim_run(arm: &Arm) -> Option<LostClaim> {
                 .unwrap()
                 .expect("the late create-only write applies");
         }
-        let ltx_at_late_write = fleet.keys(&ltx_prefix).await.len();
+        // The claim marker is under the prefix from the claim on, and is no LTX.
+        let ltx_keys = |keys: Vec<String>| -> Vec<String> {
+            keys.into_iter()
+                .filter(|key| !key.ends_with("/ltx/claim.json"))
+                .collect()
+        };
+        let ltx_at_late_write = ltx_keys(fleet.keys(&ltx_prefix).await).len();
         // Nothing respawns. Z and the reader are asked every half second and every
-        // answer is kept, errors too. The watch ends 10 s after the first object
-        // appears under the cell, or 10 s after a node that answered stops, or at
-        // the limit.
+        // answer is kept, errors too. The watch ends `WATCH_PAST_HOLD_MS` after the
+        // first LTX appears under the cell (the marker is not LTX), or after a node
+        // that answered stops, or at the limit.
         let mut answers = Vec::new();
         let mut first_ltx_ms = None;
         let mut stopped: Option<(usize, u128)> = None;
@@ -3001,13 +3012,13 @@ async fn lost_claim_run(arm: &Arm) -> Option<LostClaim> {
                 }
                 if answered[node] && errors[node] == 6 && stopped.is_none() {
                     stopped = Some((node, began.elapsed().as_millis()));
-                    end_at = Some(began.elapsed().as_millis() + 10_000);
+                    end_at = Some(began.elapsed().as_millis() + WATCH_PAST_HOLD_MS);
                 }
                 answers.push((began.elapsed().as_millis(), node, answer));
             }
-            if first_ltx_ms.is_none() && !fleet.keys(&ltx_prefix).await.is_empty() {
+            if first_ltx_ms.is_none() && !ltx_keys(fleet.keys(&ltx_prefix).await).is_empty() {
                 first_ltx_ms = Some(began.elapsed().as_millis());
-                end_at.get_or_insert(began.elapsed().as_millis() + 10_000);
+                end_at.get_or_insert(began.elapsed().as_millis() + WATCH_PAST_HOLD_MS);
             }
             if end_at.is_some_and(|end| began.elapsed().as_millis() > end) {
                 break;
@@ -3016,7 +3027,7 @@ async fn lost_claim_run(arm: &Arm) -> Option<LostClaim> {
         }
         let record = fleet.object(&record_key).await.unwrap_or(Value::Null);
         let mut ltx_at_end = std::collections::BTreeMap::new();
-        for key in fleet.keys(&ltx_prefix).await {
+        for key in ltx_keys(fleet.keys(&ltx_prefix).await) {
             let dir = key[ltx_prefix.len()..]
                 .split('/')
                 .next()

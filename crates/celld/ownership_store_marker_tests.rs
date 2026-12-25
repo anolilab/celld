@@ -1,7 +1,7 @@
-//! The claim marker on the reader side, against a store that counts its
-//! requests: what a claim reads and writes over a record that names the two new
-//! fields, what the listing answers, and that a claim over a record that names
-//! neither sends the requests it always did.
+//! The claim marker, against a store that counts its requests and can fail them:
+//! what a first claim writes and in which order, what a claim reads and writes
+//! over a record that names the two fields or neither, what the listing answers,
+//! the crash points of a claim, and what the birth-form guard does with a marker.
 
 // The tests edit objects from the outside, so they are not part of the
 // execution boundary that the disallowed-methods policy protects.
@@ -38,10 +38,16 @@ struct Shaped {
     /// The next write of a key that ends so fails, applied or not.
     fail_put: std::sync::Mutex<Vec<String>>,
     put_applies_then_fails: std::sync::atomic::AtomicBool,
+    /// The next write of a key that ends so is answered "exists" and not applied:
+    /// a conflict that leaves nothing behind.
+    reject_put: std::sync::Mutex<Vec<String>>,
     /// Names that listings handed out.
     pulled: Arc<std::sync::atomic::AtomicUsize>,
     /// An object written every time a listing under `.../ltx` starts.
     churn: std::sync::Mutex<Option<(String, String)>>,
+    /// An object written once, when the first listing under `.../ltx` starts, as
+    /// a write that lands late does.
+    late: std::sync::Mutex<Option<(String, String)>>,
 }
 
 impl std::fmt::Display for Shaped {
@@ -79,6 +85,12 @@ impl object_store::ObjectStore for Shaped {
         payload: object_store::PutPayload,
         options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        if take_match(&self.reject_put, location) {
+            return Err(object_store::Error::AlreadyExists {
+                path: location.to_string(),
+                source: "conflict that left nothing".into(),
+            });
+        }
         if take_match(&self.fail_put, location) {
             if self.put_applies_then_fails.load(SeqCst) {
                 self.inner.put_opts(location, payload, options).await?;
@@ -123,10 +135,15 @@ impl object_store::ObjectStore for Shaped {
         use object_store::ObjectStoreExt as _;
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
-        let churn = prefix
+        let listing_ltx = prefix
             .as_ref()
-            .filter(|prefix| prefix.as_ref().ends_with("/ltx"))
-            .and_then(|_| self.churn.lock().unwrap().clone());
+            .is_some_and(|prefix| prefix.as_ref().ends_with("/ltx"));
+        let churn = listing_ltx
+            .then(|| {
+                let late = self.late.lock().unwrap().take();
+                late.or_else(|| self.churn.lock().unwrap().clone())
+            })
+            .flatten();
         // The names are counted where the caller pulls them.
         let pulled = self.pulled.clone();
         futures_util::stream::once(async move {
@@ -181,9 +198,11 @@ fn rig_at(prefix: &str) -> Rig {
         inner: counting.clone(),
         fail_get: Default::default(),
         fail_put: Default::default(),
+        reject_put: Default::default(),
         put_applies_then_fails: Default::default(),
         pulled: Default::default(),
         churn: Default::default(),
+        late: Default::default(),
     });
     let local =
         Arc::new(crate::local_store::LocalStore::open(dir.path().join("db.sqlite")).unwrap());
@@ -906,6 +925,96 @@ async fn a_marker_write_that_lands_after_a_takeover_finds_its_own_marker() {
     assert_eq!(late.unwrap(), MarkerCheck::Proven);
 }
 
+// ---- a backfill that fails ----
+
+/// A healthy cell that an older binary left must not stop serving because only the
+/// marker's write fails: the claim goes on without `marked`, once logged and
+/// counted, and the next claim tries again.
+#[tokio::test]
+async fn a_backfill_that_fails_lets_the_claim_go_on_without_marked_and_is_tried_again() {
+    let before = backfill_failed();
+    let rig = rig();
+    rig.record(r#"{"node":"node-b","epoch":3}"#).await;
+    let node = rig.node(MINE);
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    rig.shaped
+        .fail_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    let outcome = bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 4)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Applied), "the cell goes on");
+    assert_eq!(
+        rig.record_text().await,
+        serde_json::json!({"node": MINE, "epoch": 4}),
+        "neither field: the next claim backfills"
+    );
+    assert!(rig.marker_nonce().await.is_none());
+    // The counter is the process's, which other tests move too.
+    assert!(backfill_failed() > before, "counted");
+
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.record_text().await["marked"],
+        true,
+        "tried again, and written"
+    );
+    assert!(rig.marker_nonce().await.is_some());
+}
+
+fn backfill_failed() -> u64 {
+    crate::storage_counters::to_json()["claim_marker"]["backfill_failed"]
+        .as_u64()
+        .unwrap()
+}
+
+/// A write of the marker that is rejected and leaves nothing says nothing. A
+/// backfill does not write `marked` on it, and a first claim treats it as an error
+/// to try again, not as a loss: it holds nothing and refuses nothing.
+#[tokio::test]
+async fn a_rejection_that_leaves_no_marker_is_neither_proof_nor_loss() {
+    let rig = rig();
+    rig.record(r#"{"node":"node-b","epoch":3}"#).await;
+    let node = rig.node(MINE);
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    rig.shaped
+        .reject_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    bucket_of(&node)
+        .cas_owner(CELL, CasGuard::Match(record.etag), 4)
+        .await
+        .unwrap();
+    assert!(
+        rig.record_text().await.get("marked").is_none(),
+        "no marker was found, so nothing is marked"
+    );
+
+    let rig = self::rig();
+    let node = rig.node(MINE);
+    assert!(node.read_owner_for_claim(CELL).await.unwrap().is_none());
+    rig.shaped
+        .reject_put
+        .lock()
+        .unwrap()
+        .push("ltx/claim.json".into());
+    let claim = bucket_of(&node).cas_owner(CELL, CasGuard::Absent, 1).await;
+    assert!(claim.is_err(), "the claim fails and is tried again");
+    assert!(!bucket_of(&node).lost_record_held(CELL, crate::asyncrt::mono_ms()));
+    // The read that settles it finishes the marker with the record's nonce.
+    let record = node.read_owner_for_claim(CELL).await.unwrap().unwrap();
+    assert_eq!(record.node.as_deref(), Some(MINE));
+    assert!(rig.marker_nonce().await.is_some());
+}
+
 // ---- the records kept for the claim that follows a read ----
 
 #[test]
@@ -916,6 +1025,7 @@ fn the_records_kept_for_a_claim_are_bounded_by_age_and_by_count() {
         marks: Marks::default(),
         confirmed: false,
         proven: false,
+        birth: false,
         read_ms,
     };
     let kept = SeenRecords::default();
@@ -1183,6 +1293,148 @@ mod birth_guard {
             Verdict::Refuse("a birth-form record over a claimed cell"),
             "the line that docs/guarantees.md quotes"
         );
+    }
+
+    /// The birth-form record of S in the store, as the claim path read it, with the
+    /// scope, the session and the record.
+    async fn read_birth(rig: &Rig, tag: u8) -> (Session, String, OwnerRecord, OwnerForm) {
+        let (session, scope) = sealed(rig, tag).await;
+        let own = format!(
+            r#"{{"node":"{THEIRS}","epoch":1,"by":"{}","birth":true}}"#,
+            session.tag()
+        );
+        let etag = put_at(rig, &scope, "own.json", &own).await;
+        let (record, form) = birth_record(&session, &etag);
+        (session, scope, record, form)
+    }
+
+    /// An ungranted birth-form record is replaced as a first claim is: the record
+    /// first, with a nonce, and the marker after it. Before, the marker was written
+    /// first, and a failed write of the record left a marker beside a birth-form
+    /// record that nothing replaced, which every claimer then refused for ever.
+    #[tokio::test]
+    async fn the_claim_over_an_ungranted_birth_record_writes_the_record_before_the_marker() {
+        let rig = rig();
+        let (_session, scope, record, form) = read_birth(&rig, 0xd1).await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        bucket.note_record_read(&scope, &record, &form, false);
+        rig.reset();
+        let outcome = bucket
+            .cas_owner(&scope, CasGuard::Match(record.etag.clone()), 2)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CasOutcome::Applied));
+        assert_eq!(
+            rig.keys(),
+            [
+                format!("cells/{scope}/own.json"),
+                format!("cells/{scope}/ltx/claim.json")
+            ],
+            "the record, then the marker"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&rig.text(&format!("cells/{scope}/own.json")).await.unwrap())
+                .unwrap();
+        let marker: serde_json::Value = serde_json::from_str(
+            &rig.text(&format!("cells/{scope}/ltx/claim.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["claim"], marker["nonce"], "{body}");
+        assert!(body.get("marked").is_none() && body.get("birth").is_none());
+    }
+
+    /// The write of the record fails: no marker is left behind, so the cell is
+    /// neither refused nor claimed, and the next claim replaces the record.
+    #[tokio::test]
+    async fn a_failed_write_of_the_record_over_an_ungranted_birth_record_leaves_no_marker() {
+        let rig = rig();
+        let (_session, scope, record, form) = read_birth(&rig, 0xd2).await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        bucket.note_record_read(&scope, &record, &form, false);
+        rig.shaped.fail_put.lock().unwrap().push("own.json".into());
+        let claim = bucket
+            .cas_owner(&scope, CasGuard::Match(record.etag.clone()), 2)
+            .await;
+        assert!(claim.is_err());
+        assert!(
+            rig.text(&format!("cells/{scope}/ltx/claim.json"))
+                .await
+                .is_none(),
+            "a marker beside a record that nothing replaced"
+        );
+        assert_eq!(
+            bucket.ltx_listing(&scope).await.unwrap(),
+            Listing::Empty,
+            "nothing for the guard to refuse over"
+        );
+    }
+
+    /// With a first-form plan the taken entry is the trace: neither field, no
+    /// marker.
+    #[tokio::test]
+    async fn a_first_form_claim_over_an_ungranted_birth_record_writes_neither_field() {
+        let rig = rig();
+        let (session, scope, record, form) = read_birth(&rig, 0xd3).await;
+        let node = rig.node(MINE);
+        let bucket = bucket_of(&node);
+        bucket.note_record_read(&scope, &record, &form, false);
+        bucket.k5.set(
+            &scope,
+            crate::session_reader::K5Plan {
+                nonce: "p1".into(),
+                over: Vec::new(),
+                tag: session.tag(),
+                counter: 0,
+                etag: Some(record.etag.clone()),
+            },
+        );
+        rig.reset();
+        let outcome = bucket
+            .cas_owner(&scope, CasGuard::Match(record.etag.clone()), 2)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CasOutcome::Applied));
+        let body: serde_json::Value =
+            serde_json::from_str(&rig.text(&format!("cells/{scope}/own.json")).await.unwrap())
+                .unwrap();
+        assert_eq!(body["nonce"], "p1");
+        assert!(
+            body.get("claim").is_none() && body.get("marked").is_none(),
+            "{body}"
+        );
+        assert!(
+            rig.text(&format!("cells/{scope}/ltx/claim.json"))
+                .await
+                .is_none(),
+            "the taken entry is the trace"
+        );
+    }
+
+    /// The record that the second read finds is judged as the first one is. A cell
+    /// with a marker and no record, and a birth-form record that lands late over
+    /// the lost claim: the node refuses, and does not claim it at epoch 2.
+    #[tokio::test]
+    async fn a_late_birth_record_found_by_the_second_read_is_refused() {
+        let rig = rig();
+        let (session, scope) = sealed(&rig, 0xd4).await;
+        put_at(&rig, &scope, "ltx/claim.json", r#"{"v":1,"nonce":"n1"}"#).await;
+        let own = format!(
+            r#"{{"node":"{THEIRS}","epoch":1,"by":"{}","birth":true}}"#,
+            session.tag()
+        );
+        // The record lands when the node lists the prefix, after its first read.
+        *rig.shaped.late.lock().unwrap() = Some((format!("cells/{scope}/own.json"), own));
+        let node = rig.node(MINE);
+        assert_eq!(
+            node.read_owner_for_claim(&scope).await.unwrap_err(),
+            Failure::Definite,
+            "judged as a birth-form record over a claimed cell"
+        );
+        assert!(bucket_of(&node).lost_record_held(&scope, crate::asyncrt::mono_ms()));
     }
 
     /// A record that changes at every listing is judged again twice and then fails
