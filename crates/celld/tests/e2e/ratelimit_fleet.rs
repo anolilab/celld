@@ -11,7 +11,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,10 @@ use celld::bucket::Bucket;
 use futures_util::FutureExt as _;
 use serde_json::Value;
 
-use super::harness::{client, fixture_dir, run_id, signal_group, until_next_window, wait_until};
+use super::harness::{
+    client, fixture_dir, fleet_permit, free_port, run_id, signal_group, until_next_window,
+    wait_fleet_node_ready,
+};
 
 const CELLD: &str = env!("CARGO_BIN_EXE_celld");
 const TOKEN: &str = "ratelimit-fleet-token";
@@ -32,6 +35,7 @@ fn region() -> String {
 struct Node {
     child: Child,
     public: String,
+    home: PathBuf,
 }
 
 impl Node {
@@ -60,24 +64,12 @@ impl Node {
         Node {
             child,
             public: format!("http://127.0.0.1:{public}"),
+            home,
         }
     }
 
     async fn wait_ready(&self, client: &reqwest::Client) {
-        wait_until(
-            &format!("the node at {} to be ready", self.public),
-            Duration::from_secs(120),
-            || async {
-                for path in ["/.well-known/celld/health", "/__ready"] {
-                    let response = client.get(format!("{}{path}", self.public)).send().await;
-                    if !response.is_ok_and(|response| response.status().is_success()) {
-                        return None;
-                    }
-                }
-                Some(())
-            },
-        )
-        .await;
+        wait_fleet_node_ready(client, &self.public, &self.home, Duration::from_secs(120)).await;
     }
 }
 
@@ -94,14 +86,6 @@ impl Drop for Node {
         signal_group(self.child.id(), "KILL");
         let _ = self.child.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("read the local address")
-        .port()
 }
 
 async fn limit(client: &reqwest::Client, node: &Node, binding: &str, key: &str) -> bool {
@@ -124,6 +108,7 @@ async fn two_nodes_share_one_counter() {
         eprintln!("skipped: CELLD_STORE_CONTRACT_BUCKET is not set");
         return;
     };
+    let _fleet = fleet_permit().await;
     let endpoint = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
     // A prefix of its own, so a run starts with no cells from an earlier one.
     let run = run_id("ratelimit");

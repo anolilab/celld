@@ -470,6 +470,12 @@ pub(crate) mod testing {
         /// Segment writes wait for a permit, when set. A permit is consumed by
         /// the write that takes it.
         pub segment_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Reads wait for a permit, when set, as on a bucket that answers
+        /// slowly. A permit is consumed by the read that takes it.
+        pub get_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// Reads that reached `get_gate` and are waiting there or were let
+        /// through.
+        pub gated_gets: AtomicUsize,
         /// Refuse the next conditional write of a head, as a lost race does.
         pub refuse_head_update: AtomicBool,
         /// Apply the next conditional write of a head and then refuse it, as a
@@ -653,6 +659,11 @@ pub(crate) mod testing {
             }
             self.touch(location.as_ref());
             self.note_born(location.as_ref());
+            let gate = self.get_gate.lock().unwrap().clone();
+            if let Some(gate) = gate.filter(|_| !options.head) {
+                self.gated_gets.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("the gate stays open").forget();
+            }
             let swap = {
                 let mut pending = self.swap_on_first_get.lock().unwrap();
                 match pending.as_ref() {
