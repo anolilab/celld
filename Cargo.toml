@@ -166,6 +166,7 @@ tokio-util = { version = "0.7", features = ["io", "time"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-ident = "1"
 url = "2"
 urlpattern = "=0.4.2"
 # Shared isolates need v8::Locker and Send Globals:

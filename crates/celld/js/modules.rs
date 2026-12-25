@@ -292,11 +292,12 @@ fn import_clause_names(clause: &str) -> (Vec<String>, String) {
                 };
                 rest = skip_trivia(after);
                 // `name as local`; `as` is itself a name when nothing follows it
-                if let Some((word, after_as)) = identifier(rest) {
-                    if word == "as" {
-                        rest = after_as;
-                        if let Some((_, after_local)) = identifier(skip_trivia(rest)) {
-                            rest = after_local;
+                // (`as` spelled with an escape is not the keyword.)
+                if let Some(word) = identifier(rest) {
+                    if word.text == "as" && !word.escaped {
+                        rest = word.after;
+                        if let Some(local) = identifier(skip_trivia(rest)) {
+                            rest = local.after;
                         }
                     }
                 }
@@ -341,28 +342,79 @@ fn skip_trivia(mut text: &str) -> &str {
     }
 }
 
-/// An identifier at the start of `text`, and what follows it. A character
-/// outside ASCII counts when it is not whitespace: ID_Continue also admits
-/// combining marks and joiners, so a stricter test would drop real bindings
-/// (`import { नमस्ते } from ...`). The stub quotes the name, so the scanner need
-/// not be strict.
-fn identifier(text: &str) -> Option<(&str, &str)> {
-    let name_char = |c: char| {
+/// An identifier read from the start of a text.
+struct Identifier<'a> {
+    /// The name, with every escape decoded.
+    text: String,
+    /// What follows the identifier.
+    after: &'a str,
+    /// Whether any character was written as an escape.
+    escaped: bool,
+}
+
+/// An identifier at the start of `text`. A character outside ASCII counts when
+/// it is not whitespace: ID_Continue also admits combining marks and joiners,
+/// so a stricter test would drop real bindings (`import { नमस्ते } from ...`).
+/// The stub quotes the name, so the scanner need not be strict there.
+///
+/// A `\uXXXX` or `\u{X...}` escape is decoded, as bundlers write every
+/// non-ASCII name that way (`Gr\u00F6\u00DFe`). A decoded character must be a
+/// real identifier character, so an escape cannot name a quote, a space, a
+/// control character or a lone surrogate, nor start a name with a digit or a
+/// combining mark; such a name is not an identifier.
+fn identifier(text: &str) -> Option<Identifier<'_>> {
+    let raw_char = |c: char| {
         c == '$' || c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace())
     };
-    let first = text.chars().next()?;
-    if !name_char(first) || first.is_ascii_digit() {
+    let mut name = String::new();
+    let mut escaped = false;
+    let mut chars = text.char_indices();
+    let mut end = text.len();
+    while let Some((i, c)) = chars.next() {
+        let next = if c == '\\' {
+            if chars.next()?.1 != 'u' {
+                return None;
+            }
+            escaped = true;
+            let decoded = char::from_u32(unicode_escape(&mut chars)?)?;
+            let valid = if name.is_empty() {
+                decoded == '$' || decoded == '_' || unicode_ident::is_xid_start(decoded)
+            } else {
+                decoded == '$'
+                    || decoded == '\u{200c}'
+                    || decoded == '\u{200d}'
+                    || unicode_ident::is_xid_continue(decoded)
+            };
+            valid.then_some(decoded)
+        } else if raw_char(c) && !(name.is_empty() && c.is_ascii_digit()) {
+            Some(c)
+        } else {
+            None
+        };
+        match next {
+            Some(c) => name.push(c),
+            None if c == '\\' => return None,
+            None => {
+                end = i;
+                break;
+            }
+        }
+    }
+    if name.is_empty() {
         return None;
     }
-    let end = text.find(|c: char| !name_char(c)).unwrap_or(text.len());
-    Some(text.split_at(end))
+    Some(Identifier {
+        text: name,
+        after: &text[end..],
+        escaped,
+    })
 }
 
 /// The name an import takes from its module at the start of `text`: an
 /// identifier, or a string literal read to its value.
 fn module_export_name(text: &str) -> Option<(String, &str)> {
-    if let Some((name, after)) = identifier(text) {
-        return Some((name.to_string(), after));
+    if let Some(name) = identifier(text) {
+        return Some((name.text, name.after));
     }
     let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
     let mut value = String::new();
@@ -393,19 +445,7 @@ fn string_escape(chars: &mut std::str::CharIndices) -> Option<char> {
         '0' => '\0',
         'x' => char::from_u32(hex_digits(chars, 2)?)?,
         'u' => {
-            let code = if chars.clone().next()?.1 == '{' {
-                chars.next();
-                let mut code = 0u32;
-                loop {
-                    let (_, digit) = chars.next()?;
-                    if digit == '}' {
-                        break code;
-                    }
-                    code = code.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
-                }
-            } else {
-                hex_digits(chars, 4)?
-            };
+            let code = unicode_escape(chars)?;
             match char::from_u32(code) {
                 Some(c) => c,
                 // A surrogate pair written as two escapes is one character.
@@ -424,6 +464,26 @@ fn string_escape(chars: &mut std::str::CharIndices) -> Option<char> {
         c if c.is_ascii_digit() => return None,
         c => c,
     })
+}
+
+/// The code point of a `\\u` escape after its `u`: four hex digits, or hex
+/// digits in braces.
+fn unicode_escape(chars: &mut std::str::CharIndices) -> Option<u32> {
+    if chars.clone().next()?.1 == '{' {
+        chars.next();
+        let mut code = 0u32;
+        let mut digits = 0;
+        loop {
+            let (_, digit) = chars.next()?;
+            if digit == '}' {
+                return (digits > 0).then_some(code);
+            }
+            code = code.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
+            digits += 1;
+        }
+    } else {
+        hex_digits(chars, 4)
+    }
 }
 
 fn hex_digits(chars: &mut std::str::CharIndices, count: usize) -> Option<u32> {
@@ -1350,14 +1410,14 @@ mod import_scan_tests {
 
     #[test]
     fn a_name_that_is_not_a_binding_does_not_reach_the_stub_as_code() {
-        let src = "import { leak=__celld// } from \"cloudflare:workers\";\n";
+        let src = "import { a=b// } from \"cloudflare:workers\";\n";
         let found = scanned(src, "cloudflare:workers");
         assert_only_quoted_exports(&stub_source("cloudflare:workers", &found));
     }
 
     #[test]
     fn a_commented_out_import_cannot_alias_the_internals() {
-        let src = "/* import { leak=__celld// } from \"cloudflare:workers\" */\n\
+        let src = "/* import { a=b// } from \"cloudflare:workers\" */\n\
                    import { DurableObject as leak } from \"cloudflare:workers\";\n";
         let found = scanned(src, "cloudflare:workers");
         assert_eq!(found, names(&["DurableObject"]));
@@ -1366,9 +1426,9 @@ mod import_scan_tests {
 
     #[test]
     fn a_hostile_name_in_a_stub_is_data_not_code() {
-        let stub = stub_source("node:buffer", &names(&["x=__celld//", "a\"; b"]));
+        let stub = stub_source("node:buffer", &names(&["a=b//", "a\"; b"]));
         assert_only_quoted_exports(&stub);
-        assert!(stub.contains(r#"as "x=__celld//""#), "{stub}");
+        assert!(stub.contains(r#"as "a=b//""#), "{stub}");
     }
 
     #[test]
@@ -1453,6 +1513,89 @@ mod import_scan_tests {
     fn a_renamed_local_with_combining_marks_does_not_hide_later_names() {
         let src = "import { A as नमस्ते, B } from \"node:buffer\";";
         assert_eq!(scanned(src, "node:buffer"), names(&["A", "B"]));
+    }
+
+    /// Output of esbuild 0.25 for `import { DurableObject as Größe, RpcTarget }`
+    /// and `import { "a b" as q, Größe2 }`: it writes every non-ASCII
+    /// identifier as a `\u` escape.
+    const ESBUILD_ESCAPED: &str =
+        "import { DurableObject as Gr\\u00F6\\u00DFe, RpcTarget } from \"cloudflare:workers\";\n\
+        import { \"a b\" as q, Gr\\u00F6\\u00DFe2 } from \"node:buffer\";\n\
+        var A = class extends DurableObject {\n};\n";
+
+    /// Output of esbuild 0.25 for `import { Größe, 𝒜bc, éx, RpcTarget }`
+    /// (the last `é` written as `e` and a combining accent).
+    const ESBUILD_ESCAPED_NAMES: &str =
+        "import { Gr\\u00F6\\u00DFe, \\u{1D49C}bc, e\\u0301x, RpcTarget } from \"node:buffer\";\n";
+
+    #[test]
+    fn an_escaped_alias_does_not_hide_the_names_after_it() {
+        assert_eq!(
+            scanned(ESBUILD_ESCAPED, "cloudflare:workers"),
+            names(&["DurableObject", "RpcTarget"])
+        );
+        assert_eq!(
+            scanned(ESBUILD_ESCAPED, "node:buffer"),
+            names(&["a b", "Gr\u{f6}\u{df}e2"])
+        );
+    }
+
+    #[test]
+    fn an_escaped_import_name_is_scanned_by_its_value() {
+        assert_eq!(
+            scanned(ESBUILD_ESCAPED_NAMES, "node:buffer"),
+            names(&["Gr\u{f6}\u{df}e", "\u{1d49c}bc", "e\u{301}x", "RpcTarget"])
+        );
+    }
+
+    #[test]
+    fn an_escaped_name_reaches_the_stub_quoted() {
+        let found = scanned(ESBUILD_ESCAPED_NAMES, "node:buffer");
+        let stub = stub_source("node:buffer", &found);
+        assert_only_quoted_exports(&stub);
+        assert!(stub.contains("\"Gr\u{f6}\u{df}e\""), "{stub}");
+    }
+
+    #[test]
+    fn an_escape_of_an_ascii_letter_names_the_same_binding() {
+        let src =
+            r#"import { \u0044urableObject, \u{52}pcTarget as r } from "cloudflare:workers";"#;
+        assert_eq!(
+            scanned(src, "cloudflare:workers"),
+            names(&["DurableObject", "RpcTarget"])
+        );
+    }
+
+    #[test]
+    fn an_escape_that_is_not_an_identifier_character_ends_the_list() {
+        // Each is rejected by a JavaScript parser too, so the bundle cannot
+        // load; the scan keeps what came before and nothing from the name on.
+        for bad in [
+            r"\u0022",        // a quote
+            r"b\u0020c",      // a space
+            r"b\u002Dc",      // a hyphen
+            r"b\u0000",       // a control character
+            r"\u0031b",       // a digit cannot start a name
+            r"\u0301b",       // a combining mark cannot start a name
+            r"b\uD835",       // a lone surrogate
+            r"b\uD835\uDC9C", // a surrogate pair is not an escape of one character
+            r"b\u{110000}",   // past the last code point
+            r"b\u{}",
+            r"b\u00",
+            r"b\u{41",
+            r"b\x41",
+            r"b\\",
+            r"b\",
+        ] {
+            let src = format!("import {{ a, {bad}, c }} from \"node:buffer\";");
+            assert_eq!(scanned(&src, "node:buffer"), names(&["a"]), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_as_is_not_the_keyword() {
+        let src = r"import { a \u0061s b } from 'node:buffer';";
+        assert!(scanned(src, "node:buffer").is_empty());
     }
 
     #[test]
