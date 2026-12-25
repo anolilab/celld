@@ -277,6 +277,29 @@ fn stalled_std(d: Design) -> LazyConfig {
     c
 }
 
+/// The claim marker over the session's record that no grant covers: a taker that
+/// cannot write first-form records claims the id on the standard path, with the
+/// marker, while another reads the cell. The session's first record may stall, a
+/// taker's write may never apply (the second stall), and the record may be lost.
+/// The session's own claim writes no marker in this model, so its window is still
+/// a report and not a failure.
+fn marker_takeover(d: Design) -> LazyConfig {
+    let mut c = stalled_std(d);
+    c.ignore = vec![STANDARD_WINDOW];
+    c.marker = true;
+    c.incapable = true;
+    c.b.stalls = 2;
+    c
+}
+
+/// The same with takers that write first-form records: the chunk is their trace,
+/// and the marker only follows the claims that it is not.
+fn marker_first_form(d: Design) -> LazyConfig {
+    let mut c = marker_takeover(d);
+    c.incapable = false;
+    c
+}
+
 /// A fenced session writes a bundle and a per-cell object after a sealer
 /// gathered, under a declared loss.
 fn late_bundle(d: Design) -> LazyConfig {
@@ -585,6 +608,8 @@ pub(super) fn scenario(name: &str) -> Build {
         "bits" => bits,
         "gate" => gate,
         "foreign" => foreign,
+        "marker_takeover" => marker_takeover,
+        "marker_first_form" => marker_first_form,
         "stalled_std" => stalled_std,
         "stalled_std_on" => stalled_std_on,
         "stalled_std_read" => stalled_std_read,

@@ -127,6 +127,8 @@ const CI_CONTROLS: &[&str] = &[
     "retry",
     "restore",
     "placed",
+    "marker_takeover",
+    "marker_first_form",
 ];
 
 /// Marks that never ride a bundle are not equivalent to the design: when the
@@ -407,6 +409,10 @@ const MUTANTS: &[(&str, &str, &[&str])] = &[
     ("M43", "placed", TWO_WRITERS),
     // K4: a left entry implies the granted bit (revision 5).
     ("M44", "handoff_read", &["a8_sealed_chunk_incomplete"]),
+    // The claim marker is written before its record: a record write that never
+    // applies leaves a marker beside the session's record, which every claimer
+    // then refuses although nothing was lost.
+    ("M45", "marker_takeover", &["refused_without_loss"]),
 ];
 
 /// What a missing trace before a release shows for a granted cell: two writers,
