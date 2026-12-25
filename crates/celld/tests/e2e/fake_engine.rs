@@ -122,6 +122,10 @@ struct State {
     delete_errors: std::collections::VecDeque<String>,
     resize_error: Option<String>,
     resizes: Vec<(String, u64, u64)>,
+    /// The ports, as `8080/tcp`, that an image inspect reports the image exposes.
+    exposed_ports: Vec<String>,
+    /// The ports, by image name, of an image that exposes its own.
+    image_ports: std::collections::HashMap<String, Vec<String>>,
 }
 
 pub struct FakeEngine {
@@ -211,6 +215,20 @@ esac
                 (tagged == id).then(|| reference.to_string())
             })
             .unwrap_or_else(|| panic!("no image was tagged for {dockerfile}: {log}"))
+    }
+
+    /// Make every image inspect report these exposed ports, as `8080/tcp`.
+    pub fn expose_ports(&self, ports: &[&str]) {
+        self.state.lock().unwrap().exposed_ports = ports.iter().map(|p| p.to_string()).collect();
+    }
+
+    /// Make the inspect of `image` report these exposed ports, as `8080/tcp`,
+    /// in place of the ones every image reports.
+    pub fn expose_ports_of(&self, image: &str, ports: &[&str]) {
+        self.state.lock().unwrap().image_ports.insert(
+            image.to_string(),
+            ports.iter().map(|p| p.to_string()).collect(),
+        );
     }
 
     /// The `containers/create` bodies of the application containers.
@@ -594,7 +612,18 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
     let gone = |what: &str| Action::Reply(404, message(what));
     let mut guard = state.lock().unwrap();
     match (request.method.as_str(), segments.as_slice()) {
-        ("GET", ["images", ..]) => Action::Reply(200, json!({})),
+        ("GET", ["images", ..]) => {
+            let image = request
+                .path
+                .trim_start_matches("/images/")
+                .trim_end_matches("/json");
+            let exposed = guard.image_ports.get(image).unwrap_or(&guard.exposed_ports);
+            let ports: serde_json::Map<String, Value> = exposed
+                .iter()
+                .map(|port| (port.clone(), json!({})))
+                .collect();
+            Action::Reply(200, json!({ "Config": { "ExposedPorts": ports } }))
+        }
         ("GET", ["networks", _]) => gone("no such network"),
         ("POST", ["networks", "create"]) => Action::Reply(201, json!({"Id": "net"})),
         ("DELETE", ["networks", _]) => Action::Reply(204, Value::Null),

@@ -30,6 +30,141 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// The parser threads one script may have running at once in one generation,
+/// the Workers it loaded through a Worker Loader included. A rewriter owns an
+/// OS thread for as long as it lives, so a script that opens them in a loop
+/// would otherwise take the process's threads. Half of the node's limit: one
+/// script cannot take more, and ordinary traffic (a hundred concurrent
+/// transforms of a slow handler) stays well inside it.
+pub(super) const MAX_THREADS_PER_SCRIPT: usize = 256;
+
+/// The parser threads the whole node may have running at once, across scripts.
+pub(super) const MAX_THREADS_PER_PROCESS: usize = 512;
+
+/// Whose allowance a rewriter's thread counts against: a script in one
+/// generation. A Worker loaded through a Worker Loader carries its parent's,
+/// so loading more Workers does not earn more threads.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ThreadPrincipal {
+    script: Arc<str>,
+    generation: crate::generation::GenerationId,
+}
+
+impl ThreadPrincipal {
+    pub(crate) fn new(script: &str, generation: crate::generation::GenerationId) -> Self {
+        Self {
+            script: Arc::from(script),
+            generation,
+        }
+    }
+}
+
+/// The threads counted against each script, and against the node. Counters of
+/// scripts that no isolate or thread refers to any more are dropped.
+struct ThreadBudget {
+    process_max: usize,
+    script_max: usize,
+    process: std::sync::atomic::AtomicUsize,
+    scripts: Mutex<HashMap<ThreadPrincipal, std::sync::Weak<std::sync::atomic::AtomicUsize>>>,
+}
+
+impl ThreadBudget {
+    fn new(process_max: usize, script_max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            process_max,
+            script_max,
+            process: Default::default(),
+            scripts: Default::default(),
+        })
+    }
+
+    /// The node's budget.
+    fn node() -> &'static Arc<Self> {
+        static NODE: OnceLock<Arc<ThreadBudget>> = OnceLock::new();
+        NODE.get_or_init(|| ThreadBudget::new(MAX_THREADS_PER_PROCESS, MAX_THREADS_PER_SCRIPT))
+    }
+
+    /// The counter of `principal`, shared by every isolate of that script.
+    fn counter(&self, principal: &ThreadPrincipal) -> Arc<std::sync::atomic::AtomicUsize> {
+        let mut scripts = self.scripts.lock().unwrap();
+        if let Some(counter) = scripts.get(principal).and_then(std::sync::Weak::upgrade) {
+            return counter;
+        }
+        scripts.retain(|_, counter| counter.strong_count() > 0);
+        let counter = Arc::<std::sync::atomic::AtomicUsize>::default();
+        scripts.insert(principal.clone(), Arc::downgrade(&counter));
+        counter
+    }
+
+    /// Count a thread against `script` and the node, or say which limit
+    /// refuses it. The refusal is final for this call: a request does not wait
+    /// for a slot, because the thread it would wait for can belong to a
+    /// handler waiting on this one.
+    fn take(
+        self: &Arc<Self>,
+        script: &Arc<std::sync::atomic::AtomicUsize>,
+        isolate: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<ThreadSlot, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.process.fetch_add(1, SeqCst) >= self.process_max {
+            self.process.fetch_sub(1, SeqCst);
+            return Err(format!(
+                "Too many HTMLRewriters are running on this node (limit {}); \
+                 finish or cancel the transforms no longer in use.",
+                self.process_max
+            ));
+        }
+        if script.fetch_add(1, SeqCst) >= self.script_max {
+            script.fetch_sub(1, SeqCst);
+            self.process.fetch_sub(1, SeqCst);
+            return Err(format!(
+                "Too many HTMLRewriters in this script (limit {}); \
+                 finish or cancel the transforms no longer in use.",
+                self.script_max
+            ));
+        }
+        isolate.fetch_add(1, SeqCst);
+        Ok(ThreadSlot {
+            budget: self.clone(),
+            script: script.clone(),
+            isolate: isolate.clone(),
+        })
+    }
+}
+
+/// The parser threads of one isolate, an isolate slot. Retiring the isolate
+/// frees the rewriters it still holds, which ends their threads: a rewriter
+/// belongs to a request, but a request that never retires would otherwise keep
+/// its thread, and its share of the limits, for good.
+#[derive(Default)]
+struct IsolateThreads(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for IsolateThreads {
+    fn drop(&mut self) {
+        registry()
+            .lock()
+            .unwrap()
+            .retain(|_, rewriter| !Arc::ptr_eq(&rewriter.isolate, &self.0));
+    }
+}
+
+/// One parser thread, counted against its script, its isolate and the node
+/// until the thread ends and drops it.
+struct ThreadSlot {
+    budget: Arc<ThreadBudget>,
+    script: Arc<std::sync::atomic::AtomicUsize>,
+    isolate: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.isolate.fetch_sub(1, SeqCst);
+        self.script.fetch_sub(1, SeqCst);
+        self.budget.process.fetch_sub(1, SeqCst);
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct SelectorConfig {
     selector: String,
@@ -71,6 +206,8 @@ struct Rewriter {
     cmd_resp_rx: Arc<Mutex<mpsc::Receiver<String>>>,
     event_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     output: Arc<Mutex<VecDeque<u8>>>,
+    /// The thread counter of the isolate that made it, which names the isolate.
+    isolate: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
@@ -536,12 +673,40 @@ pub(super) fn op_hr_create(
         cmd_resp_tx: Mutex::new(cmd_resp_tx),
     });
     let output_ = output.clone();
+    let isolate = scope
+        .get_slot_mut::<IsolateThreads>()
+        .map(|slot| slot.0.clone());
+    let isolate = isolate.unwrap_or_else(|| {
+        let slot = IsolateThreads::default();
+        let counter = slot.0.clone();
+        scope.set_slot(slot);
+        counter
+    });
+    let budget = ThreadBudget::node();
+    let principal = scope
+        .get_slot::<ThreadPrincipal>()
+        .cloned()
+        .unwrap_or_else(|| ThreadPrincipal::new("", 0));
+    let slot = match budget.take(&budget.counter(&principal), &isolate) {
+        Ok(slot) => slot,
+        Err(refusal) => return throw_range_error(scope, &refusal),
+    };
     // A dedicated OS thread, not a task: the closure parks on a
     // synchronous channel while JS services a handler, which would
-    // wedge an async worker.
-    std::thread::spawn(move || {
-        run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
-    });
+    // wedge an async worker. A thread that cannot start is an error to throw:
+    // the build aborts on panic.
+    let spawned = std::thread::Builder::new()
+        .name("htmlrewriter".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            run_rewriter(config, encoding, input_rx, dialogue, event_tx, output_)
+        });
+    if let Err(error) = spawned {
+        return throw_range_error(
+            scope,
+            &format!("HTMLRewriter could not start its parser thread: {error}"),
+        );
+    }
 
     let id = next_id();
     // Account the rewriter to the request, the way a Worker socket is:
@@ -555,6 +720,7 @@ pub(super) fn op_hr_create(
             cmd_resp_rx: Arc::new(Mutex::new(cmd_resp_rx)),
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             output,
+            isolate,
         },
     );
     rv.set(v8::Number::new(scope, id as f64).into());
@@ -684,4 +850,102 @@ pub(super) fn op_hr_free(
     // Dropping the senders unblocks the thread: a parked closure's
     // `recv` fails and the input loop's `recv` fails, so it exits.
     free(id);
+}
+
+/// Whether the registry still holds the rewriter `id`.
+#[cfg(test)]
+pub(super) fn is_registered(id: u64) -> bool {
+    registry().lock().unwrap().contains_key(&id)
+}
+
+/// How many parser threads `principal` has running.
+#[cfg(test)]
+pub(super) fn script_threads(principal: &ThreadPrincipal) -> usize {
+    ThreadBudget::node()
+        .counter(principal)
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn principal(script: &str) -> ThreadPrincipal {
+        ThreadPrincipal::new(script, 1)
+    }
+
+    fn take(budget: &Arc<ThreadBudget>, script: &str) -> Result<ThreadSlot, String> {
+        budget.take(&budget.counter(&principal(script)), &Arc::default())
+    }
+
+    #[test]
+    fn one_script_cannot_take_more_than_half_of_the_node() {
+        const { assert!(MAX_THREADS_PER_SCRIPT * 2 <= MAX_THREADS_PER_PROCESS) };
+    }
+
+    #[test]
+    fn a_script_is_held_to_its_own_allowance_and_others_keep_theirs() {
+        let budget = ThreadBudget::new(10, 3);
+        let held: Vec<_> = (0..3).map(|_| take(&budget, "a").unwrap()).collect();
+        let refusal = take(&budget, "a").err().expect("a fourth thread");
+        assert!(refusal.contains("in this script (limit 3)"), "{refusal}");
+        let other: Vec<_> = (0..3).map(|_| take(&budget, "b").unwrap()).collect();
+        assert_eq!(budget.process.load(SeqCst), 6);
+        drop(held);
+        assert!(take(&budget, "a").is_ok(), "a freed thread is given back");
+        drop(other);
+    }
+
+    #[test]
+    fn a_generation_has_an_allowance_of_its_own() {
+        let budget = ThreadBudget::new(10, 1);
+        let old = budget.counter(&ThreadPrincipal::new("a", 1));
+        let new = budget.counter(&ThreadPrincipal::new("a", 2));
+        let _first = budget.take(&old, &Arc::default()).unwrap();
+        assert!(budget.take(&old, &Arc::default()).is_err());
+        assert!(budget.take(&new, &Arc::default()).is_ok());
+    }
+
+    #[test]
+    fn the_node_limit_holds_across_scripts_and_a_refusal_counts_nothing() {
+        let budget = ThreadBudget::new(4, 3);
+        let _a: Vec<_> = (0..3).map(|_| take(&budget, "a").unwrap()).collect();
+        let _b = take(&budget, "b").unwrap();
+        let refusal = take(&budget, "c").err().expect("past the node limit");
+        assert!(refusal.contains("on this node (limit 4)"), "{refusal}");
+        assert_eq!(budget.process.load(SeqCst), 4);
+        assert_eq!(budget.counter(&principal("c")).load(SeqCst), 0);
+        // A script refused by its own allowance leaves the node count alone.
+        let before = budget.process.load(SeqCst);
+        assert!(take(&budget, "a").is_err());
+        assert_eq!(budget.process.load(SeqCst), before);
+    }
+
+    #[test]
+    fn isolates_of_one_script_share_its_counter() {
+        let budget = ThreadBudget::new(10, 2);
+        let (one, two) = (
+            budget.counter(&principal("a")),
+            budget.counter(&principal("a")),
+        );
+        assert!(Arc::ptr_eq(&one, &two));
+        let _x = budget.take(&one, &Arc::default()).unwrap();
+        let _y = budget.take(&two, &Arc::default()).unwrap();
+        assert!(budget.take(&one, &Arc::default()).is_err());
+    }
+
+    #[test]
+    fn the_counter_of_a_script_nothing_refers_to_is_dropped() {
+        let budget = ThreadBudget::new(10, 2);
+        drop(budget.counter(&principal("gone")));
+        let slot = take(&budget, "kept").unwrap();
+        // Creating another counter prunes the dead one.
+        drop(budget.counter(&principal("new")));
+        let scripts = budget.scripts.lock().unwrap();
+        assert!(!scripts.contains_key(&principal("gone")));
+        assert!(scripts.contains_key(&principal("kept")));
+        drop(scripts);
+        drop(slot);
+    }
 }
