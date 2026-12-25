@@ -250,6 +250,7 @@ pub(super) fn op_container_exec(
     let run = container::engine_if_ready()
         .and_then(|engine| engine.cell(&cell))
         .map_or(0, |cell| cell.current_run());
+    let owner = isolate_owner(scope);
     let async_id = asyncrt::enqueue(async move {
         let (engine, cell) = cell_for(&cell).await?;
         let process = engine
@@ -267,11 +268,16 @@ pub(super) fn op_container_exec(
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
+        container::bind_process(process.id, owner);
         Ok::<String, String>(
             serde_json::json!({ "id": process.id, "pid": process.pid }).to_string(),
         )
     });
     rv.set(promise_for(scope, async_id));
+}
+
+fn owns_exec(scope: &mut v8::PinScope, id: u64) -> bool {
+    container::process_owned_by(id, isolate_owner(scope))
 }
 
 // The process ops below are unrefed like `monitor()`: a handler awaits
@@ -282,6 +288,9 @@ fn process_arg(
     args: &v8::FunctionCallbackArguments,
 ) -> Result<Arc<container::ExecProcess>, String> {
     let id = number_arg(scope, args, 0);
+    if !owns_exec(scope, id) {
+        return Err("the process is closed".to_string());
+    }
     container::process(id).ok_or_else(|| "the process is closed".to_string())
 }
 
@@ -372,7 +381,9 @@ pub(super) fn op_container_exec_drop(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = number_arg(scope, &args, 0);
-    container::drop_process(id);
+    if owns_exec(scope, id) {
+        container::drop_process(id);
+    }
 }
 
 pub(super) fn op_container_exec_ended(
@@ -380,7 +391,10 @@ pub(super) fn op_container_exec_ended(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let ended = container::process_ended(number_arg(scope, &args, 0));
+    let id = number_arg(scope, &args, 0);
+    // A process the isolate does not hold has ended, as one the node no longer
+    // knows has.
+    let ended = !owns_exec(scope, id) || container::process_ended(id);
     rv.set(v8::Boolean::new(scope, ended).into());
 }
 

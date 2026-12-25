@@ -117,6 +117,7 @@ pub(crate) use crate::http_streams::HttpStreamClaim;
 pub(crate) use crate::http_streams::HttpStreamService;
 pub(crate) use crate::http_streams::HttpStreamSource;
 pub(crate) use crate::http_streams::HttpTransferredStream;
+pub(crate) use crate::http_streams::IsolateStreams;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
 pub(crate) use crate::http_streams::TeeSkewBudget;
@@ -384,6 +385,61 @@ enum RpcSignalState {
 static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalState>>> =
     OnceLock::new();
 
+/// The isolate that made each signal. Anyone the signal was sent to can watch
+/// it; only the isolate that made it can abort it or let it go.
+static RPC_SIGNAL_OWNERS: OnceLock<std::sync::Mutex<HashMap<RequestId, u64>>> = OnceLock::new();
+
+fn rpc_signal_owners() -> &'static std::sync::Mutex<HashMap<RequestId, u64>> {
+    RPC_SIGNAL_OWNERS.get_or_init(Default::default)
+}
+
+/// Let go of the live signals an isolate made, as it would have itself: the
+/// receivers are told the source is gone. A signal that was aborted keeps its
+/// reason, because a receiver that was not waiting has not seen it yet.
+fn release_signals_of(owner: u64) {
+    let made: Vec<RequestId> = {
+        let mut owners = rpc_signal_owners().lock().unwrap();
+        let made: Vec<RequestId> = owners
+            .iter()
+            .filter(|(_, maker)| **maker == owner)
+            .map(|(signal, _)| *signal)
+            .collect();
+        for signal in &made {
+            owners.remove(signal);
+        }
+        made
+    };
+    for signal in made {
+        let subscribers = {
+            let mut signals = rpc_signals().lock().unwrap();
+            if !matches!(signals.get(&signal), Some(RpcSignalState::Live(_))) {
+                continue;
+            }
+            match signals.remove(&signal) {
+                Some(RpcSignalState::Live(subscribers)) => subscribers,
+                _ => continue,
+            }
+        };
+        for subscriber in subscribers.into_values() {
+            let _ = subscriber.send(None);
+        }
+    }
+}
+
+/// A signal id: 128 random bits. It travels in the marker that sends the
+/// signal, and is the only way to name the signal, so one that was not sent to
+/// a caller cannot be written by it.
+fn new_signal_id() -> RequestId {
+    loop {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).expect("secure random generation");
+        let id = u128::from_le_bytes(bytes);
+        if id != 0 && !rpc_signals().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
 fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalState>> {
     RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -477,6 +533,35 @@ fn arm_timer(
     }
     timers.insert(timer_id, (owner, cancel));
     true
+}
+
+/// The HTTP streams of the calling isolate: what it registers belongs to it.
+fn isolate_streams(scope: &mut v8::PinScope) -> IsolateStreams {
+    IsolateStreams::new(http_stream_service(), isolate_owner(scope))
+}
+
+/// Answer a stream op with the rejection that a stream that does not exist
+/// gets.
+fn reject_unknown_stream(
+    scope: &mut v8::PinScope,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    stream_id: u64,
+) {
+    let message = format!("HTTP stream {stream_id} expired or is not registered");
+    let promise = rejected_promise(scope, &message);
+    rv.set(promise);
+}
+
+/// Whether the calling isolate, in the request that is running, may use
+/// `stream_id`. The request counts only when the running code carries a token
+/// that says which request it is: code without one can be a request resumed by
+/// another request's turn, and is held to its isolate alone.
+fn owns_stream(scope: &mut v8::PinScope, stream_id: u64) -> bool {
+    let known = tmp_token_id(scope).is_some() || reaction_continuation_id(scope).is_some();
+    let request = known
+        .then(|| body_owner_context(scope).map(|context| context.owner_id()))
+        .flatten();
+    http_stream_service().owned_by(stream_id, isolate_owner(scope), request)
 }
 
 /// The calling isolate, as the owner of what it registers under an id.
@@ -3007,6 +3092,7 @@ impl Drop for WorkerIsolate {
         // In-flight child calls hold their own receiver clones and finish
         // normally; this removes only the registry's ownership reference.
         let loaded_children = take_loader_owner(&self.loader_owner);
+        release_signals_of(self.loader_owner.id);
         let limit = self.original_heap_limit;
         {
             let (mut locker, _cells) = self.lock();
@@ -5182,7 +5268,12 @@ fn begin<'s>(
         tail_reporting,
     );
     if let Some(stream_id) = body.stream_id() {
+        // The body reaches this isolate here: it is the isolate's from now on.
+        let service = http_stream_service();
+        service.bind_owner(stream_id, isolate_owner(tc));
         context.own_body_stream(stream_id);
+        // A request's body is the request's: the claim names it.
+        service.bind_request(stream_id, context.owner_id());
     }
     let guard = CurrentGuard::enter(context.clone());
     install_io_context(tc, &context);
@@ -5774,6 +5865,7 @@ fn start_cell_event<'s>(
     let runtime_state = actor_runtime_state(tc);
     let context = IoContext::tracked(&runtime_state);
     if let Some(stream_id) = body_stream_id {
+        http_stream_service().bind_owner(stream_id, isolate_owner(tc));
         context.own_body_stream(stream_id);
     }
     let guard = CurrentGuard::enter(context.clone());
@@ -6995,6 +7087,21 @@ impl Worker {
         }
     }
 
+    /// Run `body` in this isolate's context with a scope, for a test that calls a
+    /// host function that takes one.
+    #[cfg(test)]
+    pub(crate) fn with_scope_for_test<R>(
+        &mut self,
+        body: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+    ) -> R {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        body(cs)
+    }
+
     /// Collect objects left by cell adoption after an isolate becomes full.
     /// The pool calls this when completed adoptions reach the resident limit,
     /// because collecting after every adoption slows activation.
@@ -7978,7 +8085,7 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let ws_owner = websocket::ws_caller(scope).owner;
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
@@ -8596,7 +8703,7 @@ fn op_loader_fetch(
         return loader_throw(scope, "worker loader: unknown worker");
     };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let ws_owner = websocket::ws_caller(scope).owner;
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -9295,7 +9402,7 @@ fn op_facet_fetch(
     };
     let trace = current_trace_context(scope);
     let ws_owner = websocket::ws_caller(scope).owner;
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
             host,
@@ -9718,7 +9825,7 @@ fn op_do_call_impl(
         operator_ingress: false,
     };
     let ws_owner = websocket::ws_caller(scope).owner;
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
@@ -9757,6 +9864,12 @@ fn op_do_call_cancel(
     }
 }
 
+/// Whether the calling isolate made `signal`.
+fn made_signal(scope: &mut v8::PinScope, signal: RequestId) -> bool {
+    let owner = isolate_owner(scope);
+    rpc_signal_owners().lock().unwrap().get(&signal) == Some(&owner)
+}
+
 /// Allocate a process-wide signal identity. The structured-clone RPC envelope
 /// carries this identity between isolates, and the registry carries the one
 /// state transition that a snapshot cannot represent.
@@ -9765,7 +9878,11 @@ fn op_rpc_signal_new(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let signal = next_request_id();
+    let signal = new_signal_id();
+    rpc_signal_owners()
+        .lock()
+        .unwrap()
+        .insert(signal, isolate_owner(scope));
     rpc_signals()
         .lock()
         .unwrap()
@@ -9782,6 +9899,9 @@ fn op_rpc_signal_abort(
     let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
         return;
     };
+    if !made_signal(scope, signal) {
+        return;
+    }
     let reason = view_bytes(args.get(1)).unwrap_or_default();
     let subscribers = {
         let mut signals = rpc_signals().lock().unwrap();
@@ -9809,6 +9929,10 @@ fn op_rpc_signal_release(
     let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
         return;
     };
+    if !made_signal(scope, signal) {
+        return;
+    }
+    rpc_signal_owners().lock().unwrap().remove(&signal);
     let state = rpc_signals().lock().unwrap().remove(&signal);
     if let Some(RpcSignalState::Live(subscribers)) = state {
         for subscriber in subscribers.into_values() {
@@ -10063,7 +10187,7 @@ fn op_fetch(
             headers,
             reply: tx,
         };
-        let stream_service = http_stream_service();
+        let stream_service = isolate_streams(scope);
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
@@ -10150,7 +10274,7 @@ fn op_fetch(
     } else {
         (None, None, None)
     };
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         // Held, not disarmed: this op has several early returns, and the guard
         // removes its registry entry on every one of them when it drops. The
@@ -10329,7 +10453,7 @@ fn op_asset_fetch(
             })
             .is_ok()
     });
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         if !sent {
             return Err("no asset resolver channel".to_string());
@@ -10369,6 +10493,9 @@ fn op_http_stream_read(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !owns_stream(scope, stream_id) {
+        return reject_unknown_stream(scope, &mut rv, stream_id);
+    }
     let service = http_stream_service();
     let read = http_stream_read(service, stream_id);
     let id = asyncrt::enqueue(async move {
@@ -10387,7 +10514,10 @@ fn op_http_stream_tee(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let service = http_stream_service();
-    let source = service.checkout_transfer(stream_id, None).ok();
+    let claimed_by = service.request_of(stream_id);
+    let source = owns_stream(scope, stream_id)
+        .then(|| service.checkout_transfer(stream_id, None).ok())
+        .flatten();
     let Some(source) = source else {
         let message = v8::String::new(scope, "response stream is no longer available").unwrap();
         let exception = v8::Exception::type_error(scope, message);
@@ -10404,13 +10534,27 @@ fn op_http_stream_tee(
             return;
         }
     };
+    // The branches belong to the isolate that made them.
+    let owner = isolate_owner(scope);
+    service.bind_owner(ids.0, owner);
+    service.bind_owner(ids.1, owner);
+    // Copies of a request's body are that request's, as the source was.
+    if let Some(request) = claimed_by {
+        service.bind_request(ids.0, request);
+        service.bind_request(ids.1, request);
+    }
     // Copies of a request-owned source are the request's, as the source was.
     // Copies of an unowned source (a fetch response) stay unowned and readable,
     // but the request that teed them is remembered: when it ends they become
     // orphans, which another tee may fail to get room. No request, or a
-    // retired one, makes them orphans at once.
-    if !current_context().replace_body_stream(stream_id, &service, ids) {
-        match body_owner_context(scope) {
+    // retired one, makes them orphans at once. One context decides both: the
+    // one the ownership check above looked at.
+    let context = body_owner_context(scope);
+    let replaced = context
+        .as_ref()
+        .is_some_and(|context| context.replace_body_stream(stream_id, &service, ids));
+    if !replaced {
+        match context {
             Some(context) => context.note_unowned_tee(budget, ids),
             None => budget.orphan(ids),
         }
@@ -10425,7 +10569,9 @@ fn op_http_stream_cancel(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    http_stream_service().cancel_source(stream_id);
+    if owns_stream(scope, stream_id) {
+        http_stream_service().cancel_source(stream_id);
+    }
 }
 
 fn op_response_stream_create(
@@ -10435,14 +10581,16 @@ fn op_response_stream_create(
 ) {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
-    let Some(stream_id) = http_stream_service()
-        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
+    let service = http_stream_service();
+    let Some(stream_id) =
+        service.register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
     else {
         let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
         return;
     };
+    service.bind_owner(stream_id, isolate_owner(scope));
     rv.set(v8::Number::new(scope, stream_id as f64).into());
 }
 
@@ -10475,6 +10623,13 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
+    // A stream this isolate does not own answers as one that is gone, which a
+    // write has always answered with its consumer's cancellation.
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
@@ -10493,6 +10648,7 @@ fn op_response_stream_closed(
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let (writer, mut finished) = http_stream_service()
         .writer_close_watch(stream_id)
+        .filter(|_| owns_stream(scope, stream_id))
         .map(|(writer, finished)| (Some(writer), Some(finished)))
         .unwrap_or((None, None));
     let id = asyncrt::enqueue(async move {
@@ -10520,6 +10676,13 @@ fn op_response_stream_close(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let error = args.get(1).to_rust_string_lossy(scope);
+    // As a write: a stream this isolate does not own is one that is gone, and
+    // closing one that is gone succeeds.
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
     let close = response_stream_close(http_stream_service(), stream_id, error);
     let id = asyncrt::enqueue(async move {
         close.await?;
@@ -11090,7 +11253,7 @@ fn release_websocket(response: &mut HttpResponse) {
 fn encode_granted_response(
     owner: u64,
     mut response: HttpResponse,
-    stream_service: &Arc<crate::http_streams::HttpStreamService>,
+    stream_service: &crate::http_streams::IsolateStreams,
 ) -> Result<String, String> {
     // A stateless Worker's socket is parked for the request it is handed to,
     // which names it by a target of its own kind.
@@ -13424,6 +13587,8 @@ pub mod modules;
 mod ratelimit_tests;
 #[cfg(test)]
 mod rewriter_thread_tests;
+#[cfg(test)]
+mod stream_ownership_tests;
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
@@ -13564,7 +13729,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .and_then(|value| value.integer_value(scope))
         .unwrap_or(0)
         .max(0) as u64;
-    let stream = if stream_id == 0 {
+    let stream = if stream_id == 0 || !owns_stream(scope, stream_id) {
         None
     } else {
         http_stream_service()

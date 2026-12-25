@@ -31,6 +31,7 @@ mod e2e {
     pub mod do_storage;
     pub mod dormant_resume;
     pub mod egress;
+    pub mod facet_stubs;
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;
@@ -62,6 +63,7 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod stream_ownership;
     pub mod stub_tables;
     pub mod telemetry_http;
     pub mod transaction_overlap;

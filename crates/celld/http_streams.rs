@@ -21,9 +21,22 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
-// Keep IDs process-global. A counter in each Domain could reuse an ID from a
-// closed Domain, so a stale caller could read an unrelated new stream.
-pub(crate) static NEXT_HTTP_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+/// A stream id: random, below 2^53 (a JavaScript Number holds it exactly),
+/// and never zero, which means "no stream". The ids are not a count, so one
+/// that a caller holds says nothing about any other, and one that is no longer
+/// in use is not handed out again soon: a stale caller reads nothing that
+/// belongs to a new stream.
+pub(crate) fn mint_stream_id() -> u64 {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    loop {
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes).expect("secure random generation");
+        let id = u64::from_le_bytes(bytes) & MAX_SAFE_INTEGER;
+        if id != 0 {
+            return id;
+        }
+    }
+}
 /// What `__http_stream_read` resolves with at end of stream.
 ///
 /// The reader identifies the end by type, not by value. A chunk always
@@ -710,6 +723,14 @@ type ResponseStreamCloseWatch = (
     tokio::sync::watch::Receiver<bool>,
 );
 
+/// Who may use a stream: the isolate it belongs to, and, when a request claimed
+/// it (the body a request came with), that request alone.
+#[derive(Clone, Copy)]
+struct StreamOwner {
+    isolate: u64,
+    request: Option<u64>,
+}
+
 pub(crate) struct HttpStreamState {
     closed: bool,
     next_generation: u64,
@@ -717,6 +738,10 @@ pub(crate) struct HttpStreamState {
     sweeper_running: bool,
     pub(crate) sources: HashMap<u64, HttpStreamEntry>,
     pub(crate) response_writers: HashMap<u64, ResponseStreamWriter>,
+    /// The isolate each stream belongs to, and the request too where one claimed
+    /// it. A stream that has no entry here has not been handed to an isolate
+    /// yet, and no isolate may use it.
+    owners: HashMap<u64, StreamOwner>,
 }
 
 pub(crate) struct HttpStreamService {
@@ -870,6 +895,7 @@ impl Default for HttpStreamState {
             sweeper_running: false,
             sources: HashMap::new(),
             response_writers: HashMap::new(),
+            owners: HashMap::new(),
         }
     }
 }
@@ -939,6 +965,7 @@ impl HttpStreamService {
         reason: HttpStreamTerminationReason,
         drain: &mut HttpStreamDrain,
     ) -> bool {
+        state.owners.remove(&stream_id);
         let Some(source) = state.sources.remove(&stream_id) else {
             return false;
         };
@@ -1008,10 +1035,98 @@ impl HttpStreamService {
         drain.dispose_suppressing();
     }
 
+    /// The id of a stream no registered stream already has.
+    fn fresh_id(&self) -> u64 {
+        loop {
+            let id = mint_stream_id();
+            if !self.state.lock().unwrap().sources.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
     #[must_use = "a rejected HTTP stream must not publish an ID"]
     pub(crate) fn register_source(self: &Arc<Self>, source: HttpStreamSource) -> Option<u64> {
-        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let stream_id = self.fresh_id();
         self.register(stream_id, source, None).then_some(stream_id)
+    }
+
+    /// [`Self::register_source`] for a stream that belongs to `owner` from the
+    /// start: the isolate that asked for it.
+    #[must_use = "a rejected HTTP stream must not publish an ID"]
+    pub(crate) fn register_source_for(
+        self: &Arc<Self>,
+        owner: u64,
+        source: HttpStreamSource,
+    ) -> Option<u64> {
+        let stream_id = self.register_source(source)?;
+        self.bind_owner(stream_id, owner);
+        Some(stream_id)
+    }
+
+    /// Give `stream_id` to the isolate `owner`. This is the one way a stream
+    /// changes hands, and the host does it where it moves a stream: an
+    /// incoming body when the request starts, a tee's branches, a body a call
+    /// carries to its callee. A stream that is gone stays gone.
+    pub(crate) fn bind_owner(&self, stream_id: u64, owner: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.sources.contains_key(&stream_id) {
+            return false;
+        }
+        state.owners.insert(
+            stream_id,
+            StreamOwner {
+                isolate: owner,
+                request: None,
+            },
+        );
+        true
+    }
+
+    /// Hand a stream its isolate owner has to the request that claimed it: no
+    /// other request of the isolate may use it.
+    pub(crate) fn bind_request(&self, stream_id: u64, request: u64) {
+        if let Some(owner) = self.state.lock().unwrap().owners.get_mut(&stream_id) {
+            owner.request = Some(request);
+        }
+    }
+
+    /// How many handles on the writer of a response stream are alive.
+    #[cfg(test)]
+    pub(crate) fn writer_handles(&self, stream_id: u64) -> Option<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .response_writers
+            .get(&stream_id)
+            .map(|writer| writer.writer.strong_count())
+    }
+
+    /// The request that claimed `stream_id`, if one did.
+    pub(crate) fn request_of(&self, stream_id: u64) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .owners
+            .get(&stream_id)
+            .and_then(|held| held.request)
+    }
+
+    /// Whether `stream_id` is a stream the isolate `owner` may use, from the
+    /// request `request` (`None` when the running request is not known). Another isolate's stream, another request's body, one
+    /// nobody owns yet and one that does not exist all answer the same, and
+    /// none is disturbed by the question.
+    pub(crate) fn owned_by(&self, stream_id: u64, owner: u64, request: Option<u64>) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .owners
+            .get(&stream_id)
+            .is_some_and(|held| {
+                held.isolate == owner
+                    && request
+                        .is_none_or(|request| held.request.is_none_or(|claimed| claimed == request))
+            })
     }
 
     #[must_use = "a rejected response stream must not publish an ID"]
@@ -1020,7 +1135,7 @@ impl HttpStreamService {
         receiver: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
         writer: ResponseStreamWriter,
     ) -> Option<u64> {
-        let stream_id = NEXT_HTTP_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let stream_id = self.fresh_id();
         self.register(
             stream_id,
             HttpStreamSource::Receiver(receiver),
@@ -2095,6 +2210,26 @@ pub(crate) fn http_stream_service() -> Arc<HttpStreamService> {
     asyncrt::runtime_services().http_streams()
 }
 
+/// The stream service as one isolate sees it: every stream it registers
+/// belongs to that isolate, and no other isolate can use it. A stream moves
+/// to another isolate only where the host moves it ([`HttpStreamService::bind_owner`]).
+#[derive(Clone)]
+pub(crate) struct IsolateStreams {
+    service: Arc<HttpStreamService>,
+    owner: u64,
+}
+
+impl IsolateStreams {
+    pub(crate) fn new(service: Arc<HttpStreamService>, owner: u64) -> Self {
+        Self { service, owner }
+    }
+
+    #[must_use = "a rejected HTTP stream must not publish an ID"]
+    pub(crate) fn register_source(&self, source: HttpStreamSource) -> Option<u64> {
+        self.service.register_source_for(self.owner, source)
+    }
+}
+
 fn register_http_stream(source: HttpStreamSource) -> Option<u64> {
     http_stream_service().register_source(source)
 }
@@ -2111,7 +2246,7 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,
-    stream_service: &Arc<HttpStreamService>,
+    stream_service: &IsolateStreams,
 ) -> Result<String, String> {
     let mut obj = serde_json::json!({
         "status": response.status,
