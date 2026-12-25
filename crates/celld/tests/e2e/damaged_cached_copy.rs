@@ -36,16 +36,19 @@ fn kept_copies(project: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Zero every page after the first of each kept copy: what a power loss leaves
-/// of pages that never reached the disk. The header still reads, so the file
-/// opens, and the start that reads the rows fails.
-fn zero_the_tail(project: &Path) {
+/// Zero one page of each kept copy, as a power loss leaves a page that never
+/// reached the disk. The header still reads, so the file opens, and the start
+/// that reads the pages behind it fails.
+fn zero_page(project: &Path, page: usize) {
     let copies = kept_copies(project);
     assert!(!copies.is_empty(), "the eviction kept no copy");
     for copy in copies {
         let mut bytes = std::fs::read(&copy).expect("read the kept copy");
-        assert!(bytes.len() > PAGE, "the kept copy has a single page");
-        bytes[PAGE..].fill(0);
+        assert!(
+            bytes.len() >= page * PAGE,
+            "the kept copy has no page {page}"
+        );
+        bytes[(page - 1) * PAGE..page * PAGE].fill(0);
         std::fs::write(&copy, bytes).expect("damage the kept copy");
     }
 }
@@ -65,8 +68,7 @@ fn forget_local_state(project: &Path) {
     }
 }
 
-#[tokio::test]
-async fn a_damaged_kept_copy_is_not_published_and_the_rows_come_from_the_bucket() {
+async fn damaged_kept_copy(page: usize) {
     let mut server = Server::start("dormant-rows", &[("CELLD_IDLE_EVICT_S", "1")]).await;
     for label in ["a", "b"] {
         assert_eq!(server.get_text(&format!("/add?label={label}")).await, "ok");
@@ -80,7 +82,9 @@ async fn a_damaged_kept_copy_is_not_published_and_the_rows_come_from_the_bucket(
     .await;
     // The kept copy is renamed into place after the eviction's last write.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    server.restart_after(zero_the_tail).await;
+    server
+        .restart_after(|project| zero_page(project, page))
+        .await;
 
     // The start that opens the damaged copy fails once. The next request is
     // served from the bucket, and nothing in a later request repeats the
@@ -111,4 +115,16 @@ async fn a_damaged_kept_copy_is_not_published_and_the_rows_come_from_the_bucket(
     // both rows.
     server.restart_after(forget_local_state).await;
     assert_eq!(server.get_text("/list").await, "a,b");
+}
+
+/// The start fails with "cell storage open failed".
+#[tokio::test]
+async fn a_kept_copy_damaged_where_the_storage_opens_is_not_published() {
+    damaged_kept_copy(7).await;
+}
+
+/// The start fails reading the actor's name.
+#[tokio::test]
+async fn a_kept_copy_damaged_where_the_name_is_read_is_not_published() {
+    damaged_kept_copy(8).await;
 }

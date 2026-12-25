@@ -1507,19 +1507,7 @@ impl RuntimeManager {
         // is already in flight; `stop_root` waits for it.
         self.facets.stopping(cell, epoch);
         if let Some(engine) = crate::container::engine_if_ready() {
-            // Only an idle eviction keeps the cell on this node, so only it
-            // keeps the container: the next activation here reconnects.
-            let release = match &mode {
-                StopMode::Evict { retained, .. }
-                    if *retained != crate::ltx_repl::Retained::Nothing =>
-                {
-                    crate::container::Release::Keep
-                }
-                // `start_cell` leaves the container to the idle sweep when a
-                // start fails, so the stop that follows must not destroy it.
-                StopMode::FailedStart { .. } => crate::container::Release::Keep,
-                _ => crate::container::Release::Destroy,
-            };
+            let release = container_release(&mode);
             engine.release(cell, release).await;
         }
         let mut stopped = Vec::new();
@@ -3781,8 +3769,39 @@ fn install_container_specs(generation: &Generation) {
     }
 }
 
+/// How a stop treats the cell's container.
+///
+/// Only an idle eviction keeps the cell on this node, so only it keeps the
+/// container: the next activation here reconnects. A failed start keeps it too:
+/// `start_cell` leaves the container to the idle sweep when a start fails, so
+/// the stop that follows must not destroy it.
+fn container_release(mode: &StopMode) -> crate::container::Release {
+    match mode {
+        StopMode::Evict { retained, .. } if *retained != crate::ltx_repl::Retained::Nothing => {
+            crate::container::Release::Keep
+        }
+        StopMode::FailedStart { .. } => crate::container::Release::Keep,
+        _ => crate::container::Release::Destroy,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::container::Release;
+
+    #[test]
+    fn a_failed_start_keeps_the_container_that_the_idle_sweep_owns() {
+        assert_eq!(
+            container_release(&StopMode::FailedStart { prove: false }),
+            Release::Keep
+        );
+        assert_eq!(
+            container_release(&StopMode::FailedStart { prove: true }),
+            Release::Keep
+        );
+        assert_eq!(container_release(&StopMode::Rebase), Release::Destroy);
+        assert_eq!(container_release(&StopMode::Discard), Release::Destroy);
+    }
     #[test]
     fn drain_wait_doubles_to_its_cap() {
         assert_eq!(next_drain_wait(DRAIN_POLL), Duration::from_millis(500));
