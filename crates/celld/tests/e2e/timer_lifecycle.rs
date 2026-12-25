@@ -27,6 +27,7 @@ async fn the_timers_of_an_evicted_object_do_not_run_in_its_next_incarnation() {
         ],
     )
     .await;
+    let armed = tokio::time::Instant::now();
     leave(&server, "/evict-arm").await;
     wait_until("the object's eviction", Duration::from_secs(60), || async {
         server
@@ -35,20 +36,63 @@ async fn the_timers_of_an_evicted_object_do_not_run_in_its_next_incarnation() {
             .then_some(())
     })
     .await;
-    // The timer's deadline has passed. A live event of the woken object must not
-    // run it: it belongs to an instance that is gone.
+    // The timer's deadline has passed, and the woken object must not run it:
+    // it belongs to an instance that is gone.
+    assert!(
+        armed.elapsed() < Duration::from_secs(5),
+        "the object was evicted after the timer's deadline"
+    );
+    tokio::time::sleep_until(armed + Duration::from_millis(5500)).await;
     assert_eq!(server.get_text("/evict-wake").await, "woke");
     assert_eq!(server.get_text("/evict-read").await, "never ran");
 }
 
-#[tokio::test]
-async fn a_timer_started_by_the_continuation_of_a_dead_event_never_fires() {
-    let server = Server::start("timer-lifecycle", &[BUDGET]).await;
-    leave(&server, "/loop-start").await;
+/// Starts a loop in a continuation of the object's event, ends the event as
+/// `end` says, lets the continuation run, and counts how often it turned.
+async fn ticks_of_a_loop_after(server: &Server, end: impl AsyncFnOnce(&Server)) -> u32 {
+    end(server).await;
     assert_eq!(server.get_text("/loop-release").await, "released");
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let ticks: u32 = server.get_text("/ticks").await.parse().expect("ticks");
+    server.get_text("/ticks").await.parse().expect("ticks")
+}
+
+#[tokio::test]
+async fn a_timer_started_by_the_continuation_of_a_dead_event_never_fires() {
+    // The handler budget ended the event.
+    let server = Server::start("timer-lifecycle", &[BUDGET]).await;
+    let ticks = ticks_of_a_loop_after(&server, async |server| {
+        leave(server, "/loop-start").await;
+    })
+    .await;
     assert_eq!(ticks, 1, "the dead event's loop kept sleeping and waking");
+}
+
+#[tokio::test]
+async fn a_timer_started_by_the_continuation_of_an_event_whose_client_left_never_fires() {
+    let server = Server::start("timer-lifecycle", &[("CELLD_HANDLER_BUDGET_S", "60")]).await;
+    let ticks = ticks_of_a_loop_after(&server, async |server| {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(400))
+            .build()
+            .expect("client");
+        let result = client.get(server.url("/loop-start")).send().await;
+        assert!(result.is_err(), "the object answered");
+        // The hang-up reaches the object's event.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    })
+    .await;
+    assert_eq!(ticks, 1, "the loop of an event whose client left went on");
+}
+
+#[tokio::test]
+async fn a_timer_started_by_the_continuation_of_an_aborted_event_never_fires() {
+    let server = Server::start("timer-lifecycle", &[("CELLD_HANDLER_BUDGET_S", "60")]).await;
+    let ticks = ticks_of_a_loop_after(&server, async |server| {
+        assert_eq!(server.get_text("/loop-start-aborted").await, "aborted");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    assert_eq!(ticks, 1, "the loop of an aborted event went on");
 }
 
 #[tokio::test]

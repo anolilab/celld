@@ -16,9 +16,10 @@ export class Lifecycle extends DurableObject {
   async fetch(request) {
     const path = new URL(request.url).pathname;
     switch (path) {
-      // A debounced write of this residency, with its event ended before it.
+      // A debounced write of this residency, with its event ended before it,
+      // and its deadline after the object has been evicted.
       case "/evict-arm":
-        setTimeout(() => this.ctx.storage.put("ran", "old"), 2000);
+        setTimeout(() => this.ctx.storage.put("ran", "old"), 5000);
         await new Promise(() => {});
         break;
       // Wakes the object, and lives long enough to run what is armed for it.
@@ -71,7 +72,19 @@ export class Lifecycle extends DurableObject {
 }
 
 export default {
-  fetch(request, env) {
-    return env.LC.get(env.LC.idFromName("lc")).fetch(request);
+  async fetch(request, env) {
+    const object = env.LC.get(env.LC.idFromName("lc"));
+    // The call to the object is aborted by its caller, and not left to end.
+    if (new URL(request.url).pathname === "/loop-start-aborted") {
+      const controller = new AbortController();
+      const call = object.fetch("http://do/loop-start", {
+        signal: controller.signal,
+      });
+      await sleep(300);
+      controller.abort();
+      await call.catch(() => {});
+      return new Response("aborted");
+    }
+    return object.fetch(request);
   },
 };

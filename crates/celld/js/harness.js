@@ -1309,9 +1309,10 @@ __celld.__setOrphanCaps = (cell, total) => {
 // each oldest first. Entering, leaving and dropping the oldest are O(1).
 const __waiting = new Map();
 const __waitingAll = new Map();
-// The timers armed again for a live event, by the op that runs them. They hold
-// no place against the caps while that event runs them. The host names the ops
-// that were lost with their event, and those wait again.
+// The timers of cells that a host op is sleeping for, by that op: the ones armed
+// again for a live event, which hold no place against the caps while that event
+// runs them, and the first arming of every other. The host names the ops that
+// were lost with their event, and those wait again.
 const __armedAgain = new Map();
 __celld.__orphanedTimerCount = () => __waitingAll.size;
 const __addWaiting = (timer) => {
@@ -1522,13 +1523,15 @@ const __startTimeout = (cb, ms, a, unrefed) => {
       __runInTimerFrame(frame, () => cb(...a));
     },
   };
-  // `at` names the cell whose live event runs the timer unreferenced, so that
-  // it cannot keep that event open, and is undefined for a referenced timer.
+  // `at` is set when the timer runs unreferenced, so that it cannot keep its
+  // event open, and is undefined for a referenced timer.
   const arm = (op, left, at) => {
     timer.op = op;
     __timers.set(id, op);
-    if (at) __armedAgain.set(op, timer);
-    __op_timer(op, left, at !== undefined, at ?? "").then(() => {
+    // The host says which ops of a cell it dropped before their deadline,
+    // whether or not their event told this side.
+    if (origin !== "") __armedAgain.set(op, timer);
+    __op_timer(op, left, at !== undefined, origin).then(() => {
       if (__timers.get(id) !== op) return;
       timer.fire();
     }, () => {
@@ -1568,8 +1571,8 @@ globalThis.setInterval = (cb, ms, ...a) => {
     timer.op = armed;
     timer.at = at;
     __timers.set(id, armed);
-    if (at) __armedAgain.set(armed, timer);
-    __op_timer(armed, left, at !== undefined, at ?? "").then(() => {
+    if (origin !== "") __armedAgain.set(armed, timer);
+    __op_timer(armed, left, at !== undefined, origin).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test

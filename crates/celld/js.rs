@@ -10656,16 +10656,18 @@ fn op_timer(
         }
         table.insert(timer_id, cancel_tx);
     }
+    // A timer of a Durable Object (`origin` names the object) does not die with
+    // its event. However the event ends, the guard says so if the op is
+    // dropped before its deadline, and the object runs the timer at its
+    // deadline, from a live event if one takes it sooner. A stateless Worker's
+    // timer ends with its request.
+    //
     // An unreferenced timer (the third argument) cannot keep its event alive,
     // and is dropped with it: an `AbortSignal.timeout`, and a timer armed again
-    // after its first event ended, which runs for whichever event is live. A
-    // Durable Object keeps it past its event (`origin` names the object): if
-    // the event ends first the timer is lost with it, the guard says so, and
-    // the object runs it at its deadline, from a live event if one takes it
-    // sooner. A stateless Worker's timer ends with its request.
+    // for a live event.
     let unrefed = args.get(2).boolean_value(scope);
     let origin = args.get(3).to_rust_string_lossy(scope);
-    let tracked = unrefed && !origin.is_empty();
+    let tracked = !origin.is_empty();
     let state = actor_runtime_state(scope);
     if tracked {
         state.note_slot();
@@ -10689,18 +10691,18 @@ fn op_timer(
     let id = if unrefed {
         let id = asyncrt::enqueue_unrefed_timer(wait);
         if tracked {
+            // An event that ends hands back what it dropped undelivered, even
+            // a timer whose sleep had finished.
+            let op = RehomedTimerOp {
+                origin,
+                timer_id,
+                done,
+            };
             if state
                 .rehomed_timer_ops
                 .lock()
                 .unwrap()
-                .insert(
-                    id,
-                    RehomedTimerOp {
-                        origin,
-                        timer_id,
-                        done,
-                    },
-                )
+                .insert(id, op)
                 .is_none()
             {
                 state.rehomed_timer_count.fetch_add(1, Ordering::Relaxed);
