@@ -1755,9 +1755,8 @@ mod lazy_module_load_tests {
     use crate::js::{Compat, Worker, WorkerConfig, WorkerConfigOptions};
     use std::sync::Arc;
 
-    /// A Worker that imports a lazy built-in starts, for every one: none of
-    /// them is allowed to fail to load, because a Worker whose import cannot
-    /// bind the module it names fails its start.
+    /// A Worker that imports any one lazy built-in starts. None may fail to
+    /// load, because a built-in that fails now fails its Worker's start.
     #[test]
     fn every_lazy_built_in_loads() {
         crate::runtime::init_v8();

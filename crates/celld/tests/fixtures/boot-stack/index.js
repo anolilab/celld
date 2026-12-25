@@ -23,7 +23,6 @@ export default {
     return Response.json({
       atModuleScope,
       inRequest: depth(),
-      // A built-in that loads when the module imports it is defined.
       crypto: typeof (await import("node:crypto")).createHash,
     });
   },
