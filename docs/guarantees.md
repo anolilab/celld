@@ -15,12 +15,14 @@ a supervisor that restarts the process.
   write.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
-- For epoch GC (`CELLD_LTX_RETENTION_SECS`) only, list-after-write consistency:
-  a listing after a successful write must include the written object. Amazon
-  S3, Cloudflare R2, Google Cloud Storage, and Azure Blob Storage provide it. A
-  Tigris Global or Dual-region bucket provides it only in the region of the
-  write, so do not enable epoch GC on one when fleet nodes are in more than one
-  region.
+- List-after-write consistency: a listing after a successful write must include
+  the written object. A takeover restores a cell by listing the bucket for its
+  epochs and files, and epoch GC (`CELLD_LTX_RETENTION_SECS`) deletes by what
+  it lists. Amazon S3, Cloudflare R2, Google Cloud Storage, and Azure Blob
+  Storage provide it. A Tigris Global or Dual-region bucket provides it only in
+  the region of the write, so a node in another region can restore from a
+  listing that misses a recent write. Such a bucket is supported only when all
+  fleet nodes are in one region.
 - No dependence on a token that differs when the same bytes are written twice.
   A store whose token is a hash of the body (the same token for equal bytes) is
   supported: celld never writes one body twice to the same key, and a write that
@@ -30,8 +32,9 @@ a supervisor that restarts the process.
   information, not a failure.
 
 The qualified stores are Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage,
-and Azure Blob Storage. The release tests run against R2; the S3 path uses the
-same client and headers. Azure was qualified on 2026-08-18, single-node, under
+and Azure Blob Storage; a Tigris Global or Dual-region bucket only with all
+fleet nodes in one region. The release tests run against R2; the S3 path uses
+the same client and headers. Azure was qualified on 2026-08-18, single-node, under
 an account key, a VM managed identity, and an AKS workload identity. A managed
 identity on Azure App Service or Azure Container Apps does not work; see
 [limitations](limitations.md).
@@ -147,9 +150,12 @@ stopped process expires. In that case, wait until `nodes/<node>.json` of the
 stopped process is absent, has no `log` object, or shows `"state": "sealed"` in
 it. A stop that logs `node-log close: sealed epoch` has already sealed its log.
 
-Then write a released record, which names no node, at the newest epoch: the
-numerically highest `e<epoch>` prefix under `cells/<cell>/ltx/`. For a newest
-epoch of 7, the record is `{"node": "", "epoch": 7}`. After the refusal interval
+Then write a released record, which names no node, and replace a record that is
+there. Its epoch is the numerically highest `e<epoch>` prefix under
+`cells/<cell>/ltx/` plus 1048576, or 1048576 when there is no such prefix. For a
+newest epoch of 7, the record is `{"node": "", "epoch": 1048583}`. The distance
+matters: the lost record can have named a later epoch that wrote no LTX, and an
+epoch must never run twice. After the refusal interval
 ends, the next request acquires the cell at the next epoch and restores it from
 the bucket. A released record skips the recovery of the node log of the
 previous owner. A record that is written before these logs are recovered can
@@ -167,9 +173,8 @@ lost: <cell>: a birth-form record over a cell that has LTX`, the hold is the sam
 10 seconds, and the node counts each refusal as `p3_refusals` under
 `storage_counters.lazy_birth_session` in `/state`. celld does not repair it by
 itself: the repair is the one above. Stop each node that served the cell, wait
-until its node log is recovered, and write a released record at the newest epoch
-under `cells/<cell>/ltx/`. A cell with no LTX is not refused: the record is
-replaced at epoch 2.
+until its node log is recovered, and write the released record described there.
+A cell with no LTX is not refused: the record is replaced at epoch 2.
 
 Once `read` has run in a fleet, an older binary (one that advertises no session
 format, or format 1) must not join it. It ignores `birth` and runs none of these
@@ -443,8 +448,9 @@ publications do not block an alarm response.
 Each cleanup pass lists at most 128 objects and processes at most eight cells
 concurrently, continuing the listing on the next pass and restarting after the
 last page. A failed DELETE or a late PUT can need another full scan. The
-interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it and the due-scan
-interval. A large inventory can take many intervals, and each extra node can
+interval defaults to 60 seconds; `CELLD_WAKER_TICK_MS` sets it. The same value is
+the longest gap between due scans: a scan runs sooner when the next alarm minute
+comes first. A large inventory can take many intervals, and each extra node can
 repeat the same reads and deletes.
 
 `wake/format.json` selects format 2; `wake/waker.json` holds the advisory lease

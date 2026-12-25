@@ -5432,6 +5432,16 @@ impl State {
             }
             Err(_) => {
                 cell.restore_failed = true;
+                // The wake of an overdue alarm that failed here left the timer
+                // it pushed (100 ms out) armed: back off as a failed start does.
+                // An alarm that is not due is left alone.
+                if matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms, .. })
+                        if at_ms <= i64::try_from(self.now_ms).unwrap_or(i64::MAX)
+                ) {
+                    self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
+                }
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::RestoreFailed), effects);
                 resume_failed = cell.resume_demand;
@@ -5487,41 +5497,8 @@ impl State {
                 // as it does after a failed restore.
                 let swapping = cell.swapping;
                 // The restore armed the cell's alarm timer just before this
-                // start failed. A covered alarm stays discoverable through
-                // its wake entry, so drop the in-process arming: otherwise
-                // the overdue timer reactivates the cell, the start fails
-                // again, and the cell loops through restores without any
-                // traffic. An uncovered alarm has no entry for the scan to
-                // find, so dropping it would leave it undelivered; re-arm it
-                // one backoff out instead. The bumped generation retires the
-                // restore's immediate timer.
-                if let Some(AlarmState::Armed { at_ms, covered, .. }) = cell.alarm {
-                    cell.alarm = None;
-                    if !covered {
-                        let generation = self.next_timer_generation;
-                        self.next_timer_generation = self
-                            .next_timer_generation
-                            .checked_add(1)
-                            .expect("timer generation exhausted");
-                        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
-                        let due_mono_ms = now_mono_ms.saturating_add(
-                            u64::try_from(at_ms).unwrap_or(0).saturating_sub(now_ms),
-                        );
-                        cell.alarm = Some(AlarmState::Armed {
-                            at_ms,
-                            generation,
-                            covered,
-                        });
-                        effects.push(Effect::ScheduleTimer {
-                            timer: Timer::CellAlarm {
-                                cell: id.clone(),
-                                generation,
-                            },
-                            at_mono_ms: due_mono_ms
-                                .max(now_mono_ms.saturating_add(FAILED_START_ALARM_REARM_MS)),
-                        });
-                    }
-                }
+                // start failed.
+                self.back_off_alarm_after_failed_wake(&id, &mut cell, effects);
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 cell.restore_failed |= swapping;
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
@@ -5533,6 +5510,49 @@ impl State {
             self.settle_local_resume(&id);
         }
         self.pump_capacity(effects);
+    }
+
+    /// A wake of the cell for its alarm failed, in the restore or in the start
+    /// that followed it. A covered alarm stays discoverable through its wake
+    /// entry, so drop the in-process arming: otherwise the overdue timer
+    /// reactivates the cell, the wake fails again, and the cell loops through
+    /// restores without any traffic. An uncovered alarm has no entry for the
+    /// scan to find, so dropping it would leave it undelivered; re-arm it one
+    /// backoff out instead. The bumped generation retires the immediate timer
+    /// the wake left.
+    fn back_off_alarm_after_failed_wake(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(AlarmState::Armed { at_ms, covered, .. }) = cell.alarm else {
+            return;
+        };
+        cell.alarm = None;
+        if covered {
+            return;
+        }
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+        let due_mono_ms =
+            now_mono_ms.saturating_add(u64::try_from(at_ms).unwrap_or(0).saturating_sub(now_ms));
+        cell.alarm = Some(AlarmState::Armed {
+            at_ms,
+            generation,
+            covered,
+        });
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::CellAlarm {
+                cell: id.to_string(),
+                generation,
+            },
+            at_mono_ms: due_mono_ms.max(now_mono_ms.saturating_add(FAILED_START_ALARM_REARM_MS)),
+        });
     }
 
     /// Fail the callers waiting on a runtime start without retiring the start.
