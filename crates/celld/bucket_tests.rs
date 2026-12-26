@@ -744,7 +744,7 @@ async fn a_caller_that_stops_waiting_still_has_its_parts_drained_before_the_abor
     crate::asyncrt::install_test_host_runtime();
     let (_store, log, bucket) = bucket_with_parts(None, Duration::from_millis(200));
     let body = vec![7_u8; 8];
-    let waited = tokio::time::timeout(
+    let waited = crate::asyncrt::timeout(
         Duration::from_millis(40),
         bucket.put_multipart_in_parts("image", &body, 1),
     )
@@ -754,7 +754,7 @@ async fn a_caller_that_stops_waiting_still_has_its_parts_drained_before_the_abor
         if log.aborted.lock().unwrap().is_some() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        crate::asyncrt::sleep(Duration::from_millis(50)).await;
     }
     let (started, finished) = log.aborted.lock().unwrap().expect("the upload was aborted");
     assert!(started >= 2, "parts were in flight: {started}");
