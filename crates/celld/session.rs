@@ -160,8 +160,9 @@ enum LeftChange {
 }
 
 pub struct Session {
-    /// The births whose claim has not been answered yet.
-    settling: Mutex<BTreeSet<u64>>,
+    /// The own ids whose first claim has not been answered yet, and whether the
+    /// session's step for the record is done (the grant proven, the evidence read).
+    settling: Mutex<BTreeMap<u64, bool>>,
     tag: [u8; 8],
     mode: Mode,
     tags: SessionTags,
@@ -899,8 +900,7 @@ pub(crate) struct Settling<'a> {
 }
 
 impl Settling<'_> {
-    /// The claim was answered in a way that leaves the id as the rules want it:
-    /// the grant is proven, or the record was refused and nothing was written.
+    /// The claim was answered in a way that leaves the id as the rules want it.
     pub(crate) fn finish(mut self) {
         self.finished = true;
     }
@@ -908,15 +908,13 @@ impl Settling<'_> {
 
 impl Drop for Settling<'_> {
     fn drop(&mut self) {
-        // Pending before settled, so that no read finds the id neither.
-        if !self.finished && self.session.fails_closed() {
+        let mut settling = self.session.settling.lock().expect("settling poisoned");
+        let settled = settling.get(&self.counter).copied().unwrap_or(false);
+        // Pending before the id leaves the set, so that no read finds it neither.
+        if !self.finished && !settled && self.session.fails_closed() {
             self.session.mark_pending(self.counter);
         }
-        self.session
-            .settling
-            .lock()
-            .expect("settling poisoned")
-            .remove(&self.counter);
+        settling.remove(&self.counter);
     }
 }
 
@@ -1802,27 +1800,44 @@ impl Session {
         }
     }
 
-    /// The claim of an id decided as a birth is being settled from now until the
-    /// guard is finished or dropped. Its record may be in the bucket before its
-    /// grant is, so a read that comes meanwhile (the core gives a claim up after
-    /// its deadline and reads the record back) must not activate the cell on the
-    /// record alone: [`Self::refuses_claim_read`] says no for as long as the id is
-    /// settling. A guard that is dropped without [`Settling::finish`] (the claim
-    /// failed, was cancelled or timed out) leaves the id pending, because a record
-    /// may have been written that no grant covers.
+    /// The first claim of an id of this session (a birth, or a waived id) is being
+    /// settled from now until the guard is finished or dropped, in a session that
+    /// rests on its bits. Its record may be in the bucket before its grant (or the
+    /// evidence of an open header) is, so a read that comes meanwhile (the core
+    /// gives a claim up after its deadline and reads the record back) must not
+    /// activate the cell on the record alone: [`Self::refuses_claim_read`] says no
+    /// for as long as the id is settling. A guard that is dropped without
+    /// [`Settling::finish`] (the claim failed, was cancelled or timed out) leaves the
+    /// id pending, unless [`Self::note_settled`] says that the step for the record
+    /// was done: an error that the claim still returns then does not refuse an agent
+    /// whose grant is proven.
     pub(crate) fn settle_birth(&self, scope: &str) -> Option<Settling<'_>> {
         let counter = self
             .own_counter_of_scope(scope)
-            .filter(|counter| self.is_birth(*counter))?;
+            .filter(|_| self.fails_closed())?;
         self.settling
             .lock()
             .expect("settling poisoned")
-            .insert(counter);
+            .insert(counter, false);
         Some(Settling {
             session: self,
             counter,
             finished: false,
         })
+    }
+
+    /// The session's step for the first record of the id is done: an error that the
+    /// claim still returns (a lost answer, a marker that failed) does not leave it
+    /// pending, and the read that settles the claim goes on.
+    pub(crate) fn note_settled(&self, counter: u64) {
+        if let Some(settled) = self
+            .settling
+            .lock()
+            .expect("settling poisoned")
+            .get_mut(&counter)
+        {
+            *settled = true;
+        }
     }
 
     /// Whether a read of the record of `scope` for a claim must be refused: the
@@ -1837,7 +1852,7 @@ impl Session {
                     .settling
                     .lock()
                     .expect("settling poisoned")
-                    .contains(&counter)
+                    .contains_key(&counter)
         })
     }
 

@@ -653,9 +653,10 @@ impl Ownership {
                 })
             }
             Self::Bucket(bucket) => {
-                // The first claim of a birth is settled from here until it is answered,
-                // and a claim that ends in an error, or is dropped, leaves it pending.
-                let settling = if matches!(&guard, CasGuard::Absent) {
+                // The first claim of an own id is settled from here until it is answered,
+                // and a claim that ends in an error, or is dropped, leaves it pending
+                // unless its step for the record was done.
+                let settling = if matches!(&guard, CasGuard::Absent) && epoch == 1 {
                     crate::session::current().and_then(|session| session.settle_birth(cell))
                 } else {
                     None

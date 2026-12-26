@@ -2935,7 +2935,10 @@ impl BucketOwnership {
                 }
                 let proof = crate::session::enqueue_mark(cell, counter);
                 match crate::asyncrt::timeout(std::time::Duration::from_millis(left), proof).await {
-                    Ok(Ok(true)) => return Ok(()),
+                    Ok(Ok(true)) => {
+                        session.note_settled(counter);
+                        return Ok(());
+                    }
                     Ok(_) => crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await,
                     Err(_) => break,
                 }
@@ -2969,6 +2972,7 @@ impl BucketOwnership {
         match evidence {
             Ok(()) => {
                 session.note_claimed(counter);
+                session.note_settled(counter);
                 Ok(())
             }
             Err(error) => {
@@ -3003,7 +3007,12 @@ impl BucketOwnership {
             // Another record is there: a create-only write cannot apply over it,
             // so this session's write never will, and nothing is pending. The id
             // is read as usual and belongs to whoever wrote that record.
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(_)) => {
+                if let Some(counter) = session.own_counter_of_scope(cell) {
+                    session.note_settled(counter);
+                }
+                Ok(())
+            }
             // The write is not seen now, and it may still land: a create-only write
             // that was sent and whose answer was lost applies at any later time.
             // A session whose reads trust its bits cannot let the cell act on a
@@ -4476,11 +4485,17 @@ mod grant_tests {
         });
         // The mark of the grant waits for a proof that no test ship loop gives; the
         // request is cut off once it has been appended.
-        let _ = crate::asyncrt::timeout(
-            std::time::Duration::from_millis(2_000),
-            ownership.after_first_record(&session, &scope),
-        )
-        .await;
+        let appended = async {
+            while !session.is_granted(0) {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let run = Box::pin(ownership.after_first_record(&session, &scope));
+        let until = Box::pin(crate::asyncrt::timeout(
+            std::time::Duration::from_secs(8),
+            appended,
+        ));
+        futures_util::future::select(run, until).await;
         raise.await.unwrap();
         assert!(
             session.is_granted(0),
@@ -4516,14 +4531,21 @@ mod grant_tests {
         drop(session.settle_birth(&scope).unwrap());
         assert!(session.is_pending_scope(&scope));
         assert!(session.refuses_claim_read(&scope));
-        // An id that is not a birth settles nothing; `shadow` rests on no grant.
+        // A waived id settles too; an error after its step is done leaves it healthy.
         let other = scope_of(&session, 1);
-        assert!(session.settle_birth(&other).is_none());
+        session.decide_birth(1, false);
+        let settling = session.settle_birth(&other).unwrap();
+        assert!(session.refuses_claim_read(&other));
+        session.note_settled(1);
+        drop(settling);
+        assert!(!session.refuses_claim_read(&other));
+        drop(session.settle_birth(&other).unwrap());
+        assert!(session.is_pending_scope(&other));
+        // `shadow` rests on no grant and settles nothing.
         let shadow = Session::with_tag(Mode::Shadow, [8; 8], &[]);
         let shadow_scope = scope_of(&shadow, 0);
         shadow.decide_birth(0, true);
-        drop(shadow.settle_birth(&shadow_scope).unwrap());
-        assert!(!shadow.is_pending_scope(&shadow_scope));
+        assert!(shadow.settle_birth(&shadow_scope).is_none());
     }
 
     /// The wait for the ensemble and the wait for the proof share one budget.

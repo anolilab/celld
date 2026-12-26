@@ -2582,6 +2582,9 @@ async fn holding_proxy(upstream: &str) -> (String, std::sync::Arc<std::sync::ato
                     }
                     if hold_answer.swap(false, Ordering::SeqCst) {
                         let ms = held.load(Ordering::SeqCst);
+                        if ms == 1 {
+                            break; // the answer is lost
+                        }
                         tokio::time::sleep(Duration::from_millis(ms)).await;
                     }
                     if to_client.write_all(&buf[..n]).await.is_err() {
@@ -3745,4 +3748,136 @@ async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_
         fleet
     })
     .await;
+}
+
+/// One request for an id that was minted and not yet called, with its status.
+async fn first_call(fleet: &Fleet, id: &str) -> (u16, Duration) {
+    let slow = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let asked = Instant::now();
+    let answer = slow
+        .get(format!("{}/bump?id={id}", fleet.nodes[0].public))
+        .send()
+        .await
+        .unwrap();
+    (answer.status().as_u16(), asked.elapsed())
+}
+
+/// The first call of a minted id on node 0, while the proxy holds the answer of the
+/// write of its record for `hold_ms` (1 loses the answer instead), and the answers of
+/// the calls after it. With `seal`, the header of the session is sealed three seconds
+/// into the first call, as a recovery by another node would.
+async fn claim_case(nodes: usize, hold_ms: u64, seal: bool) -> Vec<u16> {
+    let Ok(store) = std::env::var("AWS_ENDPOINT_URL") else {
+        return Vec::new();
+    };
+    let (url, hold) = holding_proxy(&store).await;
+    let Some(mut fleet) = Fleet::start_each_at("do-ids", &vec![READ; nodes], Some(url)).await
+    else {
+        return Vec::new();
+    };
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = answers.clone();
+    let body = async {
+        if nodes > 1 {
+            wait_for_ensemble(&fleet).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let id = fleet.get_json(0, "/mint").await.unwrap()["ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tag = id[..16].to_string();
+        hold.store(hold_ms, std::sync::atomic::Ordering::SeqCst);
+        let sealer = async {
+            if seal {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let key = format!("fleet/sessions/{tag}.json");
+                let (bytes, etag) = fleet.bucket.get(&key).await.unwrap().unwrap();
+                let mut header: Value = serde_json::from_slice(&bytes).unwrap();
+                header["state"] = "sealed".into();
+                let sealed = fleet
+                    .bucket
+                    .put_cas(&key, serde_json::to_vec(&header).unwrap(), Some(&etag))
+                    .await
+                    .unwrap();
+                assert!(sealed.is_some(), "the header was sealed");
+            }
+        };
+        let (first, ()) = tokio::join!(first_call(&fleet, &id), sealer);
+        kept.lock().unwrap().push(first.0);
+        hold.store(0, std::sync::atomic::Ordering::SeqCst);
+        for wait in [3u64, 12] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let (status, _) = first_call(&fleet, &id).await;
+            kept.lock().unwrap().push(status);
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    let answers = answers.lock().unwrap().clone();
+    answers
+}
+
+/// The answer of the write of a record is lost after the write applied. The grant of a
+/// birth is proven by the read-back, so the agent answers, and every later call too:
+/// an error that the claim still returns is not a reason to refuse an agent whose
+/// grant is proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_birth_whose_answer_is_lost_after_it_applied_is_served() {
+    let answers = claim_case(3, 1, false).await;
+    assert!(
+        answers.is_empty() || answers.iter().all(|status| *status == 200),
+        "{answers:?}"
+    );
+}
+
+/// The answer is held past the 15 s after which the core gives the claim up: the
+/// first call is refused, the grant is proven in the end, and the agent answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_birth_whose_answer_is_held_past_the_deadline_is_refused_once_and_then_served() {
+    let answers = claim_case(3, 16_000, false).await;
+    assert!(
+        answers.is_empty() || (answers[0] == 503 && answers[1..].iter().all(|s| *s == 200)),
+        "{answers:?}"
+    );
+}
+
+/// The same for an id that was waived (a node on its own has no ensemble): the
+/// session acts on its record only with evidence that its header was open when the
+/// record applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waived_id_whose_answer_is_held_past_the_deadline_is_refused_once_and_then_served() {
+    let answers = claim_case(1, 16_000, false).await;
+    assert!(
+        answers.is_empty() || (answers[0] == 503 && answers[1..].iter().all(|s| *s == 200)),
+        "{answers:?}"
+    );
+}
+
+/// A header that is sealed while the write is held leaves no evidence: the waived
+/// id is refused, and no call acts on a record that may have landed after the seal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waived_id_whose_header_is_sealed_while_its_record_is_held_is_never_served() {
+    let answers = claim_case(1, 16_000, true).await;
+    assert!(
+        answers.is_empty() || answers.iter().all(|status| *status != 200),
+        "{answers:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waived_id_whose_answer_is_lost_after_it_applied_is_served() {
+    let answers = claim_case(1, 1, false).await;
+    assert!(
+        answers.is_empty() || answers.iter().all(|status| *status == 200),
+        "{answers:?}"
+    );
 }
