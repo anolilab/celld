@@ -1329,13 +1329,6 @@ const __r2Failure = (method, text, code) =>
 // here too rather than quietly written.
 const __r2Key = (binding, method, key) => {
   const text = String(key);
-  // A `.` or `..` segment is not an object name to R2, and the key is mapped
-  // into the store as `r2/<bucket>/<key>`, so a segment the store would
-  // resolve is refused before any write. Checked before the length, because R2
-  // reports a long key that holds one as an invalid name too.
-  if (text.split("/").some((segment) => segment === "." || segment === "..")) {
-    throw __r2Failure(method, "The specified object name is not valid.", 10020);
-  }
   const length = new TextEncoder().encode(text).length;
   if (length === 0 || length > 1024) {
     throw new Error(
@@ -1780,12 +1773,6 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
       include: include.length > 0,
     };
     const r = JSON.parse(await __r2_list(bucketName, JSON.stringify(request)));
-    // A cursor this node did not answer with is not a position in the listing.
-    // R2 answers the empty page for one; starting over instead would loop a
-    // client that pages until the listing ends.
-    if (r.cursorError === true) {
-      return { objects: [], truncated: false, delimitedPrefixes: [] };
-    }
     const objects = r.objects.map((object) => {
       // A listing carries the extras it was asked for and nothing else,
       // so a caller cannot mistake an empty map for an empty object.

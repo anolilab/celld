@@ -476,6 +476,18 @@ pub enum BlobRange {
     Suffix(u64),
 }
 
+impl BlobRange {
+    /// Whether no byte of an object of `size` bytes is in the range.
+    fn is_empty_in(self, size: u64) -> bool {
+        match self {
+            BlobRange::Whole => false,
+            BlobRange::From(offset) => offset >= size,
+            BlobRange::Bounded { offset, length } => length == 0 || offset >= size,
+            BlobRange::Suffix(length) => length == 0 || size == 0,
+        }
+    }
+}
+
 /// R2's `onlyIf`, split by who can answer it. The etag halves ride down
 /// to the store as If-Match / If-None-Match, so no concurrent write slips
 /// between the check and the read. The upload-time halves are checked
@@ -1542,14 +1554,27 @@ impl Bucket {
                 })
             }
             Err(error) => {
+                // Each store words its 416 in its own way, and names the bucket
+                // in it. The size of the object says whether this was one.
+                if !matches!(range, BlobRange::Whole) {
+                    if let Ok(Some(meta)) = self.head_blob(key).await {
+                        if range.is_empty_in(meta.size) {
+                            return Err(anyhow!(RangeNotSatisfiable));
+                        }
+                    }
+                }
                 return Err(anyhow!(error).context(format!(
                     "read {}://{}/{scoped}",
                     self.scheme(),
                     self.name
-                )))
+                )));
             }
         };
         let meta = self.blob_meta(&result.meta, &result.attributes);
+        // Some stores serve an empty range as an empty body.
+        if range.is_empty_in(meta.size) {
+            return Err(anyhow!(RangeNotSatisfiable));
+        }
         // The upload-time half of `onlyIf` is answered here, against the
         // millisecond the object carries. The body is dropped unread.
         if !conditions.time_met(meta.uploaded_ms) {

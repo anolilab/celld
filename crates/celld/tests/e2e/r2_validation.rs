@@ -1,7 +1,7 @@
 //! What an R2 binding refuses, and how it says so, in the codes and texts that
 //! Cloudflare documents for R2: `10020` for a name that is not valid, `10022`
 //! for a page bound, `10012` for metadata that is too large and `10039` for a
-//! range that cannot be served. A listing's cursor is an opaque token.
+//! range that cannot be served.
 
 use serde_json::{json, Value};
 
@@ -15,40 +15,24 @@ fn type_error(message: &str) -> Value {
     json!({ "ok": false, "name": "TypeError", "message": message })
 }
 
+/// The store encodes a `.` or `..` segment, so such a name is one like any
+/// other, and an object that an earlier release wrote under one stays readable
+/// and can be deleted.
 #[tokio::test]
-async fn a_dot_segment_is_not_an_object_name() {
+async fn a_name_with_a_dot_segment_is_a_name() {
     let server = Server::start("r2-validation", &[]).await;
     let out: Value = server.get_json("/").await;
-    for label in [
-        "dot",
-        "dotdot",
-        "dir dot",
-        "dir dotdot",
-        "leading dot segment",
-        "trailing dotdot",
-    ] {
+    for label in ["dot", "dotdot", "dir dot", "dir dotdot", "hidden"] {
         for method in ["put", "get", "head", "delete"] {
             assert_eq!(
-                out[format!("{method} {label}")],
-                refused(&format!(
-                    "{method}: The specified object name is not valid. (10020)"
-                )),
+                out[format!("{method} {label}")]["ok"],
+                json!(true),
                 "{method} {label}"
             );
         }
     }
-    assert_eq!(
-        out["delete many dots"],
-        refused("delete: The specified object name is not valid. (10020)")
-    );
-    assert_eq!(
-        out["multipart dots"],
-        refused("createMultipartUpload: The specified object name is not valid. (10020)")
-    );
-    // Names that only hold dots are names.
-    for label in ["dots in a name", "hidden", "trailing dot"] {
-        assert_eq!(out[format!("put {label}")]["ok"], json!(true), "{label}");
-    }
+    assert_eq!(out["delete many dots"]["ok"], json!(true));
+    assert_eq!(out["multipart dots"]["ok"], json!(true));
 }
 
 #[tokio::test]
@@ -88,7 +72,7 @@ async fn a_page_bound_is_one_to_one_thousand_and_minus_one_is_the_default() {
 }
 
 #[tokio::test]
-async fn a_cursor_is_an_opaque_token_and_anything_else_is_the_empty_page() {
+async fn a_cursor_of_an_earlier_or_a_later_release_continues_the_listing() {
     let server = Server::start("r2-validation", &[]).await;
     let out: Value = server.get_json("/").await;
     let pages = &out["list pages"]["value"];
@@ -96,31 +80,16 @@ async fn a_cursor_is_an_opaque_token_and_anything_else_is_the_empty_page() {
     assert_eq!(pages["truncated"], json!(true));
     assert_eq!(pages["second"], json!(["l/3"]));
     assert_eq!(pages["secondTruncated"], json!(false));
-    assert_eq!(pages["plainKey"], json!(false), "the cursor is not the key");
-    // A token takes the key from after the version.
-    let by_hand = &out["list cursor made by hand"]["value"];
-    assert_eq!(by_hand["sameCursor"], json!(true), "{by_hand}");
-    assert_eq!(by_hand["keys"], json!(["l/2", "l/3"]));
-    assert!(by_hand["prefix"].as_str().unwrap().ends_with("-v1."));
-    let empty = json!({ "ok": true, "value": { "keys": [], "truncated": false } });
-    for label in [
-        "l/1",
-        "l/2",
-        "not a cursor",
-        "celld-r2-cursor-v1.!!!",
-        "xxxxxxxxxxxxxxxxxxxxxxxx",
-    ] {
-        assert_eq!(out[format!("list cursor {label}")], empty, "cursor {label}");
-    }
-    // A cursor that holds nothing is no cursor.
-    for label in ["", "celld-r2-cursor-v1."] {
-        let page = &out[format!("list cursor {label}")];
-        let keys = page["value"]["keys"].as_array().expect("a page");
-        assert!(
-            keys.len() == 3 || keys.is_empty(),
-            "cursor {label:?}: {page}"
-        );
-    }
+    // Nodes of an earlier release answer and take the last key itself, so this
+    // release answers it too, and also takes the token a later one can answer.
+    assert_eq!(pages["plainKey"], json!(true));
+    let token = &out["list cursor made by hand"]["value"];
+    assert_eq!(token["keys"], json!(["l/2", "l/3"]));
+    assert_eq!(out["list cursor l/2"]["value"]["keys"], json!(["l/3"]));
+    assert_eq!(
+        out["list cursor celld-r2-cursor-v1.!!!"]["ok"],
+        json!(false)
+    );
     assert_eq!(
         out["list cursor number"],
         type_error(
@@ -153,6 +122,7 @@ async fn metadata_is_capped_and_a_range_past_the_end_is_not_satisfiable() {
     let unsatisfiable = refused("get: The requested range is not satisfiable (10039)");
     assert_eq!(out["range offset past end"], unsatisfiable);
     assert_eq!(out["range offset at end"], unsatisfiable);
+    assert_eq!(out["range suffix zero"], unsatisfiable);
     assert_eq!(
         out["range offset last"],
         json!({ "ok": true, "value": "9" })

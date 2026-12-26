@@ -265,6 +265,17 @@ How to go on, either way:
   back as text afterwards (`row.done === "true"`): workerd returns them as text
   too, so a Worker that runs on both sees the same.
 
+Statements that worked with 1 and 0 and now fail or answer otherwise, as in
+workerd:
+
+- A `STRICT` table refuses a boolean in a column of type `INT`, `INTEGER`, `REAL`
+  or `BLOB` (`TEXT` and `ANY` store it). An `INTEGER PRIMARY KEY` refuses it.
+- A `CHECK (c IN (0, 1))` refuses it. Write `CHECK (c IN ('true', 'false'))`, or
+  bind `Number(flag)`.
+- `CASE WHEN ? THEN ...` and `WHERE ?` with `true` are false, since `'true'` is
+  not a number; a number is what they test. Arithmetic on it (`? + 1`) treats the
+  text as 0.
+
 A column that holds both kinds at once is matched by `= 1` for one and by
 `= 'true'` for the other, and `'false'` is a true value to `WHERE done`, so do not
 leave one in that state.

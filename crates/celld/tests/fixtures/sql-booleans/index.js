@@ -6,7 +6,9 @@ export class Flags {
 
   async fetch(request) {
     const sql = this.sql;
-    if (new URL(request.url).pathname === "/migrate") return this.migrate();
+    const { pathname } = new URL(request.url);
+    if (pathname === "/migrate") return this.migrate();
+    if (pathname === "/refused") return this.refused();
     sql.exec("CREATE TABLE IF NOT EXISTS flags (id INTEGER PRIMARY KEY, flag)");
     sql.exec("DELETE FROM flags");
     sql.exec("INSERT INTO flags (id, flag) VALUES (1, ?), (2, ?)", true, false);
@@ -37,6 +39,31 @@ Flags.prototype.migrate = function () {
     byNumber,
     rewritten: rows("SELECT id, typeof(flag) AS type, flag FROM old ORDER BY id"),
     byBooleanAfter: rows("SELECT id FROM old WHERE flag = ?", true),
+  });
+};
+
+// Statements that bound a boolean as 1 or 0 and worked, and are refused or answer
+// otherwise now that it is text.
+Flags.prototype.refused = function () {
+  const sql = this.sql;
+  const tried = (...statements) => {
+    try {
+      for (const [query, ...binds] of statements) sql.exec(query, ...binds).toArray();
+      return "stored";
+    } catch (error) {
+      return "refused";
+    }
+  };
+  return Response.json({
+    strictInt: tried(["CREATE TABLE s1 (c INT) STRICT"], ["INSERT INTO s1 VALUES (?)", true]),
+    strictInteger: tried(["CREATE TABLE s2 (c INTEGER) STRICT"], ["INSERT INTO s2 VALUES (?)", true]),
+    strictReal: tried(["CREATE TABLE s3 (c REAL) STRICT"], ["INSERT INTO s3 VALUES (?)", true]),
+    strictBlob: tried(["CREATE TABLE s4 (c BLOB) STRICT"], ["INSERT INTO s4 VALUES (?)", true]),
+    strictText: tried(["CREATE TABLE s5 (c TEXT) STRICT"], ["INSERT INTO s5 VALUES (?)", true]),
+    strictAny: tried(["CREATE TABLE s6 (c ANY) STRICT"], ["INSERT INTO s6 VALUES (?)", true]),
+    primaryKey: tried(["CREATE TABLE p1 (id INTEGER PRIMARY KEY)"], ["INSERT INTO p1 VALUES (?)", true]),
+    checkInList: tried(["CREATE TABLE c1 (c CHECK (c IN (0, 1)))"], ["INSERT INTO c1 VALUES (?)", true]),
+    caseWhen: [...sql.exec("SELECT CASE WHEN ? THEN 'yes' ELSE 'no' END AS t, CASE WHEN ? THEN 'yes' ELSE 'no' END AS f", true, false)],
   });
 };
 

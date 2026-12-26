@@ -28,28 +28,24 @@ use std::time::Instant;
 /// A page of an R2 listing. R2's own default and maximum is 1,000.
 const LIST_LIMIT: usize = 1000;
 
-/// What every cursor a listing answers starts with. The rest is the last key of
-/// the page, base64url without padding, so a client takes the cursor as the
-/// opaque string it is and never as a key it could write by hand.
+/// The start of a cursor that is a token: the rest is the last key of the page,
+/// base64url without padding. This release reads such a cursor and does not
+/// answer one: a node of an earlier release takes any cursor as a key, so while
+/// a fleet upgrades it would skip every key before the token and the listing
+/// would end early and look complete. A later release can answer tokens.
 const CURSOR_V1: &str = "celld-r2-cursor-v1.";
 
-fn cursor_token(key: &str) -> String {
+/// The key a cursor names: the one in a token, or the cursor itself.
+fn cursor_key(cursor: String) -> Result<String, String> {
     use base64::Engine as _;
-    format!(
-        "{CURSOR_V1}{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
-    )
-}
-
-/// The key a cursor names, or `None` for a string that is not one this node
-/// would have answered.
-fn cursor_key(cursor: &str) -> Option<String> {
-    use base64::Engine as _;
-    let encoded = cursor.strip_prefix(CURSOR_V1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let Some(encoded) = cursor.strip_prefix(CURSOR_V1) else {
+        return Ok(cursor);
+    };
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
-        .ok()?;
-    String::from_utf8(bytes).ok()
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| "list: the cursor is not one that a listing answered".to_string())
 }
 
 /// How many of a listing page's heads are in flight at once when the
@@ -484,23 +480,9 @@ pub(crate) async fn list(
     };
     let scoped = blob_key(bucket_name, &request.prefix);
     // R2 resumes from the cursor when it has one and ignores
-    // `startAfter`, which is the same knob for a first page. A cursor that is
-    // not a token of this format is not a position in the listing: R2 answers
-    // the empty page for one, and restarting from the first page instead would
-    // loop a client that pages until the listing ends.
+    // `startAfter`, which is the same knob for a first page.
     let after = match request.cursor.filter(|cursor| !cursor.is_empty()) {
-        Some(cursor) => match cursor_key(&cursor) {
-            Some(key) => Some(key),
-            None => {
-                return Ok(serde_json::json!({
-                    "objects": [],
-                    "prefixes": [],
-                    "truncated": false,
-                    "cursor": null,
-                    "cursorError": true,
-                }))
-            }
-        },
+        Some(cursor) => Some(cursor_key(cursor)?),
         None => request.start_after,
     }
     .filter(|after| !after.is_empty())
@@ -568,7 +550,7 @@ pub(crate) async fn list(
         "objects": objects,
         "prefixes": page.prefixes.iter().map(|prefix| unscope(prefix)).collect::<Vec<_>>(),
         "truncated": page.truncated,
-        "cursor": page.cursor.as_deref().map(|cursor| cursor_token(&unscope(cursor))),
+        "cursor": page.cursor.as_deref().map(unscope),
     }))
 }
 
@@ -794,4 +776,19 @@ static PUTS: OnceLock<Open<PutStream>> = OnceLock::new();
 
 pub(crate) fn puts() -> &'static Open<PutStream> {
     PUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::cursor_key;
+
+    #[test]
+    fn a_cursor_of_either_release_names_its_key() {
+        assert_eq!(cursor_key("a/o".into()).as_deref(), Ok("a/o"));
+        assert_eq!(
+            cursor_key("celld-r2-cursor-v1.YS9v".into()).as_deref(),
+            Ok("a/o")
+        );
+        assert!(cursor_key("celld-r2-cursor-v1.!!!".into()).is_err());
+    }
 }

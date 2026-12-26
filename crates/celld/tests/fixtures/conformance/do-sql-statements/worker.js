@@ -77,7 +77,36 @@ export class Sql {
           };
         });
       }
-      for (const [label, type] of [["integer", "INTEGER"], ["text", "TEXT"], ["real", "REAL"], ["any", "ANY"]]) {
+      // A statement that worked when a boolean was an integer and is refused now.
+      const refusal = (result) => result.ok ? result : {
+        ok: false,
+        refused: result.message
+          .replace(/^SQL error: (?:step|prepare) SQL cursor: /, "")
+          .replace(/: SQLITE_\w+.*$/, ""),
+      };
+      out.primaryKey = refusal(attempt(() => {
+        sql.exec("DROP TABLE IF EXISTS pk");
+        sql.exec("CREATE TABLE pk (id INTEGER PRIMARY KEY, v)");
+        sql.exec("INSERT INTO pk (id, v) VALUES (?, 1)", true);
+        return [...sql.exec("SELECT id, v FROM pk")];
+      }));
+      out.checkInList = refusal(attempt(() => {
+        sql.exec("DROP TABLE IF EXISTS ck");
+        sql.exec("CREATE TABLE ck (c CHECK (c IN (0, 1)))");
+        sql.exec("INSERT INTO ck (c) VALUES (?)", true);
+        return [...sql.exec("SELECT c FROM ck")];
+      }));
+      out.checkBoolean = refusal(attempt(() => {
+        sql.exec("DROP TABLE IF EXISTS ckb");
+        sql.exec("CREATE TABLE ckb (c CHECK (c IN ('true', 'false')))");
+        sql.exec("INSERT INTO ckb (c) VALUES (?), (?)", true, false);
+        return [...sql.exec("SELECT c FROM ckb ORDER BY c")];
+      }));
+      out.caseWhen = attempt(() => [
+        ...sql.exec("SELECT CASE WHEN ? THEN 'yes' ELSE 'no' END AS t, CASE WHEN ? THEN 'yes' ELSE 'no' END AS f", true, false),
+      ]);
+      out.arithmetic = refusal(attempt(() => [...sql.exec("SELECT ? + 1 AS plusOne, ? * 2 AS twice", true, false)]));
+      for (const [label, type] of [["integer", "INTEGER"], ["text", "TEXT"], ["real", "REAL"], ["blob", "BLOB"], ["int", "INT"], ["any", "ANY"]]) {
         // The two runtimes word a failing statement around the same SQLite message, so
         // what is compared of a refusal is that message.
         const result = attempt(() => {

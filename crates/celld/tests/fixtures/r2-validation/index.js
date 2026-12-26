@@ -59,7 +59,7 @@ export default {
     // A cursor that a page answered with, and one made by hand from the same key.
     out["list cursor made by hand"] = await attempt(async () => {
       const first = await r2.list({ prefix: "l/", limit: 1 });
-      const prefix = first.cursor.slice(0, first.cursor.lastIndexOf(".") + 1);
+      const prefix = "celld-r2-cursor-v1.";
       const made = prefix + btoa("l/1").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
       const page = await r2.list({ prefix: "l/", cursor: made });
       return { sameCursor: made === first.cursor, keys: page.objects.map((o) => o.key), prefix };
@@ -78,6 +78,7 @@ export default {
       ["length past end", { offset: 5, length: 100 }],
       ["suffix", { suffix: 3 }],
       ["suffix long", { suffix: 100 }],
+      ["suffix zero", { suffix: 0 }],
     ]) {
       out[`range ${label}`] = await attempt(async () => {
         const object = await r2.get("range", { range });

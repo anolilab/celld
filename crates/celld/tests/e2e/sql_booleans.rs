@@ -45,6 +45,29 @@ async fn rows_that_hold_integers_are_found_by_the_number_and_rewritten_by_one_st
     assert_eq!(out["byBooleanAfter"], json!([{ "id": 1 }]));
 }
 
+/// What a statement does with a boolean that is text, as workerd answers it: a
+/// column or a constraint that wants a number refuses it, and `CASE WHEN ?` with
+/// `true` is false, since the text `'true'` is not a number.
+#[tokio::test]
+async fn statements_that_wanted_a_number_are_refused_or_answer_otherwise() {
+    let server = Server::start("sql-booleans", &[]).await;
+    let out: Value = server.get_json("/refused").await;
+    for refused in [
+        "strictInt",
+        "strictInteger",
+        "strictReal",
+        "strictBlob",
+        "primaryKey",
+        "checkInList",
+    ] {
+        assert_eq!(out[refused], json!("refused"), "{refused}");
+    }
+    for stored in ["strictText", "strictAny"] {
+        assert_eq!(out[stored], json!("stored"), "{stored}");
+    }
+    assert_eq!(out["caseWhen"], json!([{ "t": "no", "f": "no" }]));
+}
+
 #[tokio::test]
 async fn a_facet_binds_a_boolean_as_text() {
     let server = Server::start("facets", &[]).await;

@@ -51,6 +51,11 @@ one, fails with `KV <OPERATION> failed: <status> <text>`, in the words of
 Cloudflare's service. A bulk `getWithMetadata()` answers `null` for a key that is
 not there.
 
+An entry that an earlier release stored under the name `.` or `..` is out of
+reach of a binding now, which refuses the name on every call. It stays in the
+namespace and `list()` still names it. Read it with `celld kv get` and remove it
+with `celld kv delete`, which take the name as it is.
+
 Every call goes to the node that owns the namespace cell, so a read costs one
 cell dispatch. Hold a value in a local variable when one request reads it many
 times. Writes to one namespace run one at a time, so use a Durable Object for a
