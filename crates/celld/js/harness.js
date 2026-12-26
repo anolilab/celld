@@ -4581,8 +4581,15 @@ class DurableObjectState {
     // jobs of every other event in the isolate. Under a same-isolate stub
     // caller the error would unwind the caller too, so break in JS.
     if (__currentActorScope() === cell) {
-      __actor_abort(cell);
-      throw new Error("__CELLD_ACTOR_ABORT__:" + message);
+      __actor_abort(cell, "__CELLD_ACTOR_ABORT__:" + message);
+      // What the event holds ends with it: a block or a transaction that its
+      // callback will never finish would otherwise hold the object shut.
+      __celld.__retireInputGateContext(String(__io_context_id()));
+      const error = new Error("__CELLD_ACTOR_ABORT__:" + message);
+      // What the event still waits for ends with the abort, so that a handler
+      // that waits while a timer aborts the object does not answer after it.
+      __ctxAbort(__ctxNow(), new __ActorAbort(error));
+      throw error;
     }
     __actorBreak(cell,
       reason instanceof Error ? reason : new Error(message));
@@ -13713,10 +13720,13 @@ globalThis.process.exit = (code = 0) => {
   }
   const exit = Number(code) || 0;
   // The script stops with an error of its own, as `ctx.abort()` does.
-  if (__process_exit(exit, actorScope))
+  if (__process_exit(exit, actorScope)) {
+    // What the event holds ends with it, as for `ctx.abort()`.
+    if (actorScope) __celld.__retireInputGateContext(String(__io_context_id()));
     throw new Error(
       "__CELLD_PROCESS_EXIT__:The Node.js process.exit(" + exit +
       ") API was called.");
+  }
 };
 globalThis.process.getBuiltinModule =
   (id) => __builtin_module(String(id));

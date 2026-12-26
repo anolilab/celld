@@ -63,6 +63,13 @@ export class Cell extends DurableObject {
     return this.ctx.storage.sql.exec("SELECT v FROM t").toArray().map((row) => row.v);
   }
 
+  // Called by another object's stub: the object aborts in the middle of a call.
+  abortByCall() {
+    sharedPromise();
+    sharedResolve();
+    this.ctx.abort("by the object");
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     const op = url.pathname.split("/")[3];
@@ -202,6 +209,33 @@ export class Cell extends DurableObject {
         await scheduler.wait(10);
         sharedResolve();
         return new Response("resolved later");
+      // The object aborts, or the process exits, with a promise settled first:
+      // in the handler, after an await, in a timer's callback.
+      case "abort":
+        sharedPromise();
+        sharedResolve();
+        this.ctx.abort("by the object");
+        return new Response("unreached");
+      case "abortafter":
+        sharedPromise();
+        await Promise.resolve();
+        sharedResolve();
+        this.ctx.abort("by the object");
+        return new Response("unreached");
+      case "aborttimer":
+        sharedPromise();
+        setTimeout(() => {
+          sharedResolve();
+          this.ctx.abort("by the object");
+        }, 20);
+        await scheduler.wait(500);
+        return new Response("late");
+      case "exitafter":
+        sharedPromise();
+        await Promise.resolve();
+        sharedResolve();
+        process.exit(3);
+        return new Response("unreached");
       case "waiters":
         return new Response(String(waiters));
       // Settles it, and then runs out of CPU time, before its first await or
@@ -373,6 +407,10 @@ export class Root extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     try {
+      if (url.pathname.endsWith("/abort-by-call")) {
+        await this.facet(url.searchParams.get("cpu") === "1").abortByCall();
+        return new Response("unreached");
+      }
       if (url.pathname.endsWith("/abortfacet")) {
         this.facet(url.searchParams.get("cpu") === "1");
         await this.ctx.facets._abort("app", new Error("aborted by the root"));

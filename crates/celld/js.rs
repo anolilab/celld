@@ -6610,6 +6610,15 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         ws_capture_flush_touched(tc, &entry.runtime_state);
         return Vec::new();
     }
+    // The script ended the event itself: a handler that goes on after its object
+    // aborted does not get to answer.
+    if let Some(reason) = entry.context.ended_by_script.get() {
+        entry.fail_in_turn(anyhow!(reason.clone()));
+        entry.background = None;
+        entry.abandon();
+        ws_capture_flush_touched(tc, &entry.runtime_state);
+        return Vec::new();
+    }
     settle(tc, entry);
     // 5. **release what suspended WebSocket handlers have sent** — after the
     //    settles above, so a handler that answered in this turn keeps the
@@ -13893,11 +13902,15 @@ fn op_actor_abort(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
+    let message = args.get(1).to_rust_string_lossy(scope);
     actor_runtime_state(scope)
         .pending_puts
         .lock()
         .expect("pending puts lock poisoned")
         .remove(&cell);
+    if let Some(context) = current_reaction_io_context(scope) {
+        let _ = context.ended_by_script.set(message);
+    }
 }
 
 /// `__process_exit(code, cell)`: answers whether the call ends the running
@@ -13921,6 +13934,11 @@ fn op_process_exit(
         return;
     }
     let cell = args.get(1).to_rust_string_lossy(scope);
+    if let Some(context) = current_reaction_or_untracked_io_context(scope) {
+        let _ = context.ended_by_script.set(format!(
+            "__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."
+        ));
+    }
     if !cell.is_empty() {
         actor_runtime_state(scope)
             .pending_puts
@@ -14697,6 +14715,10 @@ pub struct IoContext {
     /// marks the span as an error without failing the event, which would drop
     /// the frames and close the socket.
     listener_error: OnceLock<String>,
+    /// Why this event is ended: its object aborted, or its code called
+    /// `process.exit()`. The event fails with it at the end of its turn, whatever
+    /// the handler returns, since V8 is not stopped to end it.
+    ended_by_script: OnceLock<String>,
     /// Send slots of this event that a `send_email` call took before reading
     /// its stream. They are given back with the event, so a stream that never
     /// yields cannot keep them when the event ends.
@@ -14906,6 +14928,7 @@ impl IoContext {
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
             listener_error: OnceLock::new(),
+            ended_by_script: OnceLock::new(),
             reserved_sends: Mutex::new(Vec::new()),
             inbound_email: OnceLock::new(),
         })
@@ -14957,6 +14980,7 @@ impl IoContext {
             tail_reporting: false,
             tail_logs: Mutex::new(TailLogCapture::default()),
             listener_error: OnceLock::new(),
+            ended_by_script: OnceLock::new(),
             reserved_sends: Mutex::new(Vec::new()),
             inbound_email: OnceLock::new(),
         });

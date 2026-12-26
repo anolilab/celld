@@ -645,6 +645,11 @@ async fn assert_every_object_serves_again(
 /// waiter's continuation runs, and the neighbours are as they were. `stoppers`
 /// are the requests to the object that overruns, the last of which does.
 async fn assert_stop_leaves_nobody_waiting(stoppers: &[&str], resets: bool) {
+    assert_stop_by_leaves_nobody_waiting(stoppers, resets, "CPU limit").await;
+}
+
+/// The same for any stop, with the text the stopped event is told.
+async fn assert_stop_by_leaves_nobody_waiting(stoppers: &[&str], resets: bool, text: &str) {
     let shared = std::sync::Arc::new(start().await);
     for object in ["n", "a", "x", "f"] {
         let (status, _) = ask(&shared, &format!("/do/{object}/insert?v=base&cpu=1")).await;
@@ -669,7 +674,7 @@ async fn assert_stop_leaves_nobody_waiting(stoppers: &[&str], resets: bool) {
     }
     let (status, body) = ask(&shared, &format!("/do/a/{last}")).await;
     assert!(
-        status >= 500 && body.contains("CPU limit"),
+        status >= 500 && body.contains(text),
         "the stopped event answered {status}: {body}"
     );
     let stopped = Instant::now();
@@ -1006,4 +1011,35 @@ async fn honest_work_in_what_catches_a_refused_operation_in_a_later_turn_resets_
 #[tokio::test]
 async fn a_loop_in_what_catches_a_refused_operation_is_stopped_and_resets_the_isolate() {
     assert_left_continuation("loop=1", "resolvelater", true).await;
+}
+
+/// An object that aborts, or whose code calls `process.exit()`, ends its own
+/// event and nothing else: the event that waited for a promise it settled goes
+/// on, the neighbours keep their memory, and no isolate is reset. V8 is not
+/// stopped, because that drops the continuations of every other event.
+#[tokio::test]
+async fn an_abort_in_a_handler_leaves_the_neighbours_as_they_are() {
+    assert_stop_by_leaves_nobody_waiting(&["abort?cpu=1"], false, "by the object").await;
+}
+
+#[tokio::test]
+async fn an_abort_after_an_await_leaves_the_neighbours_as_they_are() {
+    assert_stop_by_leaves_nobody_waiting(&["abortafter?cpu=1"], false, "by the object").await;
+}
+
+#[tokio::test]
+async fn an_abort_in_a_timer_leaves_the_neighbours_as_they_are() {
+    assert_stop_by_leaves_nobody_waiting(&["aborttimer?cpu=1"], false, "by the object").await;
+}
+
+#[tokio::test]
+async fn process_exit_after_an_await_leaves_the_neighbours_as_they_are() {
+    assert_stop_by_leaves_nobody_waiting(&["exitafter?cpu=1"], false, "process.exit(3)").await;
+}
+
+/// The abort comes in a call from another object, through a stub.
+#[tokio::test]
+async fn an_abort_in_a_call_from_another_object_leaves_the_neighbours_as_they_are() {
+    // The root of `a` makes the call: the request goes to the root's own path.
+    assert_stop_by_leaves_nobody_waiting(&["abort-by-call?cpu=1"], false, "by the object").await;
 }
