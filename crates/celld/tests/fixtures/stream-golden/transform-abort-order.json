@@ -1,0 +1,56 @@
+{
+  "noInflight": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "write-rejected",
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  },
+  "parked": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "first": "ok",
+    "order": [
+      "w2-rejected",
+      "w1-ok",
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "read": {
+      "done": false,
+      "value": "a"
+    },
+    "second": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  },
+  "settledStart": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "write-rejected",
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  }
+}

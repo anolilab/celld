@@ -1,4 +1,15 @@
-import { DurableObject, RpcStub, RpcTarget } from "cloudflare:workers";
+import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
+
+export class Loop extends WorkerEntrypoint {
+  echo(value) {
+    return value;
+  }
+
+  // The entrypoint's own view of itself, for a probe to tell it from other values.
+  static isLoop(value) {
+    return value instanceof Loop;
+  }
+}
 
 class Thing extends RpcTarget {
   hello() {
@@ -9,6 +20,20 @@ class Thing extends RpcTarget {
 export class Box extends DurableObject {
   ping() {
     return "pong";
+  }
+
+  // The object's own view of itself, for a probe to tell it from other values.
+  static isBox(value) {
+    return value instanceof Box;
+  }
+
+  echo(value) {
+    return value;
+  }
+
+  // A value that holds a stub of a Durable Object, which storage rewrites.
+  async keep(name) {
+    await this.ctx.storage.put("kept", { stub: this.env.BOX.getByName(name) });
   }
 }
 
@@ -29,7 +54,7 @@ const NAMES = [
 // `Object.prototype` is what a descriptor without it inherits.
 const DESCRIPTOR_NAMES = ["get", "set", "value"];
 
-function observe(seen, names) {
+function observe(seen, names, calls = false, onReceiver = () => {}) {
   // The observer must not itself pass through what it replaces: it keeps what
   // it needs, and builds every descriptor without a prototype.
   const defineProperty = Reflect.defineProperty;
@@ -64,6 +89,7 @@ function observe(seen, names) {
         value: function (...args) {
           record(this);
           record(args);
+          onReceiver(this);
           return original.value.apply(this, args);
         },
       });
@@ -78,6 +104,37 @@ function observe(seen, names) {
       return push.apply(this, args);
     },
   });
+  // The functions a call goes through when something calls a method on an
+  // object: a script can replace them, and is then handed the object.
+  const reflectApply = Reflect.apply;
+  for (const [holder, key] of calls ? [
+    [Function.prototype, "apply"], [Function.prototype, "call"], [Function.prototype, "bind"],
+    [Reflect, "apply"], [Reflect, "construct"], [Reflect, "get"],
+  ] : []) {
+    const original = getOwn(holder, key);
+    define(holder, key, {
+      ...original,
+      value: function (...args) {
+        record(this);
+        record(args);
+        return reflectApply(original.value, this, args);
+      },
+    });
+  }
+  // `Symbol.species` of `Array`: `map`, `filter`, `slice` and the like build their
+  // result with the constructor it names, and then store what they read in it.
+  const makeArray = (length) => new Array(length);
+  for (const holder of calls ? [Array] : []) {
+    define(holder, Symbol.species, {
+      get() {
+        return function (length) {
+          const made = makeArray(length);
+          record(made);
+          return made;
+        };
+      },
+    });
+  }
   const iterator = Array.prototype[Symbol.iterator];
   define(Array.prototype, Symbol.iterator, {
     writable: true,
@@ -107,7 +164,7 @@ function observe(seen, names) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const seen = [];
@@ -123,6 +180,60 @@ export default {
     } finally {
       stop();
     }
+    // What the runtime writes into a value that it rewrites on its way (a
+    // marker for a function, a stub, a stored stub) must not be handed to the
+    // methods of the collection prototypes either.
+    const markerSeen = [];
+    const stopMarkers = observe(markerSeen, []);
+    try {
+      await objectStub.echo({ run() {}, nested: [{ inner() {} }] });
+      await objectStub.keep("b");
+      await ctx.exports.Loop.echo({ f() {} });
+    } finally {
+      stopMarkers();
+    }
+    // Calls made on the objects of the callee: its instance is not handed to a
+    // function that a script replaced, the array iterator and the species
+    // getters included.
+    const callSeen = [];
+    const stopCalls = observe(callSeen, [], true);
+    try {
+      await objectStub.ping();
+      await objectStub.echo([1, 2, 3]);
+      await ctx.exports.Loop.echo([{ f() {} }]);
+      await objectStub.keep("c");
+    } finally {
+      stopCalls();
+    }
+    // The table of sockets holds those of every object of the isolate.
+    const socketSeen = [];
+    const eachOfMap = Map.prototype.forEach;
+    let socketTable = false;
+    const stopSockets = observe(socketSeen, [], false, (table) => {
+      if (table instanceof Map) {
+        eachOfMap.call(table, (value) => {
+          if (value instanceof WebSocket) socketTable = true;
+        });
+      }
+    });
+    try {
+      const socket = new WebSocket("ws://127.0.0.1:9/never");
+      socket.addEventListener("error", () => {});
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      socket.close();
+    } catch {
+      // A socket that cannot open is not what is asked.
+    } finally {
+      stopSockets();
+    }
+    const isCallee = (value) => Box.isBox(value) || Loop.isLoop(value);
+    const instanceLeaked = callSeen.some((value) =>
+      isCallee(value) || (Array.isArray(value) && value.some(isCallee)));
+    const isMarker = (value) =>
+      value !== null && typeof value === "object" &&
+      Object.getOwnPropertyNames(value).some((name) => name.startsWith("__celld$"));
+    const holdsMarker = (value) =>
+      isMarker(value) || (Array.isArray(value) && value.some(isMarker));
     // The same calls again with the names a property descriptor reads. The
     // runtime may refuse a call it can no longer describe; what it must not do
     // is hand a stub or a record to the getter.
@@ -161,6 +272,9 @@ export default {
       rpcStubLeaked: seen.some((table) => holdsStub(table, rpcStub)),
       entriesLeaked: seen.some(holdsThing),
       valuesLeaked: seen.some(seenValues),
+      markersLeaked: markerSeen.some(holdsMarker),
+      instanceLeaked,
+      socketsLeaked: socketTable,
       hello: await rpcStub.hello(),
     });
   },

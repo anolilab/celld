@@ -218,11 +218,37 @@ and its value.
   that a Worker makes with no body states a length of zero, unless it is a `GET`
   or a `HEAD`. A client's request with a chunked body that a Worker forwards goes
   out chunked, as on workerd.
-- A `fetch()` whose request body is a stream sends the body as the Worker's
-  stream produces it, and the 120 s limit of `CELLD_FETCH_TIMEOUT_S` runs from
-  the start of the request, so a producer that is slow past it fails the fetch.
-  Before, the body was read to its end first and the limit ran only from the
-  send.
+- A redirect that a `fetch()` follows goes through one follower: up to 20 hops,
+  a relative `Location`, and the `Authorization` header removed on a change of
+  origin and no other header, as on workerd. The first hop goes where the
+  request went, and so does every hop after it: a request to a service binding,
+  an object's stub or a loaded Worker comes back to that service, object or
+  Worker, whatever host the `Location` names, so a header never leaves for the
+  network that way. A redirect from an object's stub or a loaded Worker was
+  returned unfollowed before; it is followed now, as on workerd, and a Worker
+  that handled the `302` itself gets the answer of its target instead (use
+  `redirect: "manual"` to keep the `302`). `Authorization` is removed on every
+  change of origin; workerd does that from 2025-09-01 under
+  `strip_authorization_on_cross_origin_redirect`, and celld does it without the
+  date. The credentials in an address (`user:password@`) are not sent, as on
+  workerd. A body that can be read once (a stream) is not sent again: a 303
+  drops it, any other redirect that needs it is a `TypeError`.
+  `redirect: "error"` needs the `fetch_redirect_error` flag (on from
+  2026-12-22). A request on a connection the peer had already
+  closed, which got no answer, is sent again once on a new connection when
+  nothing of it reached the connection, whatever its method, or when it is
+  idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and its body
+  is a buffer or none. A `POST` or a `PATCH` of which some was sent fails with
+  `Network connection lost.`, since the peer may have acted on it; the Worker
+  decides what to do. A streamed body is never sent again.
+- `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
+  head of the response has arrived, which includes sending a request body that
+  is a stream: a producer that is slow past it fails the fetch. A chain of
+  redirects shares that one budget. The body of the response is bounded by
+  `CELLD_FETCH_BODY_IDLE_S` (120 s without a chunk while the script waits
+  for one, which is what the whole request had before) and by nothing else, so a
+  long stream is not cut at a fixed time. The time in which the script does not
+  read is not counted.
   An upload that is still sending when the handler returns goes on as
   `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S` (`CELLD_HANDLER_BUDGET_S`
   for an object); when that ends, the body fails instead of ending, so the peer

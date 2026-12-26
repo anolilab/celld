@@ -261,6 +261,19 @@ export default {
     if (url.pathname === "/duplex")
       return fetch(q.get("origin"), { method: "POST", body: request.body });
 
+    // A producer that never ends, sent to a peer that never answers.
+    if (url.pathname === "/never-answered") {
+      const started = Date.now();
+      const body = new ReadableStream({
+        async pull(controller) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          controller.enqueue(bytes("x"));
+        },
+      });
+      const result = await settle(fetch(q.get("origin"), { method: "POST", body }));
+      return Response.json({ ...result, ms: Date.now() - started });
+    }
+
     if (url.pathname === "/object-upload")
       return env.UPLOADER.get(env.UPLOADER.idFromName("one")).fetch(request);
 
