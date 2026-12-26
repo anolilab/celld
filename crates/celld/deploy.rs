@@ -1089,7 +1089,7 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
-    bucket.put(&key, output.stdout).await
+    bucket.put_multipart_bytes(&key, &output.stdout).await
 }
 
 /// What a deploy selects once the version is uploaded.

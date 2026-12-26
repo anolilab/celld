@@ -176,7 +176,10 @@ stream again.
 with the `docker` CLI on `PATH` or the CLI that `CELLD_DOCKER` names. A Podman
 CLI works. It saves the image to `deploy/images/<key>.tar` in the fleet bucket,
 where the key hashes the image layers and config, so a redeploy of an unchanged
-image uploads nothing. A node loads the image into its own engine the first time
+image uploads nothing. The tar goes up in parts of 8 MiB, four at a time, so a
+multi-gigabyte image does not depend on one request finishing within the
+client's timeout, and a failed upload waits for its parts in flight before it is
+aborted. A node loads the image into its own engine the first time
 a cell of the class starts, and never contacts a registry. The `celld-fence`
 image rides with every deployment that has a container.
 

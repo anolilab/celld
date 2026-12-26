@@ -28,6 +28,78 @@ struct CheckThenWrite {
     in_flight: AtomicUsize,
     puts: AtomicUsize,
     gets: AtomicUsize,
+    /// Multipart uploads answer through this script, when set.
+    parts: Option<PartScript>,
+}
+
+/// What the parts of a multipart upload do, and what they saw.
+#[derive(Debug, Default)]
+struct PartScript {
+    log: Arc<PartLog>,
+    /// The part, by order, that fails at once.
+    fail_part: Option<usize>,
+    /// How long every other part stays in flight.
+    delay: Duration,
+}
+
+#[derive(Debug, Default)]
+struct PartLog {
+    started: AtomicUsize,
+    finished: AtomicUsize,
+    completed: AtomicUsize,
+    /// The parts started and finished when the abort arrived.
+    aborted: std::sync::Mutex<Option<(usize, usize)>>,
+}
+
+struct ScriptedUpload {
+    inner: Box<dyn MultipartUpload>,
+    log: Arc<PartLog>,
+    fail_part: Option<usize>,
+    delay: Duration,
+    next: usize,
+}
+
+impl fmt::Debug for ScriptedUpload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ScriptedUpload")
+    }
+}
+
+#[async_trait]
+impl MultipartUpload for ScriptedUpload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        let part = self.inner.put_part(data);
+        let fails = self.fail_part == Some(self.next);
+        self.next += 1;
+        self.log.started.fetch_add(1, Ordering::SeqCst);
+        let (log, delay) = (self.log.clone(), self.delay);
+        Box::pin(async move {
+            if !fails {
+                crate::asyncrt::sleep(delay).await;
+            }
+            log.finished.fetch_add(1, Ordering::SeqCst);
+            if fails {
+                return Err(Error::Generic {
+                    store: "test",
+                    source: "a part failed".into(),
+                });
+            }
+            part.await
+        })
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        self.log.completed.fetch_add(1, Ordering::SeqCst);
+        self.inner.complete().await
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        *self.log.aborted.lock().unwrap() = Some((
+            self.log.started.load(Ordering::SeqCst),
+            self.log.finished.load(Ordering::SeqCst),
+        ));
+        self.inner.abort().await
+    }
 }
 
 impl CheckThenWrite {
@@ -125,7 +197,17 @@ impl ObjectStore for CheckThenWrite {
         location: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
+        let upload = self.inner.put_multipart_opts(location, options).await?;
+        Ok(match &self.parts {
+            Some(script) => Box::new(ScriptedUpload {
+                inner: upload,
+                log: script.log.clone(),
+                fail_part: script.fail_part,
+                delay: script.delay,
+                next: 0,
+            }),
+            None => upload,
+        })
     }
 
     async fn get_opts(
@@ -587,4 +669,98 @@ fn the_object_path_does_not_read_as_a_service_code() {
     };
     assert!(!is_transient_write_conflict(&lookalike));
     assert!(is_clean_cas_rejection(&lookalike));
+}
+
+fn bucket_with_parts(
+    fail_part: Option<usize>,
+    delay: Duration,
+) -> (Arc<CheckThenWrite>, Arc<PartLog>, Bucket) {
+    let log = Arc::new(PartLog::default());
+    let store = Arc::new(CheckThenWrite {
+        parts: Some(PartScript {
+            log: log.clone(),
+            fail_part,
+            delay,
+        }),
+        ..Default::default()
+    });
+    let bucket = bucket_on(&store);
+    (store, log, bucket)
+}
+
+#[tokio::test]
+async fn a_body_over_one_part_goes_up_in_parts_and_reads_back() {
+    crate::asyncrt::install_test_host_runtime();
+    let (store, log, bucket) = bucket_with_parts(None, Duration::ZERO);
+    let body: Vec<u8> = (0..18).collect();
+    bucket
+        .put_multipart_in_parts("image", &body, 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        log.started.load(Ordering::SeqCst),
+        5,
+        "18 bytes in parts of 4"
+    );
+    assert_eq!(log.completed.load(Ordering::SeqCst), 1);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0, "no single PUT");
+    let stored = store.inner.get(&Path::from("image")).await.unwrap();
+    assert_eq!(stored.bytes().await.unwrap().to_vec(), body);
+}
+
+#[tokio::test]
+async fn an_empty_body_is_one_put() {
+    crate::asyncrt::install_test_host_runtime();
+    let (store, log, bucket) = bucket_with_parts(None, Duration::ZERO);
+    bucket.put_multipart_bytes("empty", &[]).await.unwrap();
+    assert_eq!(log.started.load(Ordering::SeqCst), 0);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_part_waits_for_the_parts_in_flight_before_the_abort() {
+    crate::asyncrt::install_test_host_runtime();
+    let (store, log, bucket) = bucket_with_parts(Some(1), Duration::from_millis(100));
+    let body = vec![7_u8; 8];
+    let error = bucket
+        .put_multipart_in_parts("image", &body, 1)
+        .await
+        .expect_err("the second part fails");
+    assert!(format!("{error:#}").contains("a part failed"), "{error:#}");
+    let (started, finished) = log.aborted.lock().unwrap().expect("the upload was aborted");
+    assert!(started >= 2, "parts were in flight: {started}");
+    assert_eq!(
+        started,
+        finished,
+        "the abort arrived with {} parts still on the wire",
+        started - finished
+    );
+    assert_eq!(log.completed.load(Ordering::SeqCst), 0);
+    assert!(store.inner.get(&Path::from("image")).await.is_err());
+}
+
+#[tokio::test]
+async fn a_caller_that_stops_waiting_still_has_its_parts_drained_before_the_abort() {
+    crate::asyncrt::install_test_host_runtime();
+    let (_store, log, bucket) = bucket_with_parts(None, Duration::from_millis(200));
+    let body = vec![7_u8; 8];
+    let waited = tokio::time::timeout(
+        Duration::from_millis(40),
+        bucket.put_multipart_in_parts("image", &body, 1),
+    )
+    .await;
+    assert!(waited.is_err(), "the caller gave up");
+    for _ in 0..100 {
+        if log.aborted.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (started, finished) = log.aborted.lock().unwrap().expect("the upload was aborted");
+    assert!(started >= 2, "parts were in flight: {started}");
+    assert_eq!(
+        started, finished,
+        "the abort arrived with parts on the wire"
+    );
+    assert_eq!(log.completed.load(Ordering::SeqCst), 0);
 }

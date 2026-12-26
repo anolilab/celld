@@ -192,16 +192,24 @@ case "$1" in
     esac ;;
   tag) echo "$2 $3" >> '{log}' ;;
   pull) ;;
-  save) printf tar ;;
+  save)
+    if [ -f '{size}' ]; then head -c "$(cat '{size}')" /dev/zero; else printf tar; fi ;;
 esac
 "#,
-            log = log.display()
+            log = log.display(),
+            size = self.dir.path().join("save-bytes").display()
         );
         let path = self.dir.path().join("docker");
         std::fs::write(&path, script).expect("write the fake docker CLI");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make the fake docker CLI executable");
+    }
+
+    /// Make `docker save` answer `bytes` bytes instead of a few.
+    pub fn save_bytes(&self, bytes: usize) {
+        std::fs::write(self.dir.path().join("save-bytes"), bytes.to_string())
+            .expect("write the size of a saved image");
     }
 
     /// The reference the deploy tagged an image with, by the file name of

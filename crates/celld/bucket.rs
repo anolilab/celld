@@ -64,6 +64,14 @@ use std::time::Duration;
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
 
+/// The [`Bucket::put_multipart_bytes`] part size. Every part but the last must
+/// clear the object stores' 5 MiB floor, and each part rides its own request
+/// under the client's single-try timeout.
+const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+
+/// Parts of one [`Bucket::put_multipart_bytes`] upload in flight at once.
+const MULTIPART_PARTS_IN_FLIGHT: usize = 4;
+
 /// Writers that race one conditional write in the startup probe.
 const CAS_RACERS: usize = 8;
 
@@ -1047,6 +1055,76 @@ impl Bucket {
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
+    }
+
+    /// Upload `body` in parts instead of one PUT. One PUT carries the whole
+    /// body under the client's single-try timeout, so a slow multi-gigabyte
+    /// body, such as a container image, fails every time and a retry cannot
+    /// help. Each part rides its own request, well under that timeout.
+    pub async fn put_multipart_bytes(&self, key: &str, body: &[u8]) -> anyhow::Result<()> {
+        self.put_multipart_in_parts(key, body, MULTIPART_PART_BYTES)
+            .await
+    }
+
+    async fn put_multipart_in_parts(
+        &self,
+        key: &str,
+        body: &[u8],
+        part_bytes: usize,
+    ) -> anyhow::Result<()> {
+        if body.is_empty() {
+            return self.put(key, Vec::new()).await;
+        }
+        let key = self.key(key);
+        let upload = self
+            .store
+            .put_multipart_opts(&Path::from(key.as_str()), PutMultipartOptions::default())
+            .await
+            .with_context(|| {
+                format!(
+                    "begin multipart upload {}://{}/{key}",
+                    self.scheme(),
+                    self.name
+                )
+            })?;
+        let mut parts = MultipartParts::new(upload);
+        let part_failed = |error: Error| {
+            anyhow!(error).context(format!(
+                "write part {}://{}/{key}",
+                self.scheme(),
+                self.name
+            ))
+        };
+        let mut failed = None;
+        for chunk in body.chunks(part_bytes) {
+            parts.start(chunk.to_vec().into());
+            if parts.in_flight() >= MULTIPART_PARTS_IN_FLIGHT {
+                if let Some(Err(error)) = parts.next_finished().await {
+                    failed = Some(part_failed(error));
+                    break;
+                }
+            }
+        }
+        while failed.is_none() && parts.in_flight() > 0 {
+            if let Some(Err(error)) = parts.next_finished().await {
+                failed = Some(part_failed(error));
+            }
+        }
+        if let Some(error) = failed {
+            parts.abort().await;
+            return Err(error);
+        }
+        match parts.complete().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                parts.abort().await;
+                Err(anyhow!(error).context(format!(
+                    "complete multipart upload {}://{}/{key}",
+                    self.scheme(),
+                    self.name
+                )))
+            }
+        }
     }
 
     /// Size plus one user-metadata value (`x-amz-meta-*` / `x-goog-meta-*`
@@ -2494,6 +2572,77 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
             || text.contains("status code: 403 Forbidden")
             || text.contains("status code: 401 Unauthorized")
     })
+}
+
+/// A multipart upload and the parts of it still in flight.
+///
+/// An upload that ends without completing is aborted only after every part in
+/// flight has settled. A store that takes an abort while a part is on the
+/// wire can still write that part afterwards, and nothing owns it then. The
+/// wait runs in a task of its own, so a caller that stops waiting, such as one
+/// that timed out, drops the upload and the parts are still drained and the
+/// abort still sent.
+struct MultipartParts {
+    upload: Option<Box<dyn MultipartUpload>>,
+    inflight: futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+}
+
+impl MultipartParts {
+    fn new(upload: Box<dyn MultipartUpload>) -> Self {
+        Self {
+            upload: Some(upload),
+            inflight: futures_util::stream::FuturesUnordered::new(),
+        }
+    }
+
+    fn start(&mut self, part: PutPayload) {
+        if let Some(upload) = self.upload.as_mut() {
+            self.inflight.push(upload.put_part(part));
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.inflight.len()
+    }
+
+    async fn next_finished(&mut self) -> Option<object_store::Result<()>> {
+        self.inflight.next().await
+    }
+
+    /// Complete the upload. It stays aborted-on-drop until this succeeds.
+    async fn complete(&mut self) -> object_store::Result<()> {
+        let Some(upload) = self.upload.as_mut() else {
+            return Ok(());
+        };
+        upload.complete().await?;
+        self.upload = None;
+        Ok(())
+    }
+
+    async fn abort(mut self) {
+        if let Some(upload) = self.upload.take() {
+            drain_and_abort(upload, std::mem::take(&mut self.inflight)).await;
+        }
+    }
+}
+
+impl Drop for MultipartParts {
+    fn drop(&mut self) {
+        if let Some(upload) = self.upload.take() {
+            let inflight = std::mem::take(&mut self.inflight);
+            crate::asyncrt::spawn(drain_and_abort(upload, inflight)).detach();
+        }
+    }
+}
+
+async fn drain_and_abort(
+    mut upload: Box<dyn MultipartUpload>,
+    mut inflight: futures_util::stream::FuturesUnordered<object_store::UploadPart>,
+) {
+    while inflight.next().await.is_some() {}
+    if let Err(error) = upload.abort().await {
+        tracing::warn!(%error, "a failed multipart upload could not be aborted");
+    }
 }
 
 #[cfg(test)]
