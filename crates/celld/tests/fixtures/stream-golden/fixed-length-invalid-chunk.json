@@ -1,0 +1,24 @@
+{
+  "invalidFirst": {
+    "close": "ok",
+    "closed": "ok",
+    "drain": "done",
+    "invalid": {
+      "message": "This TransformStream is being used as a byte stream, but received an object of non-ArrayBuffer/ArrayBufferView type on its writable side.",
+      "name": "TypeError"
+    },
+    "output": true,
+    "valid": "ok"
+  },
+  "readFirst": {
+    "close": "ok",
+    "closed": "ok",
+    "drain": "done",
+    "invalid": {
+      "message": "This TransformStream is being used as a byte stream, but received an object of non-ArrayBuffer/ArrayBufferView type on its writable side.",
+      "name": "TypeError"
+    },
+    "output": true,
+    "valid": "ok"
+  }
+}

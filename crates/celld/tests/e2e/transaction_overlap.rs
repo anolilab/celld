@@ -823,10 +823,16 @@ async fn a_failed_block_with_a_transaction_in_it_leaves_nothing_to_its_replaceme
 /// Another object calls back into the object, and that callback leaves a
 /// transaction open past the 30 s limit. The event that drives the reset is not
 /// the object's own, and the transaction is rolled back all the same.
+///
+/// The callback has answered, but the event that waits for its answer belongs to
+/// the object and not to the transaction, so it does not resume while the
+/// transaction is open. The reset at the limit ends it.
 #[tokio::test]
 async fn a_transaction_a_callback_left_open_leaves_nothing_to_its_replacement() {
     let server = start_reset("120").await;
-    assert_eq!(server.get_text("/reset/callback").await, "opened");
+    let caller = fetch_text(&server, "/reset/callback");
+    let answer = within(60, "the caller", async { caller.await.expect("caller") }).await;
+    assert!(answer.contains("waited for too long"), "{answer}");
     assert_the_replacement_is_clean(&server, &["opened"]).await;
 }
 

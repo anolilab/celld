@@ -1,0 +1,35 @@
+{
+  "bytes": {
+    "cancel": "ok"
+  },
+  "closedEmpty": {
+    "cancel": "ok"
+  },
+  "closedRead": {
+    "cancels": 0,
+    "one": "ok",
+    "two": "ok"
+  },
+  "errored": {
+    "cancels": 0,
+    "first": "same",
+    "second": "same"
+  },
+  "identity": {
+    "cancel": "ok"
+  },
+  "released": {
+    "cancels": 1,
+    "refused": {
+      "message": "This ReadableStream reader has been released.",
+      "name": "TypeError"
+    },
+    "stream": "ok"
+  },
+  "twice": {
+    "before": 1,
+    "cancels": 1,
+    "first": "ok",
+    "second": "ok"
+  }
+}
