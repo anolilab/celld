@@ -50,6 +50,8 @@ const DEFAULT_CORPUS: &str = "conformance";
 const READY_PATH: &str = "/__ready";
 const READY_BODY: &str = "ready";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Where workerd keeps the storage of its Durable Objects.
+const DISK: &str = "do-storage";
 
 fn out(text: &str) {
     let mut stdout = std::io::stdout().lock();
@@ -257,7 +259,8 @@ async fn replay(
 ) -> Vec<Result<Observed, String>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
+        // Longer than the 30 seconds that a critical section may take.
+        .timeout(Duration::from_secs(60))
         .build()
         .expect("build http client");
     let base = base.trim_end_matches('/');
@@ -341,6 +344,7 @@ impl WorkerdProcess {
                 .map_err(|e| format!("wrangler.json: {e}"))?,
         )
         .map_err(|e| format!("wrangler.json: {e}"))?;
+        fs::create_dir(dir.path().join(DISK)).map_err(|e| e.to_string())?;
         fs::write(
             dir.path().join("config.capnp"),
             capnp_config(&wrangler, port)?,
@@ -473,7 +477,8 @@ fn capnp_config(wrangler: &Value, port: u16) -> Result<String, String> {
     let storage = if classes.is_empty() {
         String::new()
     } else {
-        "durableObjectStorage = (inMemory = void),".into()
+        // Storage in memory has no SQL API.
+        r#"durableObjectStorage = (localDisk = "disk"),"#.into()
     };
     Ok(format!(
         r#"using Workerd = import "/workerd/workerd.capnp";
@@ -482,6 +487,7 @@ const config :Workerd.Config = (
   services = [
     (name = "main", worker = .worker),
     (name = "net", network = (allow = ["public", "private", "local"])),
+    (name = "disk", disk = (path = "{DISK}", writable = true)),
   ],
   sockets = [(name = "http", address = "127.0.0.1:{port}", http = (), service = "main")],
 );

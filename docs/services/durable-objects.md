@@ -105,9 +105,9 @@ each stub call to the owner node.
 
 Inside the cell, one synchronous turn runs at a time. An event that awaits can
 overlap another event. While `blockConcurrencyWhile()` closes the input gate, no
-new event starts. While an event has a `transaction()` open, no other event runs
-at all: one that resumes from a timer, a call, or a fetch waits until the
-transaction ends.
+new event starts. While a `transaction()` is open, only its own code runs: other
+code that resumes from a timer, a call, or a fetch waits until the transaction
+ends, also when it is code of the same event.
 celld holds a response until a durability proof covers every write that the
 response can reveal, as the Cloudflare
 [output gate](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)
@@ -184,13 +184,16 @@ stopped.
   waits for its turn, so a block that awaits a transaction another event starts
   after the block began never sees it run. The block ends at the 30-second limit
   and the object resets.
-- An event that resumes while another event's transaction is open waits for its
-  end, as in workerd, and the events resume in the order in which their
-  operations finished. The handler budget of a waiting event still runs, and a
-  client that goes still ends it. A transaction does not wait for its own work:
-  the operations of its event, nested transactions, and the calls of a stub that
-  it created. A transaction that awaits something only a waiting event can give
-  ends at the 30-second limit. The error then says how many operations the
+- Code that resumes while a transaction is open that it is no part of waits for
+  the end of it, as in workerd, and what waits resumes in the order in which the
+  operations finished. That holds for other events and for the other work of the
+  event that opened the transaction. The handler budget of a waiting event still
+  runs, and a client that goes still ends it. The code of a transaction is its
+  callback, what the callback starts, nested transactions, and the calls of a
+  stub that it created. A transaction that awaits work from before it started
+  cannot end, since that work waits for it, and it fails at the 30-second limit;
+  see [how to write it instead](../cloudflare-compat.md#durable-object-transactions).
+  The error then says how many operations the
   transaction held back, and the node logs `transaction_limit`. The object is
   reset, so an event that waited gets that error as the result of its operation,
   or, after a timer, an error from its next storage call.

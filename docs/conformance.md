@@ -55,7 +55,7 @@ The Worker must answer `GET /__ready` with `ready`; both runtimes are probed
 with it. It must be a single ES module file, because workerd is given it
 without a bundler (`"no_bundle": true`). The runner turns the wrangler config
 into a workerd config: compatibility date and flags, string and JSON `vars`,
-Durable Object classes from the migrations (with in-memory storage), and one
+Durable Object classes from the migrations (with storage on disk), and one
 HTTP socket on a free port. Its outbound `fetch()` may reach local
 addresses in both runtimes, so a fixture can call its own server (`new URL("/sink",
 request.url)`) and report what arrived.

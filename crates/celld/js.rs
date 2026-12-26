@@ -17,6 +17,7 @@
 use crate::asyncrt;
 use crate::storage;
 use anyhow::{anyhow, Context as _, Result};
+use celld_logic::gate::TransactionId;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -513,6 +514,7 @@ impl Drop for DoCallCancelGuard {
 /// The cancel table is swept for dead entries when it reaches this many.
 const TIMER_SWEEP_MIN: usize = 256;
 
+static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 /// The armed timers by id, with the isolate that armed each: an id is a number
 /// the caller writes, and cancels the timer of the isolate that made it only.
@@ -1425,21 +1427,31 @@ type PromiseMap = HashMap<u64, PendingOp>;
 
 struct PendingOp {
     resolver: v8::Global<v8::PromiseResolver>,
-    /// Whose code waits on the op, when it is not that of the event whose
-    /// driver polls it.
+    /// Whose code waits on the op, when it is not the plain code of the event
+    /// whose driver polls it.
     caller: Option<Box<OpCaller>>,
     /// The timer of a cell that the op sleeps for, unless `rehomed_timer_ops`
     /// names it.
     timer: Option<Box<RehomedTimerOp>>,
-    /// The op took an input gate, which only its event can release.
-    takes_gate: bool,
+    kind: OpKind,
+}
+
+/// What an op is to the gate of its cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    Plain,
+    /// It took the gate, which only its event can release.
+    TakesGate,
+    /// It ends a block at its limit, whatever transaction is open in the block.
+    Limit,
 }
 
 /// The code that resumes when an op finishes.
 struct OpCaller {
     /// The cell that the code acts on.
     cell: String,
-    caller: celld_logic::gate::Caller,
+    /// The transaction that the code is part of.
+    transaction: Option<TransactionId>,
 }
 
 /// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
@@ -1476,61 +1488,64 @@ fn attribute_ops(scope: &mut v8::PinScope, from: usize) {
 }
 
 /// Name the callers of the ops added since `from` whose code is not the plain
-/// code of the event that drives them: a block that another event's turn runs,
-/// and a call of a stub that another cell minted. Only the token of such code is
-/// an array.
+/// code of the event that drives them: a block, a transaction, and a call of a
+/// stub. Only the token of such code is an array.
 fn name_foreign_op_callers(scope: &mut v8::PinScope, from: usize) {
-    let Some((cell, caller)) = running_caller(scope) else {
+    let Some(cell) = running_cell(scope) else {
         return;
     };
+    let transaction = running_transaction(scope);
     for id in asyncrt::spawn_ids(from) {
         let cell = cell.clone();
-        name_op_caller(scope, id, OpCaller { cell, caller });
+        name_op_caller(scope, id, OpCaller { cell, transaction });
     }
 }
 
-/// The cell that the running code acts on, and whose code it is there.
-fn running_caller(scope: &mut v8::PinScope) -> Option<(String, celld_logic::gate::Caller)> {
-    let event = reaction_continuation_id(scope);
-    let (cell, block) = match stub_call(scope) {
-        Some(call) => call,
-        None => {
-            let context = actor_runtime_state(scope).io_context(event?)?;
-            (current_cell_event(&context)?.storage, None)
+/// The cell that the running code acts on: the one that minted the stub whose
+/// call it is part of, or that of its event.
+fn running_cell(scope: &mut v8::PinScope) -> Option<String> {
+    if let Some([_, _, cell, ..]) = token_parts(scope) {
+        if cell.is_string() {
+            return Some(cell.to_rust_string_lossy(scope));
         }
-    };
-    // Code of no cell's event has no id, and no event has the id 0.
-    let event = event.unwrap_or(0);
-    Some((cell, celld_logic::gate::Caller { event, block }))
-}
-
-/// The stub call that the running code is part of: the cell that minted the
-/// stub, and the block that did, if one was open.
-fn stub_call(scope: &mut v8::PinScope) -> Option<(String, Option<celld_logic::gate::EventId>)> {
-    let token = stub_call_token(scope)?;
-    let cell = token.get_index(scope, 2)?;
-    if !cell.is_string() {
-        return None;
     }
-    let cell = cell.to_rust_string_lossy(scope);
-    Some((cell, stub_block(scope)))
+    let event = reaction_continuation_id(scope)?;
+    let context = actor_runtime_state(scope).io_context(event)?;
+    Some(current_cell_event(&context)?.storage)
 }
 
-/// The token of a stub call. The token of a block alone is shorter, and reading
-/// past its end would ask `Array.prototype`, which a script can write.
-fn stub_call_token<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Array>> {
-    let token = v8::Local::<v8::Array>::try_from(cped_io_context(scope)).ok()?;
-    (token.length() == 4).then_some(token)
-}
-
+/// The block whose stub's call the running code is part of.
 fn stub_block(scope: &mut v8::PinScope) -> Option<celld_logic::gate::EventId> {
-    let token = stub_call_token(scope)?;
-    let block = token.get_index(scope, 3)?;
-    block
-        .is_number()
-        .then(|| block.number_value(scope))
+    let [_, _, _, block, _] = token_parts(scope)?;
+    token_number(scope, block)
+}
+
+/// The transaction that the running code is part of, open or not.
+fn running_transaction(scope: &mut v8::PinScope) -> Option<TransactionId> {
+    let [.., transaction] = token_parts(scope)?;
+    token_number(scope, transaction)
+}
+
+fn token_number(scope: &mut v8::PinScope, part: v8::Local<v8::Value>) -> Option<u64> {
+    part.is_number()
+        .then(|| part.number_value(scope))
         .flatten()
-        .map(|block| block as celld_logic::gate::EventId)
+        .map(|number| number as u64)
+}
+
+/// The origin, driver, cell, block and transaction that the running code's token
+/// names, if it is that of a block, a transaction or a stub call
+/// (`continuation_context_id`). Each part is an element of the token, undefined or
+/// not: reading a missing one would ask `Array.prototype`, which a script can
+/// write.
+fn token_parts<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<[v8::Local<'s, v8::Value>; 5]> {
+    let token = v8::Local::<v8::Array>::try_from(cped_io_context(scope)).ok()?;
+    let mut parts = [v8::undefined(scope).into(); 5];
+    debug_assert_eq!(token.length() as usize, parts.len());
+    for (index, part) in parts.iter_mut().enumerate() {
+        *part = token.get_index(scope, index as u32)?;
+    }
+    Some(parts)
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
@@ -4423,8 +4438,8 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
-    /// The finished ops that wait for another event's transaction to end, and
-    /// their places in that line.
+    /// The finished ops that wait for a transaction to end, and their places in
+    /// that line.
     held_ops: HashMap<u64, transaction_hold::HeldPlace>,
     /// The subset of `unrefed_ops` whose holder subscribes again in a later
     /// event, so ending this one drops them where it rejects the rest.
@@ -5130,36 +5145,31 @@ impl InFlight {
                 .lock()
                 .unwrap()
                 .get(&op)
-                .is_some_and(|op| op.timer.is_some() || op.takes_gate)
+                .is_some_and(|op| op.timer.is_some() || op.kind == OpKind::TakesGate)
     }
 
-    /// Whether `op` may resume its event, or has to wait for the transaction
-    /// that another event holds open on the cell it resumes.
+    /// Whether `op` may resume its code, or has to wait for a transaction that is
+    /// open on the cell it resumes and that the code is no part of.
     fn op_resumes(&mut self, op: u64) -> transaction_hold::Resumes {
         use transaction_hold::Resumes;
         if !transaction_hold::any() {
             return Resumes::Now;
         }
         let promises = self.runtime_state.promises.lock().unwrap();
-        let named = promises.get(&op).and_then(|op| op.caller.as_deref());
-        // A timer that the host armed again for this event is the object's: its
-        // callback is no part of a transaction this event opens.
-        let event = if self.rehomed_ops.contains(&op) {
-            Some(0)
-        } else {
-            self.context.continuation_id()
-        };
-        let (cell, caller) = match named {
-            Some(named) => (named.cell.as_str(), named.caller),
-            None => {
-                let (Some(cell), Some(event)) = (self.scope.as_deref(), event) else {
-                    return Resumes::Now;
-                };
-                (cell, celld_logic::gate::Caller { event, block: None })
-            }
+        let pending = promises.get(&op);
+        if pending.is_some_and(|op| op.kind == OpKind::Limit) {
+            return Resumes::Now;
+        }
+        let (cell, transaction) = match pending.and_then(|op| op.caller.as_deref()) {
+            Some(named) => (named.cell.as_str(), named.transaction),
+            // Plain code of the event, which is part of no transaction.
+            None => match self.scope.as_deref() {
+                Some(cell) => (cell, None),
+                None => return Resumes::Now,
+            },
         };
         let mut place = self.held_ops.remove(&op);
-        let resumes = transaction_hold::resume(cell, caller, &mut place);
+        let resumes = transaction_hold::resume(cell, transaction, &mut place);
         // Kept also when the op may resume: its place is given up after the
         // turn that delivers it, so the next one resumes behind it.
         if let Some(place) = place {
@@ -5624,9 +5634,11 @@ fn reaction_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
 /// preserves this relationship across foreign microtask checkpoints and ALS
 /// frame changes without charging ordinary continuations for another rider.
 ///
-/// A call of a stub that a cell minted carries [token, driver, cell, block]
-/// (`op_stub_call_enter`). Its driver is undefined outside a critical section,
-/// and its origin then drives its operations.
+/// A call of a stub that a cell minted carries [token, driver, cell, block,
+/// transaction] (`op_stub_call_enter`). Its driver is undefined outside a
+/// critical section, and its origin then drives its operations. The code of a
+/// transaction carries the same, with no cell and no block of its own
+/// (`op_with_input_gate_context`).
 fn continuation_context_id(scope: &mut v8::PinScope, index: u32) -> Option<u64> {
     let token = cped_io_context(scope);
     token_id(scope, token, index)
@@ -5686,22 +5698,16 @@ const fn writes_storage(op: &str) -> bool {
 }
 
 const FOREIGN_TRANSACTION: &str =
-    "another event of this Durable Object has a transaction open, and this event is no part of \
-     it: a write now would end with that transaction";
+    "this Durable Object has a transaction open, and this code is no part of it: a write now \
+     would end with that transaction. Start the work inside the transaction, or await the \
+     transaction before you write";
 
-/// Whether the running code may not write to `cell`, because another event has a
-/// transaction open there. An event waits for that transaction before an
-/// operation resumes it. One that a shared promise resumed runs all the same, in
-/// the turn of the event that settled the promise.
+/// Whether the running code may not write to `cell`, because a transaction is
+/// open there that it is no part of. Code waits for that transaction before an
+/// operation resumes it. Code that a promise of the transaction resumed runs all
+/// the same, in the turn that settled the promise.
 fn in_foreign_transaction(scope: &mut v8::PinScope, cell: &str) -> bool {
-    transaction_hold::any()
-        && transaction_hold::excludes(
-            cell,
-            celld_logic::gate::Caller {
-                event: reaction_continuation_id(scope).unwrap_or(0),
-                block: stub_block(scope),
-            },
-        )
+    transaction_hold::any() && transaction_hold::excludes(cell, running_transaction(scope))
 }
 
 /// Whether an op only undoes or frees what an event already did: ending a
@@ -5755,9 +5761,11 @@ fn ended_event_refuses(
     true
 }
 
-/// Enter a critical section with its gate owner and operation driver bound
-/// together. Only the callback's continuations inherit the pair; restoring
-/// the previous slot leaves the caller's subsequent work with its own event.
+/// `__with_input_gate_context(callback, transaction)`: enter a critical section
+/// with its gate owner and operation driver bound together, and with the name of
+/// a new transaction if `transaction` is true. Only the callback's continuations
+/// inherit them; restoring the previous slot leaves the caller's subsequent work
+/// with its own event.
 fn op_with_input_gate_context(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5767,22 +5775,22 @@ fn op_with_input_gate_context(
         return;
     };
     let previous = scope.get_continuation_preserved_embedder_data();
-    let token = cped_io_context(scope);
+    let transaction = args.get(1).is_true();
+    // A block in a stub call, or in a transaction, is part of that too.
+    let mut token = token_parts(scope).unwrap_or([v8::undefined(scope).into(); 5]);
     // A nested block inherits its driver's identity, even if a third event
     // runs the checkpoint. A new block uses the entry driving this turn.
-    let array = v8::Local::<v8::Array>::try_from(token).ok();
-    let driven = array
-        .and_then(|array| array.get_index(scope, 1))
-        .is_some_and(|driver| !driver.is_undefined());
-    if !driven {
+    let driven = !token[1].is_undefined();
+    if !driven || transaction {
         if let Some(origin) = reaction_continuation_id(scope) {
-            let driver = current_context().continuation_id().unwrap_or(origin);
-            let origin = v8::BigInt::new_from_u64(scope, origin);
-            let driver = v8::BigInt::new_from_u64(scope, driver);
-            let mut token = vec![origin.into(), driver.into()];
-            // A block in a stub call is part of that call too.
-            for index in 2..array.map_or(0, |array| array.length()) {
-                token.extend(array.and_then(|array| array.get_index(scope, index)));
+            token[0] = v8::BigInt::new_from_u64(scope, origin).into();
+            if !driven {
+                let driver = current_context().continuation_id().unwrap_or(origin);
+                token[1] = v8::BigInt::new_from_u64(scope, driver).into();
+            }
+            if transaction {
+                let id = NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed);
+                token[4] = v8::Number::new(scope, id as f64).into();
             }
             let token = v8::Array::new_with_elements(scope, &token);
             let frame = cped_frame(scope);
@@ -5798,15 +5806,16 @@ fn op_with_input_gate_context(
     }
 }
 
-/// `__stub_call_enter(cell, block, frame)`: the code that follows is a call of a
-/// stub that `cell` minted, in the block `block` of it, or null, and runs in the
-/// async context frame `frame`. The event may act for that cell until
-/// `__cell_delegate` ends it. Answers what `__stub_call_leave` puts back.
+/// `__stub_call_enter(cell, block, frame, transaction)`: the code that follows is
+/// a call of a stub that `cell` minted, in the block `block` of it and in the
+/// transaction `transaction`, or null, and runs in the async context frame
+/// `frame`. The event may act for that cell until `__cell_delegate` ends it.
+/// Answers what `__stub_call_leave` puts back.
 ///
 /// What the call starts goes on in that cell, whichever cell's event drives it,
-/// and nests under that block, as with workerd's `makeReentryCallback`. The token
-/// keeps both across the awaits of the call. It is the host's: unlike an entry of
-/// the frame, no script can name it.
+/// nests under that block, and is part of that transaction, as with workerd's
+/// `makeReentryCallback`. The token keeps them across the awaits of the call. It
+/// is the host's: unlike an entry of the frame, no script can name it.
 fn op_stub_call_enter(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -5817,26 +5826,19 @@ fn op_stub_call_enter(
         return;
     }
     let previous = scope.get_continuation_preserved_embedder_data();
-    let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
-    let token = cped_io_context(scope);
-    let (origin, driver, outer) = match v8::Local::<v8::Array>::try_from(token) {
-        Ok(array) => (
-            array.get_index(scope, 0).unwrap_or(undefined),
-            array.get_index(scope, 1).unwrap_or(undefined),
-            (array.length() == 4)
-                .then(|| array.get_index(scope, 3))
-                .flatten()
-                .unwrap_or(undefined),
-        ),
-        Err(_) => (token, undefined, undefined),
-    };
-    // A call inside a call that belongs to a block belongs to it too.
-    let block = if args.get(1).is_number() {
-        args.get(1)
-    } else {
-        outer
-    };
-    let token = v8::Array::new_with_elements(scope, &[origin, driver, args.get(0), block]);
+    let mut call = token_parts(scope).unwrap_or([v8::undefined(scope).into(); 5]);
+    if call[0].is_undefined() {
+        call[0] = cped_io_context(scope);
+    }
+    call[2] = args.get(0);
+    // A call inside a call that belongs to a block or a transaction belongs to it
+    // too.
+    for (index, own) in [(3, args.get(1)), (4, args.get(3))] {
+        if own.is_number() {
+            call[index] = own;
+        }
+    }
+    let token = v8::Array::new_with_elements(scope, &call);
     let trace = cped_trace(scope);
     set_cped(scope, args.get(2), trace, token.into());
     rv.set(previous);
@@ -6131,9 +6133,9 @@ impl Worker {
         retire_input_gate_js_context_within_budget(cs, &entry.context, None);
     }
 
-    /// One op finished: resume the event, unless another event holds a
-    /// transaction open on the cell that the op resumes. The events of a cell
-    /// share one connection, and a transaction holds the work of one event.
+    /// One op finished: resume its code, unless a transaction is open on the cell
+    /// that the code acts on and the code is no part of it. The code of a cell
+    /// shares one connection, and a transaction holds the work of its callback.
     pub(crate) fn turn_resume(
         &mut self,
         entry: &mut InFlight,
@@ -6198,8 +6200,8 @@ impl Worker {
 pub(crate) enum Resumed {
     /// The event resumed, and started these ops.
     Ran(Vec<Op>),
-    /// Another event holds a transaction open. The op is to be offered again
-    /// once the receiver resolves.
+    /// A transaction is open that the op's code is no part of. The op is to be
+    /// offered again once the receiver resolves.
     Waits(
         u64,
         tokio::sync::oneshot::Receiver<()>,
@@ -9188,6 +9190,8 @@ ops! { OP_NAMES, install_op_functions,
         "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
         "__transaction_hold" => op_transaction_hold,
+        "__transaction_id" => op_transaction_id,
+        "__in_transaction" => op_in_transaction,
         "__transaction_limit" => op_transaction_limit,
         "__transaction_reset" => op_transaction_reset,
         "__transaction_turn" => op_transaction_turn,
@@ -9278,14 +9282,14 @@ fn op_kv_blob(
 /// place and stores nothing: its completion finds no promise to settle, and
 /// whatever is pending reaches the script as it would have anyway.
 fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
-    promise_that(scope, id, None, false)
+    promise_that(scope, id, None, OpKind::Plain)
 }
 
 fn promise_that<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     id: u64,
     timer: Option<Box<RehomedTimerOp>>,
-    takes_gate: bool,
+    kind: OpKind,
 ) -> v8::Local<'s, v8::Value> {
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
         return v8::Object::new(scope).into();
@@ -9295,7 +9299,7 @@ fn promise_that<'s>(
         resolver: v8::Global::new(scope, resolver),
         caller: None,
         timer,
-        takes_gate,
+        kind,
     };
     let state = actor_runtime_state(scope);
     state.promises.lock().unwrap().insert(id, op);
@@ -12454,10 +12458,10 @@ fn op_timer(
     let unrefed = args.get(2).boolean_value(scope);
     // A caller that passes none (the timeout of a critical section) has no cell
     // to keep the timer for.
-    let origin = if args.get(3).is_string() {
-        args.get(3).to_rust_string_lossy(scope)
+    let (origin, kind) = if args.get(3).is_string() {
+        (args.get(3).to_rust_string_lossy(scope), OpKind::Plain)
     } else {
-        String::new()
+        (String::new(), OpKind::Limit)
     };
     let rearmed = args.get(4).boolean_value(scope);
     let tracked = !origin.is_empty();
@@ -12521,7 +12525,7 @@ fn op_timer(
         });
         asyncrt::enqueue(wait)
     };
-    let p = promise_that(scope, id, timer, false);
+    let p = promise_that(scope, id, timer, kind);
     rv.set(p);
 }
 
@@ -13004,7 +13008,7 @@ fn op_gate_acquire(
             return;
         }
     };
-    let promise = promise_that(scope, id, None, true);
+    let promise = promise_that(scope, id, None, OpKind::TakesGate);
     return_gate_acquisition(scope, rv, event, owner, promise);
 }
 
@@ -13041,13 +13045,13 @@ fn op_gate_wait(
     });
     rv.set(promise_for(scope, id));
     // What waits here goes on in `cell`, so it is held back like an event that
-    // resumes there if another event opens a transaction before it does.
-    let caller = celld_logic::gate::Caller {
-        event: 0,
-        block: None,
-    };
+    // resumes there if a transaction opens before it does.
     let cell = args.get(0).to_rust_string_lossy(scope);
-    name_op_caller(scope, id, OpCaller { cell, caller });
+    let caller = OpCaller {
+        cell,
+        transaction: None,
+    };
+    name_op_caller(scope, id, caller);
 }
 
 /// `__gate_release(scope, event, owner)` — the block is over. The next
@@ -13087,8 +13091,8 @@ fn op_gate_release(
     release_cell_gate(&cell, event, outcome);
 }
 
-/// `__transaction_hold(scope, block, event)`: the block `block` of `event`
-/// opened a transaction. An event of the cell that resumes waits until
+/// `__transaction_hold(scope)`: the transaction that the running code is part of
+/// started. Other code of the cell that resumes waits until
 /// `__storage_transaction_control` ends it.
 fn op_transaction_hold(
     scope: &mut v8::PinScope,
@@ -13096,38 +13100,73 @@ fn op_transaction_hold(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let block = args
-        .get(1)
-        .number_value(scope)
-        .map(|block| block as celld_logic::gate::EventId);
-    let Ok(event) = args.get(2).to_rust_string_lossy(scope).parse::<u64>() else {
-        return;
-    };
-    transaction_hold::opened(&cell, celld_logic::gate::Caller { event, block });
+    if let Some(transaction) = running_transaction(scope) {
+        transaction_hold::opened(&cell, transaction);
+    }
 }
 
-/// `__transaction_turn()`: a call of a stub returned to its caller, in the turn
-/// of an operation that resumed the stub's cell. Answers a promise for a turn of
-/// the caller when another event has a transaction open on the caller's cell.
-fn op_transaction_turn(
+/// `__transaction_id()`: the transaction that the running code is part of, or
+/// undefined.
+fn op_transaction_id(
     scope: &mut v8::PinScope,
     _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(transaction) = running_transaction(scope) {
+        rv.set_double(transaction as f64);
+    }
+}
+
+/// `__in_transaction(scope)`: whether the running code is part of the transaction
+/// that is open on the cell.
+fn op_in_transaction(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let part = running_transaction(scope)
+        .is_some_and(|transaction| transaction_hold::is_open(&cell, transaction));
+    rv.set_bool(part);
+}
+
+/// `__transaction_turn(cell, transaction)`: the running code goes on in `cell`, or
+/// in its own cell, in the turn of an operation that resumed another cell, and is
+/// part of `transaction`, or of the one it runs in. Answers a promise for a turn
+/// of `cell` when a transaction is open there that the code is no part of.
+fn op_transaction_turn(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     if !transaction_hold::any() {
         return;
     }
-    if running_caller(scope).is_some_and(|(cell, caller)| transaction_hold::excludes(&cell, caller))
-    {
+    let cell = if args.get(0).is_string() {
+        Some(args.get(0).to_rust_string_lossy(scope))
+    } else {
+        running_cell(scope)
+    };
+    let Some(cell) = cell else {
+        return;
+    };
+    let transaction = if args.get(1).is_number() {
+        args.get(1)
+            .number_value(scope)
+            .map(|id| id as TransactionId)
+    } else {
+        running_transaction(scope)
+    };
+    if transaction_hold::excludes(&cell, transaction) {
         let id = asyncrt::enqueue(async move { Ok(String::new()) });
         rv.set(promise_for(scope, id));
+        name_op_caller(scope, id, OpCaller { cell, transaction });
     }
 }
 
 /// `__transaction_limit(scope)`: the block of the cell reached its limit.
-/// Answers how many finished operations of other events wait for its
-/// transaction, which is what tells a transaction that waits for one of them
-/// from one that is slow.
+/// Answers how many finished operations wait for its transaction, which is what
+/// tells a transaction that waits for one of them from one that is slow.
 fn op_transaction_limit(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,

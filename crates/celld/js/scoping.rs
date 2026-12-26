@@ -276,6 +276,7 @@ pub(super) const fn cell_scope_arg(op: &str) -> Option<usize> {
         | b"__storage_sync_list_start"
         | b"__storage_transaction_control"
         | b"__transaction_hold"
+        | b"__in_transaction"
         | b"__sql_ingest"
         | b"__sql_cursor_start"
         | b"__sql_database_size"
@@ -536,6 +537,7 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__transaction_limit",
     "__transaction_reset",
     "__transaction_turn",
+    "__transaction_id",
     "__stub_call_enter",
     "__stub_call_leave",
     "__stub_block",

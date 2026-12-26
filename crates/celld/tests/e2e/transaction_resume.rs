@@ -499,8 +499,7 @@ async fn a_timer_that_waited_outlives_its_event() {
     the_timer_ran_outside(&server).await;
 }
 
-/// Its operations, those it started before, nested transactions, a stub another
-/// object calls back, `waitUntil` work and a facet: a transaction waits for all
+/// Its operations, nested transactions, a stub another object calls back, `waitUntil` work and a facet: a transaction waits for all
 /// of them, so none may wait for it.
 #[tokio::test]
 async fn what_belongs_to_a_transaction_does_not_wait_for_it() {
@@ -527,25 +526,72 @@ async fn what_belongs_to_a_transaction_does_not_wait_for_it() {
     );
 }
 
-/// An operation of the event that opens the next transaction has finished during
-/// this one, behind the operation of a third event. The next transaction waits
-/// for it, so it goes ahead of the third event.
+/// What each case at `path` gave, beside the answer of workerd, which the
+/// conformance harness compares with the same program: what the transaction gave,
+/// and what is stored afterwards.
+async fn answers_as_workerd(path: &str, cases: usize) {
+    let server = Server::start("conformance/do-transaction-own-work", &[]).await;
+    let (status, table) = tokio::time::timeout(Duration::from_secs(60), send(&server, path))
+        .await
+        .expect("a case hangs")
+        .expect("join");
+    assert_eq!(status, 200, "{table}");
+    let table: serde_json::Map<String, Value> = serde_json::from_str(&table).expect("a table");
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../fixtures/conformance/do-transaction-own-work/workerd.json"
+    ))
+    .expect("the recorded table");
+    assert_eq!(table.len(), cases);
+    let differ: Vec<_> = table
+        .iter()
+        .filter(|(name, said)| recorded[name.as_str()] != **said)
+        .map(|(name, said)| format!("{name}: {said}, not {}", recorded[name.as_str()]))
+        .collect();
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// What an event does beside its own transaction waits for the end of it and
+/// keeps what it writes, and a transaction that awaits work from before it ends
+/// at its limit.
 #[tokio::test]
-async fn a_transaction_gets_the_operation_that_finished_during_the_one_before() {
+async fn the_other_work_of_an_event_waits_for_its_own_transaction() {
+    answers_as_workerd("/table", 34).await;
+}
+
+/// The same for the calls of stubs. One that the transaction made is part of it,
+/// whoever calls it and when.
+#[tokio::test]
+async fn the_stub_calls_of_an_event_wait_for_its_own_transaction() {
+    answers_as_workerd("/stubs", 10).await;
+}
+
+/// The callback settles a promise that other work of its event awaits. No
+/// operation resumes that work, so it runs inside the transaction, where a write
+/// is refused and not lost with the rollback.
+#[tokio::test]
+async fn other_work_that_the_transaction_resumed_does_not_write_into_it() {
     let server = start().await;
-    let third = send(&server, "/late?label=third&ms=1000");
-    parked(&server, 1).await;
-    let behind = send(&server, "/behind");
-    let first = send(&server, "/first");
-    let holder = send(&server, "/hold?ms=1500");
-    for (what, event, text) in [
-        ("the first block", first, "first"),
-        ("the transaction before", holder, "rolled back"),
-        ("the transaction behind", behind, "went on"),
-    ] {
-        assert_eq!(answer(what, event).await, (200, text.into()));
-    }
-    assert_eq!(answer("the third event", third).await.0, 200);
+    let said: Value = server.get_json("/settles-own").await;
+    assert_eq!(said[0], "rolled back", "{said}");
+    assert!(
+        said[1]
+            .as_str()
+            .is_some_and(|error| error.contains("has a transaction open")),
+        "{said}"
+    );
+    assert_eq!(server.get_json::<Value>("/rows").await, json!([]));
+}
+
+/// A transaction with no operation of its own in flight, and with other work of
+/// its event held back, is not stuck: another object of the isolate settles the
+/// promise that it awaits. So the host cannot end such a transaction early.
+#[tokio::test]
+async fn a_transaction_that_another_object_settles_is_not_stuck() {
+    let server = start().await;
+    assert_eq!(
+        answer("the transaction", send(&server, "/settled-elsewhere")).await,
+        (200, "settled".into())
+    );
 }
 
 /// The wait is for the transaction, not for the block around it.
@@ -593,7 +639,9 @@ async fn a_transaction_that_waits_for_a_waiting_event_ends_at_its_limit() {
         .expect("join");
     assert!(started.elapsed() >= Duration::from_secs(29), "{text}");
     assert!(
-        text.contains("waited for too long") && text.contains("held back 1 finished operation"),
+        text.contains("waited for too long")
+            && text.contains("held back 1 finished operation")
+            && text.contains("start the work inside the transaction, or await it before"),
         "{text}"
     );
     assert_eq!(

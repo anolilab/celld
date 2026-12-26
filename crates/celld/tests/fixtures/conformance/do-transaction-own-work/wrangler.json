@@ -1,0 +1,13 @@
+{
+  "name": "do-transaction-own-work",
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "CELL", "class_name": "Cell" },
+      { "name": "FAR", "class_name": "Far" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "Far"] }]
+}
