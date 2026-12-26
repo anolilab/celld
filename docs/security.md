@@ -777,7 +777,8 @@ runs closes the window; celld does not ship one.
 A child of the node is dumpable again after its own `execve`, and it inherits the
 environment. The processes celld starts that need none of the node's variables
 (esbuild when a node builds or scans a bundle, and `hostname`) start with an
-emptied environment that holds `PATH`, `HOME`, `TMPDIR` and `NODE_PATH`. `docker` and
+emptied environment that holds `PATH`, `HOME`, `TMPDIR`, `NODE_PATH` and
+`ESBUILD_BINARY_PATH`. `docker` and
 `podman`, which read their own settings from the environment, are not among
 them.
 

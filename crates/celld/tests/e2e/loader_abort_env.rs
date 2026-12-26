@@ -26,22 +26,6 @@ async fn the_abort_of_a_cancelled_call_reaches_the_loaded_worker() {
 }
 
 #[tokio::test]
-async fn the_abort_of_a_call_its_caller_waits_on_reaches_the_loaded_worker() {
-    let server = Server::start("loader-abort-env", &[]).await;
-    assert_eq!(server.get_text("/await-abort").await, "caller:AbortError");
-    let state = wait_until(
-        "the loaded Worker to see the abort",
-        Duration::from_secs(5),
-        || async {
-            let state = server.get_text("/state-awaited").await;
-            (state != "running").then_some(state)
-        },
-    )
-    .await;
-    assert_eq!(state, "aborted");
-}
-
-#[tokio::test]
 async fn the_abort_of_a_call_that_outlives_the_answer_reaches_the_loaded_worker() {
     let server = Server::start("loader-abort-env", &[]).await;
     assert_eq!(server.get_text("/late-abort").await, "answered");

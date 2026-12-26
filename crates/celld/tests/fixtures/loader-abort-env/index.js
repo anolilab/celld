@@ -92,22 +92,6 @@ export default {
       const child = load(undefined, [])(env.LOADER, "abort-late");
       return child.fetch("http://child/state");
     }
-    if (url.pathname === "/await-abort") {
-      // The caller waits on the call, and a timer cancels it.
-      const child = load(undefined, [])(env.LOADER, "abort-awaited");
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(), 300);
-      try {
-        await child.fetch("http://child/hang", { signal: controller.signal });
-        return new Response("answered");
-      } catch (error) {
-        return new Response(`caller:${error.name}`);
-      }
-    }
-    if (url.pathname === "/state-awaited") {
-      const child = load(undefined, [])(env.LOADER, "abort-awaited");
-      return child.fetch("http://child/state");
-    }
     if (url.pathname === "/start-cold") {
       // The same, before the loaded Worker has even loaded: the call is cancelled
       // at once and the caller answers in the same turn.

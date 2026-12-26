@@ -38,14 +38,29 @@
 /// (the default) makes a serving process non-dumpable.
 pub const ALLOW_CORE_DUMPS: &str = "CELLD_ALLOW_CORE_DUMPS";
 
-/// Start a child of a serving process from an empty environment plus the
-/// variables an ordinary program needs to run: `PATH`, `HOME` and `TMPDIR`,
-/// and `NODE_PATH`, where esbuild also looks for packages. None of them
-/// authenticates; everything the serving process holds stays out
-/// of the child.
+/// The variables a child of a serving process keeps, and why. None of them
+/// authenticates; each says where something is, not who the node is.
+///
+/// - `PATH` finds the program and what it starts (the `node` of an esbuild that
+///   is an npm wrapper, `hostname`'s own helpers).
+/// - `HOME` and `TMPDIR` are where a program keeps its caches and scratch files.
+/// - `NODE_PATH` is where esbuild looks for packages that a project resolves
+///   outside its own `node_modules`, so a bundle that resolves through it still
+///   builds.
+/// - `ESBUILD_BINARY_PATH` names the binary the npm wrapper of esbuild runs; the
+///   operator chose it, and without it the wrapper picks another.
+///
+/// Left out: `NODE_OPTIONS`, which can load code into the wrapper's `node` and
+/// which the esbuild binary does not read; a proxy or certificate setting, since
+/// neither esbuild nor `hostname` opens a connection; and everything else the
+/// node holds, `CELLD_*` credentials first.
+const CHILD_ENVIRONMENT: [&str; 5] = ["PATH", "HOME", "TMPDIR", "NODE_PATH", "ESBUILD_BINARY_PATH"];
+
+/// Start a child of a serving process from an empty environment plus
+/// [`CHILD_ENVIRONMENT`].
 pub fn minimal_child_environment(command: &mut std::process::Command) {
     command.env_clear();
-    for name in ["PATH", "HOME", "TMPDIR", "NODE_PATH"] {
+    for name in CHILD_ENVIRONMENT {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -192,7 +207,7 @@ mod environment_tests {
     use super::*;
 
     /// A child of a serving process must not see the node's variables: it
-    /// starts from `PATH`, `HOME`, `TMPDIR` and `NODE_PATH` alone.
+    /// starts from [`CHILD_ENVIRONMENT`] alone.
     #[test]
     fn a_child_gets_an_emptied_environment() {
         let secret = "CELLD_HARDENING_TEST_SECRET";
@@ -206,7 +221,7 @@ mod environment_tests {
         for line in text.lines() {
             let name = line.split('=').next().unwrap_or_default();
             assert!(
-                ["PATH", "HOME", "TMPDIR", "NODE_PATH"].contains(&name),
+                CHILD_ENVIRONMENT.contains(&name),
                 "an unexpected variable reached the child: {line}"
             );
         }
