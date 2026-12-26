@@ -2366,7 +2366,12 @@ fn read_project(
     // any `d1_databases`: the harness registers its own `__D1Database` class
     // in every isolate, so a durable_objects binding naming it would silently
     // resolve to the D1 database cell instead of the user's class.
-    if let Some(class) = do_classes.iter().find(|class| is_reserved_class(class)) {
+    // The class of the cron cells is not in that predicate, but a class can be
+    // exported under any string, and its objects would be taken for schedules.
+    if let Some(class) = do_classes
+        .iter()
+        .find(|class| is_reserved_class(class) || *class == celld_logic::cron::RESERVED_CLASS)
+    {
         bail!("`{class}` is a runtime class; rename the Durable Object class");
     }
     for database in d1_databases {
@@ -5083,6 +5088,19 @@ mod durable_object_binding_tests {
             error.contains("OBJ") && error.contains("\"other\"") && error.contains("script_name"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_class_named_like_the_cron_cells_is_refused() {
+        let config = base(
+            r#""durable_objects": { "bindings": [{ "name": "OBJ", "class_name": ".cron" }] },
+               "migrations": [{ "tag": "v1", "new_sqlite_classes": [".cron"] }]"#,
+        );
+        let error = read(&config)
+            .err()
+            .expect("the class of the cron cells is refused")
+            .to_string();
+        assert!(error.contains("`.cron` is a runtime class"), "{error}");
     }
 
     #[test]

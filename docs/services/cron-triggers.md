@@ -86,6 +86,21 @@ the schedule runs on one node of the fleet: while that is a node that still
 serves a manifest without the schedule, the schedule does not run, and a node
 that still serves the old manifest arms a schedule that was removed again.
 
+A primary script that is renamed while its node is down leaves the cell of the old
+name armed. The node that starts again arms the cell of the new name and, once
+that has succeeded, disarms the cell of every other script that still has an
+alarm, so each occurrence runs once. The sweep follows the manifest that the
+bucket names: it reads it before every cell, and a rollback that happens while
+it runs stops it and arms the schedule that came back. A disarm that fails is
+tried again 30 seconds later. A start in a fleet where no other script ever had a
+schedule lists the cron cells in one call and reads no wake entry. Where a cell
+of another script is still listed, the start walks the wake entries once, one
+LIST call for each 256 entries of the whole fleet, because the entries are keyed
+by the minute and not by the cell; a bucket that holds a million alarms and an
+old cell that was never deleted pays for that walk at every start. A Durable Object class named `.cron` is refused at
+deploy, since its objects would be taken for schedules; a deployment made
+before that still starts, and its objects are left alone by the sweep.
+
 An occurrence that falls due while a deployment is being adopted is matched
 against the expressions of the new deployment, and is dropped when none of them
 matches it.
