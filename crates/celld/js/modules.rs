@@ -7,14 +7,8 @@
 //! import of another worker, which resolves through the loader. Most builtins
 //! are lazy: a module compiles the first time something reads its global, so
 //! a worker that never touches `node:zlib` never compiles it.
+use super::bootstrap::static_source;
 use super::*;
-
-macro_rules! static_source {
-    ($name:ident, $file:literal) => {
-        static $name: v8::OneByteConst =
-            v8::String::create_external_onebyte_const(include_bytes!($file));
-    };
-}
 
 static_source!(NODE_ASSERT_SOURCE, "node_assert.js");
 static_source!(NODE_TIMERS_SOURCE, "node_timers.js");

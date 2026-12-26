@@ -368,7 +368,9 @@ function __cloneBody(owner) {
 }
 const __bodyUsedAccessor = {
   get() { return __bodyIsUsed(this); },
-  set(value) { this._bodyUsed = Boolean(value); },
+  // Not an assignment: a script may have frozen the object, and its body is
+  // still read, as workerd reads it.
+  set(value) { Reflect.set(this, "_bodyUsed", Boolean(value)); },
   configurable: true,
   enumerable: true,
 };
@@ -3145,7 +3147,7 @@ class DurableObjectFacets {
             "Pipelined property paths on facets are not supported yet.");
         return __rpcDes(await __facet_rpc(
           loader, className, this._state._scope, record.owner, name, id,
-          propsSc, path[0], __rpcOut(args, false)));
+          propsSc, path[0], __rpcOut(args, false)), loader !== 0);
       }),
     };
     // Arrow closures retain the manager because `target.fetch`'s method
@@ -3784,6 +3786,10 @@ class Container {
 // `_scope` is a property that application code can write, so it cannot say for
 // which cell a reset may act.
 const __stateCells = new WeakMap();
+// The storage the harness made for each state. Not in the record: code can reach
+// a record through the methods of the collections, and the storage refers to the
+// state, so a record that held it would hand out the object and keep it alive.
+const __stateStorage = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
@@ -3799,22 +3805,32 @@ const __rollBackCell = (state) => {
     __cell_delegate(cell, false);
   }
 };
+// The states that were ended, kept where no script reaches. `_aborted` is a
+// field of the object a script holds, and it can make that anything.
+const __abortedStates = new WeakSet();
+const __stateOf = (scope) => __cell.instances[scope]?.__celldState;
 // For the host, when the script of an event of `scope` was stopped for its CPU
 // limit: the stop skipped every `catch` and `finally`, so what the object had
 // open is ended here as a reset does, and its next event builds the instance
-// afresh. Answers whether there was an instance to discard.
+// afresh. Answers whether there was an instance to discard. The calls go to the
+// methods the harness captured, with the state named by its own tables; a field
+// of an object a script holds is not read when it can be avoided, and the host
+// bounds what is left.
 __celld.__discardAfterStop = (scope) => {
-  const state = __cell.instances[scope]?.__celldState;
+  const state = __stateOf(scope);
   if (state === undefined) return false;
-  state._discard();
+  __primReflectApply(__primDiscard, state, []);
   return true;
 };
 // For the host, after a script was stopped and with none running: whether an
 // asynchronous transaction of `scope` still waits, so that the open transaction
 // on its connection has an owner. A synchronous one that is still published was
-// cut off, and so was one that was opened and not published yet.
+// cut off, and so was one that was opened and not published yet. The fields of
+// the storage that this reads belong to an object a script holds; the host
+// bounds the call.
 __celld.__transactionWaits = (scope) => {
-  const storage = __cell.instances[scope]?.__celldState?.storage;
+  const state = __stateOf(scope);
+  const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
 };
@@ -4137,12 +4153,13 @@ class DurableObjectState {
   // Drops this object for the next event to build anew, as a reset does, when
   // nothing has failed that an application could answer for.
   _discard() {
-    if (this._aborted) return;
-    this._endStorage();
-    this._rejectResetWaiters();
-    const instance = __cell.instances[this._scope];
+    if (__primReflectApply(__primWeakSetHas, __abortedStates, [this])) return;
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    __primReflectApply(__primEndStorage, this, []);
+    __primReflectApply(__primRejectResetWaiters, this, []);
+    const instance = __cell.instances[cell];
     if (instance && instance.__celldState === this)
-      delete __cell.instances[this._scope];
+      delete __cell.instances[cell];
   }
   // The timers this object made never run for the next one. A replacement that
   // is already built keeps its own.
@@ -4208,7 +4225,8 @@ class DurableObjectState {
     });
   }
   _rejectResetWaiters() {
-    const waits = __mapGet(__cellWaits, this._scope);
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const waits = __mapGet(__cellWaits, cell);
     if (waits !== undefined) {
       const held = __setValues(waits);
       for (let i = 0; i < held.length; i++) held[i].cancelAlive?.();
@@ -4216,7 +4234,8 @@ class DurableObjectState {
     const waiters = this._resetWaiters;
     if (waiters === undefined) return;
     this._resetWaiters = undefined;
-    for (const fail of waiters) fail();
+    const failing = __setValues(waiters);
+    for (let i = 0; i < failing.length; i++) failing[i]();
   }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
@@ -4241,17 +4260,22 @@ class DurableObjectState {
   // fails is logged: the reset goes on, since it is what ends the object.
   _endStorage(cause) {
     this._aborted = true;
+    __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
+    const record = __weakGet(__stateCells, this);
+    const cell = record?.cell ?? this._scope;
+    const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
-    this._dropTimers();
-    __storage_cancel_pending_puts(this._scope);
+    __primReflectApply(__primDropTimers, this, []);
+    __storage_cancel_pending_puts(cell);
     try {
-      const root = this.storage._transactionRoot;
+      const root = storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
         ?._transactionControl;
+      // Indexed, not through the methods of arrays: those are code's to replace.
       const layers = [];
       for (; control; control = control.parent) __append(layers, control);
-      const outermost = layers.at(-1);
+      const outermost = layers[layers.length - 1];
       if (outermost === undefined || outermost.committed ||
           outermost.rollbackPerformed)
         return;
@@ -4259,11 +4283,11 @@ class DurableObjectState {
         __rollBackCell(this);
       } finally {
         // Whether or not it worked, no layer commits after the reset.
-        for (const layer of layers) layer.rolledBack = true;
+        for (let i = 0; i < layers.length; i++) layers[i].rolledBack = true;
       }
-      for (const layer of layers) layer.rollbackPerformed = true;
+      for (let i = 0; i < layers.length; i++) layers[i].rollbackPerformed = true;
     } catch (rollbackError) {
-      this.storage._abortAfterFailedRollback(rollbackError, cause);
+      storage._abortAfterFailedRollback(rollbackError, cause);
     }
   }
   abort(reason) {
@@ -4359,6 +4383,13 @@ class DurableObjectState {
     __registerWaitUntil(promise);
   }
 }
+// The methods of the class as they are now, for the host's entry points and
+// for the methods that call one another, which would otherwise look each up on
+// an object that a script holds.
+const __primDiscard = DurableObjectState.prototype._discard;
+const __primEndStorage = DurableObjectState.prototype._endStorage;
+const __primDropTimers = DurableObjectState.prototype._dropTimers;
+const __primRejectResetWaiters = DurableObjectState.prototype._rejectResetWaiters;
 function _instance(scope) {
   let inst = __cell.instances[scope];
   if (!inst) {
@@ -4369,6 +4400,7 @@ function _instance(scope) {
     // Frozen: the record rides on async frames that code can reach through the
     // methods of the collections, and a reset acts on the cell it names.
     const record = __primFreeze({ cell: scope });
+    __weakSet(__stateStorage, state, state.storage);
     __weakSet(__stateCells, state, record);
     state._constructing = true;
     __mapSet(__constructing, scope, record);
@@ -4428,8 +4460,10 @@ const __endActorEventsForContext = (context) => {
 const __incomingRequestSignals = new Map();
 const __abortSignal = (signal, reason) => {
   if (signal.aborted) return;
-  signal.aborted = true;
-  signal.reason = reason;
+  // Not assignments: on a signal that a script froze they would throw, and the
+  // listeners that cancel the work would not run.
+  Reflect.set(signal, "aborted", true);
+  Reflect.set(signal, "reason", reason);
   signal.dispatchEvent(new Event("abort"));
 };
 const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
@@ -4525,14 +4559,15 @@ __celld.__retireInputGateContext = (context) => {
     // The open transaction is rolled back before the gate is released, so the
     // next event, which the release lets in, does not see it.
     const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._endStorage();
+    const ending = instance?.__celldState;
+    if (ending !== undefined) __primReflectApply(__primEndStorage, ending, []);
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
+    if (ending !== undefined) __primReflectApply(__primRejectResetWaiters, ending, []);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     const all = __mapValues(block.events);
@@ -4868,7 +4903,7 @@ __celld.__makeLoader = () => {
         const { id } = await loadPromise;
         return __rpcDes(
           await __loader_rpc(id, entrypoint, path[0], __rpcOut(args, false),
-            propsSc, limitsJson));
+            propsSc, limitsJson), true);
       })(),
     };
     return new Proxy(target, {
@@ -5260,6 +5295,37 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
   return binding;
 };
 
+// What `process.env` holds of a loaded Worker's environment, under the
+// compatibility settings that give a Worker's text bindings to `process.env`:
+// text as it is, and a value that JSON carries without loss (a number, a
+// Boolean, null, a plain object or array of them) as its JSON, as in workerd.
+// Anything else (a service, a Date, a Map, a value reached twice) stays on
+// `env` alone.
+const __isProcessEnvJson = (value, seen) => {
+  if (value === null || typeof value === "boolean" ||
+      typeof value === "number" || typeof value === "string") return true;
+  if (typeof value !== "object" || seen.has(value) ||
+      Object.prototype.hasOwnProperty.call(value, __loaderServiceMarker))
+    return false;
+  seen.add(value);
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === Array.prototype) &&
+    Object.values(value).every((item) => __isProcessEnvJson(item, seen));
+};
+__celld.__populateLoaderProcessEnv = (bytes) => {
+  const env = __sc_decode(bytes);
+  if (env === null || typeof env !== "object" || env instanceof Map) return;
+  for (const name of Object.keys(env)) {
+    const value = env[name];
+    if (typeof value !== "string" && !__isProcessEnvJson(value, new Set()))
+      continue;
+    Object.defineProperty(globalThis.process.env, name, {
+      value: typeof value === "string" ? value : JSON.stringify(value),
+      enumerable: true, writable: true, configurable: true,
+    });
+  }
+};
+
 __celld.__installLoaderEnv = (bytes, routes) => {
   const env = __sc_decode(bytes);
   const seen = new Set();
@@ -5278,8 +5344,8 @@ __celld.__installLoaderEnv = (bytes, routes) => {
       return __makeServiceBinding(
         routes[routeOffset], routes[routeOffset + 1], routes[routeOffset + 2]);
     }
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (v instanceof Map) {
       const entries = [...v];
       v.clear();
@@ -5366,7 +5432,7 @@ const __rpcProject = (value) => {
     if (Array.isArray(v)) {
       const out = new Array(v.length);
       seen.set(v, out);
-      originals.set(out, v);
+      __weakSet(originals, out, v);
       for (const key of Object.keys(v)) set(out, key, project(v[key]));
       return out;
     }
@@ -5374,7 +5440,7 @@ const __rpcProject = (value) => {
       throw __rpcUnsupportedType(v);
     const out = {};
     seen.set(v, out);
-    originals.set(out, v);
+    __weakSet(originals, out, v);
     for (const key of Object.keys(v)) set(out, key, project(v[key]));
     return out;
   };
@@ -5554,7 +5620,31 @@ const __stubMeta = new WeakMap();
 // reject its unsupported prototype.
 const __doStubMeta = new WeakMap();
 let __nextStubId = 1;
-const __stubIsolate = Math.random().toString(36).slice(2);
+// What a marker carries to say which isolate minted the stub it names: sixteen
+// random bytes the node drew from the operating system once, and a count of
+// isolates. The name comes from the operating system, not from a generator
+// the script can also read, so a script cannot compute it. Set once by the
+// host as the harness installs.
+let __stubIsolate = "";
+__celld.__setStubIsolate = (id) => { __stubIsolate = id; };
+// Which objects of a decoded message are the runtime's own markers. The sender
+// lists them beside the value in the same clone, which keeps identity, so an
+// object of the script's that spells a marker is data. A message with no list
+// is from an older version, whose markers are known by their keys alone.
+const __marksOf = (trailer) => {
+  if (trailer === undefined) return undefined;
+  // A list that is there and cannot be read is not the absence of one: the
+  // message is refused, not read as an older version's.
+  if (trailer === null || typeof trailer !== "object" ||
+      !Array.isArray(trailer.m) ||
+      (trailer.d !== undefined && !Array.isArray(trailer.d)))
+    throw new DOMException(
+      "The list of markers of a message cannot be read.", "DataCloneError");
+  const marks = new Set();
+  for (let i = 0; i < trailer.m.length; i++) __setAdd(marks, trailer.m[i]);
+  return marks;
+};
+const __isMark = (marks, v) => marks === undefined || __setHas(marks, v);
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find
@@ -5603,16 +5693,20 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
   __dropCellTimers(scope, true);
-  __cell.instances[scope]?.ctx?.facets?._release();
+  // The object leaves the table before a field of it is read: a script can make
+  // any of them a loop, the host then cuts this call off, and the next residency
+  // must not find the object here.
+  const leaving = __cell.instances[scope];
+  delete __cell.instances[scope];
+  leaving?.ctx?.facets?._release();
   // Calls that wait for their place on this residency's object are refused:
   // nothing will run them.
-  const released = __cell.instances[scope]?.__celldState;
+  const released = leaving?.__celldState;
   if (released !== undefined) {
-    released._endStorage();
-    released._rejectResetWaiters();
+    __primReflectApply(__primEndStorage, released, []);
+    __primReflectApply(__primRejectResetWaiters, released, []);
   }
   __mapDelete(__cellWaits, scope);
-  delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __mapDelete(__brokenActors, scope);
@@ -5864,6 +5958,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   // by-value host types do not -- they pick the 0x02 envelope.
   let caps = false;
   const seen = new Map();
+  const marks = [];
+  const disposers = [];
   const ctx = __ctxNow();
   // A buffered body crosses as its bytes; a live-stream body
   // crosses as a stream handle (a capability, so the reply
@@ -5871,12 +5967,14 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   const liftBody = (v) => {
     if (v._bodyBytes !== null) return v._bodyBytes;
     caps = true;
-    return __liftStream(v.body);
+    const stream = __liftStream(v.body);
+    __append(marks, stream);
+    return stream;
   };
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     const meta = __weakGet(__stubMeta, v);
     if (meta) {
@@ -5891,7 +5989,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       __ctxUnregister(meta);
       const marker = { "__celld$stub": meta.entry.id,
                        t: __stubIsolate, c: meta.callable };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       return marker;
     }
     const svc = __weakGet(__svcMeta, v);
@@ -5904,7 +6003,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       lifted = true;
       caps = true;
       const marker = { "__celld$svc": svc.name, t: __stubIsolate };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -5922,7 +6022,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$stub": __newEntry(v).id,
                        t: __stubIsolate,
                        c: typeof v === "function" };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       return marker;
     }
     const doId = __weakGet(__doStubMeta, v);
@@ -5932,7 +6033,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       caps = true;
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       return marker;
     }
     // HTTP host types cross by value, as in Workerd's RPC
@@ -5974,7 +6076,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     }
     if (marker !== undefined) {
       lifted = true;
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       return marker;
     }
     const proto = Object.getPrototypeOf(v);
@@ -5991,9 +6094,9 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       return v; // host/other: leave to the clone
     }
     const out = Array.isArray(v) ? [] : {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     for (const key of Object.keys(v)) out[key] = lift(v[key]);
-    const disposerSource = originals?.get(v) ?? v;
+    const disposerSource = (originals === undefined ? undefined : __weakGet(originals, v)) ?? v;
     const disposer = disposerSource[Symbol.dispose];
     // The shared no-op on a plain RPC result releases nothing, so it is not
     // a capability to forward.
@@ -6001,13 +6104,13 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         typeof disposer === "function" && disposer !== __noDispose) {
       lifted = true;
       caps = true;
-      out["__celld$disp"] =
-        __newEntry(__rpcBindMethod(disposer, disposerSource)).id;
+      __append(disposers,
+        __newEntry(__rpcBindMethod(disposer, disposerSource)).id);
     }
     return out;
   };
   const tree = lift(value);
-  return lifted ? { tree, caps } : null;
+  return lifted ? { tree, caps, trailer: { m: marks, d: disposers } } : null;
 };
 // Revive host-type markers into real instances, adopting the wire
 // bytes directly -- no copy beyond the clone's own.
@@ -6061,8 +6164,8 @@ const __reviveResponse = (marker, revive) => {
 // real errors back through the write loop).
 const __foreignStreamOp = () => Promise.reject(new Error(
   "RPC streams cannot cross isolate boundaries yet."));
-const __reviveStream = (marker, id, readable) => {
-  const entry = marker.t === __stubIsolate
+const __reviveStream = (marker, id, readable, foreign) => {
+  const entry = !foreign && marker.t === __stubIsolate
     ? __mapGet(__stubEntries, id) : undefined;
   if (entry === undefined)
     return readable
@@ -6131,53 +6234,63 @@ const __reviveSignal = (marker, id) => {
 // The inverse: markers become live handles. `handles` collects the
 // revived stubs (for call-end param disposal or result-tree
 // disposal); `disposers` collects remote Symbol.dispose entries.
-const __stubRevive = (value) => {
+// `foreign`: the message comes from another Worker's isolate. That Worker can
+// change what its own isolate writes, the list of markers included, so such a
+// message gives nothing that is live: no stub, service, stream, Durable Object
+// or disposer. None is ever sent between two Workers: a stub, a service and a
+// stream revive only in the isolate that made them. The name of that isolate in
+// the marker is not what keeps another Worker out.
+const __stubRevive = (pair, foreign) => {
+  const value = pair[0], trailer = pair[1];
+  const marks = __marksOf(trailer);
   const handles = [];
   const disposers = [];
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const stubId = v["__celld$stub"];
-    if (stubId !== undefined) {
-      const entry = v.t === __stubIsolate
-        ? __mapGet(__stubEntries, stubId) : undefined;
-      const stub = entry === undefined
-        ? __foreignStub()
-        : __makeStub(entry, v.c);
-      const meta = __weakGet(__stubMeta, stub);
-      if (meta) __append(handles, meta);
-      return stub;
+    if (__isMark(marks, v)) {
+      const stubId = v["__celld$stub"];
+      if (stubId !== undefined) {
+        const entry = !foreign && v.t === __stubIsolate
+          ? __mapGet(__stubEntries, stubId) : undefined;
+        const stub = entry === undefined
+          ? __foreignStub()
+          : __makeStub(entry, v.c);
+        const meta = __weakGet(__stubMeta, stub);
+        if (meta) __append(handles, meta);
+        return stub;
+      }
+      const svcName = v["__celld$svc"];
+      if (svcName !== undefined)
+        return !foreign && v.t === __stubIsolate
+          ? __entrypointStub(svcName, revive(v.p))
+          : __foreignStub();
+      const doClass = v["__celld$do"];
+      if (doClass !== undefined && !foreign) {
+        const namespace = __cell.makeNamespace(doClass);
+        return namespace.get(
+          new DurableObjectId(doClass, v.v, v.n ?? undefined));
+      }
+      const hdr = v["__celld$hdr"];
+      if (hdr !== undefined) return new Headers(hdr);
+      const blobBytes = v["__celld$blob"];
+      if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
+      const reqUrl = v["__celld$req"];
+      if (reqUrl !== undefined)
+        return __reviveRequest(v, reqUrl, revive);
+      if (v["__celld$res"] !== undefined)
+        return __reviveResponse(v, revive);
+      const rsId = v["__celld$rs"];
+      if (rsId !== undefined)
+        return __reviveStream(v, rsId, true, foreign);
+      const wsId = v["__celld$ws"];
+      if (wsId !== undefined)
+        return __reviveStream(v, wsId, false, foreign);
+      const sigId = v["__celld$sig"];
+      if (sigId !== undefined) return __reviveSignal(v, sigId);
     }
-    const svcName = v["__celld$svc"];
-    if (svcName !== undefined)
-      return v.t === __stubIsolate
-        ? __entrypointStub(svcName, revive(v.p))
-        : __foreignStub();
-    const doClass = v["__celld$do"];
-    if (doClass !== undefined) {
-      const namespace = __cell.makeNamespace(doClass);
-      return namespace.get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
-    }
-    const hdr = v["__celld$hdr"];
-    if (hdr !== undefined) return new Headers(hdr);
-    const blobBytes = v["__celld$blob"];
-    if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
-    const reqUrl = v["__celld$req"];
-    if (reqUrl !== undefined)
-      return __reviveRequest(v, reqUrl, revive);
-    if (v["__celld$res"] !== undefined)
-      return __reviveResponse(v, revive);
-    const rsId = v["__celld$rs"];
-    if (rsId !== undefined)
-      return __reviveStream(v, rsId, true);
-    const wsId = v["__celld$ws"];
-    if (wsId !== undefined)
-      return __reviveStream(v, wsId, false);
-    const sigId = v["__celld$sig"];
-    if (sigId !== undefined) return __reviveSignal(v, sigId);
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
       return v;
@@ -6185,7 +6298,7 @@ const __stubRevive = (value) => {
     const proto = Object.getPrototypeOf(v);
     if (proto !== Object.prototype && proto !== null) return v;
     for (const key of Object.keys(v)) {
-      if (key === "__celld$disp") {
+      if (marks === undefined && !foreign && key === "__celld$disp") {
         const entry = __mapGet(__stubEntries, v[key]);
         if (entry) __append(disposers, entry);
         delete v[key];
@@ -6195,7 +6308,12 @@ const __stubRevive = (value) => {
     }
     return v;
   };
-  return { value: revive(value), handles, disposers };
+  const revived = revive(value);
+  for (let i = 0; !foreign && i < (trailer?.d?.length ?? 0); i++) {
+    const entry = __mapGet(__stubEntries, trailer.d[i]);
+    if (entry) __append(disposers, entry);
+  }
+  return { value: revived, handles, disposers };
 };
 // A marker that crossed an isolate boundary: fail on use, loudly.
 const __foreignStub = () => new Proxy(function () {}, {
@@ -6414,7 +6532,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         await __entrypointOp(name, path, null, true, makeInst)))()
     : (async () => __rpcDes(
         await __svc_rpc(
-          script, name, JSON.stringify(path), null, propsSc)))(),
+          script, name, JSON.stringify(path), null, propsSc), true))(),
   call: (path, args) => (async () => {
     const argsSc = __rpcOut(args, local);
     if (local)
@@ -6422,7 +6540,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         name, path, argsSc, true, makeInst));
     return __rpcDes(
       await __svc_rpc(
-        script, name, JSON.stringify(path), argsSc, propsSc));
+        script, name, JSON.stringify(path), argsSc, propsSc), true);
   })(),
 });
 // Workerd's JsRpcPromise/JsRpcProperty: awaitable, callable, and
@@ -6561,10 +6679,11 @@ const __storedSentinel = {};
 const __storedLift = (value) => {
   let lifted = false;
   const seen = new Map();
+  const marks = [];
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     // Ordering mirrors __stubLift: identify proxies by their
     // side tables and brands before touching any property -- a
@@ -6581,7 +6700,8 @@ const __storedLift = (value) => {
     if (svc !== undefined) {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -6598,12 +6718,41 @@ const __storedLift = (value) => {
       lifted = true;
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
+      __append(marks, marker);
       return marker;
+    }
+    // What workerd stores of its own classes: headers, a blob (a file is not
+    // one), and a request or a response with no body. One with a body is a
+    // stream, which storage cannot keep.
+    let host;
+    if (v instanceof Headers) host = { "__celld$hdr": [...v] };
+    else if (v instanceof Blob && !(v instanceof File))
+      host = { "__celld$blob": v._bytes, y: v.type };
+    else if (v instanceof Request || v instanceof Response) {
+      // A request whose method takes a body carries an empty stream when it
+      // was given none; that is no body.
+      const bodyless = v.body === null ||
+        (v instanceof Request && v._bodyBytes !== null && v._bodyBytes.byteLength === 0);
+      if (!bodyless)
+        throw new DOMException(
+          "ReadableStream can only be serialized for RPC.", "DataCloneError");
+      host = v instanceof Request
+        ? { "__celld$req": v.url, m: v.method, h: [...v.headers],
+            r: v.redirect, c: v.cf, k: v.cache, e: v.encodeResponseBody,
+            b: new Uint8Array() }
+        : { "__celld$res": v.status, t: v.statusText, h: [...v.headers],
+            c: v.cf, e: v.type === "error", b: null };
+    }
+    if (host !== undefined) {
+      lifted = true;
+      __mapSet(seen, v, host);
+      __append(marks, host);
+      return host;
     }
     if (Array.isArray(v)) {
       const out = [];
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (let i = 0; i < v.length; i++) out[i] = lift(v[i]);
       return out;
     }
@@ -6611,34 +6760,46 @@ const __storedLift = (value) => {
     if (proto !== Object.prototype && proto !== null)
       return v; // host/other: leave to the clone
     const out = {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     for (const key of Object.keys(v)) out[key] = lift(v[key]);
     return out;
   };
   const tree = lift(value);
-  return lifted ? tree : null;
+  return lifted ? { tree, trailer: { m: marks } } : null;
 };
 // Encode one stub-bearing value for storage. Rethrows the original
 // clone error when nothing was liftable, so plain uncloneables
 // fail exactly as they always did.
 const __storedBytes = (value, error) => {
-  const tree = __storedLift(value);
-  if (tree === null) throw error;
-  return __tagged(1, __sc_encode(tree));
+  const lifted = __storedLift(value);
+  if (lifted === null) throw error;
+  return __tagged(1, __sc_encode(lifted.tree, lifted.trailer));
 };
-const __storedRevive = (value) => {
+const __storedRevive = (value, trailer) => {
+  const marks = __marksOf(trailer);
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const svcName = v["__celld$svc"];
-    if (svcName !== undefined)
-      return __entrypointStub(svcName, revive(v.p));
-    const doClass = v["__celld$do"];
-    if (doClass !== undefined)
-      return __cell.makeNamespace(doClass).get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__isMark(marks, v)) {
+      const svcName = v["__celld$svc"];
+      if (svcName !== undefined)
+        return __entrypointStub(svcName, revive(v.p));
+      const doClass = v["__celld$do"];
+      if (doClass !== undefined)
+        return __cell.makeNamespace(doClass).get(
+          new DurableObjectId(doClass, v.v, v.n ?? undefined));
+    }
+    // An older version stored none of these: without a list they are data.
+    if (marks !== undefined && __setHas(marks, v)) {
+      if (v["__celld$hdr"] !== undefined) return new Headers(v["__celld$hdr"]);
+      if (v["__celld$blob"] !== undefined)
+        return __reviveBlob(v, v["__celld$blob"]);
+      if (v["__celld$req"] !== undefined)
+        return __reviveRequest(v, v["__celld$req"], revive);
+      if (v["__celld$res"] !== undefined) return __reviveResponse(v, revive);
+    }
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
       return v;
@@ -6652,7 +6813,7 @@ const __storedRevive = (value) => {
 };
 const __unwrapStored = (v) =>
   Array.isArray(v) && v[0] === __storedSentinel
-    ? __storedRevive(v[1]) : v;
+    ? __storedRevive(v[1], v[2]) : v;
 // A map result is wrapped as a whole only when it holds at least
 // one tagged row, so the per-entry walk never runs on plain data.
 const __unwrapStoredMap = (v) => {
@@ -6699,7 +6860,7 @@ const __rpcOut = (value, lift) => {
     if (lifted === null) throw __dataCloneError(error);
     try {
       return __tagged(
-        lifted.caps ? 1 : 2, __sc_encode(lifted.tree));
+        lifted.caps ? 1 : 2, __sc_encode(lifted.tree, lifted.trailer));
     } catch (error_) {
       throw __dataCloneError(error_);
     }
@@ -6729,10 +6890,10 @@ const __rpcRun = async (body, lift) => {
     return __rpcErrOut(error);
   }
 };
-const __rpcDesArgs = (bytes) => {
+const __rpcDesArgs = (bytes, foreign) => {
   if (bytes[0] === 0xff)
     return { args: __sc_decode(bytes), received: [] };
-  const revived = __stubRevive(__sc_decode(bytes.subarray(1)));
+  const revived = __stubRevive(__sc_decode(bytes.subarray(1), true), foreign);
   return { args: revived.value, received: revived.handles };
 };
 // The caller half: decode a reply, rebuilding stubs and rethrowing
@@ -6753,11 +6914,11 @@ const __markPlainDisposable = (value) => {
   }
   return value;
 };
-const __rpcDes = (bytes) => {
+const __rpcDes = (bytes, foreign) => {
   if (bytes[0] === 0xff) return __markPlainDisposable(__sc_decode(bytes));
   if (bytes[0] === 1 || bytes[0] === 2) {
     const { value, handles, disposers } =
-      __stubRevive(__sc_decode(bytes.subarray(1)));
+      __stubRevive(__sc_decode(bytes.subarray(1), true), foreign);
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
@@ -7495,7 +7656,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   __mapSet(__pendingEvents, pendingId, cancel);
   __pending_event_begin(pendingId);
   const running = (async () => {
-  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
+  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc, !local);
   let drain = null;
   try {
     const reply = await __rpcRun(async () => {
@@ -7874,19 +8035,23 @@ class CelldCronSchedule {
     else await this._state.storage.setAlarm(plan.armAt);
   }
 }
+// These tables have no prototype, for the reason the internals object has none:
+// they are read and filled while the application's code runs. `env` is the
+// application's own object.
 const __cell = __celld.__cell = {
-  entrypoints: {},
-  objectEntrypoints: {},
-  doExports: {},
-  classes: { ".cron": CelldCronSchedule },
+  __proto__: null,
+  entrypoints: { __proto__: null },
+  objectEntrypoints: { __proto__: null },
+  doExports: { __proto__: null },
+  classes: { __proto__: null, ".cron": CelldCronSchedule },
   crons: [],
-  workflows: {},
-  containers: {},
-  instances: {},
-  facetConfigs: {},
+  workflows: { __proto__: null },
+  containers: { __proto__: null },
+  instances: { __proto__: null },
+  facetConfigs: { __proto__: null },
   env: {},
-  idNames: {},
-  namespaceKeys: {},
+  idNames: { __proto__: null },
+  namespaceKeys: { __proto__: null },
   node: "",
   deleteAllDeletesAlarm: false,
   // `CELLD_HANDLER_BUDGET_S`, in milliseconds. A workflow turn is one handler.
@@ -8097,6 +8262,9 @@ const __queueEncode = (body, requestedType) => {
       try {
         bytes = __sc_encode(body);
       } catch (error) {
+        // An object the runtime owns is refused by name, as storage refuses
+        // it; anything else the clone cannot take is a queue error.
+        if (error instanceof __celld.__primDOMException) throw error;
         throw __queueError("the message body cannot be cloned", error);
       }
       break;
@@ -8111,6 +8279,60 @@ const __queueEncode = (body, requestedType) => {
     );
   }
   return { body: bytes, contentType, size: bytes.byteLength };
+};
+
+// The cell checks every entry it is handed, whoever built it. The binding
+// encodes entries correctly, but whoever holds the queue's stub calls
+// `__queueSend` with entries of their own, so a size, a content type or a body
+// that came over RPC is never taken on trust: the size is the length of the
+// body, the content type is one the queue knows, and the bounds hold.
+const __QUEUE_CONTENT_TYPES = new Set(["text", "bytes", "json", "v8"]);
+
+const __queueEntryBody = (body) => {
+  if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(
+      body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+    );
+  }
+  throw __queueError("a message body must be an ArrayBuffer or a typed array");
+};
+
+// An entry as the cell keeps it: the body copied, the size read off the copy.
+// `entry.size`, when it is there, must say the same.
+const __queueCheckEntry = (entry) => {
+  if (entry === null || typeof entry !== "object") {
+    throw __queueError("each batch entry needs a body");
+  }
+  const { contentType } = entry;
+  if (typeof contentType !== "string" || !__setHas(__QUEUE_CONTENT_TYPES, contentType)) {
+    throw __queueError(
+      `contentType must be "text", "bytes", "json", or "v8", got ${JSON.stringify(contentType)}`,
+    );
+  }
+  const body = __queueEntryBody(entry.body);
+  const size = body.byteLength;
+  if (size > __queueLimits().maxMessageBytes) {
+    throw __queueError(
+      `a message is at most ${__queueLimits().maxMessageBytes} bytes, got ${size}`,
+    );
+  }
+  if (entry.size !== undefined && entry.size !== size) {
+    throw __queueError(
+      `a message size must equal its body byte length, got ${entry.size} for ${size} bytes`,
+    );
+  }
+  // The consumer decodes a whole batch before its handler runs, so one body
+  // that cannot be decoded would fail every message beside it.
+  if (contentType === "v8" || contentType === "json") {
+    try {
+      if (contentType === "v8") __sc_decode(body);
+      else JSON.parse(new TextDecoder().decode(body));
+    } catch (error) {
+      throw __queueError(`a ${contentType} message body cannot be decoded`, error);
+    }
+  }
+  return { body, contentType, size };
 };
 
 // A lease-scoped read must seek, not walk the backlog. The plan is the only
@@ -8631,8 +8853,28 @@ class __QueueCell {
     }
   }
 
-  __queueSend({ entries }) {
-    const bytes = entries.reduce((total, entry) => total + entry.size, 0);
+  __queueSend({ entries: sent }) {
+    if (!Array.isArray(sent) || sent.length === 0) {
+      throw __queueError("sendBatch() needs at least one message");
+    }
+    if (sent.length > __queueLimits().maxBatchMessages) {
+      throw __queueError(
+        `a batch has at most ${__queueLimits().maxBatchMessages} messages`,
+      );
+    }
+    const entries = [];
+    let bytes = 0;
+    for (let i = 0; i < sent.length; i++) {
+      const entry = __queueCheckEntry(sent[i]);
+      entry.delaySeconds = __queueDelay(sent[i].delaySeconds, 0);
+      bytes += entry.size;
+      __append(entries, entry);
+    }
+    if (bytes > __queueLimits().maxBatchBytes) {
+      throw __queueError(
+        `a batch is at most ${__queueLimits().maxBatchBytes} bytes, got ${bytes}`,
+      );
+    }
     return new Promise((resolve, reject) => {
       let group = this._producerGroup;
       if (group !== null &&
@@ -8936,16 +9178,37 @@ class __QueueCell {
         transfers.length > __queueLimits().maxBatchMessages) {
       throw __queueError("a Queue transfer batch has an invalid size");
     }
-    for (const transfer of transfers) {
-      if (transfer.deadLetterSource !== null &&
-          typeof transfer.deadLetterSource !== "string") {
+    // The transfer arrives over the stub's RPC, like a send, so what it says
+    // about an entry is checked against the entry: the body is copied and the
+    // size is its length, as in `__queueSend`.
+    const checked = [];
+    for (let i = 0; i < transfers.length; i++) {
+      const transfer = transfers[i];
+      if (transfer === null || typeof transfer !== "object") {
+        throw __queueError("a Queue transfer is malformed");
+      }
+      const { transferId, entry, deadLetterSource } = transfer;
+      if (typeof transferId !== "string" || transferId.length === 0) {
+        throw __queueError("a Queue transfer has an invalid identity");
+      }
+      if (deadLetterSource !== null && typeof deadLetterSource !== "string") {
         throw __queueError("a Queue transfer has an invalid dead-letter source");
       }
+      if (entry === null || typeof entry !== "object" ||
+          typeof entry.id !== "string" || entry.id.length === 0) {
+        throw __queueError("a Queue transfer has an invalid entry");
+      }
+      __append(checked, {
+        transferId,
+        deadLetterSource,
+        entry: { id: entry.id, ...__queueCheckEntry(entry) },
+      });
     }
     const now = Date.now();
     const sql = this._open();
     this.ctx.storage.transactionSync(() => {
-      for (const { transferId, entry, deadLetterSource } of transfers) {
+      for (let i = 0; i < checked.length; i++) {
+        const { transferId, entry, deadLetterSource } = checked[i];
         const accepted = sql.exec(
           `SELECT message_id, dead_letter_source
              FROM ${__QUEUE_TRANSFER_RECEIPTS}
@@ -9129,7 +9392,98 @@ class __QueueCell {
     return matches ? rows : null;
   }
 
-  async _settle(body) {
+  _refusalPolicy(now, kind, unfittable) {
+    const count = Number(this._meta("refusal_count") ?? "0");
+    const startedAt = Number(this._meta("refusal_started_at") ?? "0");
+    const at = Number(this._meta("refusal_at") ?? "0");
+    const priorKind = this._meta("refusal_kind");
+    const known = Number.isSafeInteger(count) && count > 0 &&
+      Number.isSafeInteger(startedAt) && startedAt > 0 &&
+      Number.isSafeInteger(at) && at > 0 &&
+      (priorKind === "budget" || priorKind === "pressure");
+    return __queuePolicy({
+      op: "refusal",
+      now,
+      kind,
+      unfittable,
+      priorCount: known ? count : null,
+      priorKind: known ? priorKind : null,
+      priorStartedAt: known ? startedAt : null,
+      priorAt: known ? at : null,
+    });
+  }
+
+  // A batch the consumer isolate could not take never ran a line of the
+  // handler, so the delivery attempt is not the consumer's to spend. The policy
+  // decides between two outcomes:
+  //
+  //   release: clear the lease and make the rows visible after a backoff, so a
+  //     full isolate is not dispatched to in a loop;
+  //   charge: spend the attempt, as a settlement that retries the whole batch
+  //     after that backoff does. The lease must end here: a row that keeps an
+  //     expired lease and a later visibility arms the alarm for now, every
+  //     time, until the backoff is over.
+  //
+  // The fence is the settlement's own, so a report that lost a race with a new
+  // lease clears nothing. A settlement clears the streak, so refusals that
+  // come and go never push a healthy queue into charging.
+  async _refuse(body) {
+    const rows = this._matchingLease(body);
+    if (rows === null) return null;
+    const now = Date.now();
+    const kind = body.kind === "pressure" ? "pressure" : "budget";
+    const refusal = this._refusalPolicy(now, kind, body.unfittable === true);
+    const consumer = __cell.queueConsumers?.[this.queue];
+    const charge = refusal.action === "charge" && consumer !== undefined;
+    const sql = this._open();
+    this.ctx.storage.transactionSync(() => {
+      this._setMeta("refusal_count", refusal.count);
+      this._setMeta("refusal_kind", refusal.kind);
+      this._setMeta("refusal_started_at", refusal.startedAt);
+      this._setMeta("refusal_at", refusal.at);
+      if (charge) return;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        // A purge marked the row while it was leased. No alarm is armed for
+        // such a row without a lease, so it goes now.
+        if (row.purge_on_settle !== 0) {
+          sql.exec(
+            `DELETE FROM ${__QUEUE_MESSAGES}
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+          continue;
+        }
+        sql.exec(
+          `UPDATE ${__QUEUE_MESSAGES}
+              SET lease_id = NULL, leased_until = NULL, visible_at = ?
+            WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+          now + refusal.delayMs,
+          row.seq,
+          body.leaseId,
+          row.lease_generation,
+        );
+      }
+    });
+    if (!charge) {
+      await this._rearm(now);
+      return "release";
+    }
+    const delaySeconds = Math.max(
+      Math.ceil(refusal.delayMs / 1000),
+      consumer.retryDelaySeconds ?? 0,
+    );
+    const settled = await this._settle({
+      leaseId: body.leaseId,
+      leases: body.leases,
+      retryBatch: { retry: true, delaySeconds },
+    }, true);
+    return settled ? "charge" : null;
+  }
+
+  async _settle(body, refused = false) {
     const rows = this._matchingLease(body);
     if (rows === null) return false;
     const consumer = __cell.queueConsumers?.[this.queue];
@@ -9217,6 +9571,14 @@ class __QueueCell {
         );
       }
     });
+    // A consumer ran, so whatever refused the isolate is over: the next refusal
+    // starts free instead of resuming the old streak.
+    if (!refused && this._meta("refusal_count") !== undefined) {
+      this._setMeta("refusal_count", null);
+      this._setMeta("refusal_kind", null);
+      this._setMeta("refusal_started_at", null);
+      this._setMeta("refusal_at", null);
+    }
     try {
       await this._driveDlq();
     } catch (error) {
@@ -9414,6 +9776,14 @@ class __QueueCell {
         return await this._settle(body)
           ? new Response(null, { status: 204 })
           : new Response("stale Queue settlement", { status: 409 });
+      }
+      // The host reports a batch its consumer isolate could not take. The cell
+      // releases the lease or charges the attempt, and answers which.
+      if (path === "/__qRefuse") {
+        const action = await this._refuse(body);
+        return action === null
+          ? new Response("stale Queue lease", { status: 409 })
+          : Response.json({ action });
       }
       if (body.op === "info") {
         const metrics = this._metrics();
@@ -12364,8 +12734,14 @@ __celld.__parseFormData = (bytes, contentType) => {
       },
     );
   };
+  const __FORM_DATA_NOT_STORED =
+    'Could not serialize object of type "FormData". This type does not support serialization.';
   globalThis.FormData = class FormData {
-    constructor() { this._entries = []; }
+    constructor() {
+      this._entries = [];
+      // On the form itself, so one whose prototype was taken away is refused too.
+      __host_type(this, __FORM_DATA_NOT_STORED, true);
+    }
     append(name, value, filename) {
       this._entries.push(
         [String(name), __formDataValue(value, filename)]);
@@ -12932,7 +13308,6 @@ if (!globalThis.scheduler)
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
   };
 if (!globalThis.structuredClone) {
-  const hostBrand = Symbol("Cells.structuredCloneHost");
   const deserializers = {
     Blob: (data) => new Blob([data.bytes], { type: data.mimeType }),
     File: (data) => new File([data.bytes], data.name, {
@@ -12948,34 +13323,32 @@ if (!globalThis.structuredClone) {
       return exception;
     },
   };
-  const defineHostType = (prototype, serialize) => {
-    if (!Object.prototype.hasOwnProperty.call(prototype, hostBrand))
-      Object.defineProperty(prototype, hostBrand, { value: serialize });
-  };
-  const defineUnsupportedType = (constructor) => {
-    if (typeof constructor === "function")
-      defineHostType(constructor.prototype, null);
-  };
-
-  defineHostType(Blob.prototype, function() {
+  // How each class that `structuredClone` knows is written, marked on its
+  // prototype where no script can reach it: a function that returns what to
+  // write, or `null` for a class that cannot be cloned. `CryptoKey` and
+  // `MessagePort` are marked where they are defined, later in the bootstrap.
+  __clone_host(Blob.prototype, function() {
     return {
       type: "Blob", bytes: this._bytes,
       mimeType: this.type,
     };
   });
-  defineHostType(File.prototype, function() {
+  __clone_host(File.prototype, function() {
     return {
       type: "File", bytes: this._bytes,
       mimeType: this.type, name: this.name,
       lastModified: this.lastModified,
     };
   });
-  defineHostType(DOMException.prototype, function() {
+  __clone_host(DOMException.prototype, function() {
     return {
       type: "DOMException", message: this.message,
       name: this.name, stack: this.stack,
     };
   });
+  for (const constructor of [
+    URL, URLSearchParams, Headers, FormData, Request, Response,
+  ]) __clone_host(constructor.prototype, null);
 
   globalThis.structuredClone = function(value, options) {
     if (arguments.length < 1)
@@ -12999,26 +13372,9 @@ if (!globalThis.structuredClone) {
       seen.add(item);
     }
 
-    // Crypto loads after this harness, and MessagePort is also installed by a
-    // later bootstrap script. Register every late type before V8 traverses the
-    // graph. The delegate then sees host objects at any depth without a second
-    // JavaScript traversal, which follows Deno's structured-clone design.
-    // A key is never cloned: a copy would be a second handle to the same
-    // material. Workerd words the refusal the same way.
-    if (typeof CryptoKey === "function")
-      defineHostType(CryptoKey.prototype, function() {
-        throw new DOMException(
-          'Could not serialize object of type "CryptoKey". This type does ' +
-            "not support serialization.", "DataCloneError");
-      });
-    for (const constructor of [
-      URL, URLSearchParams, Headers, FormData, Request, Response,
-      typeof MessagePort === "function" ? MessagePort : undefined,
-    ]) defineUnsupportedType(constructor);
-
     let result;
     try {
-      result = __structured_clone(value, hostBrand, deserializers);
+      result = __structured_clone(value, deserializers);
     } catch (error) {
       if (error instanceof TypeError)
         throw new DOMException(error.message, "DataCloneError");
@@ -13030,6 +13386,37 @@ if (!globalThis.structuredClone) {
     for (const item of transfer) item.transfer();
     return result;
   };
+}
+// What the serializer behind storage, queue `v8` bodies and RPC does with an
+// object the runtime owns. Its state is not in the object's own properties, so
+// writing the object out would store an empty one, or fail on a function it
+// holds, with the text of that function. It is refused instead, with workerd's
+// words, and nothing is written. A class is marked on its prototype, out of
+// reach of a script, before any script runs; `CryptoKey` is marked where it is
+// defined.
+{
+  const unsupported = (name) =>
+    `Could not serialize object of type "${name}". This type does not support serialization.`;
+  __celld.__primDOMException = DOMException;
+  const marks = [
+    [Request, unsupported("Request")],
+    [Response, unsupported("Response")],
+    [Headers, unsupported("Headers")],
+    [FormData, unsupported("FormData")],
+    [Blob, unsupported("Blob")],
+    [File, unsupported("File")],
+    [URL, unsupported("URL")],
+    [URLSearchParams, unsupported("URLSearchParams")],
+    [Event, unsupported("Event")],
+    [TextDecoder, unsupported("TextDecoder")],
+    [TextEncoder, unsupported("TextEncoder")],
+    [AbortController, unsupported("AbortController")],
+    [AbortSignal, "AbortSignal serialization is not enabled."],
+    [ReadableStream, "ReadableStream can only be serialized for RPC."],
+    [WritableStream, "WritableStream can only be serialized for RPC."],
+    [TransformStream, unsupported("TransformStream")],
+  ];
+  for (let i = 0; i < marks.length; i++) __host_type(marks[i][0].prototype, marks[i][1]);
 }
 // Web Crypto is installed after the rest of the harness so it can use
 // DOMException, structuredClone, and Buffer.

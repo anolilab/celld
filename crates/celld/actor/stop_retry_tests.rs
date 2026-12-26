@@ -100,3 +100,28 @@ fn a_proof_that_cannot_succeed_is_given_up_at_once() {
         assert_eq!(attempts.load(Ordering::SeqCst), 1, "it retried");
     });
 }
+
+/// A stop without a deadline (a release, a drain) holds the cell for ever when
+/// it retries a proof that cannot succeed. The core resets the cell instead.
+#[test]
+fn a_proof_that_cannot_succeed_is_given_up_at_once_without_a_deadline() {
+    run(async {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = attempts.clone();
+
+        let done =
+            report_stopped_when_released(7, "a".into(), 1, "stop_runtime_retry", None, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(anyhow::Error::new(crate::replication::ProofRefused {
+                        cell: "a".into(),
+                        epoch: 1,
+                    }))
+                }
+            })
+            .await;
+
+        assert!(matches!(done.event, Event::RuntimeStopFailed { op: 7 }));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "it retried");
+    });
+}

@@ -733,3 +733,118 @@ now gets a `RangeError`; each limit is above what the corresponding API needs
 for ordinary use. A cell that renames a vec0 table in a migration must create
 the new table and copy its rows. Nothing crosses nodes, so a rolling
 upgrade has no mixed-version window.
+
+## What a cell takes from a caller, and what a value may carry
+
+A cell does not trust what reaches it over RPC, from a stub or from a script
+that holds a binding:
+
+- A Queue checks every entry it is handed, whoever built it. A size is the
+  length of the body, the content type is `text`, `bytes`, `json` or `v8`, and
+  the bounds of a message, a batch and a delay hold. An entry that breaks one is
+  refused with a `QUEUE_ERROR`, and so is the whole batch it came in. A
+  dead-letter transfer is checked the same way.
+- Storage, a Queue message of content type `v8` and an RPC call to another
+  isolate refuse an object that celld owns (a `CryptoKey`, a stream, a `File`, a
+  `Response` or `Request` with a body, `FormData`, a `URL`, an `AbortSignal` and
+  the like) with a `DataCloneError` that names the type, as workerd does. The
+  object is not written as an empty one, and nothing is stored. Storage keeps
+  what workerd keeps: `Headers`, a `Blob`, and a `Request` or a `Response` with
+  no body. A `DOMException` comes back from storage as an `Error` with its
+  message and without its name, because V8 writes an error itself.
+- A key that spells one of the markers celld writes into a value it sends (any
+  key that begins `__celld$`) is data, as in workerd. The sender lists beside
+  the value, in the same clone, the objects that are its own markers, and a
+  value revives only the stubs and host objects that its sender put in. A class
+  instance or an object with a borrowed prototype that carries such a key is
+  data too.
+- A message from another Worker (a service binding, a dynamic Worker, a facet of
+  one) never revives anything that is live, whatever it lists: no stub, service,
+  stream, Durable Object stub or disposer.
+- A stub names the isolate that made it by sixteen random bytes that the node
+  draws from the operating system for that isolate alone. A script can learn the
+  name of its own isolate, which says nothing about another one, and no name lets
+  it make a stub that works in another Worker.
+- The runtime's own scripts run in strict mode, so code that a script puts in the
+  place of a builtin cannot read the arguments of the functions that call it, or
+  the functions themselves. The objects that hold them have no prototype that a script could
+  put an accessor on.
+- A Queue's dead-letter hand-off (`__queueDlqAcceptBatch`) is a call between
+  Queues. A Worker that holds a Queue's stub and calls it is answered as if the
+  method did not exist.
+
+### Upgrading: what a value may carry
+
+The next release (placeholder: the version that ships this note) enforces these
+rules inside each node. A script that stored a `CryptoKey` or a `FormData` (it
+came back as an empty object) or sent one in a Queue message of content type
+`v8` now gets a `DataCloneError`. An object with a `__celld$` key that was
+refused in the previous release is data now.
+
+A node reads what an older node wrote, and an older node reads what this one
+writes. Three things differ while both exist, and after:
+
+- A message or a row from an older version has no list of markers, so a key of
+  their shape in it is read as before: it can revive a stub that its sender did
+  not put in. For calls between nodes this ends with the last older node.
+- For a row it ends when the row is written again. A script that stored a stub
+  beside data it did not check should write such rows again after the upgrade.
+- An older node stops before the list and reads every message and row in the old
+  way. It reads a row that stores `Headers`, a `Blob`, a `Request` or a
+  `Response` as a plain object with the keys of the marker, so finish the
+  upgrade of a fleet before a script depends on those rows.
+
+## A serving process is not dumpable
+
+A node holds the credentials of its deployment in its environment (the bucket's
+keys, the operator token, the variables of the Workers), and a host that runs
+other work under the same user, such as a build, can read them from
+`/proc/<pid>/environ`, `mem` and `maps` of any process of that user that the
+kernel calls dumpable.
+
+A node (`celld` with no command) and the `celld dev` supervisor therefore call
+`prctl(PR_SET_DUMPABLE, 0)` as the first thing they do. The kernel then:
+
+- refuses `/proc/<pid>/environ`, `mem`, `maps`, `smaps`, `io`, `fd`, `cwd` and
+  `exe` to every process without `CAP_SYS_PTRACE`, so `lsof` and a metrics agent
+  that runs as the same user see less of the node;
+- refuses `ptrace` from a process of the same user, so `gdb -p`, `strace -p` and
+  `perf record -p` cannot attach to the node;
+- writes no core dump when the node crashes, so `coredumpctl` and a crash
+  reporter find nothing of it.
+
+Root on the host, and a process that holds `CAP_SYS_PTRACE`, keep all of it.
+Root inside a container does not hold that capability by default, so
+`docker exec` needs `--privileged` or the container `--cap-add SYS_PTRACE`.
+
+The flag does not protect a node in a rootless container (rootless Podman or
+Docker) from its host user. That user created the container's user namespace and
+holds every capability over it, so any process of the user on the host still reads
+the node's environment. Run the builds of tenants under another user there.
+
+The commands an operator runs (`celld deploy`, `d1`, `kv`, `r2` and the rest) stay dumpable.
+
+To debug a node, or to keep its core dumps, start it with
+`CELLD_ALLOW_CORE_DUMPS=1`: the node then stays dumpable, and the rest of this
+section does not apply to it. The e2e suite starts every node it runs this way.
+
+The flag holds from the first instruction of `main`, not from `execve`: between
+the two the process is still dumpable, and so is a node that `celld dev`
+respawns, or the node that re-executes itself to take rotated credentials,
+until it reaches `main` again. A launcher that sets the flag before the image
+runs closes the window; celld does not ship one.
+
+A child of the node is dumpable again after its own `execve`, and it inherits the
+environment. The processes celld starts that need none of the node's variables
+(esbuild when a node builds or scans a bundle, and `hostname`) start with an
+emptied environment that holds `PATH`, `HOME`, `TMPDIR`, `NODE_PATH` and
+`ESBUILD_BINARY_PATH`. `docker` and
+`podman`, which read their own settings from the environment, are not among
+them.
+
+### Upgrading: dumpable
+
+The next release (placeholder: the version that ships this note) makes a node
+non-dumpable by default. A node run under a crash reporter, a profiler that
+attaches by pid, or an interactive debugger needs `CELLD_ALLOW_CORE_DUMPS=1`.
+Nothing crosses nodes, so a rolling upgrade has no mixed-version window.

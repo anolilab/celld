@@ -404,8 +404,9 @@ impl FacetStreams {
                 let refused = error
                     .downcast_ref::<crate::replication::ProofRefused>()
                     .is_some();
-                if deadline_mono_ms
-                    .is_some_and(|deadline| refused || crate::asyncrt::mono_ms() >= deadline)
+                if refused
+                    || deadline_mono_ms
+                        .is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline)
                 {
                     return Err(error.context(format!(
                         "the stop of facet {facet} of {root} epoch {epoch} reached its deadline"
@@ -1017,5 +1018,38 @@ mod tests {
         assert!(stop.as_mut().now_or_never().is_none());
         drop(held);
         stop.await.unwrap();
+    }
+    /// A facet whose capture was refused cannot be stopped by trying again:
+    /// the stop of its root ends, with no deadline to wait for.
+    #[tokio::test]
+    async fn a_facet_stop_that_is_refused_ends_the_root_stop_without_a_deadline() {
+        crate::asyncrt::install_test_host_runtime();
+        let (streams, directory) = streams();
+        let path = |cell: &str, _: u64| directory.path().join(cell.replace('/', "_"));
+        let names = vec!["a".to_string()];
+        streams.open(None, path, "root", 1, &names).await.unwrap();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let stopped = streams
+            .stop_root(
+                "root",
+                1,
+                false,
+                None,
+                |_| async { Ok(()) },
+                |facet| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        Err(anyhow::Error::new(crate::replication::ProofRefused {
+                            cell: facet,
+                            epoch: 1,
+                        }))
+                    }
+                },
+            )
+            .await;
+
+        assert!(stopped.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

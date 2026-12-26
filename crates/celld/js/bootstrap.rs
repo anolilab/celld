@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Isolate bootstrap: what a fresh context needs before user code runs.
 //!
@@ -22,12 +23,19 @@ use super::*;
 /// varies per worker would have to enter the key.
 type BootstrapCache = std::collections::HashMap<&'static str, std::sync::Arc<Vec<u8>>>;
 
+/// A script of the runtime's own, in strict mode. A function that a script puts
+/// in the place of a builtin is called from this code; in sloppy mode it could
+/// read `arguments` and `caller` of the function that called it, and with them
+/// key bytes, stub entries and the functions that are kept from it. The directive
+/// is on the first line, so the lines keep their numbers.
 macro_rules! static_source {
     ($name:ident, $file:literal) => {
-        static $name: v8::OneByteConst =
-            v8::String::create_external_onebyte_const(include_bytes!($file));
+        static $name: v8::OneByteConst = v8::String::create_external_onebyte_const(
+            concat!("\"use strict\";", include_str!($file)).as_bytes(),
+        );
     };
 }
+pub(super) use static_source;
 
 struct BootstrapSource {
     name: &'static str,
@@ -128,6 +136,7 @@ static HARNESS_SOURCE: v8::OneByteConst =
 /// each end in a function declaration the harness calls, then the Workers AI
 /// client, which is plain statements of the same function body.
 const HARNESS: &str = concat!(
+    "\"use strict\";",
     include_str!("harness.js"),
     include_str!("services/kv.js"),
     include_str!("services/ratelimit.js"),
@@ -261,6 +270,7 @@ pub(super) fn install_harness<'s>(
 /// Resolve the per-event harness hooks once and hold them for the isolate.
 /// See [`EventHooks`] for why all four resolve together.
 fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
+    set_stub_isolate(scope)?;
     let hooks = EventHooks {
         begin_event: internal_global(scope, "__beginEvent")?,
         end_event: internal_global(scope, "__endEvent")?,
@@ -271,6 +281,25 @@ fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
         .event_hooks
         .set(hooks)
         .map_err(|_| anyhow!("event hooks were already installed"))
+}
+
+/// The name an isolate's stubs carry in the markers they cross in: sixteen
+/// random bytes from the operating system, drawn for this isolate alone. A
+/// script can learn the name of its own isolate, so no part of it is shared with
+/// another one.
+fn stub_isolate_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS random source unavailable");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn set_stub_isolate(scope: &mut v8::PinScope) -> Result<()> {
+    let set = internal_function(scope, "__setStubIsolate")?;
+    let id = v8::String::new(scope, &stub_isolate_id()).unwrap();
+    let receiver = v8::undefined(scope).into();
+    set.call(scope, receiver, &[id.into()])
+        .ok_or_else(|| anyhow!("__setStubIsolate threw"))?;
+    Ok(())
 }
 
 fn internal_global(scope: &mut v8::PinScope, name: &str) -> Result<v8::Global<v8::Function>> {
@@ -594,12 +623,28 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     Ok(())
 }
 
-/// Fill `process.env` with the Worker's text bindings, when the compatibility
+/// Fill `process.env` with the Worker's text bindings (a loaded Worker's, the
+/// text of the environment its loader gave it), when the compatibility
 /// settings ask for it. It runs before the main module evaluates, so module
 /// scope reads the values; it runs once per isolate load, so a request reads a
 /// plain property and no per-request work is added.
 pub(super) fn populate_process_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
-    if !config.compat.populate_process_env || config.vars.is_empty() {
+    if !config.compat.populate_process_env {
+        return Ok(());
+    }
+    if let Some(env) = &config.loader_env {
+        // A loaded Worker has no vars: its environment is what its loader gave
+        // it, and `process.env` holds the text of it.
+        let populate = internal_function(scope, "__populateLoaderProcessEnv")?;
+        let bytes = super::bytes_value(scope, env.bytes.clone())?;
+        let receiver = v8::undefined(scope).into();
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        populate
+            .call(tc, receiver, &[bytes])
+            .ok_or_else(|| anyhow!("loader process.env install: {}", exc!(tc)))?;
+    }
+    if config.vars.is_empty() {
         return Ok(());
     }
     let mut src = String::new();
@@ -1107,13 +1152,20 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // persists the id name before writing it here, so the take-in below reads
     // it back.
     let source = format!("__celld.__cell.release({cell:?});");
-    run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    if owned {
+        run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    } else {
+        // A release has the host close the connection whatever the script
+        // does: the harness's part is bounded, because an object that was
+        // stopped can have made a field it reads into a loop.
+        super::within_cleanup_budget(tc, |tc| run_internal_snippet(tc, &source).map(|_| ()));
+    }
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
             let source = format!("__celld.__cell.release({facet:?});");
-            run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
+            super::within_cleanup_budget(tc, |tc| run_internal_snippet(tc, &source).map(|_| ()));
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
         }
@@ -1279,3 +1331,22 @@ pub(super) fn end_event_context<'s>(
 }
 
 // ---- module compilation + request/response marshalling ----
+
+#[cfg(test)]
+mod stub_isolate_tests {
+    use super::stub_isolate_id;
+
+    /// The name an isolate's stubs carry is random bytes from the operating
+    /// system, and two names have nothing in common.
+    #[test]
+    fn the_name_is_random_bytes_of_the_isolate_alone() {
+        let first = stub_isolate_id();
+        let second = stub_isolate_id();
+        for name in [&first, &second] {
+            assert_eq!(name.len(), 32, "{name}");
+            assert!(name.bytes().all(|byte| byte.is_ascii_hexdigit()), "{name}");
+        }
+        assert_ne!(first[..16], second[..16]);
+        assert_ne!(first[16..], second[16..]);
+    }
+}

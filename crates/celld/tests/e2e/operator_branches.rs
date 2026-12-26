@@ -96,7 +96,7 @@ async fn a_worker_holding_a_kv_stub_cannot_use_the_operator_route() {
 async fn a_worker_holding_a_queue_stub_cannot_use_the_operator_route() {
     let server = Server::start("operator-branches", &[]).await;
     for op in [
-        "info", "peek", "purge", "pause", "resume", "redrive", "settle",
+        "info", "peek", "purge", "pause", "resume", "redrive", "settle", "refuse",
     ] {
         let out: Value = server.get_json(&format!("/queue/stub-fetch?op={op}")).await;
         assert_eq!(out["status"], 403, "{op}: {out}");

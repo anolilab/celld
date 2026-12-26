@@ -316,13 +316,16 @@
     }
   }
   class HmacHandle {
+    // A private field: a setter on `Object.prototype` is not handed the key.
+    #key;
     constructor(algorithm, key) {
       const info = digestInfo(algorithm);
       if (!info) throw new Error("Digest method not supported");
       this.info = info;
       // key: bytes, or a CryptoKey (from a KeyObject or WebCrypto).
-      this.key = copyU8(
-        key instanceof CryptoKey ? __celld.$$cryptoKeyMaterial(key).bytes : key);
+      const material = __celld.$$cryptoKeyMaterial(key);
+      this.#key = material === undefined
+        ? copyU8(key) : __celld.$$copyKeyBytes(material.bytes);
       this.chunks = [];
     }
     update(data) {
@@ -332,7 +335,7 @@
       return 1;
     }
     digest() {
-      const sig = $$hmacSign(this.info[0], this.key, concatU8(this.chunks));
+      const sig = $$hmacSign(this.info[0], this.#key, concatU8(this.chunks));
       this.chunks = null;
       if (!sig) throw new Error("HMAC digest failed");
       return sig;
@@ -565,7 +568,14 @@
     export(options = {}) {
       validateObject(options, "options");
       validateExportOptions(options, this.type);
-      const bytes = keyMaterial(this[kHandle]);
+      // A key that cannot be exported through Web Crypto cannot be through
+      // here either.
+      // Read once, and from the slots: a script can put a getter of its own
+      // under the handle's symbol.
+      const handle = this[kHandle];
+      if (!__celld.$$cryptoKeyExtractable(handle))
+        throw new TypeError("Unable to export non-extractable key");
+      const bytes = keyMaterial(handle);
       if (options.format === "jwk" && this.type === "secret") {
         return {
           kty: "oct",
@@ -619,9 +629,16 @@
   // The host normalizes every accepted input to one DER -- PKCS#8 for
   // private keys, SPKI for public -- and reports the type and details beside
   // it. Everything below reads that one shape.
+  // What writes and reads the request is captured before any script runs, and
+  // the request has no prototype: a script that replaces `JSON.stringify` or
+  // gives arrays a `toJSON` never sees the bytes of a key.
+  const stringify = JSON.stringify;
+  const parse = JSON.parse;
+  const setPrototypeOf = Object.setPrototypeOf;
   const keyOp = (operation, input) => {
     try {
-      return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+      return parse(__crypto_operation(
+        operation, stringify(setPrototypeOf(input, null))));
     } catch (error) {
       // The host namespaces every throw with "crypto: ". node:crypto callers
       // match on Node's own message text -- `throws(fn, { message })` compares
@@ -673,7 +690,7 @@
 
   function asymmetricKeyObject(result, visibility) {
     const material = {
-      bytes: Uint8Array.from(result.der),
+      bytes: __celld.$$keyBytes(result.der),
       keyType: result.keyType,
       details: result.details,
     };
@@ -701,7 +718,13 @@
       return asymmetricMaterial(this[kHandle]).keyType;
     }
     toCryptoKey(algorithm, extractable, usages) {
-      const material = asymmetricMaterial(this[kHandle]);
+      const handle = this[kHandle];
+      const material = asymmetricMaterial(handle);
+      if (extractable && !__celld.$$cryptoKeyExtractable(handle)) {
+        throw new DOMException(
+          "Cannot create an extractable CryptoKey from a non-extractable key.",
+          "InvalidAccessError");
+      }
       const requestedName = typeof algorithm === "string"
         ? algorithm
         : algorithm?.name;
@@ -751,7 +774,7 @@
   }
   class SecretKeyObject extends KeyObject {
     get symmetricKeySize() {
-      return keyMaterial(this[kHandle]).byteLength;
+      return __celld.$$keyLength(asymmetricMaterial(this[kHandle]).bytes);
     }
     get type() { return "secret"; }
     [kInspect](depth, options) {
@@ -862,7 +885,7 @@
       const handle = key instanceof CryptoKey ? key : key[kHandle];
       return asymmetricKeyObject(
         keyOp("asym-key-public-from-private", {
-          der: Array.from(asU8(asymmetricMaterial(handle).bytes)),
+          der: __celld.$$keyList(asymmetricMaterial(handle).bytes),
         }),
         "public",
       );
@@ -1137,7 +1160,7 @@
     const material = signingKey(key, "private", "key");
     const hash = signHash(algorithm, material.keyType);
     const input = Array.from(asU8(data));
-    const der = Array.from(asU8(material.bytes));
+    const der = __celld.$$keyList(material.bytes);
     switch (material.keyType) {
       case "ed25519":
         return Buffer.from(
@@ -1172,7 +1195,7 @@
     );
     const hash = signHash(algorithm, material.keyType);
     const input = Array.from(asU8(data));
-    const der = Array.from(asU8(material.bytes));
+    const der = __celld.$$keyList(material.bytes);
     const sig = Array.from(asU8(signature));
     switch (material.keyType) {
       case "ed25519":

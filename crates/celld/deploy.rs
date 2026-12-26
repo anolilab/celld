@@ -4056,8 +4056,10 @@ fn run_esbuild(
   }
   return builtin;
 };"#;
+    let mut esbuild = Command::new(&binary);
+    crate::hardening::minimal_child_environment(&mut esbuild);
     let output =
-        Command::new(&binary)
+        esbuild
             .current_dir(root)
             .arg(entry)
             .arg("--bundle")

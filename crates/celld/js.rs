@@ -78,6 +78,7 @@ pub use crate::engine_api::{
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
 pub use crate::host_channels::set_broken_tx;
+pub use crate::host_channels::set_capture_refused_tx;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
 pub use crate::host_channels::set_kv_blob_store;
@@ -2475,13 +2476,14 @@ impl WorkerIsolate {
         // still is over its line after one is the script's own state, and the
         // isolate is reset like any other whose script was stopped.
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if state.due_for_gc_nudge() {
-                reset_isolate(&self.runtime_state, &state, None);
+            if !state.due_for_gc_nudge() {
+                return None;
             }
-            return state
-                .reset
-                .load(Ordering::Relaxed)
-                .then(|| refusal_error(&state));
+            locker.low_memory_notification();
+            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                reset_isolate(&self.runtime_state, &state, None);
+                return Some(refusal_error(&state));
+            }
         }
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -2619,9 +2621,9 @@ fn isolate_is_reset(scope: &v8::Isolate) -> bool {
 /// The reason a Durable Object was restarted for, until its new instance opens.
 /// The events of the object that the restart ends are told it, in place of the
 /// text of a restart for a storage error: a reset isolate is not one.
-static RESTART_NOTES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+static RESTART_NOTES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, &'static str>> {
+fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
     RESTART_NOTES
         .get_or_init(Default::default)
         .lock()
@@ -3302,7 +3304,36 @@ fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Op
 }
 
 fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) {
-    finish_retired_input_gate_context(scope, context);
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    retire_input_gate_js_context_within_budget(scope, context, None);
+}
+
+/// Retire the gates of an ended event in the harness, with no watch of an event
+/// around the call. The call can reach fields of the object, and the promises it
+/// settles run code of the object at the checkpoint that follows it, so it is
+/// bounded like the rest of the cleanup. Cut off, it can have left the object
+/// half ended, and the host ends the object.
+fn retire_input_gate_js_context_within_budget(
+    scope: &mut v8::PinScope,
+    context: &IoContext,
+    note: Option<&str>,
+) {
+    let context_id = context.continuation_id().unwrap_or_default();
+    let retired = within_cleanup_budget(scope, |scope| {
+        call_input_gate_js_context(scope, "__retireInputGateContext", context_id)
+    });
+    if retired.is_none() {
+        if let Some((root, instance)) = context
+            .event_cell()
+            .and_then(|cell| storage::reset_cell(&cell))
+        {
+            if let Some(note) = note {
+                restart_notes().insert(root.clone(), note.to_string());
+            }
+            crate::host_channels::report_runtime_broken(root, instance, true);
+        }
+    }
 }
 
 fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoContext) {
@@ -3313,22 +3344,20 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
+    let _ = call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
 }
 
 /// Refuse the calls of an event that wait for their place and have not
 /// started. The event goes on, and so does anything it holds.
 fn end_place_waits_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
+    let _ = call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
 }
 
-fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) {
-    let Ok(function) = internal_function(scope, name) else {
-        return;
-    };
+fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) -> Option<()> {
+    let function = internal_function(scope, name).ok()?;
     let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
     let recv = v8::undefined(scope).into();
-    let _ = function.call(scope, recv, &[context_id.into()]);
+    function.call(scope, recv, &[context_id.into()]).map(|_| ())
 }
 
 /// The fetch handler of a loaded Worker that exports none: workerd's text,
@@ -3380,9 +3409,13 @@ fn take_execution_termination_in_context(
         .as_ref()
         .and_then(|termination| termination.limit);
     if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+        let error = termination
+            .as_ref()
+            .map(|termination| termination.error.clone())
+            .unwrap_or_default();
         match context {
-            Some(context) => end_cell_after_cpu_stop(scope, context, state),
-            None => end_cell_after_cpu_stop(scope, &current_context(), state),
+            Some(context) => end_cell_after_cpu_stop(scope, context, state, &error),
+            None => end_cell_after_cpu_stop(scope, &current_context(), state, &error),
         }
     }
     if let (Some(state), Some(heap)) = (
@@ -3448,17 +3481,59 @@ fn end_gates_and_puts(runtime_state: &ActorRuntimeState) {
     }
 }
 
-/// Ask the harness a question about the object of `cell`, in the isolate that
-/// is running: whether it answers true.
-fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> bool {
-    internal_function(scope, question)
+/// The longest the host lets one call into the harness run after a stop.
+const STOP_CLEANUP_BUDGET: Duration = Duration::from_millis(100);
+
+/// Run a call into the harness that the host makes when no event of the script
+/// is running, and answer what it gave, or `None` when it did not answer.
+///
+/// The cleanup after a stop is bounded and stays in the host's hands. The
+/// harness reads fields of objects that a script holds, and a script can make
+/// any of them a loop, so the call runs under a watch of its own: when it
+/// fires, or the call throws, the termination is cancelled and the host's own
+/// path takes over.
+pub(super) fn within_cleanup_budget<T>(
+    scope: &mut v8::PinScope,
+    call: impl FnOnce(&mut v8::PinScope) -> Option<T>,
+) -> Option<T> {
+    let runtime_state = actor_runtime_state(scope);
+    let watch = CpuWatchdog::start(
+        Some(STOP_CLEANUP_BUDGET),
+        Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
+        scope.thread_safe_handle(),
+        runtime_state.clone(),
+    );
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let answer = call(tc);
+    drop(watch);
+    let fired = runtime_state
+        .termination
+        .lock()
         .ok()
-        .and_then(|function| {
-            let cell = v8::String::new(scope, cell)?;
-            let recv = v8::undefined(scope).into();
-            function.call(scope, recv, &[cell.into()])
-        })
-        .is_some_and(|answer| answer.is_true())
+        .and_then(|mut termination| termination.take())
+        .is_some();
+    if fired || tc.is_execution_terminating() {
+        tc.cancel_terminate_execution();
+    }
+    if fired {
+        None
+    } else {
+        answer
+    }
+}
+
+/// Ask the harness a question about the object of `cell`, in the isolate that
+/// is running: whether it answers true, or `None` when it did not answer.
+fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> Option<bool> {
+    within_cleanup_budget(scope, |scope| {
+        let function = internal_function(scope, question).ok()?;
+        let cell = v8::String::new(scope, cell)?;
+        let recv = v8::undefined(scope).into();
+        function
+            .call(scope, recv, &[cell.into()])
+            .map(|answer| answer.is_true())
+    })
 }
 
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
@@ -3480,7 +3555,14 @@ fn end_cell_after_cpu_stop(
     scope: &mut v8::PinScope,
     context: &IoContext,
     runtime_state: &ActorRuntimeState,
+    limit_error: &str,
 ) {
+    // An object the host restarts is not the cause of the stop it is told for:
+    // its events that the restart ends say which limit it was.
+    let restart = |root: String, instance: u64| {
+        restart_notes().insert(root.clone(), limit_error.to_string());
+        crate::host_channels::report_runtime_broken(root, instance, true);
+    };
     let stopped = context.event_cell();
     if let Some(cell) = &stopped {
         runtime_state
@@ -3488,9 +3570,9 @@ fn end_cell_after_cpu_stop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(cell);
-        if !ask_harness_about(scope, "__discardAfterStop", cell) {
+        if ask_harness_about(scope, "__discardAfterStop", cell) != Some(true) {
             if let Some((root, instance)) = storage::reset_cell(cell) {
-                crate::host_channels::report_runtime_broken(root, instance, true);
+                restart(root, instance);
             }
         }
     }
@@ -3499,16 +3581,18 @@ fn end_cell_after_cpu_stop(
     // object, whose promise it resolved. No script runs now, so a transaction
     // that no asynchronous callback waits in has lost its owner.
     for open in storage::scopes_in_a_transaction() {
-        if ask_harness_about(scope, "__transactionWaits", &open) {
+        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
             continue;
         }
         if stopped.as_ref() == Some(&open) {
             storage::roll_back_open_transaction(&open);
         } else if let Some((root, instance)) = storage::reset_cell(&open) {
-            crate::host_channels::report_runtime_broken(root, instance, true);
+            restart(root, instance);
         }
     }
-    finish_terminated_actor_event(scope, context);
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    retire_input_gate_js_context_within_budget(scope, context, Some(limit_error));
 }
 
 /// Reset an isolate whose script was stopped for the heap limit, or whose heap
@@ -3551,7 +3635,7 @@ fn reset_isolate(
     let culprit = culprit.map(|cell| storage::root_of(&cell));
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
-        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR);
+        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR.to_string());
         crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
@@ -5735,8 +5819,7 @@ impl Worker {
         let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
-        let context_id = entry.context.continuation_id().unwrap_or_default();
-        retire_input_gate_js_context(cs, context_id);
+        retire_input_gate_js_context_within_budget(cs, &entry.context, None);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -6481,6 +6564,75 @@ fn queue_batch_value<'s>(
     Ok(value.into())
 }
 
+/// Why a Queue dispatch never reached the consumer's handler. Either way no
+/// line of the consumer ran, so a delivery attempt is not the consumer's to
+/// spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueRefusal {
+    /// The consumer isolate's backing-store budget refused the batch. With
+    /// `unfittable` the bodies cannot fit an empty isolate either, so waiting
+    /// never makes the batch deliverable.
+    Budget { unfittable: bool },
+    /// The node had no stateless slot to admit the event into, or was
+    /// shedding.
+    Pressure,
+}
+
+/// Classify a Queue dispatch error, or `None` when the consumer ran and failed
+/// or the failure was something else. A handler that throws, `retry()`,
+/// `retryAll()` and a lease that expires unsettled reach the broker as
+/// settlements or expiries, never as this error, so they keep spending
+/// attempts.
+pub fn queue_refusal(error: &anyhow::Error) -> Option<QueueRefusal> {
+    if let Some(refusal) = error.downcast_ref::<array_buffer_budget::HostStoreRefusal>() {
+        return Some(QueueRefusal::Budget {
+            unfittable: refusal.requested > refusal.cap,
+        });
+    }
+    match error.downcast_ref::<crate::engine_api::AdmitError>() {
+        Some(crate::engine_api::AdmitError::Refused(_)) => Some(QueueRefusal::Pressure),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod queue_refusal_tests {
+    use super::*;
+    use crate::engine_api::AdmitError;
+    use celld_logic::isolate::Refusal;
+
+    #[test]
+    fn a_budget_refusal_is_unfittable_only_past_the_whole_cap() {
+        let fits_when_empty = anyhow::Error::from(array_buffer_budget::HostStoreRefusal {
+            cap: 1000,
+            requested: 1000,
+        });
+        assert_eq!(
+            queue_refusal(&fits_when_empty),
+            Some(QueueRefusal::Budget { unfittable: false })
+        );
+        let never_fits = anyhow::Error::from(array_buffer_budget::HostStoreRefusal {
+            cap: 1000,
+            requested: 1001,
+        });
+        assert_eq!(
+            queue_refusal(&never_fits),
+            Some(QueueRefusal::Budget { unfittable: true })
+        );
+    }
+
+    #[test]
+    fn a_node_that_admits_nothing_is_pressure_and_any_other_failure_is_not_a_refusal() {
+        for refusal in [Refusal::NodeFull, Refusal::NodePressured] {
+            assert_eq!(
+                queue_refusal(&AdmitError::Refused(refusal).into()),
+                Some(QueueRefusal::Pressure)
+            );
+        }
+        assert_eq!(queue_refusal(&anyhow!("the handler threw")), None);
+    }
+}
+
 /// Start a queue consumer's first turn. The batch body bytes move directly
 /// into V8, and only the small settlement record crosses back out.
 fn begin_queue(
@@ -6488,6 +6640,24 @@ fn begin_queue(
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
+    // A batch that cannot fit an empty isolate must not be released without an
+    // attempt for ever: refuse it with the refusal a mid-batch failure would
+    // give, `requested` past `cap`, which makes the host charge the attempt.
+    if let Some(budget) = backing_store_budget(tc) {
+        let bytes = batch
+            .messages
+            .iter()
+            .map(|message| message.body.len())
+            .sum();
+        if bytes > budget.cap() {
+            let _ = reply.send(Err(array_buffer_budget::HostStoreRefusal {
+                cap: budget.cap(),
+                requested: bytes,
+            }
+            .into()));
+            return Begun::Nothing;
+        }
+    }
     let runtime_state = actor_runtime_state(tc);
     let tail_sink = runtime_state.tail_sink.clone();
     let context = IoContext::with_options(runtime_state.resource_limits, tail_sink.is_some());
@@ -7295,7 +7465,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
             entry
                 .scope
                 .as_deref()
-                .and_then(|cell| restart_notes().get(cell).copied())
+                .and_then(|cell| restart_notes().get(cell).cloned())
         })
         .flatten();
     let error = note.map_or_else(|| cancel_error(cause), |text| anyhow!(text));
@@ -8377,7 +8547,11 @@ impl<'s> InternalArguments<'s> {
 /// Build the ops, hold them on the internals object, and return them as the
 /// arguments of the bootstrap scripts. Nothing here touches the global.
 fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
-    let internals = v8::Object::new(scope);
+    // No prototype: a lazy module is looked up on this object, and written to it,
+    // after the application's code has run. An accessor of that name on
+    // `Object.prototype` would be called with this object as `this`.
+    let null = v8::null(scope).into();
+    let internals = v8::Object::with_prototype_and_properties(scope, null, &[], &[]);
     let mut functions = Vec::new();
     install_op_functions(scope, &mut functions);
     let mut functions = functions.into_iter();
@@ -8473,7 +8647,7 @@ pub(super) fn run_internal_snippet<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &str,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let code = v8::String::new(scope, source)?;
+    let code = v8::String::new(scope, &format!("\"use strict\";{source}"))?;
     let arguments = InternalArguments {
         names: vec![v8_strings::key(scope, &v8_strings::INTERNALS)],
         values: vec![internals(scope).into()],
@@ -8611,6 +8785,8 @@ ops! { OP_NAMES, install_op_functions,
         "__sc_encode" => storage_ops::op_sc_encode,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
+        "__host_type" => storage_ops::op_host_type,
+        "__clone_host" => storage_ops::op_clone_host,
         "__op_fetch" => op_fetch,
         "__ai_run" => ai_ops::op_ai_run,
         "__ai_redact" => ai_ops::op_ai_redact,
@@ -11052,6 +11228,9 @@ fn op_rpc_call(
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
+    if !scoping::may_call_method(scope, &cell, &method) {
+        return;
+    }
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default().into());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);

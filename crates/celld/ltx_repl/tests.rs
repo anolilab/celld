@@ -12,9 +12,11 @@ use crate::cell_directory_runs::testing::Counting;
 use celld_ltx::object_store::path::Path as ObjPath;
 use celld_ltx::object_store::PutPayload;
 
+mod capture_continuity;
 mod close;
 mod compaction;
 mod confirm;
+mod damage_below_the_captured_position;
 mod failed_start;
 mod gate;
 mod l0_retention;

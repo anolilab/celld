@@ -1,6 +1,6 @@
 //! A `CryptoKey` keeps its state out of guest reach: the raw bytes are not a
-//! readable property, `key.algorithm` is frozen and cannot change what an
-//! operation uses, a look-alike object is not a key, and a key is not cloned.
+//! readable property, `key.algorithm` is a copy that can change what it
+//! reports and not what an operation uses, a look-alike object is not a key, and a key is not cloned.
 //! The Web Crypto and `node:crypto` operations that read a key's material keep
 //! working, and usages and extractability are enforced as before.
 
@@ -24,13 +24,13 @@ async fn a_crypto_key_keeps_its_state_out_of_guest_reach() {
     assert_eq!(out["materialNames"], json!([]), "{out:#}");
     assert_eq!(out["holdsBytes"], false, "{out:#}");
 
-    assert_eq!(out["algorithmFrozen"], true, "{out:#}");
-    assert_eq!(out["mutateHash"], "TypeError", "{out:#}");
+    assert_eq!(out["algorithmFrozen"], false, "{out:#}");
+    assert_eq!(out["mutateHash"], "ok: undefined", "{out:#}");
     assert_eq!(out["replaceAlgorithm"], "TypeError", "{out:#}");
     assert_eq!(out["mutationChangedSignature"], false, "{out:#}");
 
     assert_eq!(out["forgedSign"], "TypeError", "{out:#}");
-    assert_eq!(out["forgedExport"], "NotSupportedError", "{out:#}");
+    assert_eq!(out["forgedExport"], "TypeError", "{out:#}");
     assert_eq!(out["construct"], "TypeError", "{out:#}");
 
     assert_eq!(out["clone"], "DataCloneError", "{out:#}");
