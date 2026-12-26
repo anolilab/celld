@@ -16,6 +16,12 @@ const CODE = `
           sql.exec("INSERT INTO blobs VALUES (zeroblob(1048576))");
         return new Response("filled");
       }
+      // A boolean bound by a facet is stored as text, as it is by any object.
+      if (path.endsWith("/flag")) {
+        sql.exec("CREATE TABLE IF NOT EXISTS flags (flag)");
+        sql.exec("INSERT INTO flags VALUES (?), (?)", true, false);
+        return Response.json([...sql.exec("SELECT typeof(flag) AS type, flag FROM flags")]);
+      }
       if (path.endsWith("/rows"))
         return new Response(String(
           sql.exec("SELECT count(*) AS c FROM blobs").one().c));
