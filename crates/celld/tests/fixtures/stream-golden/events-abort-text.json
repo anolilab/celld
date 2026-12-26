@@ -1,0 +1,30 @@
+{
+  "default": {
+    "message": "The operation was aborted",
+    "name": "AbortError"
+  },
+  "once": {
+    "cause": {
+      "message": "The operation was aborted",
+      "name": "AbortError"
+    },
+    "code": "ABORT_ERR",
+    "message": "The operation was aborted",
+    "name": "AbortError"
+  },
+  "onceLater": {
+    "cause": null,
+    "code": "ABORT_ERR",
+    "message": "The operation was aborted",
+    "name": "AbortError"
+  },
+  "reason": {
+    "cause": {
+      "message": "why",
+      "name": "why"
+    },
+    "code": "ABORT_ERR",
+    "message": "The operation was aborted",
+    "name": "AbortError"
+  }
+}

@@ -425,7 +425,9 @@
       function abortListener() {
         removeAgnostic(emitter, name, resolver);
         removeAgnostic(emitter, "error", errorListener);
-        reject(abortError(signal.reason));
+        // Workerd's once() carries the signal's reason as the cause only
+        // when the signal was aborted before the call.
+        reject(abortError());
       }
       if (signal != null)
         addWithFlags(signal, "abort", abortListener, { once: true });

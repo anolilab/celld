@@ -865,6 +865,13 @@ pub enum Event {
         now_mono_ms: u64,
         result: Result<RestoreOutcome, Failure>,
     },
+    /// The shell confirmed that the serving generation no longer exports the
+    /// reserved `.cron` class. No runtime can reach the cell's alarm, so drop
+    /// an armed one instead of letting it re-arm at the failed-start backoff
+    /// for ever.
+    RetireRemovedCron {
+        cell: CellId,
+    },
     RuntimeStarted {
         op: OpId,
         /// The shell's monotonic clock when the effect finished, so a retry the

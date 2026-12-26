@@ -6,10 +6,12 @@
 // write/close is in flight (or before start settles) parks the stream in
 // 'erroring'; the in-flight operation completes normally, then
 // _finishErroring rejects the queued writes in order, runs the sink
-// abort, and rejects close/closed. Two deliberate Workerd deviations
-// from the current spec text: abort() on an errored stream rejects with
-// the stored error (spec resolves), and repeated abort() calls return
-// the same promise even after it settles.
+// abort, and rejects close/closed. The deviations from the spec text are
+// measured workerd behaviour: close() on an errored stream rejects with the
+// stored error (spec: a fresh TypeError), every abort() call gets its own
+// promise although all of them follow the request's single abort (spec:
+// the same promise again), and the close() and write() refusals name each
+// state the way workerd's messages do.
 
 // Brand-check sentinel for internal construction.
 const _wsc_brand = Symbol("WritableStreamController");
@@ -22,6 +24,16 @@ const _wsc_brand = Symbol("WritableStreamController");
 // shadows a public property must not be able to make abort()/cancel throw
 // before the sink's abort algorithm runs.
 const _unblockWriteHooks = new WeakMap();
+
+// A fresh promise following `p`'s outcome. Workerd hands every abort() call
+// its own promise while all of them settle alike. The no-op rejection sink
+// keeps a dropped call from firing the unhandled-rejection hook, the same
+// reason the abort request carries one.
+function _followAbort(p) {
+  const follower = p.then((value) => value);
+  follower.catch(() => {});
+  return follower;
+}
 
 class WritableStreamDefaultController {
   #stream;
@@ -129,6 +141,14 @@ class WritableStreamDefaultWriter {
     if (this.#readyResolve) this.#readyResolve();
   }
 
+  // Aborting is not backpressure: the stream's closed shape fulfils ready,
+  // after the erroring path rejected it.
+  _resolveReadyFresh() {
+    this.#readyPromise = Promise.resolve();
+    this.#readyResolve = null;
+    this.#readyReject = null;
+  }
+
   _rejectReady(e) {
     if (this.#readyReject) {
       this.#readyReject(e);
@@ -231,6 +251,20 @@ class WritableStream {
   _backpressure = false;
   _hwm = 1;
   _started = false;
+  // Set by the byte streams the runtime builds (compression, identity,
+  // fixed length): checks a chunk when its write is accepted.
+  _validateChunk = null;
+  // Set by the byte streams the runtime builds: once aborted they end in the
+  // closed shape (desiredSize 0, ready fulfilled, later writes refused as a
+  // closed stream) instead of the errored shape a script's sink leaves.
+  _closedShape = false;
+  // Whether writer.closed rejects before an abort settles, as on the writable
+  // side of a plain TransformStream; every other stream settles the abort
+  // first.
+  _closedFirst = false;
+  // The writes, and the close behind them, that a cancel of the readable side
+  // found waiting for the start gate. They settle with the gate.
+  _dropped = null;
 
   constructor(underlyingSink, queuingStrategy) {
     // Per spec: extract strategy fields first. Size is
@@ -275,8 +309,16 @@ class WritableStream {
         result = this._startFn.call(sink, this._controller);
       } catch (e) { result = Promise.reject(e); }
       Promise.resolve(result).then(
-        () => { this._started = true; this._advanceQueue(); },
-        (e) => { this._started = true; this._dealWithRejection(e); },
+        () => {
+          this._started = true;
+          this._settleDropped((entry) => entry.resolve(undefined));
+          this._advanceQueue();
+        },
+        (e) => {
+          this._started = true;
+          this._settleDropped((entry) => entry.reject(e));
+          this._dealWithRejection(e);
+        },
       );
     } else {
       // Workerd starts a sink with no start() synchronously:
@@ -320,13 +362,34 @@ class WritableStream {
         this._errorStream(e);
       }
     }
+    // A write landing between abort() and its settlement follows the abort:
+    // it settles right after it, as a write to the closed stream the abort
+    // leaves behind.
+    if (this._closedShape && this._abortPromise !== null &&
+        this._state !== 'closed')
+      return this._abortPromise.then(() => {
+        throw new TypeError("This WritableStream has been closed.");
+      });
     if (this._state === 'errored')
       return Promise.reject(this._storedError);
-    if (this._closing() || this._state === 'closed')
+    // Workerd names each state separately, and its message for a closing
+    // stream says "ReadableStream": measured, not a typo of ours.
+    if (this._state === 'closed')
       return Promise.reject(new TypeError(
-        "Cannot write to a closing/closed stream"));
+        "This WritableStream has been closed."));
+    if (this._closing())
+      return Promise.reject(new TypeError(
+        "This ReadableStream is closed."));
     if (this._state === 'erroring')
       return Promise.reject(this._storedError);
+    // A byte stream the runtime builds checks the chunk when it accepts the
+    // write: an invalid one rejects only that write and leaves both sides
+    // usable. The state errors above win, so a write to a dead stream
+    // reports the state error.
+    if (this._validateChunk !== null) {
+      try { this._validateChunk(chunk); }
+      catch (e) { return Promise.reject(e); }
+    }
     return new Promise((resolve, reject) => {
       this._queue.push({ chunk, size, resolve, reject });
       this._queueSize += size;
@@ -336,13 +399,19 @@ class WritableStream {
   }
 
   _close() {
-    if (this._state === 'closed' ||
-        this._state === 'errored')
+    // Workerd rejects close() on an errored stream with its stored error
+    // (the spec text rejects with a fresh TypeError), the reason
+    // writer.closed already reports. A producer whose consumer cancelled
+    // the readable therefore observes the cancel reason instead of a
+    // generic message. The other two states have their own messages.
+    if (this._state === 'errored')
+      return Promise.reject(this._storedError);
+    if (this._state === 'closed')
       return Promise.reject(new TypeError(
-        "Stream already closed/errored"));
+        "This WritableStream has been closed."));
     if (this._closing())
       return Promise.reject(new TypeError(
-        "Stream already closing"));
+        "Cannot close a writer that is already being closed"));
     return new Promise((resolve, reject) => {
       this._closeRequest = { resolve, reject };
       if (this._backpressure &&
@@ -353,15 +422,17 @@ class WritableStream {
   }
 
   _abort(reason) {
-    // Workerd: repeated abort() returns the same promise,
-    // settled or not.
-    if (this._abortPromise) return this._abortPromise;
+    // Workerd: every abort() call gets its own promise, and all of them
+    // follow the request's single abort, settled or not.
+    if (this._abortPromise) return _followAbort(this._abortPromise);
     if (this._state === 'closed')
       return Promise.resolve();
-    // Workerd deviation from the current spec: aborting an
-    // errored stream rejects with the stored error.
+    // Workerd resolves abort() on a stream that already errored: the error
+    // reached every consumer already, so aborting changes nothing. Aborting
+    // while the stream is still erroring rejects with the stored error from
+    // _finishErroring: the request is recorded before the state settles.
     if (this._state === 'errored')
-      return Promise.reject(this._storedError);
+      return Promise.resolve();
     // Fire the controller's AbortSignal so sinks watching
     // controller.signal can cancel in-flight work.
     if (this._signalAbort) this._signalAbort(reason);
@@ -417,22 +488,85 @@ class WritableStream {
       this._rejectCloseAndClosed();
       return;
     }
+    const closedFirst = this._closedFirst;
     let result;
     try {
       result = this._abortFn
         ? this._abortFn.call(this._sink, abortReq.reason)
         : undefined;
     } catch (e) { result = Promise.reject(e); }
+    if (result === undefined && !this._abortFn && !closedFirst &&
+        !this._closedShape) {
+      // No sink abort work to wait for: settle the abort before returning,
+      // as workerd does, so a write issued in the same turn rejects after
+      // it, and closed settles a tick later.
+      abortReq.resolve();
+      Promise.resolve().then(() => this._rejectCloseAndClosed());
+      return;
+    }
     Promise.resolve(result).then(
       () => {
+        if (closedFirst) {
+          this._rejectCloseAndClosed();
+          abortReq.resolve();
+          return;
+        }
         abortReq.resolve();
+        if (this._closedShape) {
+          this._state = 'closed';
+          if (this._writer) this._writer._resolveReadyFresh();
+          // Writes that landed while the abort settled chain on it and settle
+          // right after it; closed settles after them.
+          Promise.resolve().then(() => this._rejectCloseAndClosed());
+          return;
+        }
         this._rejectCloseAndClosed();
       },
       (e) => {
+        if (closedFirst) {
+          this._rejectCloseAndClosed();
+          abortReq.reject(e);
+          return;
+        }
         abortReq.reject(e);
+        if (this._closedShape) {
+          Promise.resolve().then(() => this._rejectCloseAndClosed());
+          return;
+        }
         this._rejectCloseAndClosed();
       },
     );
+  }
+
+  // A cancel of the readable side of a TransformStream that lands before the
+  // writable's start gate opened: no write was dispatched yet. As workerd
+  // does, the stream is errored with the reason at once, so a later write or
+  // close rejects, and what was queued settles as start() does: it resolves
+  // when start succeeds and rejects with its error when it fails.
+  _settleQueueForCancel(reason) {
+    if (this._state !== 'writable' || this._started ||
+        this._queue.length === 0)
+      return;
+    const writer = this._writer;
+    if (writer) {
+      writer._rejectClosed(reason);
+      writer._resolveReady();
+    }
+    this._dropped = this._queue;
+    if (this._closeRequest) {
+      this._dropped.push(this._closeRequest);
+      this._closeRequest = null;
+    }
+    this._queue = [];
+    this._storedError = reason;
+    if (writer) writer._rejectReady(reason);
+    this._finishErroring();
+  }
+
+  _settleDropped(settle) {
+    if (this._dropped === null) return;
+    for (const entry of this._dropped) settle(entry);
+    this._dropped = null;
   }
 
   _rejectCloseAndClosed() {
@@ -674,6 +808,7 @@ class TransformStream {
       return Promise.resolve(
         cancelFn.call(transformer, reason));
     };
+    let readableRef;
     this.readable = new ReadableStream({
       start(c) { rsc = c; },
       pull() {
@@ -685,6 +820,8 @@ class TransformStream {
       },
       async cancel(reason) {
         if (flushing) return;
+        if (!cancelFn && !readableRef._cancelRejectsReads)
+          writable?._settleQueueForCancel(reason);
         // Spec TransformStreamDefaultSourceCancelAlgorithm: the writable ends
         // errored with the cancel reason, or with the transformer's cancel
         // failure when that fails, and then a write parked on the handshake
@@ -704,6 +841,7 @@ class TransformStream {
       highWaterMark: readableStrategy?.highWaterMark ?? 0,
       size: readableStrategy?.size,
     });
+    readableRef = this.readable;
     // Workerd extension: expectedLength on the
     // transformer feeds Content-Length when the
     // readable becomes a fetch body.
@@ -819,7 +957,10 @@ class TransformStream {
       async abort(reason) {
         try {
           await runCancel(reason);
+          const live = !readableRef._errored && !readableRef._closed;
           rsc.error(reason);
+          if (live && readableRef._cancelRejectsReads)
+            readableRef._erroredByAbort = true;
         } catch (e) {
           rsc.error(e);
           throw e;
@@ -831,6 +972,7 @@ class TransformStream {
     // error instead of waiting for a pull that will never come. Module
     // private so tenant code cannot shadow it.
     _unblockWriteHooks.set(writable, () => setBackpressure(false));
+    writable._closedFirst = true;
     // A controller.error()/terminate() from start() ran before the
     // writable existed; apply it now, before any write can queue.
     if (hasStartError)

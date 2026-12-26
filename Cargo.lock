@@ -436,6 +436,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-util",
+ "tower-layer",
+ "tower-service",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

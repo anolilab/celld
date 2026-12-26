@@ -25,7 +25,7 @@ use futures_util::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::time::{delay_queue, DelayQueue};
@@ -2338,6 +2338,16 @@ pub struct Actor {
     /// The node-log manager, filled at boot once the log tier exists:
     /// the executor's RecoverNodeLog effect runs through it directly.
     pub node_log: Arc<std::sync::Mutex<Option<Arc<crate::node_log::NodeLogManager>>>>,
+    /// Reserved `.cron` cells whose wake entries were retired because the
+    /// serving generation no longer exports their class, by `(generation,
+    /// cell)`. A failed start repeats while the entry is hinted, and only the
+    /// first needs the walk.
+    removed_cron_retired: Arc<std::sync::Mutex<BTreeSet<(u64, String)>>>,
+    /// The generation whose missing `.cron` class the bucket confirmed.
+    removed_cron_confirmed: Arc<AtomicU64>,
+    /// Asks the shell to arm the current cron schedule again, for a deployment
+    /// that re-adds one while a retirement walk is running.
+    rearm: Option<mpsc::UnboundedSender<()>>,
     region: String,
     pending: BTreeMap<u64, oneshot::Sender<Result<Routed, RequestError>>>,
     request_cells: BTreeMap<u64, String>,
@@ -2615,6 +2625,10 @@ pub struct ActorServices {
     pub ownership: Option<Ownership>,
     pub peer_http: reqwest::Client,
     pub peer_auth: Arc<PeerAuth>,
+    /// Asks the shell to arm the current cron schedule again. A retirement walk
+    /// can outlive the deployment that replaced the cron-less one, and only the
+    /// shell owns the armer.
+    pub rearm: Option<mpsc::UnboundedSender<()>>,
 }
 
 struct ActorHostServices {
@@ -2623,9 +2637,116 @@ struct ActorHostServices {
     ownership: Option<Ownership>,
     peer_http: reqwest::Client,
     peer_auth: Arc<PeerAuth>,
+    rearm: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl Actor {
+    /// A reserved `.cron` cell whose class the serving generation no longer
+    /// exports can never run, here or on a peer: restore and start both fail
+    /// before an alarm is reached, so every wake entry still naming the cell
+    /// wakes it on each scan, for ever. Retire those entries once per
+    /// generation, and drop the cell's armed alarm in the core.
+    ///
+    /// A deployment that re-adds the schedule during the walk would publish a
+    /// fresh entry the walk cannot tell apart, so the walk brackets itself with
+    /// the serving generation: it skips when the class is back before it
+    /// starts, and asks the shell to arm again when it changed underneath.
+    fn retire_removed_cron(&mut self, cell: &str, out: &mut StepOutput) {
+        let Some((class, _)) = cell.split_once(':') else {
+            return;
+        };
+        if class != celld_logic::cron::RESERVED_CLASS {
+            return;
+        }
+        let generation_id = {
+            let Some(CellHost::Engine(runtime)) = self.host.as_ref() else {
+                return;
+            };
+            let generation = runtime.generation();
+            // The class is present: an ordinary start failure with a retry
+            // path, not a removed schedule.
+            if generation.cron_cell().is_some() {
+                return;
+            }
+            generation.id()
+        };
+        let Ownership::Bucket(ownership) = &self.ownership else {
+            return;
+        };
+        let bucket = ownership.bucket_client();
+        let key = (generation_id, cell.to_string());
+        if !self
+            .removed_cron_retired
+            .lock()
+            .expect("removed cron lock")
+            .insert(key.clone())
+        {
+            // The walk confirmed the removal, or is confirming it.
+            if self.removed_cron_confirmed.load(Ordering::Acquire) == generation_id {
+                self.drive(
+                    Event::RetireRemovedCron {
+                        cell: cell.to_string(),
+                    },
+                    out,
+                );
+            }
+            return;
+        }
+        let confirmed = Arc::clone(&self.removed_cron_confirmed);
+        let retired = Arc::clone(&self.removed_cron_retired);
+        let rearm = self.rearm.clone();
+        let host = self.host.clone();
+        let cell = cell.to_string();
+        crate::asyncrt::spawn(async move {
+            // The deployment can come back between the start failure and this
+            // task: arming the class it re-added is the shell's job.
+            if let Some(CellHost::Engine(runtime)) = host.as_ref() {
+                if runtime.generation().cron_cell().as_deref() == Some(cell.as_str()) {
+                    retired.lock().expect("removed cron lock").remove(&key);
+                    return;
+                }
+            }
+            // This node can be the one that is behind: another node may serve a
+            // deployment that still has the schedule, and these entries are the
+            // only way back to it once the cell has no live owner.
+            match crate::fleet::current_cron_cell(&bucket).await {
+                Ok(current) if current.as_deref() != Some(cell.as_str()) => {}
+                other => {
+                    retired.lock().expect("removed cron lock").remove(&key);
+                    if let Err(error) = other {
+                        tracing::warn!(%cell, %error, "cron removal not confirmed");
+                    }
+                    return;
+                }
+            }
+            confirmed.store(generation_id, Ordering::Release);
+            match crate::wake::retire_cell(&bucket, &cell).await {
+                Ok(deleted) => tracing::info!(
+                    %cell,
+                    deleted,
+                    "retired wake entries for a `.cron` class this deployment removed"
+                ),
+                Err(error) => {
+                    // A later start of the same cell tries again.
+                    retired.lock().expect("removed cron lock").remove(&key);
+                    tracing::warn!(%cell, %error, "cron wake retirement failed");
+                    return;
+                }
+            }
+            // A deployment that re-added the schedule while the walk ran may
+            // have armed a fresh entry the walk deleted: ask for the arm again.
+            if let Some(CellHost::Engine(runtime)) = host.as_ref() {
+                let now = runtime.generation();
+                if now.id() != generation_id && now.cron_cell().as_deref() == Some(cell.as_str()) {
+                    if let Some(rearm) = rearm.as_ref() {
+                        let _ = rearm.send(());
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     fn schedule_wake_maintenance(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot) {
         let Some(host) = self.host.clone() else {
             return;
@@ -2676,6 +2797,7 @@ impl Actor {
                 ownership,
                 peer_http: reqwest::Client::new(),
                 peer_auth,
+                rearm: None,
             },
             identity,
             resume_generation,
@@ -2697,6 +2819,7 @@ impl Actor {
             ownership,
             peer_http,
             peer_auth,
+            rearm,
         } = services;
         Self::from_environment_with_cell_host(
             limits,
@@ -2708,6 +2831,7 @@ impl Actor {
                 ownership,
                 peer_http,
                 peer_auth,
+                rearm,
             },
             identity,
             resume_generation,
@@ -2729,6 +2853,7 @@ impl Actor {
             ownership,
             peer_http,
             peer_auth,
+            rearm,
         } = services;
         let ActorIdentity {
             node,
@@ -2783,6 +2908,9 @@ impl Actor {
         };
         Ok(Self {
             node_log: Arc::new(std::sync::Mutex::new(None)),
+            removed_cron_retired: Arc::default(),
+            removed_cron_confirmed: Arc::default(),
+            rearm,
             state: ActorState::from(with_session(State::new(
                 node,
                 Config {
@@ -2986,7 +3114,15 @@ impl Actor {
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
                 }
+                let failed_cell = match &completed.event {
+                    Event::RestoreCompleted { result: Err(_), .. }
+                    | Event::RuntimeStarted { result: Err(_), .. } => route_cell.clone(),
+                    _ => None,
+                };
                 self.drive(completed.event, out);
+                if let Some(cell) = failed_cell {
+                    self.retire_removed_cron(&cell, out);
+                }
                 if let Some(cell) = route_cell {
                     self.observe_capacity_wait(&cell);
                 }
