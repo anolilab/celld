@@ -275,6 +275,7 @@ pub(super) const fn cell_scope_arg(op: &str) -> Option<usize> {
         | b"__storage_list"
         | b"__storage_sync_list_start"
         | b"__storage_transaction_control"
+        | b"__transaction_hold"
         | b"__sql_ingest"
         | b"__sql_cursor_start"
         | b"__sql_database_size"
@@ -328,25 +329,41 @@ pub(super) fn op_cell_delegate(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let on = args.get(1).boolean_value(scope);
-    let context = event_context(scope);
-    // A call may act as a cell this isolate hosts, a facet included, or as one
-    // of the runtime for the runtime's own events: the scope the harness names
-    // is checked here too.
-    if on && !runtime_event(&context) && !crate::storage::is_open(&cell) {
-        return loader_throw(
-            scope,
-            "this operation names a cell this script does not host",
-        );
-    }
-    let mut delegated = context.delegated_cells.lock().unwrap();
     if on {
-        *delegated.entry(cell).or_default() += 1;
-    } else if let Some(count) = delegated.get_mut(&cell) {
+        delegate(scope, cell);
+        return;
+    }
+    let context = event_context(scope);
+    let mut delegated = context.delegated_cells.lock().unwrap();
+    if let Some(count) = delegated.get_mut(&cell) {
         *count -= 1;
         if *count == 0 {
             delegated.remove(&cell);
         }
     }
+}
+
+/// The running event acts for `cell` too, until `__cell_delegate` ends it.
+/// Throws and answers `false` for a cell this script does not host.
+pub(super) fn delegate(scope: &mut v8::PinScope, cell: String) -> bool {
+    let context = event_context(scope);
+    // A call may act as a cell this isolate hosts, a facet included, or as one
+    // of the runtime for the runtime's own events: the scope the harness names
+    // is checked here too.
+    if !runtime_event(&context) && !crate::storage::is_open(&cell) {
+        loader_throw(
+            scope,
+            "this operation names a cell this script does not host",
+        );
+        return false;
+    }
+    *context
+        .delegated_cells
+        .lock()
+        .unwrap()
+        .entry(cell)
+        .or_default() += 1;
+    true
 }
 
 /// Whether the running event is the cell that opened a cursor. A cursor that
@@ -516,6 +533,12 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__gate_acquire",
     "__gate_wait",
     "__gate_release",
+    "__transaction_limit",
+    "__transaction_reset",
+    "__transaction_turn",
+    "__stub_call_enter",
+    "__stub_call_leave",
+    "__stub_block",
     "__timer_cancel",
     "__crypto_operation",
     "$$randomValues",

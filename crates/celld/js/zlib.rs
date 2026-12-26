@@ -435,15 +435,17 @@ export default {
         const read = drain(poisoned.readable).then(() => "resolved", (e) => e.name);
         const wrote = await writer.write(new Uint8Array(16).fill(7))
           .then(() => "resolved", (e) => e.name);
-        // A chunk that is not a BufferSource fails before any push, so the
-        // transform must still release its native entry.
+        return Response.json({ wrote, read: await read });
+      }
+      case "/invalid": {
+        // A chunk that is not a BufferSource is refused when the write is
+        // accepted: only that write fails, and the stream and its native
+        // entry stay as they were until the stream ends.
         const invalid = new CompressionStream("gzip");
         held.push(invalid);
-        const iwriter = invalid.writable.getWriter();
-        const iread = drain(invalid.readable).then(() => "resolved", (e) => e.name);
-        const iwrote = await iwriter.write(123)
+        const iwrote = await invalid.writable.getWriter().write(123)
           .then(() => "resolved", (e) => e.name);
-        return Response.json({ wrote, read: await read, iwrote, iread: await iread });
+        return Response.json({ iwrote });
       }
       case "/fill":
         for (let i = 0; i < n; i++) held.push(new DecompressionStream("deflate-raw"));
@@ -547,14 +549,24 @@ export default {
     }
 
     #[test]
-    fn cancel_abort_push_error_and_invalid_chunk_release_while_held() {
+    fn cancel_abort_and_push_error_release_while_held() {
         on_engine_thread(|| {
             let mut worker = load();
             let report = fetch(&mut worker, "/release");
             assert_eq!(report["wrote"], "TypeError", "{report}");
             assert_eq!(report["read"], "TypeError", "{report}");
+            assert_eq!(live(&worker), 0);
+        });
+    }
+
+    #[test]
+    fn an_invalid_chunk_leaves_the_stream_live_until_it_ends() {
+        on_engine_thread(|| {
+            let mut worker = load();
+            let report = fetch(&mut worker, "/invalid");
             assert_eq!(report["iwrote"], "TypeError", "{report}");
-            assert_eq!(report["iread"], "TypeError", "{report}");
+            assert_eq!(live(&worker), 1);
+            assert_eq!(fetch(&mut worker, "/cancel-one")["ok"], true);
             assert_eq!(live(&worker), 0);
         });
     }

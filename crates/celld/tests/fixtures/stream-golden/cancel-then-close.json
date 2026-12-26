@@ -1,0 +1,88 @@
+{
+  "plain": {
+    "cancel": "ok",
+    "close": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "later": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "write": "ok"
+  },
+  "startPending": {
+    "cancel": "ok",
+    "close": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "later": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "write": "pending"
+  },
+  "startRejects": {
+    "cancel": "ok",
+    "close": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "later": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "write": {
+      "message": "start-boom",
+      "name": "Error"
+    }
+  },
+  "startThrows": {
+    "cancel": "ok",
+    "close": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "later": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "write": {
+      "message": "start-boom",
+      "name": "Error"
+    }
+  },
+  "textEncoder": {
+    "cancel": "ok",
+    "close": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "later": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "write": "ok"
+  }
+}

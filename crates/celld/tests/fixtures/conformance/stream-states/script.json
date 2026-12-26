@@ -1,0 +1,19 @@
+{
+  "description": "WritableStream, TransformStream, tee and cancel give the same refusals, reasons and order in each state.",
+  "requests": [
+    { "name": "close-after-cancel", "method": "GET", "path": "/close-after-cancel" },
+    { "name": "writable-close-states", "method": "GET", "path": "/writable-close-states" },
+    { "name": "writable-write-states", "method": "GET", "path": "/writable-write-states" },
+    { "name": "writable-abort-states", "method": "GET", "path": "/writable-abort-states" },
+    { "name": "tee-cancel-reason", "method": "GET", "path": "/tee-cancel-reason" },
+    { "name": "readable-cancel-states", "method": "GET", "path": "/readable-cancel-states" },
+    { "name": "cancel-then-close", "method": "GET", "path": "/cancel-then-close" },
+    { "name": "cancel-errored-kinds", "method": "GET", "path": "/cancel-errored-kinds" },
+    { "name": "default-abort-text", "method": "GET", "path": "/default-abort-text" },
+    { "name": "abort-order-builtin", "method": "GET", "path": "/abort-order-builtin" },
+    { "name": "disturbed-body", "method": "GET", "path": "/disturbed-body" },
+    { "name": "parked-write-cancel", "method": "GET", "path": "/parked-write-cancel" },
+    { "name": "events-abort-text", "method": "GET", "path": "/events-abort-text" },
+    { "name": "abort-order-plain", "method": "GET", "path": "/abort-order-plain" }
+  ]
+}

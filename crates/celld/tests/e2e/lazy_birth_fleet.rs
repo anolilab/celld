@@ -38,7 +38,7 @@ mod support;
 fn celld_bin() -> String {
     std::env::var("LAZY_FLEET_CELLD").unwrap_or_else(|_| env!("CARGO_BIN_EXE_celld").to_string())
 }
-const TOKEN: &str = "lazy-birth-fleet-token";
+pub const TOKEN: &str = "lazy-birth-fleet-token";
 
 fn region() -> String {
     std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into())
@@ -47,7 +47,7 @@ fn region() -> String {
 pub struct Node {
     child: Option<Child>,
     pub public: String,
-    internal: String,
+    pub internal: String,
     home: PathBuf,
 }
 
