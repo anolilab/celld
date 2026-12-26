@@ -3226,6 +3226,13 @@ impl LtxRepl {
             if self.stop.is_stopped() || close_incomplete {
                 (false, close_incomplete)
             } else {
+                // A stream that comes back at an epoch (a facet whose open lost
+                // to a stop that was then abandoned) leaves its old ending
+                // behind, which would answer for the handle that is here now.
+                self.endings
+                    .lock()
+                    .unwrap()
+                    .remove(&(cell.to_string(), epoch));
                 cells.insert((cell.to_string(), epoch), handle.clone());
                 registration.keep();
                 if let Some(resume) = &mut resume {

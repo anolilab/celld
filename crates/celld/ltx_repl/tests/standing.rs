@@ -131,6 +131,39 @@ fn a_stream_that_was_stopped_before_shutdown_stays_stopped() {
     });
 }
 
+/// A facet's open that loses to a stop discards the stream. The stop is
+/// abandoned because a request came, the facet opens again at the same epoch and
+/// acknowledges rows, and shutdown takes its handle: the old ending must not
+/// answer for the handle that was here last.
+#[test]
+fn a_stream_that_came_back_at_its_epoch_does_not_keep_its_old_ending() {
+    run(async {
+        let rig = rig();
+        let facet = format!("{CELL}/facets/x");
+        let open = || ActivationOptions {
+            cell: &facet,
+            ..options(1, true, false)
+        };
+        rig.ltx.activate(open()).await.expect("the open that lost");
+        rig.ltx.discard(&facet, 1);
+        let path = rig
+            .ltx
+            .activate(open())
+            .await
+            .expect("the open after the stop was abandoned")
+            .path;
+        write(
+            &path,
+            "CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);",
+        );
+        assert_eq!(rig.ltx.standing(&facet, 1), Standing::Resident);
+
+        rig.ltx.shutdown_local_fallback();
+
+        assert_eq!(rig.ltx.standing(&facet, 1), Standing::TakenByShutdown);
+    });
+}
+
 /// What ended a stream is kept for the retries of its stop, and no longer.
 #[test]
 fn what_ended_a_stream_is_forgotten_when_its_stop_is_over() {
