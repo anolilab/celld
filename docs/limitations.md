@@ -252,6 +252,17 @@ and its value.
   is a buffer or none. A `POST` or a `PATCH` of which some was sent fails with
   `Network connection lost.`, since the peer may have acted on it; the Worker
   decides what to do. A streamed body is never sent again.
+- A `Request` and a `Response` check what workerd checks: a status outside 200
+  to 599 (a 101 only with a `webSocket`), a body for a 204, 205 or 304, a
+  `statusText` with a control character, a body for a `GET` or a `HEAD`, and a
+  body stream that is held by a reader, was read from or was cancelled. A body
+  is read once, and `new Request(prior)` takes the body of `prior`. A string
+  body gives `content-type: text/plain;charset=UTF-8`. A URL that is not
+  absolute is refused by a `Request` from 2024-06-03 (`fetch_standard_url`). A
+  `fetch()` aborted while its body is read fails the reads with an error made
+  from the reason, not the reason itself, and closes the connection; a body that was passed on to the client reaches it as one that was cut off, not as a whole one. The signal of another request, or of an object's earlier call, does the same to a fetch that this one is reading. An answer of 204, 205 or 304 has no body, whoever gives it (an object, a service, a loaded Worker, the assets, or the network). Before 2024-06-03 an
+  address that does not parse is answered by workerd with an internal error that
+  carries a reference of its own; celld says `Invalid URL`.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of
@@ -286,6 +297,11 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- An isolate keeps at most 10,000 `performance.mark()` and `measure()` entries,
+  for as long as the isolate lives and nothing clears them. When the list is
+  full, the older half goes first, so `getEntries()` returns the newest. The
+  bound counts entries, not bytes: the `detail` of each is a structured clone of
+  what the Worker gave, and 10,000 large details are held in full.
 - A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
   with "Worker exceeded memory limit", and its isolate is reset: it runs no
   script again, and it is replaced (a Worker Loader's Worker is built again for

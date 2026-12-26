@@ -1,0 +1,51 @@
+{
+  "entryConstructor": {
+    "threw": {
+      "message": "Illegal constructor",
+      "name": "TypeError"
+    }
+  },
+  "globals": {
+    "Performance": "function",
+    "PerformanceEntry": "function",
+    "PerformanceMark": "function",
+    "PerformanceMeasure": "function",
+    "PerformanceObserver": "function",
+    "PerformanceObserverEntryList": "function",
+    "PerformanceResourceTiming": "function"
+  },
+  "instance": true,
+  "listConstructor": {
+    "threw": {
+      "message": "Illegal constructor",
+      "name": "TypeError"
+    }
+  },
+  "markIsEntry": true,
+  "measureConstructor": {
+    "threw": {
+      "message": "Illegal constructor",
+      "name": "TypeError"
+    }
+  },
+  "members": {
+    "clearMarks": "function",
+    "clearMeasures": "function",
+    "getEntries": "function",
+    "getEntriesByName": "function",
+    "getEntriesByType": "function",
+    "mark": "function",
+    "measure": "function",
+    "now": "function",
+    "timeOrigin": "number",
+    "toJSON": "function"
+  },
+  "supportedDescriptor": {
+    "configurable": true,
+    "enumerable": true,
+    "hasGet": "undefined",
+    "writable": false
+  },
+  "supportedFresh": true,
+  "tag": "[object Performance]"
+}

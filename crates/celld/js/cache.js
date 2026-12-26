@@ -47,7 +47,7 @@
 
     async put(request, response) {
       const key = asKey(request);
-      if (!(response instanceof Response)) {
+      if (!(response instanceof __celld.__Response)) {
         throw new TypeError(
           "Cache.put() requires a Response as its second argument.");
       }

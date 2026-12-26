@@ -2808,6 +2808,8 @@ struct HeapLimitState {
     /// Why the isolate was reset, as a [`ResetReason`], so that the events it
     /// ends are told that and not the heap's text.
     reason: AtomicU8,
+    /// The id the isolate registers its HTTP streams under, once it has one.
+    stream_owner: AtomicU64,
 }
 
 /// Why an isolate was reset.
@@ -2917,6 +2919,20 @@ fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
 fn forget_restart_note(cell: &str) {
     restart_notes().remove(cell);
 }
+
+/// A cell was put into an isolate that was reset a moment before. Placement
+/// skips a condemned isolate, so this is the race between the two: the start
+/// places the cell again.
+#[derive(Debug)]
+pub(crate) struct IsolateReset;
+
+impl std::fmt::Display for IsolateReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the isolate of this cell reached its memory limit and was reset")
+    }
+}
+
+impl std::error::Error for IsolateReset {}
 
 /// What a turn that an isolate refuses is told.
 fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
@@ -3952,8 +3968,20 @@ fn reset_isolate(
         return;
     }
     heap.reason.store(reason as u8, Ordering::Relaxed);
+    // Before anything else, so that placement stops choosing this isolate at
+    // once: a cell put into it after this point fails its start.
+    let slot = crate::pool::current_slot();
+    if let Some(slot) = &slot {
+        slot.condemn(if reason.dropped_queue() {
+            "a stop dropped the work that waited in it"
+        } else {
+            "the heap reached its limit"
+        });
+    }
     let roots = storage::reset_open_cells();
     end_gates_and_puts(runtime_state);
+    // What the isolate holds unread will not be read now.
+    http_stream_service().release_isolate(heap.stream_owner.load(Ordering::Relaxed));
     heap.hosted_cells
         .store(!roots.is_empty(), Ordering::Relaxed);
     tracing::warn!(
@@ -3967,12 +3995,7 @@ fn reset_isolate(
         },
         "isolate was reset: it is replaced and its objects restart"
     );
-    if let Some(slot) = crate::pool::current_slot() {
-        slot.condemn(if reason.dropped_queue() {
-            "a stop dropped the work that waited in it"
-        } else {
-            "the heap reached its limit"
-        });
+    if let Some(slot) = slot {
         slot.replace_loaded_worker();
         slot.reset_events();
     }
@@ -8442,6 +8465,7 @@ impl Worker {
             reset: AtomicBool::new(false),
             hosted_cells: AtomicBool::new(false),
             reason: AtomicU8::new(0),
+            stream_owner: AtomicU64::new(0),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -8463,6 +8487,9 @@ impl Worker {
             runtime_state: runtime_state.clone(),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
+        heap_limit_state
+            .stream_owner
+            .store(loader_owner.id, Ordering::Relaxed);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
@@ -9038,10 +9065,7 @@ impl Worker {
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let (mut locker, _cells) = self.lock();
-        anyhow::ensure!(
-            !isolate_is_reset(&locker),
-            "the isolate of this cell reached its memory limit and was reset"
-        );
+        anyhow::ensure!(!isolate_is_reset(&locker), IsolateReset);
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
@@ -9591,6 +9615,7 @@ ops! { OP_NAMES, install_op_functions,
         "__asset_fetch" => op_asset_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
+        "__http_stream_abort" => op_http_stream_abort,
         "__http_stream_tee" => op_http_stream_tee,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
@@ -12481,7 +12506,17 @@ fn op_fetch(
             }
             Err(e) => {
                 let error = fetch_request_error(&e);
-                finish(false, None, Some(error.clone()));
+                // The marker is for the harness; a span says what failed.
+                finish(
+                    false,
+                    None,
+                    Some(
+                        error
+                            .strip_prefix(FETCH_TYPED_ERROR_MARKER)
+                            .unwrap_or(&error)
+                            .to_string(),
+                    ),
+                );
                 Err(error)
             }
         }
@@ -12685,6 +12720,19 @@ fn op_http_stream_cancel(
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     if owns_stream(scope, stream_id) {
         http_stream_service().cancel_source(stream_id);
+    }
+}
+
+/// `__http_stream_abort(id)`: the signal of the fetch aborted. Whoever reads the
+/// body now, the client it was passed on to included, finds it cut off.
+fn op_http_stream_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if owns_stream(scope, stream_id) {
+        http_stream_service().abort_source(stream_id);
     }
 }
 

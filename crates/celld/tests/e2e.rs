@@ -52,6 +52,7 @@ mod e2e {
     pub mod forged_markers;
     pub mod harness;
     pub mod header_bytes;
+    pub mod heap_stop_streams;
     pub mod host_tee;
     pub mod host_values;
     pub mod hyperdrive;
@@ -71,6 +72,7 @@ mod e2e {
     pub mod operator_branches;
     pub mod operator_token;
     pub mod ownership;
+    pub mod pipe_and_timing;
     pub mod private_names;
     pub mod process_hardening;
     pub mod queue_entries;
@@ -79,6 +81,7 @@ mod e2e {
     pub mod r2_validation;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
+    pub mod request_response;
     pub mod reserved_keys;
     pub mod retire;
     pub mod rewriter_limits;
@@ -90,6 +93,7 @@ mod e2e {
     pub mod secrets;
     pub mod secrets_store;
     pub mod send_email;
+    pub mod shutdown_release;
     pub mod sockets;
     pub mod spilled_rollback;
     pub mod sql_booleans;
@@ -98,6 +102,7 @@ mod e2e {
     pub mod stream_states;
     pub mod stub_tables;
     pub mod telemetry_http;
+    pub mod throttled_link;
     pub mod timer_lifecycle;
     pub mod transaction_overlap;
     pub mod transaction_resume;

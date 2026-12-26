@@ -1,0 +1,35 @@
+{
+  "gzipToNode": {
+    "log": [
+      "total:28",
+      "nfinal"
+    ],
+    "ok": "undef"
+  },
+  "identityToNode": {
+    "log": [
+      "nw:bytes(5)",
+      "nfinal"
+    ],
+    "ok": "undef"
+  },
+  "nodeThenWebThenNode": {
+    "log": [
+      "nw:bytes(1)",
+      "nfinal"
+    ],
+    "ok": "undef"
+  },
+  "transformErrors": {
+    "err": "Error: t-threw",
+    "log": []
+  },
+  "upper": {
+    "log": [
+      "nw:bytes(2)",
+      "nw:bytes(2)",
+      "nfinal"
+    ],
+    "ok": "undef"
+  }
+}

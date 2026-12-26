@@ -16,6 +16,7 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
@@ -34,6 +35,11 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The same for a call that creates, starts, or removes a container, which
 /// can wait on the disk and on the runtime.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long an engine may take nothing of an image that is being loaded into it
+/// before the load is given up. The engine is local, so one that reads nothing
+/// for this long has stopped.
+pub const LOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The kind of time a request is given; see [`budget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +82,7 @@ pub struct Docker {
     socket: PathBuf,
     control: Duration,
     lifecycle: Duration,
+    load_idle: Duration,
 }
 
 /// A raw bidirectional stream the daemon hijacked for an exec or attach.
@@ -107,6 +114,7 @@ impl Docker {
             socket: socket.into(),
             control: CONTROL_TIMEOUT,
             lifecycle: LIFECYCLE_TIMEOUT,
+            load_idle: LOAD_IDLE_TIMEOUT,
         }
     }
 
@@ -117,6 +125,14 @@ impl Docker {
     pub(crate) fn with_timeouts(mut self, control: Duration, lifecycle: Duration) -> Self {
         self.control = control;
         self.lifecycle = lifecycle;
+        self
+    }
+
+    /// The same daemon that stops waiting for an image load that it does not
+    /// read, after `idle`.
+    #[cfg(test)]
+    pub(crate) fn with_load_idle(mut self, idle: Duration) -> Self {
+        self.load_idle = idle;
         self
     }
 
@@ -265,9 +281,8 @@ impl Docker {
     }
 
     /// Upload a request body that is not JSON: `POST /images/load` takes a
-    /// tar. The whole body is in memory, which bounds an image at what a
-    /// node can hold; a streaming upload is the next step when an image
-    /// outgrows that.
+    /// tar. The whole body is in memory; [`Self::post_octets_stream`] is for one
+    /// that is too large for that.
     pub async fn post_octets(&self, path: &str, body: Bytes, what: &str) -> anyhow::Result<Reply> {
         let request = Request::builder()
             .method("POST")
@@ -285,6 +300,85 @@ impl Docker {
             .context("read Docker response")?
             .to_bytes();
         let reply = Reply { status, body };
+        if !reply.status.is_success() {
+            return Err(anyhow!(
+                "{what} failed with [{}] {}",
+                reply.status.as_u16(),
+                reply.message()
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// [`Self::post_octets`] for a body that arrives in pieces: the engine
+    /// reads each as it comes, so a tar is never held whole. `length` is the sum
+    /// of the pieces, which the request announces.
+    ///
+    /// An engine that stops reading holds a write to it for good, and no timeout
+    /// covers a request that is still being sent. It is given up on after
+    /// `load_idle` in which a write waited and nothing was read. Neither the wait
+    /// for the next piece nor the engine's work after the last one counts.
+    pub async fn post_octets_stream(
+        &self,
+        path: &str,
+        length: u64,
+        pieces: impl futures_util::Stream<Item = anyhow::Result<Bytes>> + Send + 'static,
+        what: &str,
+    ) -> anyhow::Result<Reply> {
+        use futures_util::TryStreamExt;
+        let progress = Arc::new(EngineReads::default());
+        let body = http_body_util::StreamBody::new(
+            pieces
+                .map_ok(hyper::body::Frame::data)
+                .map_err(|error| std::io::Error::other(format!("{error:#}"))),
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{API}{path}"))
+            .header(HOST, "docker")
+            .header(CONTENT_TYPE, "application/x-tar")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(body)
+            .context("build Docker request")?;
+        let stream = Watched {
+            inner: self.connect().await?,
+            progress: progress.clone(),
+        };
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("HTTP handshake with the container engine")?;
+        drive_streaming(connection);
+        let idle = self.load_idle;
+        let sending = async {
+            let response = sender
+                .send_request(request)
+                .await
+                .context("send request to the container engine")?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .context("read Docker response")?
+                .to_bytes();
+            anyhow::Ok(Reply { status, body })
+        };
+        let watching = async {
+            let step = (idle / 4).max(Duration::from_millis(10));
+            while !progress.stalled(idle) {
+                crate::asyncrt::sleep(step).await;
+            }
+        };
+        let reply = crate::asyncrt::select! {
+            reply = sending => reply?,
+            () = watching => {
+                return Err(anyhow!(
+                    "{what}: the container engine read nothing for {}s of the image it was \
+                     sent, so the load was given up",
+                    idle.as_secs_f64()
+                ));
+            }
+        };
         if !reply.status.is_success() {
             return Err(anyhow!(
                 "{what} failed with [{}] {}",
@@ -346,6 +440,104 @@ fn drive(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>,
     });
 }
 
+/// [`drive`] for a request whose body streams.
+#[allow(clippy::disallowed_methods)]
+fn drive_streaming<B>(connection: hyper::client::conn::http1::Connection<TokioIo<Watched>, B>)
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+}
+
+/// What the engine takes of the bytes that are written to it.
+#[derive(Default)]
+struct EngineReads {
+    /// When the write that waits now began to wait, in the clock of the node
+    /// plus one; 0 when no write waits.
+    waiting_since_ms: std::sync::atomic::AtomicU64,
+}
+
+impl EngineReads {
+    fn stalled(&self, idle: Duration) -> bool {
+        let since = self
+            .waiting_since_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        since != 0
+            && (crate::asyncrt::mono_ms() + 1).saturating_sub(since) >= idle.as_millis() as u64
+    }
+
+    fn note(&self, waits: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !waits {
+            self.waiting_since_ms.store(0, SeqCst);
+        } else if self.waiting_since_ms.load(SeqCst) == 0 {
+            self.waiting_since_ms
+                .store(crate::asyncrt::mono_ms() + 1, SeqCst);
+        }
+    }
+}
+
+/// The connection to the engine, noting when a write waits for the engine to
+/// read. An engine that has read everything and unpacks it leaves none waiting.
+struct Watched {
+    inner: UnixStream,
+    progress: Arc<EngineReads>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes);
+        self.progress.note(written.is_pending());
+        written
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bytes);
+        self.progress.note(written.is_pending());
+        written
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Parse one frame header of Docker's multiplexed stream: one byte of
 /// stream id (1 stdout, 2 stderr), three reserved, four of big-endian
 /// length.
@@ -404,6 +596,85 @@ mod tests {
                 held.push(stream);
             }
         });
+    }
+
+    #[test]
+    fn an_engine_that_stops_reading_an_image_ends_its_load() {
+        use futures_util::StreamExt as _;
+        let runtime = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stuck.sock");
+        stuck_daemon(&runtime, &socket);
+        let docker = Docker::new(&socket).with_load_idle(Duration::from_millis(400));
+        // More than the sockets between the two hold.
+        let piece = Bytes::from(vec![0_u8; 1 << 20]);
+        let pieces = futures_util::stream::iter((0..256).map(move |_| Ok(piece.clone())));
+        let started = std::time::Instant::now();
+        let error = runtime
+            .block_on(docker.post_octets_stream(
+                "/images/load",
+                256 << 20,
+                pieces.boxed(),
+                "load image",
+            ))
+            .err()
+            .expect("the load ended");
+        assert!(error.to_string().contains("read nothing"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// An engine reads the whole tar first and unpacks it afterwards, which can
+    /// take longer than the idle time and is not idling.
+    #[test]
+    fn an_engine_that_unpacks_after_it_read_the_image_is_waited_for() {
+        use futures_util::StreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const PIECES: usize = 12;
+        let runtime = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("busy.sock");
+        let idle = Duration::from_millis(400);
+        let _guard = runtime.enter();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut left = PIECES << 20;
+            let mut buffer = vec![0_u8; 1 << 16];
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            while left > 0 {
+                left -= stream.read(&mut buffer).await.unwrap();
+            }
+            tokio::time::sleep(idle * 3).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let docker = Docker::new(&socket).with_load_idle(idle);
+        let piece = Bytes::from(vec![0_u8; 1 << 20]);
+        let pieces = futures_util::stream::iter((0..PIECES).map(move |_| Ok(piece.clone())));
+        let reply = runtime
+            .block_on(docker.post_octets_stream(
+                "/images/load",
+                (PIECES << 20) as u64,
+                pieces.boxed(),
+                "load image",
+            ))
+            .unwrap();
+        assert!(reply.status.is_success());
+    }
+
+    #[test]
+    fn a_wait_for_the_next_piece_is_not_the_engine_idling() {
+        let reads = EngineReads::default();
+        assert!(!reads.stalled(Duration::ZERO), "no write waits");
+        reads.note(true);
+        assert!(reads.stalled(Duration::ZERO));
+        reads.note(false);
+        assert!(!reads.stalled(Duration::ZERO), "the engine read");
     }
 
     #[test]

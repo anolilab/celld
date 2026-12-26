@@ -24,6 +24,23 @@ export default {
         return Response.json(failure(error));
       }
     }
+    // `abort-body` reads one piece of the answer, waits for the next, and aborts
+    // while it waits.
+    if (url.pathname === "/abort-body") {
+      const controller = new AbortController();
+      const started = Date.now();
+      try {
+        const response = await fetch(target, { signal: controller.signal });
+        const reader = response.body.getReader();
+        await reader.read();
+        const next = reader.read();
+        setTimeout(() => controller.abort(new Error("stop")), 50);
+        await next;
+        return Response.json({ ok: true });
+      } catch (error) {
+        return Response.json({ ...failure(error), ms: Date.now() - started });
+      }
+    }
     const started = Date.now();
     const elapsed = () => Date.now() - started;
     try {
