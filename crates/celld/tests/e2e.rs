@@ -99,6 +99,7 @@ mod e2e {
     pub mod stub_tables;
     pub mod telemetry_http;
     pub mod timer_lifecycle;
+    pub mod transaction_call;
     pub mod transaction_overlap;
     pub mod transaction_resume;
     pub mod transform_backpressure;
