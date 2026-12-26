@@ -9,6 +9,7 @@ mod e2e {
     pub mod boot_recovery_kill;
     pub mod boot_stack;
     pub mod burst_lease;
+    pub mod capture_workload;
     pub mod claim_provenance;
     pub mod client_streams;
     pub mod clone_registry;
@@ -22,6 +23,7 @@ mod e2e {
     pub mod d1_export;
     pub mod d1_local;
     pub mod damaged_cached_copy;
+    pub mod damaged_log;
     pub mod deploy_compat_flags;
     pub mod deploy_node_imports;
     pub mod deploy_sourcemap;
@@ -63,8 +65,10 @@ mod e2e {
     pub mod operator_token;
     pub mod ownership;
     pub mod pipe_and_timing;
+    pub mod private_names;
     pub mod process_hardening;
     pub mod queue_entries;
+    pub mod queue_refusal;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod reserved_keys;

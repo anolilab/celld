@@ -168,6 +168,8 @@ impl BackingStoreBudget {
 pub(super) struct HostStoreRefusal {
     /// The ceiling the bytes would have crossed, for the guest-facing message.
     pub(super) cap: usize,
+    /// The bytes the refused store would have held.
+    pub(super) requested: usize,
 }
 
 impl std::fmt::Display for HostStoreRefusal {
@@ -327,7 +329,10 @@ pub(super) fn host_store(
     let len = bytes.len();
     let retained = bytes.capacity();
     if !budget.try_reserve(retained) {
-        return Err(HostStoreRefusal { cap: budget.cap() });
+        return Err(HostStoreRefusal {
+            cap: budget.cap(),
+            requested: retained,
+        });
     }
     let pointer = bytes.as_mut_ptr();
     let charge = Box::new(HostCharge {

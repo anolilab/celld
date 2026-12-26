@@ -909,6 +909,15 @@ pub enum Event {
         /// neither waits nor makes its own next restart wait.
         backoff: bool,
     },
+    /// A capture of the cell's database was refused: its write-ahead log no
+    /// longer continues the position already captured, so any capture would
+    /// replace acknowledged rows with a state that holds less. The cell stops
+    /// acknowledging, stops, and restores from the bucket (and the node logs)
+    /// at its next activation, as it does when a proof fails.
+    CaptureRefused {
+        cell: CellId,
+        epoch: Epoch,
+    },
     Published {
         op: OpId,
         result: Result<(), Failure>,

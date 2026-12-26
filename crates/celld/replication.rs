@@ -116,6 +116,7 @@ impl std::fmt::Display for RetainedUnavailable {
 impl std::error::Error for RetainedUnavailable {}
 
 /// Outcome of a blocking replication wait on one cell db.
+#[derive(Debug)]
 pub enum SyncWait {
     /// The latest local commit is in the bucket.
     Durable,
