@@ -76,6 +76,49 @@ export class Cell extends DurableObject {
           await scheduler.wait(Number(q.get("ms") ?? 2000));
         });
         return new Response("block ok");
+      // What a script does to the harness's own calls after it is stopped:
+      // each of these is a loop in a field the harness reads.
+      case "sabotage": {
+        const how = q.get("how");
+        if (how === "discard") {
+          this.ctx._discard = () => {
+            for (;;) ;
+          };
+        } else if (how === "storage") {
+          Object.defineProperty(this.ctx, "storage", {
+            get() {
+              for (;;) ;
+            },
+          });
+        } else if (how === "arrays") {
+          // Only for the arrays of a transaction's layers, so that the
+          // neighbours, which share this realm, can still use arrays.
+          const layers = (array) =>
+            typeof array[0] === "object" && array[0] !== null && "rollbackPerformed" in array[0];
+          const iterate = Array.prototype[Symbol.iterator];
+          Array.prototype.at = function () {
+            for (;;) ;
+          };
+          Array.prototype[Symbol.iterator] = function () {
+            if (layers(this)) for (;;) ;
+            return iterate.call(this);
+          };
+        }
+        return new Response("set");
+      }
+      case "txover":
+        storage.transactionSync(() => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-transaction')");
+          if (q.get("how") === "state") {
+            Object.defineProperty(storage, "_activeSyncTransaction", {
+              get() {
+                for (;;) ;
+              },
+            });
+          }
+          overrun(mode);
+        });
+        return new Response("done");
       case "bcw":
         await this.ctx.blockConcurrencyWhile(async () => {
           await storage.get("k");

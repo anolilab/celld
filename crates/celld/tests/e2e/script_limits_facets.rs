@@ -5,7 +5,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::harness::Server;
 use super::script_limits::{ask, rows_of, wait_for_text};
@@ -267,4 +267,60 @@ async fn neighbours_work_through_twenty_overruns_a_second_apart() {
     for object in neighbours {
         assert_eq!(rows(&server, object, "").await, ["base"], "{object}");
     }
+}
+
+/// The cleanup after a stop is bounded and stays in the host's hands: a script
+/// that has made a field the harness reads into a loop cannot hold the isolate
+/// with it. The caller keeps the error of the limit, the object restarts with
+/// nothing half done, and the neighbours are served at once.
+async fn assert_cleanup_is_bounded(sabotage: &str) {
+    let server = start().await;
+    for object in ["n", "a"] {
+        let (status, _) = ask(&server, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+    let (status, _) = ask(&server, &format!("/do/a/sabotage?how={sabotage}&cpu=1")).await;
+    assert_eq!(status, 200);
+    let how = if sabotage == "state" {
+        "&how=state"
+    } else {
+        ""
+    };
+    let (status, body) = ask(&server, &format!("/do/a/txover?mode=cpu&cpu=1{how}")).await;
+    assert!(
+        status >= 500,
+        "the stopped script answered {status}: {body}"
+    );
+    assert!(
+        body.contains("CPU limit"),
+        "the stopped script answered {status}: {body}"
+    );
+    let stopped = Instant::now();
+    assert_eq!(rows(&server, "n", "&cpu=1").await, ["base"]);
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "the neighbour waited {:?}",
+        stopped.elapsed()
+    );
+    assert_eq!(rows(&server, "a", "&cpu=1").await, ["base"]);
+}
+
+#[tokio::test]
+async fn a_script_that_replaces_the_discard_of_its_object_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("discard").await;
+}
+
+#[tokio::test]
+async fn a_script_that_puts_a_loop_in_the_storage_of_its_object_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("storage").await;
+}
+
+#[tokio::test]
+async fn a_script_that_replaces_the_methods_of_arrays_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("arrays").await;
+}
+
+#[tokio::test]
+async fn a_script_that_puts_a_loop_in_a_field_of_its_transaction_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("state").await;
 }

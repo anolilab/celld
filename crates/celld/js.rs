@@ -2473,13 +2473,14 @@ impl WorkerIsolate {
         // still is over its line after one is the script's own state, and the
         // isolate is reset like any other whose script was stopped.
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if state.due_for_gc_nudge() {
-                reset_isolate(&self.runtime_state, &state, None);
+            if !state.due_for_gc_nudge() {
+                return None;
             }
-            return state
-                .reset
-                .load(Ordering::Relaxed)
-                .then(|| refusal_error(&state));
+            locker.low_memory_notification();
+            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                reset_isolate(&self.runtime_state, &state, None);
+                return Some(refusal_error(&state));
+            }
         }
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -2617,9 +2618,9 @@ fn isolate_is_reset(scope: &v8::Isolate) -> bool {
 /// The reason a Durable Object was restarted for, until its new instance opens.
 /// The events of the object that the restart ends are told it, in place of the
 /// text of a restart for a storage error: a reset isolate is not one.
-static RESTART_NOTES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+static RESTART_NOTES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, &'static str>> {
+fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
     RESTART_NOTES
         .get_or_init(Default::default)
         .lock()
@@ -3378,9 +3379,13 @@ fn take_execution_termination_in_context(
         .as_ref()
         .and_then(|termination| termination.limit);
     if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+        let error = termination
+            .as_ref()
+            .map(|termination| termination.error.clone())
+            .unwrap_or_default();
         match context {
-            Some(context) => end_cell_after_cpu_stop(scope, context, state),
-            None => end_cell_after_cpu_stop(scope, &current_context(), state),
+            Some(context) => end_cell_after_cpu_stop(scope, context, state, &error),
+            None => end_cell_after_cpu_stop(scope, &current_context(), state, &error),
         }
     }
     if let (Some(state), Some(heap)) = (
@@ -3446,17 +3451,59 @@ fn end_gates_and_puts(runtime_state: &ActorRuntimeState) {
     }
 }
 
-/// Ask the harness a question about the object of `cell`, in the isolate that
-/// is running: whether it answers true.
-fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> bool {
-    internal_function(scope, question)
+/// The longest the host lets one call into the harness run after a stop.
+const STOP_CLEANUP_BUDGET: Duration = Duration::from_millis(100);
+
+/// Run a call into the harness that the host makes when no event of the script
+/// is running, and answer what it gave, or `None` when it did not answer.
+///
+/// The cleanup after a stop is bounded and stays in the host's hands. The
+/// harness reads fields of objects that a script holds, and a script can make
+/// any of them a loop, so the call runs under a watch of its own: when it
+/// fires, or the call throws, the termination is cancelled and the host's own
+/// path takes over.
+pub(super) fn within_cleanup_budget<T>(
+    scope: &mut v8::PinScope,
+    call: impl FnOnce(&mut v8::PinScope) -> Option<T>,
+) -> Option<T> {
+    let runtime_state = actor_runtime_state(scope);
+    let watch = CpuWatchdog::start(
+        Some(STOP_CLEANUP_BUDGET),
+        Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
+        scope.thread_safe_handle(),
+        runtime_state.clone(),
+    );
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let answer = call(tc);
+    drop(watch);
+    let fired = runtime_state
+        .termination
+        .lock()
         .ok()
-        .and_then(|function| {
-            let cell = v8::String::new(scope, cell)?;
-            let recv = v8::undefined(scope).into();
-            function.call(scope, recv, &[cell.into()])
-        })
-        .is_some_and(|answer| answer.is_true())
+        .and_then(|mut termination| termination.take())
+        .is_some();
+    if fired || tc.is_execution_terminating() {
+        tc.cancel_terminate_execution();
+    }
+    if fired {
+        None
+    } else {
+        answer
+    }
+}
+
+/// Ask the harness a question about the object of `cell`, in the isolate that
+/// is running: whether it answers true, or `None` when it did not answer.
+fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> Option<bool> {
+    within_cleanup_budget(scope, |scope| {
+        let function = internal_function(scope, question).ok()?;
+        let cell = v8::String::new(scope, cell)?;
+        let recv = v8::undefined(scope).into();
+        function
+            .call(scope, recv, &[cell.into()])
+            .map(|answer| answer.is_true())
+    })
 }
 
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
@@ -3478,7 +3525,14 @@ fn end_cell_after_cpu_stop(
     scope: &mut v8::PinScope,
     context: &IoContext,
     runtime_state: &ActorRuntimeState,
+    limit_error: &str,
 ) {
+    // An object the host restarts is not the cause of the stop it is told for:
+    // its events that the restart ends say which limit it was.
+    let restart = |root: String, instance: u64| {
+        restart_notes().insert(root.clone(), limit_error.to_string());
+        crate::host_channels::report_runtime_broken(root, instance, true);
+    };
     let stopped = context.event_cell();
     if let Some(cell) = &stopped {
         runtime_state
@@ -3486,9 +3540,9 @@ fn end_cell_after_cpu_stop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(cell);
-        if !ask_harness_about(scope, "__discardAfterStop", cell) {
+        if ask_harness_about(scope, "__discardAfterStop", cell) != Some(true) {
             if let Some((root, instance)) = storage::reset_cell(cell) {
-                crate::host_channels::report_runtime_broken(root, instance, true);
+                restart(root, instance);
             }
         }
     }
@@ -3497,13 +3551,13 @@ fn end_cell_after_cpu_stop(
     // object, whose promise it resolved. No script runs now, so a transaction
     // that no asynchronous callback waits in has lost its owner.
     for open in storage::scopes_in_a_transaction() {
-        if ask_harness_about(scope, "__transactionWaits", &open) {
+        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
             continue;
         }
         if stopped.as_ref() == Some(&open) {
             storage::roll_back_open_transaction(&open);
         } else if let Some((root, instance)) = storage::reset_cell(&open) {
-            crate::host_channels::report_runtime_broken(root, instance, true);
+            restart(root, instance);
         }
     }
     finish_terminated_actor_event(scope, context);
@@ -3549,7 +3603,7 @@ fn reset_isolate(
     let culprit = culprit.map(|cell| storage::root_of(&cell));
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
-        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR);
+        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR.to_string());
         crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
@@ -7220,7 +7274,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
             entry
                 .scope
                 .as_deref()
-                .and_then(|cell| restart_notes().get(cell).copied())
+                .and_then(|cell| restart_notes().get(cell).cloned())
         })
         .flatten();
     let error = note.map_or_else(|| cancel_error(cause), |text| anyhow!(text));
