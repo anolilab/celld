@@ -127,6 +127,21 @@ pub fn mark_follows_rule() {
     hold().release();
 }
 
+static ENFORCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process enforces the writer rule (`CELLD_BIRTH_REGISTRY=on`): a
+/// first write that the registry does not cover by its bound fails. A `shadow`
+/// node follows the rule without enforcing it, so it can write an object the
+/// registry does not cover, and an `on` node must not trust `New` beside it.
+pub fn enforces_rule() -> bool {
+    ENFORCES.load(Ordering::SeqCst)
+}
+
+/// This process enforces the writer rule.
+pub fn mark_enforces_rule() {
+    ENFORCES.store(true, Ordering::SeqCst);
+}
+
 /// Whether this process is outside the writer rule, and so must close the gate.
 pub fn needs_gate_close() -> bool {
     !follows_rule()
@@ -415,7 +430,7 @@ pub async fn close_gate(store: &dyn ObjectStore, prefix: &str) -> anyhow::Result
         let closed = gate::close_gate(&read.value).map_err(|_| {
             anyhow::Error::new(GateRefused(
                 "this node is outside the birth registry's writer rule and shared packs exist: \
-                 refusing to start (set CELLD_BIRTH_REGISTRY and fleet durability)"
+                 refusing to start (set CELLD_BIRTH_REGISTRY to shadow or on, with fleet durability)"
                     .to_owned(),
             ))
         })?;

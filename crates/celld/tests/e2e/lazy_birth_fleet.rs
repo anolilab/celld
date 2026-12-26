@@ -31,7 +31,7 @@ use super::harness::{
 // the bucket through it, and its tally is the requests that each key got.
 #[path = "../../benches/support/mod.rs"]
 #[allow(clippy::pedantic)]
-mod support;
+pub(super) mod support;
 
 /// The binary under test. `LAZY_FLEET_CELLD` names another build, so a run can be
 /// compared with one of an older commit by the same harness.
@@ -1893,9 +1893,9 @@ async fn a_minted_id_costs_two_writes_and_no_read_once_the_fleet_sample_shows_th
             "no read of a record"
         );
         assert_eq!(
-            requests_on(&load, "LIST", "cells/"),
+            requests_on(&load, "LIST", "/ltx/"),
             0,
-            "no listing of a prefix"
+            "no listing of a cell's prefix (the registry's seed lists `cells/` by delimiter, once)"
         );
         assert!(records >= n, "a record for each agent: {records}");
         assert_eq!(markers, records, "a marker for each record");

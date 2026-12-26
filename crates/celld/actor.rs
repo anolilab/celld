@@ -270,6 +270,19 @@ async fn judged_refusal(
     }
 }
 
+/// Refuse to claim `cell` as new because its record is missing but `reason`
+/// says it existed: log it and hold the cell closed for the recheck interval.
+fn refuse_lost_record(bucket: &BucketOwnership, cell: &str, reason: &str) -> Failure {
+    eprintln!(
+        "celld ownership record lost: cells/{cell}/own.json is missing, but {reason}; \
+         refusing to claim {cell} as a new cell for {} s. See the ownership record repair \
+         in docs/guarantees.md.",
+        crate::ownership_store::LOST_RECORD_RECHECK_MS / 1_000
+    );
+    bucket.hold_lost_record(cell, crate::asyncrt::mono_ms());
+    Failure::Definite
+}
+
 /// What follows the takeover gate on a dead node for a cell of a tagged id that
 /// another session minted: close that session's header when it is the dead
 /// node's own and still open (B3), then judge the cell again, because the rules
@@ -466,6 +479,66 @@ impl Ownership {
                 .await
                 .map(Some);
         }
+        // `CELLD_BIRTH_REGISTRY=on`: the registry decides, and the listing below
+        // runs only as an audit of a `New` answer or when the registry cannot tell.
+        let mut audited = false;
+        if let Some(registry) = bucket.deciding_registry() {
+            use celld_logic::lost_record::{after_reread, decide, Answer, Decision, Packs};
+            let counters = &registry.counters;
+            // While a live node does not enforce the writer rule (`shadow`, or
+            // a binary that predates the lease field) the registry can miss a
+            // cell it wrote, so its answer is not asked for.
+            let answer = if registry.fleet_enforces() {
+                registry
+                    .lookup(&crate::registry_objects::key_of(cell))
+                    .await
+                    .answer
+            } else {
+                Answer::Unknown(celld_logic::lost_record::Doubt::GateClosed)
+            };
+            match decide(false, Some(answer), Packs::Absent, 0) {
+                Decision::ClaimNew if !registry.audit_due() => {
+                    counters.guard_decided.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                Decision::ClaimNew => {
+                    counters.guard_audits.fetch_add(1, Ordering::Relaxed);
+                    audited = true;
+                }
+                // The registry has seen the cell. A claim on another node can have
+                // written the record since the first read, so read it again.
+                Decision::Reread => {
+                    counters.guard_decided.fetch_add(1, Ordering::Relaxed);
+                    let reread = bucket
+                        .resolve_owner_form(cell, RecordReader::ClaimReread)
+                        .await
+                        .map_err(ownership_read_failed)?;
+                    return match after_reread(reread.is_some()) {
+                        // A record found here is judged as the one of the second
+                        // read after a listing is: it can be a birth-form record
+                        // that a session wrote late over a claim that was lost, and
+                        // a record that carries a claim is compared with its marker.
+                        Decision::Claim => match reread {
+                            Some((record, form)) => {
+                                judged_record(bucket, cell, record, form).await.map(Some)
+                            }
+                            None => Ok(None),
+                        },
+                        _ => {
+                            counters.guard_refused.fetch_add(1, Ordering::Relaxed);
+                            Err(refuse_lost_record(
+                                bucket,
+                                cell,
+                                "the birth registry knows the cell",
+                            ))
+                        }
+                    };
+                }
+                _ => {
+                    counters.guard_fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         // Asked beside the listing, so a new cell's first claim waits for
         // neither in turn. A registration is durable before its cell's first
         // LTX, but the directory sees another node's registration only once the
@@ -528,6 +601,19 @@ impl Ownership {
         if let Some((record, form)) = reread {
             return judged_record(bucket, cell, record, form).await.map(Some);
         }
+        // The audit found what the registry called new: it lost a key. Only LTX is
+        // a key that the registry should hold: a claim marker comes at a claim and
+        // the registration follows it by seconds, and may never come for a cell
+        // that never writes, so a marker alone is no error of the registry.
+        if celld_logic::claim_marker::registry_missed(audited, listing) {
+            bucket.record_registry_mismatch();
+            tracing::error!(
+                event = "registry_mismatch",
+                cell,
+                lost = true,
+                "the birth registry called a cell new while its LTX exists"
+            );
+        }
         // The listing decides. A directory that calls a cell new whose record
         // is lost beside its LTX is the gap that must stay empty before the
         // directory may replace the listing. Compared only here, because a
@@ -559,18 +645,15 @@ impl Ownership {
         // then advances one epoch, and a wake without a takeover can reuse a
         // stale local eviction snapshot, which skips the used-epoch check.
         let trace = if ltx {
-            "holds LTX under"
+            "the bucket holds LTX under"
         } else {
-            "holds a claim marker under"
+            "the bucket holds a claim marker under"
         };
-        eprintln!(
-            "celld ownership record lost: cells/{cell}/own.json is missing, but the bucket \
-             {trace} cells/{cell}/ltx/; refusing to claim {cell} as a new cell for \
-             {} s. See the ownership record repair in docs/guarantees.md.",
-            crate::ownership_store::LOST_RECORD_RECHECK_MS / 1_000
-        );
-        bucket.hold_lost_record(cell, crate::asyncrt::mono_ms());
-        Err(Failure::Definite)
+        Err(refuse_lost_record(
+            bucket,
+            cell,
+            &format!("{trace} cells/{cell}/ltx/"),
+        ))
     }
 
     async fn read_node_lease(&self, owner: &str) -> Result<Option<NodeLeaseRecord>, Failure> {

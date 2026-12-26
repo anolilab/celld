@@ -268,6 +268,10 @@ pub struct CapacityPeer {
     pub draining: bool,
     /// This node hosts no cells (`max_resident = 0`), so it can adopt none.
     pub ingress_only: bool,
+    /// This node enforces the birth registry's writer rule
+    /// (`CELLD_BIRTH_REGISTRY=on`). `false` from a `shadow` node, one with the
+    /// registry off and a peer that predates the field.
+    pub registry_enforced: bool,
     /// This node writes the claim marker at a first claim (`claim_marker` in its
     /// lease). The fleet may skip the checks that only the marker's absence made
     /// necessary while every live lease says so.
