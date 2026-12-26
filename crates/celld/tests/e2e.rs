@@ -81,6 +81,7 @@ mod e2e {
     pub mod r2_validation;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
+    pub mod refusal_backoff;
     pub mod request_response;
     pub mod reserved_keys;
     pub mod retire;

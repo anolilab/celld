@@ -193,6 +193,9 @@ impl State {
         let Some(record) = self.cells.get_mut(cell) else {
             return;
         };
+        if self.now_mono_ms.saturating_sub(record.last_refusal_mono_ms) >= REFUSAL_FORGET_MS {
+            record.refusals = 0;
+        }
         record.proven_position = Some(match record.proven_position {
             Some((proven_at, proven)) if proven_at == epoch => (epoch, proven.max(position)),
             _ => (epoch, position),

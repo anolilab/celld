@@ -924,6 +924,7 @@ pub enum Event {
     CaptureRefused {
         cell: CellId,
         epoch: Epoch,
+        now_mono_ms: u64,
     },
     Published {
         op: OpId,
@@ -1025,6 +1026,9 @@ pub enum RequestError {
     /// A local write ran but its durability could not be proven, so the
     /// response must fail rather than falsely acknowledge the write.
     DurabilityUnproven,
+    /// The cell's capture was refused moments ago, and the cell waits before
+    /// it is restored again. The request never ran.
+    CaptureRefused,
 }
 
 /// A successful local eviction request. A later request can reactivate the cell.
