@@ -9102,7 +9102,7 @@ class __QueueCell {
   _matchingLease(body) {
     if (typeof body.leaseId !== "string" || !Array.isArray(body.leases)) return null;
     const matchQuery =
-      `SELECT seq, id, attempts, visible_at, lease_generation, purge_on_settle
+      `SELECT seq, id, attempts, lease_generation, purge_on_settle
          FROM ${__QUEUE_MESSAGES}
         WHERE lease_id = ?
         ORDER BY seq`;
@@ -9152,16 +9152,14 @@ class __QueueCell {
 
   // A batch the consumer isolate could not take never ran a line of the
   // handler, so the delivery attempt is not the consumer's to spend. The policy
-  // decides between two outcomes, and the decision is stored with the rows:
+  // decides between two outcomes:
   //
   //   release: clear the lease and make the rows visible after a backoff, so a
-  //     full isolate is not dispatched to in a loop and the rows land behind
-  //     whatever is already waiting;
-  //   charge: spend the attempt. The lease is ended now and the rows are held
-  //     back by the backoff, so the expiry that `_leaseBatch` already runs for
-  //     a lease that ran out spends the attempt, applies the retry delay or
-  //     moves the message to its dead-letter queue. That is what ends a batch
-  //     that can never fit, or a squeeze that outlasts the free releases.
+  //     full isolate is not dispatched to in a loop;
+  //   charge: spend the attempt, as a settlement that retries the whole batch
+  //     after that backoff does. The lease must end here: a row that keeps an
+  //     expired lease and a later visibility arms the alarm for now, every
+  //     time, until the backoff is over.
   //
   // The fence is the settlement's own, so a report that lost a race with a new
   // lease clears nothing. A settlement clears the streak, so refusals that
@@ -9172,45 +9170,57 @@ class __QueueCell {
     const now = Date.now();
     const kind = body.kind === "pressure" ? "pressure" : "budget";
     const refusal = this._refusalPolicy(now, kind, body.unfittable === true);
+    const consumer = __cell.queueConsumers?.[this.queue];
+    const charge = refusal.action === "charge" && consumer !== undefined;
     const sql = this._open();
     this.ctx.storage.transactionSync(() => {
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (refusal.action === "charge") {
-          sql.exec(
-            `UPDATE ${__QUEUE_MESSAGES}
-                SET leased_until = ?, visible_at = ?
-              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
-            now,
-            Math.max(row.visible_at, now + refusal.delayMs),
-            row.seq,
-            body.leaseId,
-            row.lease_generation,
-          );
-        } else {
-          sql.exec(
-            `UPDATE ${__QUEUE_MESSAGES}
-                SET lease_id = NULL, leased_until = NULL, visible_at = ?
-              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
-            now + refusal.delayMs,
-            row.seq,
-            body.leaseId,
-            row.lease_generation,
-          );
-        }
-      }
-      // With the rows in one transaction: a stop before it commits leaves the
-      // lease to expire as before, so no attempt is spent twice.
       this._setMeta("refusal_count", refusal.count);
       this._setMeta("refusal_kind", refusal.kind);
       this._setMeta("refusal_started_at", refusal.startedAt);
-      this._setMeta("refusal_at", now);
+      this._setMeta("refusal_at", refusal.at);
+      if (charge) return;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        // A purge marked the row while it was leased. No alarm is armed for
+        // such a row without a lease, so it goes now.
+        if (row.purge_on_settle !== 0) {
+          sql.exec(
+            `DELETE FROM ${__QUEUE_MESSAGES}
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+          continue;
+        }
+        sql.exec(
+          `UPDATE ${__QUEUE_MESSAGES}
+              SET lease_id = NULL, leased_until = NULL, visible_at = ?
+            WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+          now + refusal.delayMs,
+          row.seq,
+          body.leaseId,
+          row.lease_generation,
+        );
+      }
     });
-    await this._rearm(now);
-    return refusal.action;
+    if (!charge) {
+      await this._rearm(now);
+      return "release";
+    }
+    const delaySeconds = Math.max(
+      Math.ceil(refusal.delayMs / 1000),
+      consumer.retryDelaySeconds ?? 0,
+    );
+    const settled = await this._settle({
+      leaseId: body.leaseId,
+      leases: body.leases,
+      retryBatch: { retry: true, delaySeconds },
+    }, true);
+    return settled ? "charge" : null;
   }
 
-  async _settle(body) {
+  async _settle(body, refused = false) {
     const rows = this._matchingLease(body);
     if (rows === null) return false;
     const consumer = __cell.queueConsumers?.[this.queue];
@@ -9300,7 +9310,7 @@ class __QueueCell {
     });
     // A consumer ran, so whatever refused the isolate is over: the next refusal
     // starts free instead of resuming the old streak.
-    if (this._meta("refusal_count") !== undefined) {
+    if (!refused && this._meta("refusal_count") !== undefined) {
       this._setMeta("refusal_count", null);
       this._setMeta("refusal_kind", null);
       this._setMeta("refusal_started_at", null);

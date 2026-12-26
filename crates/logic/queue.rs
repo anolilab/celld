@@ -159,8 +159,9 @@ pub const REFUSAL_MAX_DELAY_MS: Ms = 300_000;
 /// a sustained squeeze would never reach the charge bound.
 pub const REFUSAL_RESET_MS: Ms = REFUSAL_MAX_DELAY_MS + 60_000;
 
-/// Free releases allowed per streak before each further refusal spends a
-/// delivery attempt.
+/// Free releases allowed per streak of [`RefusalKind::Budget`] before each
+/// further refusal spends a delivery attempt. A [`RefusalKind::Pressure`]
+/// refusal never spends one.
 ///
 /// Six is enough for a batch to ride out a collection, a burst that fills one
 /// isolate, or a caller that frees its buffers between two alarms. Past that
@@ -236,11 +237,11 @@ pub struct Refusal {
 ///
 /// - a batch whose bodies cannot fit an empty isolate (`unfittable`) never
 ///   becomes deliverable, so it is charged at once;
-/// - after [`REFUSAL_FREE_LIMIT`] consecutive free releases, or
-///   [`REFUSAL_FREE_WINDOW_MS`] after the streak began, each further refusal
-///   is charged. A message then spends `max_retries` and reaches its
-///   dead-letter queue, which is what a queue is for, instead of cycling
-///   until retention deletes it;
+/// - a batch that does not fit an isolate which holds other memory is charged
+///   after [`REFUSAL_FREE_LIMIT`] consecutive free releases, or
+///   [`REFUSAL_FREE_WINDOW_MS`] after the streak began. A message then spends
+///   `max_retries` and reaches its dead-letter queue, which is what a queue is
+///   for, instead of cycling until retention deletes it;
 /// - a success resets the streak (the cell clears it on settlement), so
 ///   intermittent refusals never ratchet a healthy queue into charging.
 ///
@@ -285,34 +286,51 @@ fn refuse_batch_with(
                 && (now.saturating_sub(prior.started_at) < free_window_ms.max(1)
                     || now.saturating_sub(prior.at) < REFUSAL_RESET_MS)
     );
-    let (count, started_at) = match prior {
-        Some(prior) if continued => (prior.count.saturating_add(1), prior.started_at),
-        _ => (1, now),
+    let (count, started_at, at) = match prior {
+        // A queue leases many batches in one alarm, and a full node refuses
+        // them all in the same instant. That is one refusal of the ladder, not
+        // one per batch: the streak moves on only once its last delay is over.
+        Some(prior)
+            if continued
+                && now >= prior.at
+                && now < prior.at.saturating_add(refusal_delay_ms(prior.count, kind)) =>
+        {
+            (prior.count, prior.started_at, prior.at)
+        }
+        Some(prior) if continued => (prior.count.saturating_add(1), prior.started_at, now),
+        _ => (1, now, now),
     };
-    let base = match kind {
-        RefusalKind::Budget => REFUSAL_BASE_DELAY_MS,
-        RefusalKind::Pressure => REFUSAL_PRESSURE_BASE_DELAY_MS,
+    let delay_ms = refusal_delay_ms(count, kind);
+    // A node without a slot says nothing about the batch, so it never costs an
+    // attempt: the batch waits, and retention is its bound.
+    let lasted = kind == RefusalKind::Budget
+        && (count > free_limit || now.saturating_sub(started_at) >= free_window_ms);
+    let action = if unfittable || lasted {
+        RefusalAction::ChargeFailure
+    } else {
+        RefusalAction::Release
     };
-    let doublings = u32::from(count.saturating_sub(1)).min(16);
-    let delay_ms = base
-        .saturating_mul(1i64 << doublings)
-        .min(REFUSAL_MAX_DELAY_MS);
-    let action =
-        if unfittable || count > free_limit || now.saturating_sub(started_at) >= free_window_ms {
-            RefusalAction::ChargeFailure
-        } else {
-            RefusalAction::Release
-        };
     Refusal {
         streak: RefusalStreak {
             count,
             kind,
             started_at,
-            at: now,
+            at,
         },
         delay_ms,
         action,
     }
+}
+
+/// The delay after the `count`th refusal in a row.
+fn refusal_delay_ms(count: u16, kind: RefusalKind) -> Ms {
+    let base = match kind {
+        RefusalKind::Budget => REFUSAL_BASE_DELAY_MS,
+        RefusalKind::Pressure => REFUSAL_PRESSURE_BASE_DELAY_MS,
+    };
+    let doublings = u32::from(count.saturating_sub(1)).min(16);
+    base.saturating_mul(1i64 << doublings)
+        .min(REFUSAL_MAX_DELAY_MS)
 }
 
 /// The fixed lifetime of one persisted Queue lease.
@@ -584,9 +602,11 @@ mod tests {
     fn consecutive_refusals_double_to_the_ceiling() {
         let mut streak = None;
         let mut delays = Vec::new();
-        for step in 0..12 {
-            let refusal = refuse_batch(NOW + step, RefusalKind::Budget, false, streak);
+        let mut now = NOW;
+        for _ in 0..12 {
+            let refusal = refuse_batch(now, RefusalKind::Budget, false, streak);
             delays.push(refusal.delay_ms);
+            now += refusal.delay_ms;
             streak = Some(refusal.streak);
         }
         assert_eq!(&delays[..6], &[1_000, 2_000, 4_000, 8_000, 16_000, 32_000]);
@@ -625,13 +645,39 @@ mod tests {
     #[test]
     fn a_long_streak_charges_the_attempt() {
         let at_limit = refuse_batch(
-            NOW + 100,
+            NOW + 32_000,
             RefusalKind::Budget,
             false,
             Some(budget(REFUSAL_FREE_LIMIT, NOW, NOW)),
         );
         assert_eq!(at_limit.streak.count, REFUSAL_FREE_LIMIT + 1);
         assert_eq!(at_limit.action, RefusalAction::ChargeFailure);
+    }
+
+    /// Many batches refused in one instant are one refusal: none of them is
+    /// charged for the others.
+    #[test]
+    fn batches_refused_together_count_once() {
+        let mut streak = None;
+        for step in 0..250 {
+            let refusal = refuse_batch(NOW + step, RefusalKind::Budget, false, streak);
+            assert_eq!(refusal.action, RefusalAction::Release);
+            assert_eq!(refusal.delay_ms, REFUSAL_BASE_DELAY_MS);
+            streak = Some(refusal.streak);
+        }
+    }
+
+    /// A node without a slot never costs an attempt, however long it lasts.
+    #[test]
+    fn pressure_is_never_charged() {
+        let mut streak = None;
+        let mut now = NOW;
+        for _ in 0..50 {
+            let refusal = refuse_batch(now, RefusalKind::Pressure, false, streak);
+            assert_eq!(refusal.action, RefusalAction::Release);
+            now += refusal.delay_ms;
+            streak = Some(refusal.streak);
+        }
     }
 
     /// ...and by elapsed time, so sparse refusals cannot stay free for a day.
@@ -641,7 +687,7 @@ mod tests {
             NOW + REFUSAL_FREE_WINDOW_MS,
             RefusalKind::Budget,
             false,
-            Some(budget(2, NOW, NOW + REFUSAL_FREE_WINDOW_MS - 1_000)),
+            Some(budget(2, NOW, NOW + REFUSAL_FREE_WINDOW_MS - 2_000)),
         );
         assert_eq!(refusal.streak.count, 3);
         assert_eq!(refusal.action, RefusalAction::ChargeFailure);

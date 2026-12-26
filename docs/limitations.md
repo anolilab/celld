@@ -269,10 +269,12 @@ and its value.
   or that finds no stateless slot to run in, is refused before the handler runs.
   That is not a delivery, so the broker releases the lease without spending an
   attempt and offers the batch again after a delay that doubles from one second
-  (five seconds when the node had no slot) up to five minutes. The free
-  releases stop after six refusals in a row, or one minute after the first:
-  each further refusal spends an attempt, so a batch that never fits reaches
-  `max_retries` and its dead-letter queue instead of waiting for retention. A
+  (five seconds when the node had no slot) up to five minutes. Batches refused
+  within one delay count as one refusal. A batch that found no slot never
+  spends an attempt: it waits until there is one, or until retention ends it.
+  For a batch that does not fit, the free releases stop after six refusals in a
+  row, or one minute after the first: each further refusal spends an attempt,
+  so a batch that never fits reaches `max_retries` and its dead-letter queue. A
   batch whose bodies exceed the whole budget spends the attempt at once. A
   handler that throws, `retry()` and a lease that expires unsettled still spend
   an attempt, and a delivery that runs clears the count.

@@ -63,10 +63,9 @@ adds no exponential backoff to a retry. Compute the delay from
 A batch that the consumer isolate cannot hold, because its message bodies exceed
 the isolate's `ArrayBuffer` budget or no stateless slot is free, is refused
 before the handler runs. That is not a delivery: celld releases the lease
-without spending an attempt, so `message.attempts` counts only deliveries the
-consumer ran, and offers the batch again after a growing delay. The release is
-bounded, and the
-[isolate memory limits](../limitations.md#isolate-memory) give the bound.
+without spending an attempt and offers the batch again after a growing delay.
+A batch that keeps not fitting does spend attempts in the end; the
+[isolate memory limits](../limitations.md#isolate-memory) say when.
 
 ## Differences from Cloudflare
 

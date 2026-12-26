@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // A Worker whose Queue consumer a full isolate can refuse.
 //
 // `/fill` keeps ArrayBuffer memory in module scope, so it outlives the request
@@ -29,6 +30,12 @@ export default {
       });
     }
     if (batch.queue === "retry-src") throw new Error("retry-src fails on purpose");
+    // A burst message names how long its consumer holds a request, so a test
+    // can keep a node's slots busy.
+    if (batch.queue === "burst-src") {
+      const hold = Number(String(batch.messages[0].body).replace("hold:", "")) || 0;
+      await new Promise((resolve) => setTimeout(resolve, hold));
+    }
     batch.ackAll();
   },
 
@@ -52,10 +59,17 @@ export default {
       case "/held":
         return Response.json({ bytes: held.reduce((sum, buffer) => sum + buffer.byteLength, 0) });
       case "/send": {
-        const binding = url.searchParams.get("queue") === "retry-src" ? env.Q_RETRY : env.Q_SRC;
-        const body = "x".repeat(Number(url.searchParams.get("size") ?? "16"));
-        for (let i = 0; i < Number(url.searchParams.get("n") ?? "1"); i++) {
-          await binding.send(body, { contentType: "text" });
+        const queue = url.searchParams.get("queue");
+        const binding = queue === "retry-src" ? env.Q_RETRY : queue === "burst-src" ? env.Q_BURST : env.Q_SRC;
+        const body = url.searchParams.get("text") ?? "x".repeat(Number(url.searchParams.get("size") ?? "16"));
+        // Eight at a time: one commit for each message is slow on a busy
+        // machine, and all of them at once do not fit a filled isolate.
+        let left = Number(url.searchParams.get("n") ?? "1");
+        for (; left > 0; left -= 8) {
+          await Promise.all(
+            Array.from({ length: Math.min(left, 8) }, () =>
+              binding.send(body, { contentType: "text" })),
+          );
         }
         return Response.json({ sent: true });
       }
@@ -66,6 +80,7 @@ export default {
           source: (await env.Q_SRC.metrics()).backlogCount,
           deadLetter: (await env.Q_DST.metrics()).backlogCount,
           retryDeadLetter: (await env.Q_RETRY_DST.metrics()).backlogCount,
+          burstDeadLetter: (await env.Q_BURST_DST.metrics()).backlogCount,
         });
       default:
         return new Response("not found", { status: 404 });

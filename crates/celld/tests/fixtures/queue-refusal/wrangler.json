@@ -5,10 +5,30 @@
   "no_bundle": true,
   "queues": {
     "producers": [
-      { "binding": "Q_SRC", "queue": "refuse-src" },
-      { "binding": "Q_DST", "queue": "refuse-dst" },
-      { "binding": "Q_RETRY", "queue": "retry-src" },
-      { "binding": "Q_RETRY_DST", "queue": "retry-dst" }
+      {
+        "binding": "Q_SRC",
+        "queue": "refuse-src"
+      },
+      {
+        "binding": "Q_DST",
+        "queue": "refuse-dst"
+      },
+      {
+        "binding": "Q_RETRY",
+        "queue": "retry-src"
+      },
+      {
+        "binding": "Q_RETRY_DST",
+        "queue": "retry-dst"
+      },
+      {
+        "binding": "Q_BURST",
+        "queue": "burst-src"
+      },
+      {
+        "binding": "Q_BURST_DST",
+        "queue": "burst-dst"
+      }
     ],
     "consumers": [
       {
@@ -26,6 +46,14 @@
         "max_retries": 1,
         "retry_delay": 0,
         "dead_letter_queue": "retry-dst"
+      },
+      {
+        "queue": "burst-src",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 0,
+        "retry_delay": 0,
+        "dead_letter_queue": "burst-dst"
       }
     ]
   }
