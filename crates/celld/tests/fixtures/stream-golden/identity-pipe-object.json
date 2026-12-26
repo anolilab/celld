@@ -1,0 +1,16 @@
+{
+  "log": [
+    "cancel:This WritableStream only supports writing byte types."
+  ],
+  "out": [
+    2
+  ],
+  "read": {
+    "message": "This WritableStream only supports writing byte types.",
+    "name": "TypeError"
+  },
+  "result": {
+    "message": "This WritableStream only supports writing byte types.",
+    "name": "TypeError"
+  }
+}

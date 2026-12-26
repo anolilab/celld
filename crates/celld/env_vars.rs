@@ -252,8 +252,8 @@ pub fn validate() -> anyhow::Result<()> {
         // fetch, entrypoint RPC); Durable Object, queue, email, tail,
         // WebSocket message and alarm events keep `CELLD_HANDLER_BUDGET_S`.
         "CELLD_BACKGROUND_BUDGET_S",
+        "CELLD_CRON_REFRESH_S",
         "CELLD_DEPLOY_POLL_S",
-        "CELLD_FETCH_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
         "CELLD_IDLE_EVICT_S",
         "CELLD_LOG_PIPELINE",
@@ -281,6 +281,9 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LAZY_BIRTH_PROOF_WAIT_MS",
     ] {
         positive::<u64>(name)?;
+    }
+    for name in ["CELLD_FETCH_TIMEOUT_S", "CELLD_FETCH_BODY_IDLE_S"] {
+        timeout_seconds(name, 1)?;
     }
     // Lifetimes are multiplied (the registry's seed waits two of them), so one that
     // cannot be is not accepted.
@@ -509,4 +512,17 @@ where
     T::Err: std::fmt::Display,
 {
     Ok(positive(name)?.unwrap_or(default))
+}
+
+/// The longest a timeout knob may be: a day. A larger bound would, in effect,
+/// turn off what the knob is for.
+const MAX_TIMEOUT_S: u64 = 86_400;
+
+/// A timeout in seconds, greater than zero and at most a day.
+pub fn timeout_seconds(name: &str, default: u64) -> anyhow::Result<u64> {
+    let seconds = positive_or(name, default)?;
+    if seconds > MAX_TIMEOUT_S {
+        bail!("{name}={seconds} is more than {MAX_TIMEOUT_S} seconds, a day");
+    }
+    Ok(seconds)
 }

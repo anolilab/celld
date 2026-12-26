@@ -1,0 +1,10 @@
+{
+  "name": "redirect-target",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "OBJECT", "class_name": "Mover" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mover"] }]
+}

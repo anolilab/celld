@@ -334,6 +334,13 @@ pub struct Compat {
     /// celld has no outbound HTTP cache, so it is a no-op; any other mode
     /// throws.
     pub cache_option: bool,
+    /// `fetch_redirect_error` (default on for dates >= 2026-12-22, off with
+    /// `no_fetch_redirect_error`): a `Request` accepts `redirect: "error"`, and
+    /// a fetch that is redirected under it rejects with a `TypeError`.
+    pub fetch_redirect_error: bool,
+    /// `fetch_invalid_response_type_error`: a response head that is not HTTP
+    /// rejects a `fetch()` with a `TypeError`, not an `Error`.
+    pub fetch_invalid_response_type_error: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

@@ -2657,12 +2657,24 @@ impl Db {
         if wal_commit > 0 {
             commit = wal_commit;
         }
-        let wal_offset = rd.offset();
-        let sz = if max_offset > 0 {
+        let mut wal_offset = rd.offset();
+        let mut sz = if max_offset > 0 {
             max_offset - wal_offset
         } else {
             0
         };
+        let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+        if sz < 0 {
+            // Frames that no commit follows lie beyond the last commit: a
+            // transaction spilled into the log and rolled back. The position
+            // is the last committed frame, as when the log ends in a commit.
+            wal_offset = max_offset - frame_size;
+            sz = frame_size;
+        }
+        if wal_offset == 0 {
+            // A log with a header and no frame starts at its header.
+            wal_offset = WAL_HEADER_SIZE as i64;
+        }
         let (salt1, salt2) = rd.salt();
 
         let pages = self.collect_snapshot_pages(&wal, &page_map, commit)?;
