@@ -1064,10 +1064,9 @@ impl CronArmer {
             return;
         }
         let owns_the_pointer = || async {
-            match celld::fleet::current_cron_cell(&bucket).await {
-                Ok(current) => Ok(current.as_deref() == Some(own.as_str())),
-                Err(error) => Err(error),
-            }
+            celld::fleet::current_cron_cell(&bucket)
+                .await
+                .map(|current| current.as_deref() == Some(own.as_str()))
         };
         match owns_the_pointer().await {
             Ok(true) => {}
