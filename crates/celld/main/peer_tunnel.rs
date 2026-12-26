@@ -254,26 +254,31 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                         .map(|value| (name.as_str().to_string(), value.to_string()))
                 })
                 .collect();
-            // Streaming by construction: the inner body is handed to the
-            // isolate as a stream whatever its size, bounded the way the
-            // enveloped path bounded its frame.
-            let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
-            let chunks: HttpChunkStream = Box::pin(
-                http_body_util::BodyStream::new(limited)
-                    .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
-                    .map_ok(|data: Bytes| data.to_vec())
-                    .map_err(|error| error.to_string()),
-            );
-            let stream_id = match celld::js::register_body_stream(chunks) {
-                Ok(stream_id) => stream_id,
-                Err(error) => {
-                    return Ok(peer_response(response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("request body stream: {error}"),
-                    )));
+            // A call without a body has none to stream: the Worker that passes it
+            // on sends a length of zero, not a chunked body.
+            let body = if hyper::body::Body::is_end_stream(&body) {
+                celld::js::RequestBody::Bytes(Bytes::new())
+            } else {
+                // Streaming by construction: the inner body is handed to the
+                // isolate as a stream whatever its size, bounded the way the
+                // enveloped path bounded its frame.
+                let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
+                let chunks: HttpChunkStream = Box::pin(
+                    http_body_util::BodyStream::new(limited)
+                        .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
+                        .map_ok(|data: Bytes| data.to_vec())
+                        .map_err(|error| error.to_string()),
+                );
+                match celld::js::register_body_stream(chunks) {
+                    Ok(stream_id) => celld::js::RequestBody::Stream(stream_id),
+                    Err(error) => {
+                        return Ok(peer_response(response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("request body stream: {error}"),
+                        )));
+                    }
                 }
             };
-            let body = celld::js::RequestBody::Stream(stream_id);
             let fetch = ForwardedFetch {
                 name: control.name,
                 url: parts.uri.to_string(),

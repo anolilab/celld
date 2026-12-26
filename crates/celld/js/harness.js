@@ -82,6 +82,11 @@ const __wsetAdd = (set, value) => {
   return set;
 };
 const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
+// The host that a request to a container port names, which only the harness
+// sets: the `Host` a script gives an outbound request is not sent. A request
+// copied from one that has an entry has it too, so a Worker that wraps `fetch`
+// and clones what it is given still reaches the container's own virtual host.
+const __containerHosts = new WeakMap();
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -622,6 +627,8 @@ globalThis.Request = class Request {
       : suppliedSignal
         ? this.signal
         : (prior ? prior._signalForSubrequests : null);
+    const containerHost = prior ? __weakGet(__containerHosts, prior) : undefined;
+    if (containerHost !== undefined) __weakSet(__containerHosts, this, containerHost);
   }
   get headers() {
     if (this._headers === null) {
@@ -972,9 +979,6 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
-// The host that a request to a container port names, which only the harness sets:
-// the `Host` a script gives an outbound request is not sent.
-const __containerHosts = new WeakMap();
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -1009,7 +1013,7 @@ globalThis.fetch = async (input, init) => {
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
       expectedLength,
-      __weakGet(__containerHosts, input),
+      __weakGet(__containerHosts, req),
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody

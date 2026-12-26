@@ -64,6 +64,25 @@ export class Runner extends DurableObject {
           });
           return await response.text();
         });
+      // The same, with a `fetch` that copies the request it is given, as a
+      // Worker's wrapper may.
+      case "/port-fetch-wrapped":
+        return run(async () => {
+          if (!container.running) {
+            container.start();
+            await (await container.exec(["hello"])).output();
+          }
+          const original = globalThis.fetch;
+          globalThis.fetch = (input, init) =>
+            original(input instanceof Request ? new Request(input.clone()) : input, init);
+          try {
+            const port = container.getTcpPort(Number(url.searchParams.get("port")));
+            const response = await port.fetch("http://virtual-host.test/hello");
+            return await response.text();
+          } finally {
+            globalThis.fetch = original;
+          }
+        });
       // A destroy() the engine refuses.
       case "/destroy-refused":
         return run(async () => {

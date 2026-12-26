@@ -160,6 +160,12 @@ async fn a_request_to_a_container_port_carries_the_authority_the_worker_gave() {
     engine.set_container_ip("127.0.0.1");
     engine.expose_ports(&[&format!("{port}/tcp")]);
     let server = server(&engine).await;
-    let out: Value = server.get_json(&format!("/port-fetch?port={port}")).await;
-    assert_eq!(out, json!({ "ok": "host=virtual-host.test" }), "{out}");
+    for route in ["port-fetch", "port-fetch-wrapped"] {
+        let out: Value = server.get_json(&format!("/{route}?port={port}")).await;
+        assert_eq!(
+            out,
+            json!({ "ok": "host=virtual-host.test" }),
+            "{route}: {out}"
+        );
+    }
 }
