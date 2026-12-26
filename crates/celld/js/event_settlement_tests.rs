@@ -435,7 +435,6 @@ fn the_timers_that_ended_events_leave_stay_bounded() {
     on_engine_thread(|| {
         let mut worker = load(MANY_TIMERS, "many-timers");
         worker.call_internal_for_test("__setOrphanCaps", &[16.0, 1_000_000.0]);
-        let table_before = timer_cancels().lock().unwrap().len();
         let mut elapsed = Vec::new();
         for batch in 0..10u128 {
             let began = Instant::now();
@@ -454,10 +453,12 @@ fn the_timers_that_ended_events_leave_stay_bounded() {
         }
         let orphaned = waiting_timers(&mut worker);
         assert!(orphaned <= 16, "{orphaned} timers wait; the cell keeps 16");
-        let table_after = timer_cancels().lock().unwrap().len();
+        // The table is shared with every test of this process, so only what
+        // this isolate's timers hold is the bound's business.
+        let held = worker.live_timer_cancels_for_test();
         assert!(
-            table_after <= table_before + 16 + 300,
-            "the cancel table grew from {table_before} to {table_after}"
+            held <= 16,
+            "the isolate holds {held} entries of the cancel table for 16 waiting timers"
         );
         assert_eq!(
             worker.rehomed_timer_ops_for_test(),
