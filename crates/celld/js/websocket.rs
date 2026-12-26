@@ -7,6 +7,7 @@
 //! connects the two — JS holds an id, and this module knows what that id
 //! is attached to. Frames emitted inside an output-gate region are held
 //! until the gate opens, which is why emitting is not simply a send.
+use super::v8_strings::return_string;
 use super::*;
 pub use crate::ws_registry::*;
 
@@ -983,7 +984,7 @@ pub(super) fn op_ws_list(
         })
         .collect::<Vec<_>>();
     let json = serde_json::to_string(&rows).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    return_string(scope, &mut rv, &json);
 }
 pub(super) fn op_ws_attachment_set(
     scope: &mut v8::PinScope,
@@ -1044,7 +1045,7 @@ pub(super) fn op_ws_auto_response_get(
         Some((request, response)) => serde_json::to_string(&[request, response]).unwrap(),
         None => "null".to_string(),
     };
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    return_string(scope, &mut rv, &json);
 }
 pub(super) fn op_ws_auto_response_ts(
     scope: &mut v8::PinScope,

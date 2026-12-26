@@ -126,6 +126,28 @@ struct State {
     exposed_ports: Vec<String>,
     /// The ports, by image name, of an image that exposes its own.
     image_ports: std::collections::HashMap<String, Vec<String>>,
+    /// The address every container reports on its network, in place of one
+    /// nothing answers on.
+    container_ip: Option<String>,
+}
+
+impl State {
+    /// The bindings of the exposed ports, each under its own number, where a
+    /// server of the test answers for the container: macOS reaches a container
+    /// through these, and Linux through its address.
+    fn published_ports(&self) -> Value {
+        let Some(ip) = &self.container_ip else {
+            return json!({});
+        };
+        self.exposed_ports
+            .iter()
+            .map(|port| {
+                let number = port.split('/').next().unwrap_or_default();
+                (port.clone(), json!([{ "HostIp": ip, "HostPort": number }]))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
 }
 
 pub struct FakeEngine {
@@ -215,6 +237,12 @@ esac
                 (tagged == id).then(|| reference.to_string())
             })
             .unwrap_or_else(|| panic!("no image was tagged for {dockerfile}: {log}"))
+    }
+
+    /// Make every container report this address and publish its exposed ports
+    /// there, so a request to one of them reaches a server of the test.
+    pub fn set_container_ip(&self, ip: &str) {
+        self.state.lock().unwrap().container_ip = Some(ip.to_string());
     }
 
     /// Make every image inspect report these exposed ports, as `8080/tcp`.
@@ -741,8 +769,8 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
                         "Config": { "Labels": container.labels },
                         "State": { "Running": container.running },
                         "NetworkSettings": {
-                            "Networks": { "celld": { "IPAddress": "172.30.0.2" } },
-                            "Ports": {},
+                            "Networks": { "celld": { "IPAddress": guard.container_ip.as_deref().unwrap_or("172.30.0.2") } },
+                            "Ports": guard.published_ports(),
                         },
                     }),
                 ),

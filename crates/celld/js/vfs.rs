@@ -4,6 +4,7 @@
 //! The request's in-memory filesystem: the writable `/tmp` that `node:fs`
 //! reads and writes, and the ops behind it. The `/bundle` projection is
 //! isolate state and stays with the module loader.
+use super::v8_strings::{return_string, string_or_throw};
 use super::*;
 
 /// The writable directory subset of Workerd's per-request virtual filesystem.
@@ -451,7 +452,7 @@ pub(super) fn op_vfs_mkdir(
         VfsMkdirResult::Created(None) => String::new(),
         VfsMkdirResult::Error(code) => code.to_string(),
     };
-    rv.set(v8::String::new(scope, &result).unwrap().into());
+    return_string(scope, &mut rv, &result);
 }
 
 /// Write (or, when the third argument is true, append to) a file of the
@@ -482,7 +483,7 @@ pub(super) fn op_vfs_write(
             with_vfs_mut(scope, |vfs| vfs.write(&path, data, append))
         }
     };
-    rv.set(v8::String::new(scope, code).unwrap().into());
+    return_string(scope, &mut rv, code);
 }
 
 /// The entries of a `/bundle` directory, sorted, or the error for a bundle
@@ -514,12 +515,14 @@ pub(super) fn op_vfs_readdir(
         Ok(names) => {
             let array = v8::Array::new(scope, names.len() as i32);
             for (index, name) in names.iter().enumerate() {
-                let name = v8::String::new(scope, name).unwrap();
+                let Some(name) = string_or_throw(scope, name) else {
+                    return;
+                };
                 array.set_index(scope, index as u32, name.into());
             }
             rv.set(array.into());
         }
-        Err(code) => rv.set(v8::String::new(scope, code).unwrap().into()),
+        Err(code) => return_string(scope, &mut rv, code),
     }
 }
 
@@ -533,7 +536,7 @@ pub(super) fn op_vfs_remove(
     let path = args.get(0).to_rust_string_lossy(scope);
     let recursive = args.get(1).boolean_value(scope);
     let code = with_vfs_mut(scope, |vfs| vfs.remove(&path, recursive));
-    rv.set(v8::String::new(scope, code).unwrap().into());
+    return_string(scope, &mut rv, code);
 }
 
 /// Return `[kind, size]`, where kind is 0 for a missing path, 1 for a
