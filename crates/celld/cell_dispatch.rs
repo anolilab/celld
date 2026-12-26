@@ -37,7 +37,8 @@ pub fn refused_before_handler(verdict: RequestError) -> bool {
         | RequestError::PublishFailed
         | RequestError::NodeFenced
         | RequestError::PeerIncompatible
-        | RequestError::CapacityExhausted => true,
+        | RequestError::CapacityExhausted
+        | RequestError::CaptureRefused => true,
         RequestError::DurabilityUnproven => false,
     }
 }
@@ -516,7 +517,7 @@ pub fn local_response_stream(
 mod refusal_tests {
     use super::*;
 
-    const ALL: [RequestError; 10] = [
+    const ALL: [RequestError; 11] = [
         RequestError::NodeUnavailable,
         RequestError::ResolveFailed,
         RequestError::AcquireFailed,
@@ -526,6 +527,7 @@ mod refusal_tests {
         RequestError::NodeFenced,
         RequestError::PeerIncompatible,
         RequestError::CapacityExhausted,
+        RequestError::CaptureRefused,
         RequestError::DurabilityUnproven,
     ];
 
@@ -547,6 +549,7 @@ mod refusal_tests {
                 RequestError::NodeFenced,
                 RequestError::PeerIncompatible,
                 RequestError::CapacityExhausted,
+                RequestError::CaptureRefused,
             ]
         );
     }

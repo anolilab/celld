@@ -156,6 +156,14 @@ pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
 /// again for this long; its requests fail with the latch error meanwhile.
 const RECYCLE_BACKOFF_MS: u64 = 5_000;
 
+/// How long a cell waits after its capture was refused before it is restored
+/// again, and how far that doubles while the refusals go on. A log that is
+/// damaged again as soon as the cell serves again restarts it at the rate of
+/// the requests it is given; the requests it is given meanwhile fail at once,
+/// and one write that is proven ends the wait.
+const REFUSAL_BACKOFF_BASE_MS: u64 = 1_000;
+const REFUSAL_BACKOFF_MAX_MS: u64 = 30_000;
+
 /// How long a failed start waits before retrying an uncovered restored alarm.
 /// The wake scan rediscovers covered alarms at about this pace; an uncovered
 /// one has no entry to find, so the core re-arms its timer this far out
@@ -573,6 +581,10 @@ struct Cell {
     /// and reports `RuntimeStopFailed`; a stop without one gives up only when
     /// its capture was refused.
     stop_bounded: bool,
+    /// How many refusals the cell has had since a write of it was last proven.
+    refusals: u32,
+    /// Until when requests for the cell fail instead of restoring it.
+    refusal_backoff_until_mono_ms: u64,
     /// When this cell was last nominated for a recycle.
     last_recycle_mono_ms: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -734,6 +746,8 @@ impl Default for Cell {
             stop_failed: false,
             capture_refused: false,
             stop_bounded: false,
+            refusals: 0,
+            refusal_backoff_until_mono_ms: 0,
             last_recycle_mono_ms: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -4284,6 +4298,16 @@ impl State {
                 request,
                 result: Err(RequestError::NodeFenced),
             }),
+            // The cell's capture was refused moments ago: restoring it now
+            // would only run into the same log again.
+            Phase::Inactive | Phase::Dormant { .. }
+                if self.now_mono_ms < cell.refusal_backoff_until_mono_ms =>
+            {
+                effects.push(Effect::Complete {
+                    request,
+                    result: Err(RequestError::CaptureRefused),
+                })
+            }
             Phase::Starting { op, .. } if self.timed_out_runtime_starts.contains(op) => effects
                 .push(Effect::Complete {
                     request,
@@ -6128,6 +6152,14 @@ impl State {
         };
         if database_epoch(&cell.phase) != Some(epoch) {
             return;
+        }
+        // A refusal counts once, however many streams of the cell report it.
+        if !cell.capture_refused {
+            cell.refusals = cell.refusals.saturating_add(1);
+            let wait = REFUSAL_BACKOFF_BASE_MS
+                .saturating_mul(1 << (cell.refusals - 1).min(10))
+                .min(REFUSAL_BACKOFF_MAX_MS);
+            cell.refusal_backoff_until_mono_ms = self.now_mono_ms.saturating_add(wait);
         }
         cell.capture_refused = true;
         self.refused_cells.insert(id.to_string());

@@ -42,8 +42,10 @@ fn a_resident_cell_stops_without_keeping_its_database() {
     let stop = reset_stop(&mut shell)
         .unwrap_or_else(|| panic!("the cell was not reset: {:?}", shell.inbox));
     shell.send(Event::RuntimeStopped { op: stop });
-    // The next request re-reads the record and restores from the bucket.
+    // Once the wait that follows a refusal is over, the next request re-reads
+    // the record and restores from the bucket.
     assert!(matches!(shell.state.phase("a"), Some(Phase::Inactive)));
+    shell.tick(1_000);
     shell.request("a");
     assert!(matches!(
         shell.state.phase("a"),
@@ -142,6 +144,7 @@ fn a_refusal_that_the_eviction_proof_outlived_does_not_reset_the_cell_later() {
     shell.settle();
 
     // The next activation starts clean: the flag did not outlive the phase.
+    shell.tick(1_000);
     let request = shell.request("a");
     shell.finish(request);
     shell.send(Event::Evict { cell: "a".into() });
@@ -262,4 +265,147 @@ fn a_bounded_stop_that_timed_out_restarts_the_cell_when_a_drain_began_meanwhile(
     shell.send(Event::RuntimeStopFailed { op: stop });
 
     assert!(reset_stop(&mut shell).is_none(), "{:?}", shell.inbox);
+}
+
+/// Refuse the capture of the resident cell and carry its reset stop to the end:
+/// the cell is inactive, and its next activation restores it from the bucket.
+fn refuse_and_stop(shell: &mut Shell, cell: &str) {
+    let epoch = match shell.state.phase(cell) {
+        Some(Phase::Resident { epoch }) => *epoch,
+        other => panic!("not resident: {other:?}"),
+    };
+    shell.send(Event::CaptureRefused {
+        cell: cell.into(),
+        epoch,
+    });
+    let stop = shell.expect("the reset stop", |effect| match effect {
+        Effect::StopRuntime {
+            op,
+            cell: stopped,
+            cause: StopCause::Reset,
+            ..
+        } if stopped == cell => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::RuntimeStopped { op: stop });
+}
+
+/// Whether the request was failed as a refusal, and nothing was started for it.
+fn failed_as_refused(shell: &mut Shell, request: RequestId) -> bool {
+    let failed = shell
+        .take(|effect| match effect {
+            Effect::Complete {
+                request: failed,
+                result: Err(RequestError::CaptureRefused),
+            } if *failed == request => Some(()),
+            _ => None,
+        })
+        .is_some();
+    failed
+        && !shell
+            .inbox
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. } | Effect::Restore { .. }))
+}
+
+fn is_resident(shell: &Shell, cell: &str) -> bool {
+    matches!(shell.state.phase(cell), Some(Phase::Resident { .. }))
+}
+
+/// A cell whose capture was refused is not restored again at once: a request
+/// for it fails with a clear error until the wait is over, and then the cell
+/// is restored.
+#[test]
+fn a_request_for_a_cell_that_was_just_refused_fails_at_once_until_the_wait_is_over() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    refuse_and_stop(&mut shell, "a");
+
+    let early = shell.request("a");
+    assert!(failed_as_refused(&mut shell, early), "{:?}", shell.inbox);
+    assert!(!is_resident(&shell, "a"));
+
+    shell.tick(1_000);
+    let later = shell.request("a");
+    assert!(is_resident(&shell, "a"), "{:?}", shell.inbox);
+    shell.finish(later);
+}
+
+/// A refusal that repeats doubles the wait, up to a bound.
+#[test]
+fn the_wait_doubles_while_the_refusals_go_on() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    refuse_and_stop(&mut shell, "a");
+    shell.tick(1_000);
+    let first = shell.request("a");
+    shell.finish(first);
+    refuse_and_stop(&mut shell, "a");
+
+    shell.tick(1_500);
+    let early = shell.request("a");
+    assert!(failed_as_refused(&mut shell, early), "{:?}", shell.inbox);
+    shell.tick(600);
+    let later = shell.request("a");
+    assert!(is_resident(&shell, "a"), "{:?}", shell.inbox);
+    shell.finish(later);
+
+    // However many times it repeats, a wait is no longer than the bound.
+    for _ in 0..12 {
+        refuse_and_stop(&mut shell, "a");
+        shell.tick(30_001);
+        let request = shell.request("a");
+        assert!(is_resident(&shell, "a"), "{:?}", shell.inbox);
+        shell.finish(request);
+    }
+}
+
+/// A write of the cell that is proven ends the wait: the next refusal waits the
+/// base time again.
+#[test]
+fn a_proven_write_ends_the_wait() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    refuse_and_stop(&mut shell, "a");
+    shell.tick(1_000);
+    let request = shell.request("a");
+    refuse_and_stop(&mut shell, "a");
+    shell.tick(2_000);
+    let request = shell.request("a").max(request);
+    shell.send(Event::Output {
+        request,
+        channel: Channel::Response,
+        position: Some(2),
+        observed: None,
+        epoch: None,
+    });
+    let gate = shell.expect("a durability wait", |effect| match effect {
+        Effect::AwaitDurable { op, .. } => Some(*op),
+        _ => None,
+    });
+    shell.send(Event::DurableReached {
+        op: gate,
+        result: Ok(2),
+        source: ProofSource::Fleet,
+    });
+    shell.finish(request);
+
+    refuse_and_stop(&mut shell, "a");
+    shell.tick(1_000);
+    let again = shell.request("a");
+    assert!(is_resident(&shell, "a"), "{:?}", shell.inbox);
+    shell.finish(again);
+}
+
+/// Another cell of the node is not slowed by it.
+#[test]
+fn a_cell_that_was_not_refused_is_not_made_to_wait() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    refuse_and_stop(&mut shell, "a");
+
+    let other = shell.request("b");
+
+    assert!(is_resident(&shell, "b"), "{:?}", shell.inbox);
+    shell.finish(other);
 }

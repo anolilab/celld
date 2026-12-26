@@ -70,6 +70,7 @@ mod e2e {
     pub mod queue_refusal;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
+    pub mod refusal_backoff;
     pub mod reserved_keys;
     pub mod retire;
     pub mod rewriter_limits;

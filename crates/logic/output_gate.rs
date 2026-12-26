@@ -193,6 +193,8 @@ impl State {
         let Some(record) = self.cells.get_mut(cell) else {
             return;
         };
+        record.refusals = 0;
+        record.refusal_backoff_until_mono_ms = 0;
         record.proven_position = Some(match record.proven_position {
             Some((proven_at, proven)) if proven_at == epoch => (epoch, proven.max(position)),
             _ => (epoch, position),

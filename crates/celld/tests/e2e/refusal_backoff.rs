@@ -1,0 +1,174 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
+
+//! A disk that damages the log of a cell every time it has one must not
+//! restart the cell at the rate of the requests it is given. The requests fail
+//! at once while it waits, a cell of the same node is not slowed, and nothing
+//! that was acknowledged is lost.
+
+// The test damages the files of a running server from the outside, so it is not
+// part of the execution boundary that the disallowed-methods policy protects.
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::BTreeSet;
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::harness::Server;
+
+const FRAME: u64 = 24 + 4096;
+const HEADER: u64 = 32;
+
+fn files(directory: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+/// Zero the page of the last frame of every log of the cell `needle` names.
+fn damage_logs(project: &Path, needle: &str) {
+    let mut found = Vec::new();
+    files(&project.join(".celld/dev/runtime"), &mut found);
+    for log in found {
+        let name = log.to_string_lossy();
+        if !name.ends_with("db.sqlite-wal") || !name.contains(needle) {
+            continue;
+        }
+        let Ok(length) = std::fs::metadata(&log).map(|m| m.len()) else {
+            continue;
+        };
+        if length < HEADER + 2 * FRAME {
+            continue;
+        }
+        let last = HEADER + ((length - HEADER) / FRAME - 1) * FRAME;
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&log) {
+            let _ = file.write_all_at(&[0; 4096], last + 24);
+        }
+    }
+}
+
+fn forget_local_state(project: &Path) {
+    let runtime = project.join(".celld/dev/runtime");
+    let _ = std::fs::remove_file(runtime.join(".clean-reload.json"));
+    for entry in std::fs::read_dir(&runtime).unwrap().flatten() {
+        if entry.path().is_dir() {
+            std::fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+}
+
+async fn get(client: &reqwest::Client, url: String) -> Result<String, String> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let body = response.text().await.map_err(|error| error.to_string())?;
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(format!("{status} {body}"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_whose_log_is_damaged_again_and_again_is_not_restored_at_the_rate_of_its_requests() {
+    let mut server = Server::start("capture-workload", &[]).await;
+    let client = reqwest::Client::new();
+    let mut acknowledged = BTreeSet::new();
+    for id in 1..=3 {
+        get(&client, server.url(&format!("/put?o=0&id={id}")))
+            .await
+            .unwrap();
+        acknowledged.insert(id);
+    }
+    // The only cell there is, so far: the one whose log is damaged below.
+    let cells: Vec<String> = std::fs::read_dir(server.project().join(".celld/dev/runtime"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cells.len(), 1, "{cells:?}");
+    let cell = cells[0].clone();
+    get(&client, server.url("/put?o=1&id=1")).await.unwrap();
+
+    // Writes to the first cell, ten a second, for twelve seconds, and a write
+    // to the second cell beside each of them. Before each write the last frame
+    // of the log of the first cell is damaged, as a disk that damages every log
+    // would: the capture of the write finds the frame it ended on gone.
+    let (mut failed_at_once, mut other_failures) = (0, 0);
+    let mut slowest_neighbour = Duration::ZERO;
+    let mut neighbour_failures = 0;
+    let until = Instant::now() + Duration::from_secs(12);
+    let mut id = 10;
+    while Instant::now() < until {
+        id += 1;
+        damage_logs(server.project(), &cell);
+        match get(&client, server.url(&format!("/put?o=0&id={id}"))).await {
+            Ok(_) => {
+                acknowledged.insert(id);
+            }
+            Err(error) if error.starts_with("503") => failed_at_once += 1,
+            Err(error) => {
+                if other_failures < 3 {
+                    eprintln!("failure: {error:.300}");
+                }
+                other_failures += 1;
+            }
+        }
+        // The second cell is not damaged, and is written at the same pace.
+        let started = Instant::now();
+        if get(&client, server.url(&format!("/put?o=1&id={id}")))
+            .await
+            .is_err()
+        {
+            neighbour_failures += 1;
+        }
+        slowest_neighbour = slowest_neighbour.max(started.elapsed());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let refusals = server
+        .log_text()
+        .lines()
+        .filter(|line| line.contains("event=\"capture_refused\""))
+        .count();
+    eprintln!(
+        "refusals {refusals}, failed at once {failed_at_once}, other failures {other_failures}, \
+         neighbour: slowest {slowest_neighbour:?}, failures {neighbour_failures}"
+    );
+
+    // What was acknowledged is in the bucket, read back with no local state.
+    server.restart_after(forget_local_state).await;
+    let rows = get(&client, server.url("/?o=0")).await.unwrap();
+    let rows: BTreeSet<u64> = rows.split(',').filter_map(|row| row.parse().ok()).collect();
+    let lost: Vec<_> = acknowledged.difference(&rows).collect();
+    eprintln!(
+        "acknowledged {}, in the bucket {}",
+        acknowledged.len(),
+        rows.len()
+    );
+    assert!(lost.is_empty(), "acknowledged and lost: {lost:?}");
+
+    // A cell that is restored, written once and refused again waits a second
+    // each time; without the wait it was refused every second request.
+    assert!(refusals <= 14, "{refusals} refusals in twelve seconds");
+    assert!(
+        failed_at_once >= 50,
+        "{failed_at_once} requests failed at once"
+    );
+    assert_eq!(neighbour_failures, 0);
+    assert!(
+        slowest_neighbour < Duration::from_secs(2),
+        "the neighbour took {slowest_neighbour:?}"
+    );
+}
