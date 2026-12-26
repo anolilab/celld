@@ -1608,10 +1608,8 @@ fn name_foreign_op_callers(scope: &mut v8::PinScope, from: usize) {
 /// The cell that the running code acts on: the one that minted the stub whose
 /// call it is part of, or that of its event.
 fn running_cell(scope: &mut v8::PinScope) -> Option<String> {
-    if let Some([_, _, cell, ..]) = token_parts(scope) {
-        if cell.is_string() {
-            return Some(cell.to_rust_string_lossy(scope));
-        }
+    if let Some(cell) = token_part(scope, 2).filter(|cell| cell.is_string()) {
+        return Some(cell.to_rust_string_lossy(scope));
     }
     let event = reaction_continuation_id(scope)?;
     let context = actor_runtime_state(scope).io_context(event)?;
@@ -1620,36 +1618,47 @@ fn running_cell(scope: &mut v8::PinScope) -> Option<String> {
 
 /// The block whose stub's call the running code is part of.
 fn stub_block(scope: &mut v8::PinScope) -> Option<celld_logic::gate::EventId> {
-    let [_, _, _, block, _] = token_parts(scope)?;
-    token_number(scope, block)
+    token_number(scope, 3)
 }
 
 /// The transaction that the running code is part of, open or not.
 fn running_transaction(scope: &mut v8::PinScope) -> Option<TransactionId> {
-    let [.., transaction] = token_parts(scope)?;
-    token_number(scope, transaction)
+    token_number(scope, 4)
 }
 
-fn token_number(scope: &mut v8::PinScope, part: v8::Local<v8::Value>) -> Option<u64> {
+fn token_number(scope: &mut v8::PinScope, index: u32) -> Option<u64> {
+    let part = token_part(scope, index)?;
     part.is_number()
         .then(|| part.number_value(scope))
         .flatten()
         .map(|number| number as u64)
 }
 
-/// The origin, driver, cell, block and transaction that the running code's token
-/// names, if it is that of a block, a transaction or a stub call
-/// (`continuation_context_id`). Each part is an element of the token, undefined or
-/// not: reading a missing one would ask `Array.prototype`, which a script can
-/// write.
-fn token_parts<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<[v8::Local<'s, v8::Value>; 5]> {
+/// The number of parts of the token of a block, a transaction or a stub call: the
+/// origin, driver, cell, block and transaction of the code
+/// (`continuation_context_id`). Each is an element of the token, undefined or not:
+/// reading a missing one would ask `Array.prototype`, which a script can write.
+const TOKEN_PARTS: usize = 5;
+
+/// One part of the running code's token, if it is such a token.
+fn token_part<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    index: u32,
+) -> Option<v8::Local<'s, v8::Value>> {
     let token = v8::Local::<v8::Array>::try_from(cped_io_context(scope)).ok()?;
-    let mut parts = [v8::undefined(scope).into(); 5];
-    debug_assert_eq!(token.length() as usize, parts.len());
+    debug_assert_eq!(token.length() as usize, TOKEN_PARTS);
+    token.get_index(scope, index)
+}
+
+/// Every part of the running code's token, all undefined if it is no such token.
+fn token_parts<'s>(scope: &mut v8::PinScope<'s, '_>) -> [v8::Local<'s, v8::Value>; TOKEN_PARTS] {
+    let mut parts = [v8::undefined(scope).into(); TOKEN_PARTS];
     for (index, part) in parts.iter_mut().enumerate() {
-        *part = token.get_index(scope, index as u32)?;
+        if let Some(own) = token_part(scope, index as u32) {
+            *part = own;
+        }
     }
-    Some(parts)
+    parts
 }
 
 /// Resolve or reject op `id`'s promise with its outcome.
@@ -5881,7 +5890,7 @@ fn op_with_input_gate_context(
     let previous = scope.get_continuation_preserved_embedder_data();
     let transaction = args.get(1).is_true();
     // A block in a stub call, or in a transaction, is part of that too.
-    let mut token = token_parts(scope).unwrap_or([v8::undefined(scope).into(); 5]);
+    let mut token = token_parts(scope);
     // A nested block inherits its driver's identity, even if a third event
     // runs the checkpoint. A new block uses the entry driving this turn.
     let driven = !token[1].is_undefined();
@@ -5930,7 +5939,7 @@ fn op_stub_call_enter(
         return;
     }
     let previous = scope.get_continuation_preserved_embedder_data();
-    let mut call = token_parts(scope).unwrap_or([v8::undefined(scope).into(); 5]);
+    let mut call = token_parts(scope);
     if call[0].is_undefined() {
         call[0] = cped_io_context(scope);
     }
