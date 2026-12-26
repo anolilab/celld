@@ -394,11 +394,11 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
                 use rsa::pkcs8::DecodePrivateKey;
                 let key = rsa::PrivateKey::from_pkcs8_der(der)
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
-                (key.n().bit_width(), rsa_exponent(key.e()))
+                (key.n().bit_width_vartime(), rsa_exponent(key.e()))
             } else {
                 let key =
                     rsa_public_key_from_spki(der).map_err(|_| anyhow!("invalid RSA public key"))?;
-                (key.n().bit_width(), rsa_exponent(key.e()))
+                (key.n().bit_width_vartime(), rsa_exponent(key.e()))
             };
             Ok(ParsedKey {
                 kind: "rsa",
@@ -1044,7 +1044,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .map_err(|_| anyhow!("InvalidAccessError: invalid RSA private key"))?;
             // A salt the modulus cannot hold is refused before the signer
             // allocates it or asserts on it.
-            let max = pss_max_salt_len(key.n().bit_width(), hash)?;
+            let max = pss_max_salt_len(key.n().bit_width_vartime(), hash)?;
             if salt_len > max {
                 return Err(anyhow!(
                     "OperationError: RSA-PSS saltLength {salt_len} is larger than the {max} this key allows"
@@ -1084,7 +1084,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             // No signature carries a salt longer than the modulus allows, and
             // a modulus too small for the hash holds no signature at all.
             // Only an unsupported hash is an error.
-            let max = match pss_max_salt_len(key.n().bit_width(), &hash) {
+            let max = match pss_max_salt_len(key.n().bit_width_vartime(), &hash) {
                 Ok(max) => Some(max),
                 Err(error) if error.to_string().starts_with("NotSupportedError") => {
                     return Err(error);
