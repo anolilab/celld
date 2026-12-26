@@ -293,6 +293,156 @@ const routes = {
     return out;
   },
 
+  // An HMAC key whose `length` leaves bits of its last byte out, and the buffer it
+  // was made from.
+  async "/hmac-length"() {
+    const out = {};
+    for (const length of [128, 127, 125, 122, 121]) {
+      for (const source of ["raw", "jwk"]) {
+        out[`${source} ${length}`] = await attempt(async () => {
+          const bytes = new Uint8Array(16).fill(0xff);
+          const algorithm = { ...HMAC, length };
+          const data = source === "raw" ? bytes : jwk({ k: base64url(bytes) });
+          const key = await crypto.subtle.importKey(source, data, algorithm, true, ["sign"]);
+          return {
+            algorithm: key.algorithm,
+            raw: hex(await crypto.subtle.exportKey("raw", key)),
+            k: (await crypto.subtle.exportKey("jwk", key)).k,
+            mac: hex(await crypto.subtle.sign("HMAC", key, ramp(9))),
+            callerUnchanged: bytes.every((byte) => byte === 0xff),
+          };
+        });
+      }
+    }
+    out.generateWithLength = await attempt(async () => {
+      const key = await crypto.subtle.generateKey({ ...HMAC, length: 121 }, true, ["sign"]);
+      return { length: key.algorithm.length, bytes: (await crypto.subtle.exportKey("raw", key)).byteLength };
+    });
+    // A generated HMAC key: the default length of each hash, and the lengths
+    // that are not a whole number of bytes or are not lengths.
+    for (const hash of ["SHA-1", "SHA-256", "SHA-384", "SHA-512", "MD5"]) {
+      out[`generate default ${hash}`] = await attempt(async () => {
+        const key = await crypto.subtle.generateKey({ name: "HMAC", hash }, true, ["sign"]);
+        return { length: key.algorithm.length, bytes: (await crypto.subtle.exportKey("raw", key)).byteLength };
+      });
+    }
+    out["generate no hash"] = await attempt(() => crypto.subtle.generateKey({ name: "HMAC" }, true, ["sign"]));
+    for (const length of [0, 1, 7, 8, 9, 121, 4096, 4294967295, 4294967296, -1, 1.5, "x", null]) {
+      out[`generate length ${typeof length} ${String(length)}`] = await attempt(async () => {
+        const key = await crypto.subtle.generateKey({ ...HMAC, length }, true, ["sign"]);
+        const raw = new Uint8Array(await crypto.subtle.exportKey("raw", key));
+        return { length: key.algorithm.length, bytes: raw.byteLength, lastByteMasked: length > 0 && length < 4097 && length % 8 !== 0 ? (raw[raw.length - 1] & (0xff >> (length % 8))) === 0 : null };
+      });
+    }
+    for (const hash of ["SHA-224", "MD5"]) {
+      out[`generate ${hash}`] = await attempt(async () => shape(await crypto.subtle.generateKey({ name: "HMAC", hash }, true, ["sign"])));
+      out[`generate ${hash} length`] = await attempt(async () => shape(await crypto.subtle.generateKey({ name: "HMAC", hash, length: 256 }, true, ["sign"])));
+    }
+    return out;
+  },
+
+  // `k` as a JSON Web Key spells it: whitespace, padding, and the characters
+  // that are neither.
+  async "/jwk-k"() {
+    const out = {};
+    const spellings = {
+      plain: "AAECAwQFBgcICQoLDA0ODw",
+      padded: "AAECAwQFBgcICQoLDA0ODw==",
+      spaces: "AAECAwQF BgcICQoL DA0ODw",
+      newlines: "AAECAwQF\nBgcICQoL\r\nDA0ODw",
+      tabs: "AAEC\tAwQFBgcICQoLDA0ODw",
+      formFeed: "AAECAwQFBgcICQoLDA0ODw\f",
+      verticalTab: "AAECAwQFBgcICQoLDA0ODw\v",
+      nbsp: "AAECAwQFBgcICQoLDA0ODw\u00a0",
+      paddingTooMuch: "AAECAwQFBgcICQoLDA0ODw===",
+      paddingTooLittle: "AAECAwQFBgcICQoLDA0ODw=",
+      paddingWhereNoneIsNeeded: "AAECAwQFBgcICQoL====",
+      paddingInTheMiddle: "AAECAwQFBgcICQoL=DA0ODw",
+      paddingSpaced: "AAECAwQFBgcICQoLDA0ODw= =",
+      paddingAlone: "====",
+      standardAlphabet: "+/+/+/+/+/+/+/+/+/+/+/",
+      oneGroupOfThree: "AAA=",
+      oneOfOne: "A===",
+      leadingPadding: "=AAAAAAAAAAAAAAAAAAAAA",
+      nonAscii: "AAECAwQFBgcICQoLDA0OD\u00e9",
+    };
+    for (const [label, k] of Object.entries(spellings)) {
+      out[label] = await importRow(jwk({ k }), { name: "AES-GCM" }, true, ["encrypt"]);
+    }
+    return out;
+  },
+
+  // Each member of the parameters is read once, whatever it holds.
+  async "/read-once"() {
+    const out = {};
+    const key = await crypto.subtle.importKey("raw", ramp(16), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const counterKey = await crypto.subtle.importKey("raw", ramp(16), { name: "AES-CTR" }, false, ["encrypt"]);
+    const counted = (base, field, value) => {
+      const reads = { count: 0 };
+      const params = { ...base };
+      Object.defineProperty(params, field, { enumerable: true, get() { reads.count++; return value; } });
+      return [params, reads];
+    };
+    for (const [label, field, value] of [
+      ["tagLength", "tagLength", 128], ["additionalData", "additionalData", ramp(3)], ["iv", "iv", ramp(12)],
+    ]) {
+      const base = { name: "AES-GCM", iv: ramp(12) };
+      const [params, reads] = counted(base, field, value);
+      out[`gcm ${label}`] = await attempt(async () => {
+        await crypto.subtle.encrypt(params, key, ramp(4));
+        return reads.count;
+      });
+    }
+    for (const field of ["length", "counter"]) {
+      const base = { name: "AES-CTR", counter: ramp(16), length: 64 };
+      const [params, reads] = counted(base, field, field === "length" ? 64 : ramp(16));
+      out[`ctr ${field}`] = await attempt(async () => {
+        await crypto.subtle.encrypt(params, counterKey, ramp(4));
+        return reads.count;
+      });
+    }
+    for (const field of ["length", "hash"]) {
+      const base = { name: "HMAC", hash: "SHA-256", length: 256 };
+      const [params, reads] = counted(base, field, field === "length" ? 256 : "SHA-256");
+      out[`hmac import ${field}`] = await attempt(async () => {
+        await crypto.subtle.importKey("raw", ramp(32), params, true, ["sign"]);
+        return reads.count;
+      });
+    }
+    return out;
+  },
+
+  // An AES key derived without the length it needs.
+  async "/derive-aes"() {
+    const out = {};
+    const base = await crypto.subtle.importKey("raw", ramp(16), "PBKDF2", false, ["deriveKey", "deriveBits"]);
+    const pbkdf2 = { name: "PBKDF2", hash: "SHA-256", salt: ramp(8), iterations: 10 };
+    for (const [label, derived] of [
+      ["gcm no length", { name: "AES-GCM" }],
+      ["gcm 256", { name: "AES-GCM", length: 256 }],
+      ["gcm 192", { name: "AES-GCM", length: 192 }],
+      ["gcm 100", { name: "AES-GCM", length: 100 }],
+      ["cbc no length", { name: "AES-CBC" }],
+      ["ctr no length", { name: "AES-CTR" }],
+      ["kw no length", { name: "AES-KW" }],
+      ["gcm 128", { name: "AES-GCM", length: 128 }],
+      ["gcm string 256", { name: "AES-GCM", length: "256" }],
+      ["gcm 0", { name: "AES-GCM", length: 0 }],
+      ["gcm null", { name: "AES-GCM", length: null }],
+      ["kw 128", { name: "AES-KW", length: 128 }],
+      ["kw 100", { name: "AES-KW", length: 100 }],
+      ["hmac no length", HMAC],
+      ["hmac 128", { ...HMAC, length: 128 }],
+    ]) {
+      out[label] = await attempt(async () => {
+        const usages = derived.name === "AES-KW" ? ["wrapKey"] : derived.name === "HMAC" ? ["sign"] : ["encrypt"];
+        const key = await crypto.subtle.deriveKey(pbkdf2, base, derived, true, usages);
+        return { algorithm: key.algorithm, raw: hex(await crypto.subtle.exportKey("raw", key)) };
+      });
+    }
+    return out;
+  },
+
   async "/raw-import"() {
     const out = {};
     for (const length of [0, 1, 15, 16, 17, 20, 24, 31, 32, 33, 64]) {

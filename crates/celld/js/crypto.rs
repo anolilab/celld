@@ -2106,7 +2106,8 @@ where
     };
 
     if encrypting {
-        let mut out = data.to_vec();
+        let mut out = Vec::with_capacity(data.len() + tag_size);
+        out.extend_from_slice(data);
         ctr32_apply(&cipher, &j0, &mut out);
         let tag = tag_for(&out);
         out.extend_from_slice(&tag[..tag_size]);
@@ -2148,7 +2149,8 @@ where
     let nonce = aes_gcm::Nonce::<U12>::try_from(iv).ok()?;
     if encrypting {
         let cipher = aes_gcm::AesGcm::<C, U12, U16>::new_from_slice(key).ok()?;
-        let mut out = data.to_vec();
+        let mut out = Vec::with_capacity(data.len() + tag_size);
+        out.extend_from_slice(data);
         let tag = cipher
             .encrypt_inout_detached(&nonce, additional_data, out.as_mut_slice().into())
             .ok()?;
@@ -2213,15 +2215,40 @@ where
     C: aes::cipher::BlockCipherEncrypt
         + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
 {
-    let mut counter = *j0;
-    let mut block = ghash::Block::default();
-    for chunk in buffer.chunks_mut(16) {
-        let low = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
-        counter[12..].copy_from_slice(&low.wrapping_add(1).to_be_bytes());
-        block.copy_from_slice(&counter);
-        cipher.encrypt_block(&mut block);
-        for (byte, mask) in chunk.iter_mut().zip(block.iter()) {
-            *byte ^= *mask;
+    let mut first = [0u8; 16];
+    first.copy_from_slice(j0);
+    let first = u128::from_be_bytes(first);
+    let mask = u128::from(u32::MAX);
+    ctr_apply(
+        cipher,
+        (first & !mask) | (first.wrapping_add(1) & mask),
+        mask,
+        buffer,
+    );
+}
+
+/// XORs `buffer` with the keystream that starts at counter block `block`, of
+/// which only the bits of `mask` count.
+fn ctr_apply<C>(cipher: &C, mut block: u128, mask: u128, buffer: &mut [u8])
+where
+    C: aes::cipher::BlockCipherEncrypt
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
+{
+    // Keystream blocks are made a batch at a time, so the cipher can work on
+    // several at once, as the crate's own counter mode does.
+    const BATCH: usize = 32;
+    let mut stream = [aes::Block::default(); BATCH];
+    for chunk in buffer.chunks_mut(16 * BATCH) {
+        let blocks = chunk.len().div_ceil(16);
+        for slot in &mut stream[..blocks] {
+            slot.copy_from_slice(&block.to_be_bytes());
+            block = (block & !mask) | (block.wrapping_add(1) & mask);
+        }
+        cipher.encrypt_blocks(&mut stream[..blocks]);
+        for (part, key) in chunk.chunks_mut(16).zip(&stream) {
+            for (byte, mask) in part.iter_mut().zip(key) {
+                *byte ^= *mask;
+            }
         }
     }
 }
@@ -2334,28 +2361,14 @@ where
 {
     use aes::cipher::KeyInit;
     let cipher = <C as KeyInit>::new_from_slice(key).expect("a key of a length the caller checked");
-    let mut block = u128::from_be_bytes(counter.try_into().expect("a 16-byte counter block"));
+    let block = u128::from_be_bytes(counter.try_into().expect("a 16-byte counter block"));
     let mask = if counter_bits >= 128 {
         u128::MAX
     } else {
         (1u128 << counter_bits) - 1
     };
     let mut out = data.to_vec();
-    // Keystream blocks are made a batch at a time, so the cipher can work on
-    // several at once, as the crate's own counter mode does.
-    const BATCH: usize = 32;
-    let mut stream = [aes::Block::default(); BATCH];
-    for chunk in out.chunks_mut(16 * BATCH) {
-        let blocks = chunk.len().div_ceil(16);
-        for slot in &mut stream[..blocks] {
-            slot.copy_from_slice(&block.to_be_bytes());
-            block = (block & !mask) | (block.wrapping_add(1) & mask);
-        }
-        cipher.encrypt_blocks(&mut stream[..blocks]);
-        for (index, byte) in chunk.iter_mut().enumerate() {
-            *byte ^= stream[index / 16][index % 16];
-        }
-    }
+    ctr_apply(&cipher, block, mask, &mut out);
     out
 }
 

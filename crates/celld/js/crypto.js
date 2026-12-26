@@ -635,10 +635,11 @@
         throw _operationError(
           `Counter must have length of 16 bytes (provided ${_lengthOf(block)}).`);
       }
-      if (algorithm.length === undefined) {
+      const { length } = algorithm;
+      if (length === undefined) {
         throw new TypeError(`Missing "length" member in "algorithm".`);
       }
-      extra = Math.trunc(Number(algorithm.length));
+      extra = Math.trunc(Number(length));
       if (!(extra >= 1 && extra <= 128)) {
         throw _operationError(`Invalid counter of ${extra} bits length provided.`);
       }
@@ -657,9 +658,8 @@
       if (_lengthOf(block) === 0) {
         throw _operationError("AES-GCM IV must not be empty.");
       }
-      const tagLength = algorithm.tagLength === undefined
-        ? 128
-        : Math.trunc(Number(algorithm.tagLength));
+      const { tagLength: asked, additionalData } = algorithm;
+      const tagLength = asked === undefined ? 128 : Math.trunc(Number(asked));
       if (!_AES_GCM_TAG_LENGTHS.has(tagLength)) {
         throw _operationError(`Invalid AES-GCM tag length ${tagLength}.`);
       }
@@ -669,9 +669,7 @@
             `than or equal to the size of the AES-GCM tag length of ${tagLength} bits.`);
       }
       extra = tagLength / 8;
-      if (algorithm.additionalData !== undefined) {
-        additional = _toBuf(algorithm.additionalData);
-      }
+      if (additionalData !== undefined) additional = _toBuf(additionalData);
     }
     const run = encrypting ? _aesEncrypt : _aesDecrypt;
     let out;
@@ -734,8 +732,9 @@
     "AES-GCM": "GCM", "AES-CBC": "CBC", "AES-CTR": "CTR", "AES-KW": "KW",
   };
 
-  // base64url, which also takes the standard alphabet and trailing padding, as
-  // workerd does. The table and the loop touch no function a script can replace.
+  // base64url, which also takes the standard alphabet, ASCII whitespace, and
+  // padding that fills the last group of four, as workerd does. The table and
+  // the loop touch no function a script can replace.
   const _BASE64 = (() => {
     const table = new Int8Array(128).fill(-1);
     const alphabet =
@@ -747,15 +746,26 @@
   })();
   const _charCodeAt = String.prototype.charCodeAt;
   function _decodeJwkKey(text) {
-    let end = text.length;
-    for (let i = 0; i < 2 && end > 0 && _apply(_charCodeAt, text, [end - 1]) === 61; i++) end--;
-    if (end % 4 === 1) return undefined;
-    const out = new _Bytes(Math.floor((end * 6) / 8));
+    const blank = (code) =>
+      code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+    let count = 0;
+    let padding = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = _apply(_charCodeAt, text, [i]);
+      if (blank(code)) continue;
+      if (code === 61) padding++;
+      else if (padding > 0) return undefined;
+      else count++;
+    }
+    if (count % 4 === 1 ||
+        (padding > 0 && (padding > 2 || (count + padding) % 4 !== 0))) return undefined;
+    const out = new _Bytes((count * 6) >> 3);
     let buffer = 0;
     let bits = 0;
     let at = 0;
-    for (let i = 0; i < end; i++) {
+    for (let i = 0; i < text.length; i++) {
       const code = _apply(_charCodeAt, text, [i]);
+      if (code === 61 || blank(code)) continue;
       const value = code < 128 ? _BASE64[code] : -1;
       if (value < 0) return undefined;
       buffer = (buffer << 6) | value;
@@ -789,10 +799,10 @@
 
   // What an HMAC key says of its hash and its length. `length` is a number of
   // bits that is no more than the bits of the key, and less than them by at
-  // most seven.
-  function _hmacKeyAlgorithm(algorithm, bytes) {
+  // most seven. `bytes` is the key's own copy.
+  function _hmacKeyAlgorithm(askedHash, askedLength, bytes) {
     const raw = _lengthOf(bytes) * 8;
-    const length = algorithm.length === undefined ? raw : Math.trunc(Number(algorithm.length));
+    const length = askedLength === undefined ? raw : Math.trunc(Number(askedLength));
     if (!(length > 0 && length <= raw && raw - length < 8)) {
       throw new DOMException(
         `Imported HMAC key length (${length}) must be a non-zero value up to 7 ` +
@@ -800,15 +810,29 @@
           `data (${raw}).`,
         "DataError");
     }
-    const hash = _hashName(algorithm.hash);
+    const hash = _hashName(askedHash);
     // workerd has no SHA-224 for a key, and says so after the length.
     if (hash === "SHA-224") {
       throw _notSupported("Unrecognized or unimplemented digest algorithm requested.");
     }
+    // The bits of the last byte that `length` leaves out are zero in the key.
+    if (length < raw) bytes[_lengthOf(bytes) - 1] &= 0xff << (raw - length);
     return { name: "HMAC", hash: { name: hash }, length };
   }
-  function _requireHash(algorithm) {
-    if (algorithm.hash === undefined) {
+  // A number as an IDL `long`: not finite is 0, out of range is refused, and
+  // a fraction is cut off.
+  function _int32(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return 0;
+    if (number < -2147483648 || number > 2147483647) {
+      throw new TypeError(
+        "Value out of range. Must be between -2147483648 and 2147483647 " +
+          "(inclusive).");
+    }
+    return Math.trunc(number);
+  }
+  function _requireHash(askedHash) {
+    if (askedHash === undefined) {
       throw new TypeError('Missing field "hash" in "algorithm".');
     }
   }
@@ -826,8 +850,10 @@
     const raw = _copyBytes(_toBuf(keyData));
     const keyUsages = _checkedUsages(name, "secret", requested, "import");
     if (name === "HMAC") {
-      _requireHash(algorithm);
-      return _makeKey("secret", _hmacKeyAlgorithm(algorithm, raw), extractable,
+      // Each member is read once, whatever it holds.
+      const { hash, length } = algorithm;
+      _requireHash(hash);
+      return _makeKey("secret", _hmacKeyAlgorithm(hash, length, raw), extractable,
         keyUsages, { bytes: raw });
     }
     return _makeKey("secret", { name, length: _aesKeyLength(raw) }, extractable,
@@ -853,7 +879,8 @@
     }
     const hmac = name === "HMAC";
     const keyUsages = _checkedUsages(name, "secret", requested, "import", true);
-    if (hmac) _requireHash(algorithm);
+    const { hash: askedHash, length: askedLength } = hmac ? algorithm : {};
+    if (hmac) _requireHash(askedHash);
     if (`${kty}` !== "oct") {
       refuse(hmac
         ? 'HMAC "jwk" key import requires a JSON Web Key with Key Type ' +
@@ -872,14 +899,14 @@
     };
     let reported;
     if (hmac) {
-      const hash = _hashName(algorithm.hash);
+      const hash = _hashName(askedHash);
       if (hash === "MD5" && alg !== undefined) {
         throw _notSupported(`Unrecognized or unimplemented hash algorithm requested${alg}`);
       }
       checkAlg(_HMAC_JWK_ALG[hash] ?? (hash === "SHA-224" ? "HS224" : undefined),
         (expected) => 'HMAC "jwk" key import specifies "alg" that is ' +
           `incompatible with the hash name (encountered "${alg}", expected "${expected}").`);
-      reported = _hmacKeyAlgorithm(algorithm, bytes);
+      reported = _hmacKeyAlgorithm(askedHash, askedLength, bytes);
     } else {
       const bits = _aesKeyLength(bytes);
       checkAlg(`A${bits}${_AES_JWK_ALG[name]}`,
@@ -1191,13 +1218,27 @@
       const name = _algorithmName(derived);
       // An HMAC key with no stated length defaults to its hash's block
       // size, which is what the spec's getKeyLength returns.
-      const length = name === "AES-KW" ? _kwLength(derived?.length) : derived?.length ??
-        (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR"
-          ? 256
-          : name === "HMAC"
+      let length;
+      if (_AES_KEY_BYTES[name] !== undefined) {
+        // An AES key has no default size: the length is asked for, and it is
+        // one of the three.
+        const asked = derived.length;
+        if (asked === undefined) {
+          throw new TypeError('Missing field "length" in "derivedKeyParams".');
+        }
+        length = Math.trunc(Number(asked));
+        if (length !== 128 && length !== 192 && length !== 256) {
+          throw _operationError(
+            "Derived AES key must be 128, 192, or 256 bits in length but " +
+              `provided ${length}.`);
+        }
+      } else {
+        length = derived?.length ??
+          (name === "HMAC"
             ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
               _hashName(derived?.hash)] ?? 512)
             : null);
+      }
       // Not awaited: `await` asks the bytes for a `then`.
       const bits = _derive(algorithm, baseKey, length, "deriveKey");
       return _importKey("raw", bits, derived, extractable, usages);
@@ -1210,22 +1251,31 @@
         const keyUsages = _checkedUsages(name, "secret", requested, "generate");
         let byteLength;
         if (name === "HMAC") {
-          const defaults = {
-            "SHA-1": 20,
-            "SHA-256": 32,
-            "SHA-384": 48,
-            "SHA-512": 64,
-          };
-          const hash = _hashName(algorithm?.hash);
-          byteLength = algorithm?.length
-            ? Number(algorithm.length) / 8
-            : defaults[hash];
-          if (!byteLength) throw _notSupported("unsupported HMAC hash: " + hash);
-          const raw = new _Bytes(byteLength);
+          if (algorithm.hash === undefined) {
+            throw new TypeError('Missing field "hash" in "algorithm".');
+          }
+          const hash = _hashName(algorithm.hash);
+          if (hash === "SHA-224") {
+            throw _notSupported("Unrecognized or unimplemented digest algorithm requested.");
+          }
+          // The length is the block size of the hash unless it is asked for, in
+          // bits, and the bits of the last byte it leaves out are zero.
+          const { length } = algorithm;
+          let bits = hash === "SHA-384" || hash === "SHA-512" ? 1024 : 512;
+          if (length !== undefined) {
+            bits = _int32(length);
+            if (bits <= 0) {
+              throw _operationError(
+                "HMAC key length must be a non-zero unsigned long integer " +
+                  `(requested ${bits}).`);
+            }
+          }
+          const raw = new _Bytes(Math.ceil(bits / 8));
           _randomValues(raw);
+          if (bits % 8 !== 0) raw[_lengthOf(raw) - 1] &= 0xff << (8 - (bits % 8));
           return _makeKey(
             "secret",
-            { name, hash: { name: hash }, length: _lengthOf(raw) * 8 },
+            { name, hash: { name: hash }, length: bits },
             extractable,
             keyUsages,
             { bytes: raw },
