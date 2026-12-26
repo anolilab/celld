@@ -109,9 +109,11 @@ pub(crate) use crate::http_streams::http_stream_read;
 pub(crate) use crate::http_streams::http_stream_service;
 pub(crate) use crate::http_streams::prepare_http_stream_tee;
 pub use crate::http_streams::register_body_stream;
+pub use crate::http_streams::register_body_stream_of_length;
 pub(crate) use crate::http_streams::response_stream_close;
 pub(crate) use crate::http_streams::response_stream_write;
 pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
+pub use crate::http_streams::stated_length_of;
 pub use crate::http_streams::take_body_stream;
 pub(crate) use crate::http_streams::HttpStreamClaim;
 pub(crate) use crate::http_streams::HttpStreamService;
@@ -2473,13 +2475,14 @@ impl WorkerIsolate {
         // still is over its line after one is the script's own state, and the
         // isolate is reset like any other whose script was stopped.
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if state.due_for_gc_nudge() {
-                reset_isolate(&self.runtime_state, &state, None);
+            if !state.due_for_gc_nudge() {
+                return None;
             }
-            return state
-                .reset
-                .load(Ordering::Relaxed)
-                .then(|| refusal_error(&state));
+            locker.low_memory_notification();
+            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                reset_isolate(&self.runtime_state, &state, None);
+                return Some(refusal_error(&state));
+            }
         }
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -2617,9 +2620,9 @@ fn isolate_is_reset(scope: &v8::Isolate) -> bool {
 /// The reason a Durable Object was restarted for, until its new instance opens.
 /// The events of the object that the restart ends are told it, in place of the
 /// text of a restart for a storage error: a reset isolate is not one.
-static RESTART_NOTES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+static RESTART_NOTES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, &'static str>> {
+fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
     RESTART_NOTES
         .get_or_init(Default::default)
         .lock()
@@ -3300,7 +3303,36 @@ fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Op
 }
 
 fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) {
-    finish_retired_input_gate_context(scope, context);
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    retire_input_gate_js_context_within_budget(scope, context, None);
+}
+
+/// Retire the gates of an ended event in the harness, with no watch of an event
+/// around the call. The call can reach fields of the object, and the promises it
+/// settles run code of the object at the checkpoint that follows it, so it is
+/// bounded like the rest of the cleanup. Cut off, it can have left the object
+/// half ended, and the host ends the object.
+fn retire_input_gate_js_context_within_budget(
+    scope: &mut v8::PinScope,
+    context: &IoContext,
+    note: Option<&str>,
+) {
+    let context_id = context.continuation_id().unwrap_or_default();
+    let retired = within_cleanup_budget(scope, |scope| {
+        call_input_gate_js_context(scope, "__retireInputGateContext", context_id)
+    });
+    if retired.is_none() {
+        if let Some((root, instance)) = context
+            .event_cell()
+            .and_then(|cell| storage::reset_cell(&cell))
+        {
+            if let Some(note) = note {
+                restart_notes().insert(root.clone(), note.to_string());
+            }
+            crate::host_channels::report_runtime_broken(root, instance, true);
+        }
+    }
 }
 
 fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoContext) {
@@ -3311,22 +3343,20 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
+    let _ = call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
 }
 
 /// Refuse the calls of an event that wait for their place and have not
 /// started. The event goes on, and so does anything it holds.
 fn end_place_waits_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
+    let _ = call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
 }
 
-fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) {
-    let Ok(function) = internal_function(scope, name) else {
-        return;
-    };
+fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) -> Option<()> {
+    let function = internal_function(scope, name).ok()?;
     let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
     let recv = v8::undefined(scope).into();
-    let _ = function.call(scope, recv, &[context_id.into()]);
+    function.call(scope, recv, &[context_id.into()]).map(|_| ())
 }
 
 /// The fetch handler of a loaded Worker that exports none: workerd's text,
@@ -3378,9 +3408,13 @@ fn take_execution_termination_in_context(
         .as_ref()
         .and_then(|termination| termination.limit);
     if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+        let error = termination
+            .as_ref()
+            .map(|termination| termination.error.clone())
+            .unwrap_or_default();
         match context {
-            Some(context) => end_cell_after_cpu_stop(scope, context, state),
-            None => end_cell_after_cpu_stop(scope, &current_context(), state),
+            Some(context) => end_cell_after_cpu_stop(scope, context, state, &error),
+            None => end_cell_after_cpu_stop(scope, &current_context(), state, &error),
         }
     }
     if let (Some(state), Some(heap)) = (
@@ -3446,17 +3480,59 @@ fn end_gates_and_puts(runtime_state: &ActorRuntimeState) {
     }
 }
 
-/// Ask the harness a question about the object of `cell`, in the isolate that
-/// is running: whether it answers true.
-fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> bool {
-    internal_function(scope, question)
+/// The longest the host lets one call into the harness run after a stop.
+const STOP_CLEANUP_BUDGET: Duration = Duration::from_millis(100);
+
+/// Run a call into the harness that the host makes when no event of the script
+/// is running, and answer what it gave, or `None` when it did not answer.
+///
+/// The cleanup after a stop is bounded and stays in the host's hands. The
+/// harness reads fields of objects that a script holds, and a script can make
+/// any of them a loop, so the call runs under a watch of its own: when it
+/// fires, or the call throws, the termination is cancelled and the host's own
+/// path takes over.
+pub(super) fn within_cleanup_budget<T>(
+    scope: &mut v8::PinScope,
+    call: impl FnOnce(&mut v8::PinScope) -> Option<T>,
+) -> Option<T> {
+    let runtime_state = actor_runtime_state(scope);
+    let watch = CpuWatchdog::start(
+        Some(STOP_CLEANUP_BUDGET),
+        Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
+        scope.thread_safe_handle(),
+        runtime_state.clone(),
+    );
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let answer = call(tc);
+    drop(watch);
+    let fired = runtime_state
+        .termination
+        .lock()
         .ok()
-        .and_then(|function| {
-            let cell = v8::String::new(scope, cell)?;
-            let recv = v8::undefined(scope).into();
-            function.call(scope, recv, &[cell.into()])
-        })
-        .is_some_and(|answer| answer.is_true())
+        .and_then(|mut termination| termination.take())
+        .is_some();
+    if fired || tc.is_execution_terminating() {
+        tc.cancel_terminate_execution();
+    }
+    if fired {
+        None
+    } else {
+        answer
+    }
+}
+
+/// Ask the harness a question about the object of `cell`, in the isolate that
+/// is running: whether it answers true, or `None` when it did not answer.
+fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> Option<bool> {
+    within_cleanup_budget(scope, |scope| {
+        let function = internal_function(scope, question).ok()?;
+        let cell = v8::String::new(scope, cell)?;
+        let recv = v8::undefined(scope).into();
+        function
+            .call(scope, recv, &[cell.into()])
+            .map(|answer| answer.is_true())
+    })
 }
 
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
@@ -3478,7 +3554,14 @@ fn end_cell_after_cpu_stop(
     scope: &mut v8::PinScope,
     context: &IoContext,
     runtime_state: &ActorRuntimeState,
+    limit_error: &str,
 ) {
+    // An object the host restarts is not the cause of the stop it is told for:
+    // its events that the restart ends say which limit it was.
+    let restart = |root: String, instance: u64| {
+        restart_notes().insert(root.clone(), limit_error.to_string());
+        crate::host_channels::report_runtime_broken(root, instance, true);
+    };
     let stopped = context.event_cell();
     if let Some(cell) = &stopped {
         runtime_state
@@ -3486,9 +3569,9 @@ fn end_cell_after_cpu_stop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(cell);
-        if !ask_harness_about(scope, "__discardAfterStop", cell) {
+        if ask_harness_about(scope, "__discardAfterStop", cell) != Some(true) {
             if let Some((root, instance)) = storage::reset_cell(cell) {
-                crate::host_channels::report_runtime_broken(root, instance, true);
+                restart(root, instance);
             }
         }
     }
@@ -3497,16 +3580,18 @@ fn end_cell_after_cpu_stop(
     // object, whose promise it resolved. No script runs now, so a transaction
     // that no asynchronous callback waits in has lost its owner.
     for open in storage::scopes_in_a_transaction() {
-        if ask_harness_about(scope, "__transactionWaits", &open) {
+        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
             continue;
         }
         if stopped.as_ref() == Some(&open) {
             storage::roll_back_open_transaction(&open);
         } else if let Some((root, instance)) = storage::reset_cell(&open) {
-            crate::host_channels::report_runtime_broken(root, instance, true);
+            restart(root, instance);
         }
     }
-    finish_terminated_actor_event(scope, context);
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    retire_input_gate_js_context_within_budget(scope, context, Some(limit_error));
 }
 
 /// Reset an isolate whose script was stopped for the heap limit, or whose heap
@@ -3549,7 +3634,7 @@ fn reset_isolate(
     let culprit = culprit.map(|cell| storage::root_of(&cell));
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
-        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR);
+        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR.to_string());
         crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
@@ -3688,6 +3773,41 @@ pub enum Answer {
     Ack(tokio::sync::oneshot::Sender<Result<Option<u64>>>),
     /// An alarm, which answers whatever alarm the handler left armed.
     Alarm(tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>),
+}
+
+/// A response stream that says when it is over, whichever way: it ended, it
+/// failed, or the reader dropped it.
+struct EndWatched {
+    inner: HttpChunkStream,
+    ended: tokio::sync::watch::Sender<bool>,
+}
+
+impl EndWatched {
+    fn watch(inner: HttpChunkStream) -> (HttpChunkStream, tokio::sync::watch::Receiver<bool>) {
+        let (ended, signal) = tokio::sync::watch::channel(false);
+        (Box::pin(Self { inner, ended }), signal)
+    }
+}
+
+impl futures_util::Stream for EndWatched {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let next = self.inner.as_mut().poll_next(context);
+        if matches!(next, std::task::Poll::Ready(None | Some(Err(_)))) {
+            self.ended.send_replace(true);
+        }
+        next
+    }
+}
+
+impl Drop for EndWatched {
+    fn drop(&mut self) {
+        self.ended.send_replace(true);
+    }
 }
 
 /// What bounds the `waitUntil` work of an answered event.
@@ -4224,6 +4344,12 @@ pub struct InFlight {
     /// when the event starts, so an event that ends in any way, a client
     /// disconnect before the answer included, is bounded the same.
     background_limit: BackgroundLimit,
+    /// Says when the stream the event answered with is over: it ended, it
+    /// failed, or its reader (the client) dropped it. Until then the work of the
+    /// event has no limit, as the stream can be fed by it; after it,
+    /// `background_limit` bounds the work from that moment, as after an answer
+    /// that was buffered.
+    answer_stream: Option<tokio::sync::watch::Receiver<bool>>,
     /// The request asked for a WebSocket (`Upgrade: websocket`), which is the
     /// condition for a response to carry one. A socket on a request that did
     /// not ask is refused by the caller, so it earns no exemption.
@@ -4267,7 +4393,7 @@ impl InFlight {
             Answer::Fetch(reply) => {
                 // A value the decoder refuses is a failure in the turn like a
                 // throw is, so it carries the same positions.
-                let read = self.gate_positions().and_then(|positions| {
+                let mut read = self.gate_positions().and_then(|positions| {
                     let (write_position, observed_position) = positions;
                     read_response(tc, value)
                         .map(|mut response| {
@@ -4280,13 +4406,22 @@ impl InFlight {
                 if let Ok(response) = &read {
                     self.response_status = Some(sendable_status(response.status));
                 }
+                // While the answer's stream goes on, its event has no limit: the
+                // stream can be fed by the work. The limit starts when it is over.
+                if let Ok(response) = read.as_mut() {
+                    if let Some(stream) = response.stream.take() {
+                        let (watched, ended) = EndWatched::watch(stream);
+                        response.stream = Some(watched);
+                        self.answer_stream = Some(ended);
+                    }
+                }
                 // The socket counts only when the request asked for one: the
                 // caller refuses any other, and a refused response must not
                 // leave its `waitUntil` work unbounded.
-                if read.as_ref().is_ok_and(|response| {
-                    response.stream.is_some()
-                        || (response.websocket.is_some() && self.upgrade_requested)
-                }) {
+                if read
+                    .as_ref()
+                    .is_ok_and(|response| response.websocket.is_some() && self.upgrade_requested)
+                {
                     self.background_limit = BackgroundLimit::Unbounded;
                 }
                 if let (Some(report), Err(error)) = (&mut self.tail_report, &read) {
@@ -4742,6 +4877,21 @@ impl InFlight {
         let _ = promise.then2(tc, callback, callback);
     }
 
+    /// Is the stream this event answered with still going? Its work has no
+    /// limit until it is over.
+    fn answer_streaming(&self) -> bool {
+        self.answer_stream
+            .as_ref()
+            .is_some_and(|ended| !*ended.borrow())
+    }
+
+    /// The signal that the answer's stream is over, while it is still going.
+    pub(crate) fn answer_stream_end(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.answer_streaming()
+            .then(|| self.answer_stream.clone())
+            .flatten()
+    }
+
     /// Is `waitUntil` work still outstanding? The driver keeps looking in for
     /// its settlement even when no native op of this event remains: that work
     /// can settle through another event (a promise some other request
@@ -4763,6 +4913,9 @@ impl InFlight {
     /// the event it is bounded for. `None` for an event bounded elsewhere or
     /// not at all.
     pub fn background_limit(&self, background: Duration, handler: Duration) -> Option<Duration> {
+        if self.answer_streaming() {
+            return None;
+        }
         let carries_tail_delivery = self.context.carries_tail_delivery.load(Ordering::Relaxed);
         match self.background_limit {
             BackgroundLimit::Fetch if carries_tail_delivery => {
@@ -5665,8 +5818,7 @@ impl Worker {
         let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
-        let context_id = entry.context.continuation_id().unwrap_or_default();
-        retire_input_gate_js_context(cs, context_id);
+        retire_input_gate_js_context_within_budget(cs, &entry.context, None);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -6035,6 +6187,7 @@ fn begin<'s>(
                 ends_at_budget: false,
                 answered_at: None,
                 background_limit: BackgroundLimit::Fetch,
+                answer_stream: None,
                 upgrade_requested: crate::cell_dispatch::requests_websocket_upgrade(&headers),
             };
             drop(guard);
@@ -6139,6 +6292,7 @@ fn begin_entrypoint_rpc(
                 ends_at_budget: false,
                 answered_at: None,
                 background_limit: BackgroundLimit::Fetch,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             drop(guard);
@@ -6215,6 +6369,7 @@ fn begin_tail(
                 ends_at_budget: true,
                 answered_at: None,
                 background_limit: BackgroundLimit::Handler,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             drop(guard);
@@ -6638,6 +6793,7 @@ fn start_cell_event<'s>(
                 ends_at_budget: false,
                 answered_at: None,
                 background_limit: cell_limit,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             restore_io_context(tc, previous_io_context);
@@ -6702,6 +6858,7 @@ fn start_cell_event<'s>(
                     ends_at_budget: false,
                     answered_at: None,
                     background_limit: cell_limit,
+                    answer_stream: None,
                     upgrade_requested: false,
                 };
                 entry.ring_when_background_settles(tc);
@@ -7220,7 +7377,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
             entry
                 .scope
                 .as_deref()
-                .and_then(|cell| restart_notes().get(cell).copied())
+                .and_then(|cell| restart_notes().get(cell).cloned())
         })
         .flatten();
     let error = note.map_or_else(|| cancel_error(cause), |text| anyhow!(text));
@@ -8562,6 +8719,9 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_write" => op_response_stream_write,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
+        "__request_stream_create" => op_request_stream_create,
+        "__request_stream_write" => op_request_stream_write,
+        "__request_stream_own" => op_request_stream_own,
         "__op_timer" => op_timer,
         "__timer_origin" => op_timer_origin,
         "__timer_now" => op_timer_now,
@@ -11073,12 +11233,21 @@ fn op_fetch(
     let cancellable = args.get(6).boolean_value(scope);
     // `encodeResponseBody: "manual"`: the Worker gets the encoded bytes.
     let manual_encoding = args.get(7).boolean_value(scope);
+    // The length the body stream advertises, when it carries one: a
+    // FixedLengthStream's readable, a `new ReadableStream` with the
+    // `expectedLength` source extension, or a forwarded body that recorded
+    // one. The host frames the request itself, as workerd does: a known length
+    // goes out as Content-Length, an unknown one chunked.
+    let expected_length = args.get(8).number_value(scope).and_then(|length| {
+        ((0.0..=9_007_199_254_740_991.0).contains(&length) && length.fract() == 0.0)
+            .then_some(length as u64)
+    });
     // Only the harness passes this, for a request to a container port: the
     // authority of the URL the Worker gave, which is not the address dialled.
     let container_host = args
-        .get(8)
+        .get(9)
         .is_string()
-        .then(|| args.get(8).to_rust_string_lossy(scope));
+        .then(|| args.get(9).to_rust_string_lossy(scope));
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
@@ -11255,10 +11424,6 @@ fn op_fetch(
         // it had somewhere else (a forwarded request's headers, say), and Host,
         // Connection and the other headers of the connection belong to the
         // connection. None of them is sent.
-        let streamed_length = match &body {
-            Some(RequestBody::Stream(_)) => declared_length(&headers),
-            _ => None,
-        };
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("host") || is_connection_header(&name) {
                 continue;
@@ -11268,14 +11433,19 @@ fn op_fetch(
         if let Some(host) = container_host {
             rb = rb.header(reqwest::header::HOST, host);
         }
-        if let Some(length) = streamed_length {
-            rb = rb.header(reqwest::header::CONTENT_LENGTH, length);
-        }
         if let Some(body) = body {
             rb = match body {
                 RequestBody::Bytes(bytes) => rb.body(bytes),
                 RequestBody::Stream(stream_id) => match body_guard.take_stream(stream_id) {
-                    Ok(stream) => rb.body(reqwest::Body::wrap_stream(stream)),
+                    Ok(stream) => {
+                        // A stream that advertises its length goes out with
+                        // that length; any other uploads chunked, which is how
+                        // `wrap_stream` frames it.
+                        if let Some(length) = expected_length {
+                            rb = rb.header(reqwest::header::CONTENT_LENGTH, length);
+                        }
+                        rb.body(reqwest::Body::wrap_stream(stream))
+                    }
                     Err(error) => {
                         finish(false, None, Some(error.clone()));
                         return Err(error);
@@ -11390,9 +11560,10 @@ pub fn sends_zero_length(method: &str) -> bool {
     !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD")
 }
 
-/// The length the headers declare for a streamed body, when they declare one.
-/// The HTTP client never writes more than this and closes the connection when
-/// the body is shorter, so it cannot leave bytes for the next request.
+/// The length the headers of a message declare for its body, when they declare
+/// one: a single run of digits. A body that is passed on with it is never written
+/// past it, and a connection with a body that falls short of it is closed, so it
+/// cannot leave bytes for the next request.
 pub fn declared_length(headers: &[(String, String)]) -> Option<u64> {
     let mut lengths = headers
         .iter()
@@ -11673,6 +11844,102 @@ fn op_response_stream_close(
     let close = response_stream_close(http_stream_service(), stream_id, error);
     let id = asyncrt::enqueue(async move {
         close.await?;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
+}
+
+/// `__request_stream_create()`; open one host stream for a JavaScript request
+/// body and give it to the running request, so the subrequest ops' transfer
+/// accepts it as that request's body.
+///
+/// The stream is a response pair: the pump the harness starts feeds chunks with
+/// `__request_stream_write` and ends the body with `__response_stream_close`,
+/// and the receiver becomes the HTTP client's request body. The channel holds
+/// one chunk, so a write waits while the peer stalls and the producer is held
+/// instead of the body being buffered. Throws while the stream service is
+/// closed.
+fn op_request_stream_create(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let (writer, receiver) = tokio::sync::mpsc::channel(1);
+    let (finished, _) = tokio::sync::watch::channel(false);
+    let service = http_stream_service();
+    let Some(stream_id) =
+        service.register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
+    else {
+        let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+        return;
+    };
+    service.bind_owner(stream_id, isolate_owner(scope));
+    // The subrequest ops transfer from the context of the turn. The writes are
+    // checked against the request whose code runs, which is not the one driving
+    // this turn when another event resolved what it waited for.
+    current_context().own_body_stream(stream_id);
+    let owner = body_owner_context(scope).unwrap_or_else(current_context);
+    owner.note_upload(service.clone(), stream_id);
+    service.bind_request(stream_id, owner.owner_id());
+    rv.set(v8::Number::new(scope, stream_id as f64).into());
+}
+
+/// `__request_stream_own(streamId)`; give the running request a host stream its
+/// isolate already owns (the body of a response `fetch()` returned, an object
+/// body, a stream a call handed back), so the subrequest ops' transfer accepts
+/// it as this request's body. A stream the isolate does not own, one that is
+/// gone, and one the request already has are left as they are.
+fn op_request_stream_own(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !owns_stream(scope, stream_id) {
+        return;
+    }
+    let context = current_context();
+    if context.owns_body_stream(stream_id) {
+        return;
+    }
+    context.own_body_stream(stream_id);
+    let owner = body_owner_context(scope).unwrap_or_else(current_context);
+    http_stream_service().bind_request(stream_id, owner.owner_id());
+}
+
+/// `__request_stream_write(streamId, chunk)`; append one chunk to a stream
+/// `__request_stream_create` opened. It takes the ticket a `fetch()` takes,
+/// because the chunk leaves the process in that request: one that a later
+/// event's commit produced leaves only behind that commit, as a response chunk
+/// does on the response channel. A stream the isolate does not own answers as
+/// one that is gone.
+fn op_request_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let bytes = args
+        .get(1)
+        .try_cast::<v8::ArrayBufferView>()
+        .ok()
+        .map(|view| {
+            let mut bytes = vec![0; view.byte_length()];
+            view.copy_contents(&mut bytes);
+            bytes
+        });
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
+    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Fetch);
+    let service = http_stream_service();
+    let id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        response_stream_write(service, stream_id, bytes).await?;
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));
@@ -13348,6 +13615,9 @@ pub struct IoContext {
     /// Tees of unowned sources this request made; their copies become orphans
     /// when it ends.
     unowned_tees: Mutex<Vec<UnownedTee>>,
+    /// The upload streams this request's code feeds. Their JavaScript pump
+    /// ends with the request, so an upload still open then is ended here.
+    uploads: Mutex<Vec<(Arc<HttpStreamService>, u64)>>,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -13644,6 +13914,7 @@ impl IoContext {
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
             unowned_tees: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -13689,6 +13960,7 @@ impl IoContext {
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
             unowned_tees: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
@@ -14015,6 +14287,14 @@ impl IoContext {
         drop(replaced);
     }
 
+    fn note_upload(&self, service: Arc<HttpStreamService>, stream_id: u64) {
+        self.uploads.lock().unwrap().push((service, stream_id));
+    }
+
+    fn owns_body_stream(&self, stream_id: u64) -> bool {
+        self.body_streams.lock().unwrap().contains_key(&stream_id)
+    }
+
     fn transfer_body_stream(&self, stream_id: u64) -> Option<RequestBodyGuard> {
         let claim = self.body_streams.lock().unwrap().remove(&stream_id)?;
         // Move the exact service claim into the guard. A later asynchronous
@@ -14088,6 +14368,9 @@ impl Drop for IoContext {
         ws_retire_handoff_readers(handed_off);
         for (budget, ids) in self.unowned_tees.get_mut().unwrap().drain(..) {
             budget.orphan(ids);
+        }
+        for (service, stream_id) in self.uploads.get_mut().unwrap().drain(..) {
+            service.abandon_upload(stream_id);
         }
         let mut claims = self
             .body_streams

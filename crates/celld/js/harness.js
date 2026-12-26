@@ -82,6 +82,11 @@ const __wsetAdd = (set, value) => {
   return set;
 };
 const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
+// The host that a request to a container port names, which only the harness
+// sets: the `Host` a script gives an outbound request is not sent. A request
+// copied from one that has an entry has it too, so a Worker that wraps `fetch`
+// and clones what it is given still reaches the container's own virtual host.
+const __containerHosts = new WeakMap();
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -318,12 +323,24 @@ class CelldHttpBodyStream extends ReadableStream {
     const [left, right] = JSON.parse(
       __http_stream_tee(__hostStreamId(this)),
     );
-    return [
-      new CelldHttpBodyStream(left),
-      new CelldHttpBodyStream(right),
-    ];
+    return [left, right].map((id) => {
+      const branch = new CelldHttpBodyStream(id);
+      branch._expectedLength = this._expectedLength;
+      return branch;
+    });
   }
 }
+// The body stream of a message that states its length, so that a body passed on
+// is framed by that length. `headers` is a name/value list or its JSON.
+const __statedLengthStream = (streamId, headers) => {
+  const stream = new CelldHttpBodyStream(streamId);
+  const list = typeof headers === "string" ? JSON.parse(headers) : headers;
+  const stated = (list ?? []).find(
+    ([name]) => name.toLowerCase() === "content-length");
+  if (stated !== undefined && /^[0-9]+$/.test(stated[1]))
+    stream._expectedLength = Number(stated[1]);
+  return stream;
+};
 // Body streams expose the standard constructor to consumers. In particular,
 // the Python Workers SDK validates JS body types by constructor.name.
 // Keep the internal prototypes and their specialized read/tee behavior.
@@ -610,6 +627,8 @@ globalThis.Request = class Request {
       : suppliedSignal
         ? this.signal
         : (prior ? prior._signalForSubrequests : null);
+    const containerHost = prior ? __weakGet(__containerHosts, prior) : undefined;
+    if (containerHost !== undefined) __weakSet(__containerHosts, this, containerHost);
   }
   get headers() {
     if (this._headers === null) {
@@ -708,24 +727,215 @@ globalThis.console = {
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // Move one request body through a host subrequest seam. A body that already
-// names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// names a host stream keeps that stream incremental: the request adopts it,
+// so a fetched response's body can be sent on. An ordinary JavaScript stream
+// has no host owner: with `upload` it is sent as it is produced, through a
+// host stream the pump below feeds; without it the seam uses the byte fallback.
+//
+// `expectedLength` is the length the stream advertises, `cancelUpload` ends a
+// body whose dispatch was refused, and `oneTime` says that the body can be read
+// once only, so a redirect that asks for it again cannot be followed.
+const __subrequestBody = async (req, absent = false, upload = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
+  // A body that was read in part is not the body that was meant: workerd
+  // refuses it, and the length its message stated no longer holds.
+  if (req.body._disturbed)
+    throw new TypeError(
+      "This ReadableStream is disturbed (has already been read from), and " +
+      "cannot be used as a body.");
   const streamId = __hostStreamId(req.body);
-  if (streamId === undefined) {
+  if (streamId !== undefined) {
+    // Adopt the host source first: the op transfers only streams this request
+    // owns, and a fetched response's body is not one until now. The host adopts
+    // a stream only where this isolate and request may use it. The receiver
+    // then owns the one source. Lock the wrapper so a later read fails instead
+    // of racing the receiver, and expose the transfer through the standard Body
+    // flag.
+    __request_stream_own(streamId);
+    const expectedLength = __streamExpectedLength(req.body);
     req.bodyUsed = true;
-    return { body: await req._consume(), streamId: undefined };
+    req.body.getReader();
+    return {
+      body: new Uint8Array(),
+      streamId,
+      expectedLength,
+      oneTime: true,
+      // A refused dispatch leaves this source unread; cancel it, or its
+      // upstream connection waits for the sweeper.
+      cancelUpload: () => { __http_stream_cancel(streamId); },
+    };
   }
-  // The receiver now owns the one host source. Lock the wrapper so a later
-  // read fails instead of racing the receiver, and expose the transfer through
-  // the standard Body flag.
+  if (upload) return __streamingUpload(req);
   req.bodyUsed = true;
-  req.body.getReader();
-  return { body: new Uint8Array(), streamId };
+  return { body: await req._consume(), streamId: undefined };
 };
+// The length a stream advertises: a FixedLengthStream's readable, a
+// `new ReadableStream` with the `expectedLength` source extension, or a body
+// that was buffered. Anything else uploads chunked, as workerd does.
+const __streamExpectedLength = (stream) => {
+  const length = stream._expectedLength;
+  return Number.isSafeInteger(length) && length >= 0 ? length : undefined;
+};
+// What a chunk of a request body is as bytes, as workerd takes it: a string is
+// UTF-8, a buffer or a view is its bytes, and anything else adds none.
+const __uploadChunk = (chunk) => {
+  if (typeof chunk === "string") return new TextEncoder().encode(chunk);
+  if (chunk instanceof Uint8Array) return chunk;
+  if (ArrayBuffer.isView(chunk))
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  return new Uint8Array();
+};
+// Upload one JavaScript request body as it is read, with backpressure from the
+// receiver. `__subrequestBody` calls this for every stream with no host owner
+// and returns before the pump finishes, so the send starts while the source
+// still produces; the op transfers the host stream the pump feeds.
+const __streamingUpload = (req) => {
+  const body = req.body;
+  const expectedLength = __streamExpectedLength(body);
+  // Lock the body before anything is registered: a body that is locked or
+  // already used is refused here, and leaves no host stream behind.
+  req.bodyUsed = true;
+  // The body's own `getReader`: a FixedLengthStream's readable reads through
+  // its own reader. The pump hands these calls nothing but an `Error` it made.
+  const reader = body.getReader();
+  const streamId = __request_stream_create();
+  // Bytes handed to the host so far, against the advertised length when the
+  // stream carries one.
+  let sentBytes = 0;
+  // Whether the loop is parked in `read()`, and whether the receiver went away:
+  // one watch for the whole upload, not a race per read. If the receiver goes
+  // away while a read is parked on a stalled source, the watch cancels the
+  // reader so the parked read fails and the loop releases the producer instead
+  // of parking on a stream nobody reads.
+  let reading = false;
+  let gone = false;
+  // Why the upload ended badly, for the fetch that was waiting on it.
+  const upload = { __proto__: null, failure: undefined, done: undefined };
+  // Cancel the producer without waiting on it. The stream's cancel algorithm
+  // is application code: a `cancel()` that returns a promise which never
+  // settles must not keep a refused or aborted upload pending, so the caller
+  // settles now and the producer's own cleanup runs detached, its rejection
+  // observed here so it is never unhandled. The producer is cancelled once,
+  // however many paths reach here, and the reader stays locked, as workerd
+  // leaves a body that was cancelled: a later `getReader()` on it is a
+  // TypeError, not a fresh reader.
+  //
+  // The producer is told what workerd tells it: nothing when the caller aborted
+  // the fetch, and a lost connection when the peer went away, answered early,
+  // or the request could not be sent.
+  let producerCancelled = false;
+  const cancelProducer = () => {
+    if (producerCancelled) return;
+    producerCancelled = true;
+    try {
+      const cancelled = reader.cancel(
+        req._signalForSubrequests?.aborted
+          ? undefined : new Error("Network connection lost."));
+      (async () => { try { await cancelled; } catch { /* observed */ } })();
+    } catch { /* the stream refused; nothing is left to cancel */ }
+  };
+  (async () => {
+    let status;
+    try { status = await __response_stream_closed(streamId); } catch { status = "cancelled"; }
+    if (status !== "cancelled") return;
+    gone = true;
+    if (reading) cancelProducer();
+  })();
+  // The body stays locked to the pump once it has been sent, as workerd's does.
+  const endBody = async (error) => {
+    try { await __response_stream_close(streamId, error ?? ""); } catch { /* gone */ }
+  };
+  // The body ended where it stood. Short of a length it stated, the connection
+  // is lost; a producer that failed with no length to keep ends cleanly.
+  const endShort = async () => {
+    if (expectedLength !== undefined && sentBytes < expectedLength) {
+      // The connection is cut short of the length it announced, which is what
+      // workerd reports.
+      upload.failure = new Error("Network connection lost.");
+      await endBody("the request body ended before its advertised length");
+    } else {
+      await endBody();
+    }
+  };
+  upload.done = (async () => {
+    try {
+      for (;;) {
+        // The watch is one-shot: a receiver that went away while the pump was
+        // writing may have let that write succeed, so check again before a
+        // read parks on a producer nobody will consume.
+        if (gone) { cancelProducer(); return; }
+        let value;
+        reading = true;
+        try {
+          const read = await reader.read();
+          reading = false;
+          if (gone) { cancelProducer(); return; }
+          if (read.done) {
+            await endShort();
+            return;
+          }
+          value = read.value;
+        } catch {
+          // A producer that fails ends the body where it stood; workerd sends
+          // what it had and finishes the request without an error.
+          reading = false;
+          if (gone) { cancelProducer(); return; }
+          await endShort();
+          return;
+        }
+        const bytes = __uploadChunk(value);
+        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+          // Cap the wire bytes at the advertised length: no layer enforces
+          // Content-Length over HTTP/2, so the pump keeps to the same prefix
+          // on every protocol. The rest stays unread.
+          let piece = bytes.subarray(offset, offset + 64 * 1024);
+          if (expectedLength !== undefined) {
+            const remaining = expectedLength - sentBytes;
+            // The body is whole: reading on would spin on a producer that never
+            // ends, so end it here, as workerd does.
+            if (remaining <= 0) { cancelProducer(); await endBody(); return; }
+            if (piece.byteLength > remaining) piece = piece.subarray(0, remaining);
+          }
+          try {
+            await __request_stream_write(streamId, piece);
+          } catch {
+            cancelProducer();
+            await endBody("the request body could not be sent");
+            return;
+          }
+          sentBytes += piece.byteLength;
+        }
+      }
+    } catch {
+      await endBody("the request body could not be read");
+    }
+  })();
+  // Ends a dispatch that never took the receiver: a refused dispatch leaves the
+  // pump parked on a write nobody reads, so fail the parked write by closing
+  // the host stream, then cancel the producer. Only the pump's own stream
+  // carries this; an adopted host body stays the caller's to use.
+  const cancelUpload = async () => {
+    try { await __response_stream_close(streamId, "the request body was never sent"); } catch { /* gone */ }
+    cancelProducer();
+  };
+  return {
+    body: new Uint8Array(), streamId, expectedLength, oneTime: true,
+    cancelUpload, upload,
+  };
+};
+// The redirect statuses that send the body again: a 303 never does, and a 301
+// or 302 only drops it for a POST.
+const __redirectResendsBody = (status, method) =>
+  status === 307 || status === 308 ||
+  ((status === 301 || status === 302) && method !== "POST");
+const __ONE_TIME_BODY_MESSAGE =
+  "A request with a one-time-use body (it was initialized from a stream, not " +
+  "a buffer) encountered a redirect requiring the body to be retransmitted. " +
+  "To avoid this error in the future, construct this request from a " +
+  "buffer-like body initializer.";
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
 // survives to the consumer (HTMLRewriter's own suite depends on it).
@@ -769,9 +979,13 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
-// The host that a request to a container port names, which only the harness sets:
-// the `Host` a script gives an outbound request is not sent.
-const __containerHosts = new WeakMap();
+// The `Host` of a request to a container port, and only while the request still
+// goes to that container: a script can change the `url` of a request it is given.
+const __containerHost = (req) => {
+  const entry = __weakGet(__containerHosts, req);
+  return entry !== undefined && new URL(req.url).host === entry.address
+    ? entry.authority : undefined;
+};
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -792,8 +1006,8 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
+  const { body, streamId, expectedLength, oneTime, cancelUpload, upload } =
+    await __subrequestBody(req, ["GET", "HEAD"].includes(req.method), true);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -805,7 +1019,8 @@ globalThis.fetch = async (input, init) => {
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
-      __weakGet(__containerHosts, input),
+      expectedLength,
+      __containerHost(req),
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -819,9 +1034,17 @@ globalThis.fetch = async (input, init) => {
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
+    // A dispatch that never answered leaves the pump parked on a write nobody
+    // reads: close its stream and cancel the producer, so neither waits for
+    // expiry. Past this point the upload already went out, and ending it would
+    // corrupt the send.
+    if (raw === undefined && cancelUpload !== undefined) await cancelUpload();
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below.
     if (signal?.aborted && error === signal.reason) throw error;
+    // The body failed while it was sent: the fetch fails with what failed it,
+    // not with the transport's account of a connection that was cut.
+    if (upload?.failure !== undefined) throw upload.failure;
     // The Fetch API represents a redirect refusal as a network error, which
     // rejects with TypeError. Keep the host message for diagnostics.
     if (req.redirect === "error") {
@@ -834,18 +1057,32 @@ globalThis.fetch = async (input, init) => {
     }
     throw error;
   }
+  // The origin answered; what is left of the upload goes on after the handler
+  // returns, as a `waitUntil`.
+  if (upload !== undefined) __registerWaitUntil(upload.done);
   const r = JSON.parse(raw);
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
   const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId)
+    ? req.method === "HEAD"
+      ? new CelldHttpBodyStream(r.streamId)
+      : __statedLengthStream(r.streamId, r.headers)
     : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers },
   );
   response.url = req.url;
+  // The HTTP client sends a stream only once, so it hands back a redirect
+  // that needs the body again unfollowed. Following it would send an empty
+  // body in place of the one the Worker supplied: fetch treats it as an error.
+  if (oneTime === true && req.redirect === "follow" &&
+      __redirectResendsBody(r.status, req.method) &&
+      response.headers.has("location")) {
+    try { await response.body?.cancel(); } catch { /* the redirect still wins */ }
+    throw new TypeError(__ONE_TIME_BODY_MESSAGE);
+  }
   return response;
 };
 const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
@@ -3302,7 +3539,7 @@ class ContainerPort {
     const authority = url.host;
     url.host = __container_address(this._scope, this._port);
     const forwarded = new Request(url.toString(), request);
-    __weakSet(__containerHosts, forwarded, authority);
+    __weakSet(__containerHosts, forwarded, { authority, address: url.host });
     try {
       return await fetch(forwarded);
     } catch (error) {
@@ -3547,6 +3784,10 @@ class Container {
 // `_scope` is a property that application code can write, so it cannot say for
 // which cell a reset may act.
 const __stateCells = new WeakMap();
+// The storage the harness made for each state. Not in the record: code can reach
+// a record through the methods of the collections, and the storage refers to the
+// state, so a record that held it would hand out the object and keep it alive.
+const __stateStorage = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
@@ -3562,22 +3803,32 @@ const __rollBackCell = (state) => {
     __cell_delegate(cell, false);
   }
 };
+// The states that were ended, kept where no script reaches. `_aborted` is a
+// field of the object a script holds, and it can make that anything.
+const __abortedStates = new WeakSet();
+const __stateOf = (scope) => __cell.instances[scope]?.__celldState;
 // For the host, when the script of an event of `scope` was stopped for its CPU
 // limit: the stop skipped every `catch` and `finally`, so what the object had
 // open is ended here as a reset does, and its next event builds the instance
-// afresh. Answers whether there was an instance to discard.
+// afresh. Answers whether there was an instance to discard. The calls go to the
+// methods the harness captured, with the state named by its own tables; a field
+// of an object a script holds is not read when it can be avoided, and the host
+// bounds what is left.
 __celld.__discardAfterStop = (scope) => {
-  const state = __cell.instances[scope]?.__celldState;
+  const state = __stateOf(scope);
   if (state === undefined) return false;
-  state._discard();
+  __primReflectApply(__primDiscard, state, []);
   return true;
 };
 // For the host, after a script was stopped and with none running: whether an
 // asynchronous transaction of `scope` still waits, so that the open transaction
 // on its connection has an owner. A synchronous one that is still published was
-// cut off, and so was one that was opened and not published yet.
+// cut off, and so was one that was opened and not published yet. The fields of
+// the storage that this reads belong to an object a script holds; the host
+// bounds the call.
 __celld.__transactionWaits = (scope) => {
-  const storage = __cell.instances[scope]?.__celldState?.storage;
+  const state = __stateOf(scope);
+  const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
 };
@@ -3900,12 +4151,13 @@ class DurableObjectState {
   // Drops this object for the next event to build anew, as a reset does, when
   // nothing has failed that an application could answer for.
   _discard() {
-    if (this._aborted) return;
-    this._endStorage();
-    this._rejectResetWaiters();
-    const instance = __cell.instances[this._scope];
+    if (__primReflectApply(__primWeakSetHas, __abortedStates, [this])) return;
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    __primReflectApply(__primEndStorage, this, []);
+    __primReflectApply(__primRejectResetWaiters, this, []);
+    const instance = __cell.instances[cell];
     if (instance && instance.__celldState === this)
-      delete __cell.instances[this._scope];
+      delete __cell.instances[cell];
   }
   // The timers this object made never run for the next one. A replacement that
   // is already built keeps its own.
@@ -3971,7 +4223,8 @@ class DurableObjectState {
     });
   }
   _rejectResetWaiters() {
-    const waits = __mapGet(__cellWaits, this._scope);
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const waits = __mapGet(__cellWaits, cell);
     if (waits !== undefined) {
       const held = __setValues(waits);
       for (let i = 0; i < held.length; i++) held[i].cancelAlive?.();
@@ -3979,7 +4232,8 @@ class DurableObjectState {
     const waiters = this._resetWaiters;
     if (waiters === undefined) return;
     this._resetWaiters = undefined;
-    for (const fail of waiters) fail();
+    const failing = __setValues(waiters);
+    for (let i = 0; i < failing.length; i++) failing[i]();
   }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
@@ -4004,17 +4258,22 @@ class DurableObjectState {
   // fails is logged: the reset goes on, since it is what ends the object.
   _endStorage(cause) {
     this._aborted = true;
+    __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
+    const record = __weakGet(__stateCells, this);
+    const cell = record?.cell ?? this._scope;
+    const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
-    this._dropTimers();
-    __storage_cancel_pending_puts(this._scope);
+    __primReflectApply(__primDropTimers, this, []);
+    __storage_cancel_pending_puts(cell);
     try {
-      const root = this.storage._transactionRoot;
+      const root = storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
         ?._transactionControl;
+      // Indexed, not through the methods of arrays: those are code's to replace.
       const layers = [];
       for (; control; control = control.parent) __append(layers, control);
-      const outermost = layers.at(-1);
+      const outermost = layers[layers.length - 1];
       if (outermost === undefined || outermost.committed ||
           outermost.rollbackPerformed)
         return;
@@ -4022,11 +4281,11 @@ class DurableObjectState {
         __rollBackCell(this);
       } finally {
         // Whether or not it worked, no layer commits after the reset.
-        for (const layer of layers) layer.rolledBack = true;
+        for (let i = 0; i < layers.length; i++) layers[i].rolledBack = true;
       }
-      for (const layer of layers) layer.rollbackPerformed = true;
+      for (let i = 0; i < layers.length; i++) layers[i].rollbackPerformed = true;
     } catch (rollbackError) {
-      this.storage._abortAfterFailedRollback(rollbackError, cause);
+      storage._abortAfterFailedRollback(rollbackError, cause);
     }
   }
   abort(reason) {
@@ -4122,6 +4381,13 @@ class DurableObjectState {
     __registerWaitUntil(promise);
   }
 }
+// The methods of the class as they are now, for the host's entry points and
+// for the methods that call one another, which would otherwise look each up on
+// an object that a script holds.
+const __primDiscard = DurableObjectState.prototype._discard;
+const __primEndStorage = DurableObjectState.prototype._endStorage;
+const __primDropTimers = DurableObjectState.prototype._dropTimers;
+const __primRejectResetWaiters = DurableObjectState.prototype._rejectResetWaiters;
 function _instance(scope) {
   let inst = __cell.instances[scope];
   if (!inst) {
@@ -4132,6 +4398,7 @@ function _instance(scope) {
     // Frozen: the record rides on async frames that code can reach through the
     // methods of the collections, and a reset acts on the cell it names.
     const record = __primFreeze({ cell: scope });
+    __weakSet(__stateStorage, state, state.storage);
     __weakSet(__stateCells, state, record);
     state._constructing = true;
     __mapSet(__constructing, scope, record);
@@ -4288,14 +4555,15 @@ __celld.__retireInputGateContext = (context) => {
     // The open transaction is rolled back before the gate is released, so the
     // next event, which the release lets in, does not see it.
     const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._endStorage();
+    const ending = instance?.__celldState;
+    if (ending !== undefined) __primReflectApply(__primEndStorage, ending, []);
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
+    if (ending !== undefined) __primReflectApply(__primRejectResetWaiters, ending, []);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     const all = __mapValues(block.events);
@@ -5383,16 +5651,20 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
   __dropCellTimers(scope, true);
-  __cell.instances[scope]?.ctx?.facets?._release();
+  // The object leaves the table before a field of it is read: a script can make
+  // any of them a loop, the host then cuts this call off, and the next residency
+  // must not find the object here.
+  const leaving = __cell.instances[scope];
+  delete __cell.instances[scope];
+  leaving?.ctx?.facets?._release();
   // Calls that wait for their place on this residency's object are refused:
   // nothing will run them.
-  const released = __cell.instances[scope]?.__celldState;
+  const released = leaving?.__celldState;
   if (released !== undefined) {
-    released._endStorage();
-    released._rejectResetWaiters();
+    __primReflectApply(__primEndStorage, released, []);
+    __primReflectApply(__primRejectResetWaiters, released, []);
   }
   __mapDelete(__cellWaits, scope);
-  delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __mapDelete(__brokenActors, scope);
@@ -6882,7 +7154,7 @@ __celld.__makeIncomingRequest = (
   url, method, body, headersJson, streamId,
 ) => __makeRequest(
   url, method,
-  streamId === undefined ? body : new CelldHttpBodyStream(streamId),
+  streamId === undefined ? body : __statedLengthStream(streamId, headersJson),
   headersJson, undefined, true);
 // Requests the host authenticated as the fleet operator's. The host says so
 // as a typed argument of the dispatch, never as a header or a property of the
@@ -6894,7 +7166,8 @@ const __dispatchTo = __celld.__dispatchTo = async (
 ) => {
   // A routed body that must not be collected crosses as a host stream id; the
   // handler here reads it in parts. A held body arrives as its bytes.
-  if (bodyStreamId !== null) body = new CelldHttpBodyStream(bodyStreamId);
+  if (bodyStreamId !== null)
+    body = __statedLengthStream(bodyStreamId, headersJson);
   // Request already allocates a default controller for an absent signal.
   // Retain that same allocation so a streamed response can report reader
   // cancellation after the handler has returned.

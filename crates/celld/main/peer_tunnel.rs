@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. All rights reserved.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The peer tunnel: an upgraded stream per peer, plain HTTP inside.
 //!
@@ -243,37 +244,45 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 None
             };
             let (parts, body) = inner.into_parts();
-            let headers = parts
+            let headers: Vec<(String, String)> = parts
                 .headers
                 .iter()
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.as_str().to_string(), value.to_string()))
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        celld::header_bytes::header_value_to_js(value.as_bytes()),
+                    )
                 })
                 .collect();
-            // Streaming by construction: the inner body is handed to the
-            // isolate as a stream whatever its size, bounded the way the
-            // enveloped path bounded its frame.
-            let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
-            let chunks: HttpChunkStream = Box::pin(
-                http_body_util::BodyStream::new(limited)
-                    .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
-                    .map_ok(|data: Bytes| data.to_vec())
-                    .map_err(|error| error.to_string()),
-            );
-            let stream_id = match celld::js::register_body_stream(chunks) {
-                Ok(stream_id) => stream_id,
-                Err(error) => {
-                    return Ok(peer_response(response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("request body stream: {error}"),
-                    )));
+            // A call without a body has none to stream: the Worker that passes it
+            // on sends a length of zero, not a chunked body.
+            let body = if hyper::body::Body::is_end_stream(&body) {
+                celld::js::RequestBody::Bytes(Bytes::new())
+            } else {
+                // Streaming by construction: the inner body is handed to the
+                // isolate as a stream whatever its size, bounded the way the
+                // enveloped path bounded its frame.
+                let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
+                let chunks: HttpChunkStream = Box::pin(
+                    http_body_util::BodyStream::new(limited)
+                        .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
+                        .map_ok(|data: Bytes| data.to_vec())
+                        .map_err(|error| error.to_string()),
+                );
+                match celld::js::register_body_stream_of_length(
+                    chunks,
+                    celld::js::declared_length(&headers),
+                ) {
+                    Ok(stream_id) => celld::js::RequestBody::Stream(stream_id),
+                    Err(error) => {
+                        return Ok(peer_response(response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("request body stream: {error}"),
+                        )));
+                    }
                 }
             };
-            let body = celld::js::RequestBody::Stream(stream_id);
             let fetch = ForwardedFetch {
                 name: control.name,
                 url: parts.uri.to_string(),
@@ -427,6 +436,7 @@ fn inner_request(
     url: &str,
     method: &str,
     headers: &[(String, String)],
+    stated_length: Option<u64>,
     body: TunnelBody,
 ) -> anyhow::Result<Request<TunnelBody>> {
     let mut inner = Request::builder().method(method).uri(url);
@@ -455,7 +465,7 @@ fn inner_request(
     }
     match size {
         None => {
-            if let Some(length) = celld::js::declared_length(headers) {
+            if let Some(length) = stated_length {
                 inner = inner.header(hyper::header::CONTENT_LENGTH, length);
             }
         }
@@ -485,8 +495,9 @@ fn inner_request(
 #[derive(Clone)]
 pub(super) enum TunnelBodyForTest {
     Bytes(Vec<u8>),
-    /// A body of no known size, as a forwarded stream is.
-    Stream,
+    /// A body of no known size, as a forwarded stream is, with the length its
+    /// message stated, if it did.
+    Stream(Option<u64>),
 }
 
 #[cfg(test)]
@@ -502,11 +513,13 @@ pub(super) fn inner_request_for_test(
         capacity_handoff: false,
         operator_ingress: false,
     };
-    let body = match body {
-        TunnelBodyForTest::Bytes(bytes) => full_body(Bytes::from(bytes)),
-        TunnelBodyForTest::Stream => stream_body(Box::pin(futures_util::stream::empty())),
+    let (body, stated) = match body {
+        TunnelBodyForTest::Bytes(bytes) => (full_body(Bytes::from(bytes)), None),
+        TunnelBodyForTest::Stream(stated) => {
+            (stream_body(Box::pin(futures_util::stream::empty())), stated)
+        }
     };
-    inner_request(&control, "http://peer/", method, headers, body).unwrap()
+    inner_request(&control, "http://peer/", method, headers, stated, body).unwrap()
 }
 
 /// Send one inner request, preferring a pooled tunnel. A pooled connection
@@ -614,10 +627,16 @@ pub(crate) async fn fetch(
     headers: Vec<(String, String)>,
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
+    // The length a forwarded body's own message stated, which a script's headers
+    // do not decide.
+    let stated = match &body {
+        celld::js::RequestBody::Stream(stream_id) => celld::js::stated_length_of(*stream_id),
+        celld::js::RequestBody::Bytes(_) => None,
+    };
     send_inner(
         peer,
         "do",
-        |body| inner_request(control, &url, &method, &headers, body),
+        |body| inner_request(control, &url, &method, &headers, stated, body),
         body,
     )
     .await
@@ -865,6 +884,7 @@ mod tests {
             "http://cell/",
             "POST",
             &forged,
+            None,
             full_body(Bytes::new()),
         )
         .unwrap();
@@ -878,6 +898,7 @@ mod tests {
             "http://cell/",
             "POST",
             &[],
+            None,
             full_body(Bytes::new()),
         )
         .unwrap();
@@ -887,6 +908,7 @@ mod tests {
             "http://cell/",
             "POST",
             &[],
+            None,
             full_body(Bytes::new()),
         )
         .unwrap();
