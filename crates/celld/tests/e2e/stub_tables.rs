@@ -15,6 +15,12 @@ struct Report {
     entries_leaked: bool,
     #[serde(rename = "valuesLeaked")]
     values_leaked: bool,
+    #[serde(rename = "markersLeaked")]
+    markers_leaked: bool,
+    #[serde(rename = "instanceLeaked")]
+    instance_leaked: bool,
+    #[serde(rename = "socketsLeaked")]
+    sockets_leaked: bool,
     hello: String,
 }
 
@@ -28,6 +34,18 @@ async fn patched_collection_prototypes_do_not_see_the_stub_tables() {
     assert!(
         !report.values_leaked,
         "a stub, an entry or a record reached Worker code through a prototype"
+    );
+    assert!(
+        !report.markers_leaked,
+        "a marker the runtime wrote reached Worker code through a prototype"
+    );
+    assert!(
+        !report.instance_leaked,
+        "the instance of a callee was handed to a function a script replaced"
+    );
+    assert!(
+        !report.sockets_leaked,
+        "the table of the sockets of the isolate was handed to a method a script replaced"
     );
     assert_eq!(report.hello, "hi", "stubs still work");
 }
