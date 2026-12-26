@@ -307,7 +307,11 @@ and its value.
   reaches it through a stub sees it as an `Error`.
 - The heap limit is raised by about one more limit while the script is ended. A
   single heap allocation larger than that room is not covered: V8 refuses it
-  itself, and the node process stops.
+  itself, and the node process stops. Keep `CELLD_V8_HEAP_LIMIT_MB` (128 by
+  default) and the memory of the node well above the largest single value that
+  your Workers build.
+- `Atomics.wait` throws a `TypeError`, as on Workers: it would block the isolate
+  without spending CPU, so the CPU limit could not end it.
 - A Queue batch whose message bodies do not fit the consumer isolate's budget,
   or that finds no stateless slot to run in, is refused before the handler runs.
   That is not a delivery, so the broker releases the lease without spending an
