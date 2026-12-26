@@ -1,0 +1,7 @@
+{
+  "description": "A request header value with non-ASCII bytes reaches the Worker with its text, and does not drop the other values.",
+  "requests": [
+    { "name": "ascii", "method": "GET", "path": "/echo", "headers": { "cookie": "a=b", "x-probe": "hello" } },
+    { "name": "non-ascii-cookie", "method": "GET", "path": "/echo", "headers": { "cookie": "x=café", "x-probe": "hello" } }
+  ]
+}
