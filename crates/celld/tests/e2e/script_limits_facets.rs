@@ -673,19 +673,8 @@ async fn assert_stop_leaves_nobody_waiting(stoppers: &[&str], resets: bool) {
         "the stopped event answered {status}: {body}"
     );
     let stopped = Instant::now();
-    let waited = tokio::time::timeout(Duration::from_secs(6), waiter).await;
-    for line in shared
-        .log_text()
-        .lines()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        eprintln!("LOGLINE {}", line.chars().take(220).collect::<String>());
-    }
-    let (status, body) = waited
+    let (status, body) = tokio::time::timeout(Duration::from_secs(6), waiter)
+        .await
         .expect("the event that waited for the promise was never answered")
         .unwrap();
     if resets {

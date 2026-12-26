@@ -2770,9 +2770,12 @@ const OVERRUN_HOLD: Duration = Duration::from_secs(5);
 /// The last reset that a facet of each root caused, and until when the facets of
 /// the root stay closed. The root runs in another isolate and is healthy, so its
 /// own back-off does not keep it from opening the facet in the next one.
-static OVERRUNS: OnceLock<Mutex<HashMap<String, (Instant, Option<Instant>)>>> = OnceLock::new();
+static OVERRUNS: OnceLock<Mutex<HashMap<String, Overrun>>> = OnceLock::new();
 
-fn overruns() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Option<Instant>)>> {
+/// When a root last had a facet reset, and until when its facets stay closed.
+type Overrun = (Instant, Option<Instant>);
+
+fn overruns() -> std::sync::MutexGuard<'static, HashMap<String, Overrun>> {
     OVERRUNS
         .get_or_init(Default::default)
         .lock()
@@ -5699,9 +5702,8 @@ fn arm_microtask_probe(scope: &mut v8::PinScope, again: bool) {
         .map(|probe| probe.0.clone());
     let probe = match cached {
         Some(probe) => Some(v8::Local::new(scope, &probe)),
-        None => v8::Function::new(scope, microtask_probe_ran).map(|function| {
-            scope.set_slot(MicrotaskProbe(v8::Global::new(scope, function)));
-            function
+        None => v8::Function::new(scope, microtask_probe_ran).inspect(|function| {
+            scope.set_slot(MicrotaskProbe(v8::Global::new(scope, *function)));
         }),
     };
     let Some(probe) = probe else {
