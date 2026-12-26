@@ -653,7 +653,7 @@ that a Worker may test.
 | `no_python_workers_20260610` | **Honoured** |  | Turns off `python_workers_20260610`, which celld does not run. |
 | `python_workers_development` | **Unsupported** |  | celld runs Pyodide 0.28 (Python 3.13). |
 
-261 more workerd flags are not classified yet; each warns like an unknown flag.
+259 more workerd flags are not classified yet; each warns like an unknown flag.
 <!-- compat-flags:end -->
 
 ## Wrangler configuration
