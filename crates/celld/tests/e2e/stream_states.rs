@@ -239,3 +239,27 @@ async fn sequences_of_operations_settle_as_they_do_on_workerd() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// An answer that is the readable of a byte stream, fed by a pipe that keeps its
+/// destination open (`preventAbort`) and meets a chunk the stream refuses, ends
+/// in an error at once instead of waiting for ever.
+#[tokio::test]
+async fn an_answer_fed_by_a_pipe_that_meets_a_refused_chunk_ends_in_an_error() {
+    let server = Server::start("stream-answer", &[]).await;
+    let client = super::harness::client();
+    for kind in ["identity", "gzip"] {
+        let sent = client
+            .get(server.url(&format!("/?kind={kind}")))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await;
+        let ended = match sent {
+            Err(error) => !error.is_timeout(),
+            Ok(response) => match response.bytes().await {
+                Err(error) => !error.is_timeout(),
+                Ok(_) => false,
+            },
+        };
+        assert!(ended, "the {kind} answer did not end in an error");
+    }
+}

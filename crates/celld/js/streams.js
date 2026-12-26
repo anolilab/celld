@@ -892,13 +892,14 @@ class ReadableStream {
               // and stays writable, so writer.closed never reports it. The
               // pipe ends here, or the chunk would be lost in silence: as
               // workerd does, it aborts the destination and cancels the
-              // source with its own error.
+              // source with its own error. preventAbort does not hold here: the
+              // stream failed itself, and its reader would wait for ever.
               if (destination._validateChunk !== null &&
                   destination._state === 'writable')
                 shutdownWith(
                   new TypeError(
                     "This WritableStream only supports writing byte types."),
-                  !preventAbort, !preventCancel);
+                  true, !preventCancel);
             });
           currentWrite = writeP;
           writeP.then(() => {
