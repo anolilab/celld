@@ -1652,10 +1652,15 @@ impl RuntimeManager {
         let stop_facet = |facet: String| {
             let mode = &mode;
             async move {
-                // A retry after the facet's stream stopped, or after shutdown
-                // took the handle, has nothing left to stop.
+                // A retry after the facet's stream was stopped has nothing left
+                // to stop. One after shutdown took the handle cannot tell.
                 if !replication.ltx().is_resident(&facet, epoch) {
-                    return Ok(());
+                    return absent_stream(
+                        replication.ltx().standing(&facet, epoch),
+                        mode,
+                        &facet,
+                        epoch,
+                    );
                 }
                 match mode {
                     // A facet keeps no local file past an eviction: its handler
@@ -1690,11 +1695,16 @@ impl RuntimeManager {
                 replication.ltx().capture_continuing_only(&facet, epoch);
             }
         }
-        self.facets
+        let root_resident = replication.ltx().is_resident(cell, epoch);
+        if !root_resident {
+            absent_stream(replication.ltx().standing(cell, epoch), &mode, cell, epoch)?;
+        }
+        let stopped = self
+            .facets
             .stop_root(
                 cell,
                 epoch,
-                replication.ltx().is_resident(cell, epoch),
+                root_resident,
                 match &mode {
                     StopMode::FailedStart {
                         deadline_mono_ms, ..
@@ -1704,7 +1714,13 @@ impl RuntimeManager {
                 stop_root,
                 stop_facet,
             )
-            .await
+            .await;
+        // Nothing retries a stop that is over, so what ended its streams is
+        // no longer needed.
+        if stopped.is_ok() {
+            replication.ltx().forget_endings(cell, epoch);
+        }
+        stopped
     }
 
     pub async fn fetch_cell(
@@ -2592,6 +2608,67 @@ async fn drive_worker(
     // does on every exit path; their resolvers have to go with them.
     entry.finish_tail_report();
     entry.abandon();
+}
+
+/// # The order at the end of a node
+///
+/// 1. The requests the node admitted finish, and the drain token is taken.
+/// 2. The core stops each resident cell: the stream's stop proves its final
+///    position (`LtxRepl::evict` or `release`, which end it `Ending::Proven`),
+///    and only then is the record of the cell released. A stop that fails
+///    keeps the record. A crash before the release leaves a record that names
+///    this node, and its successor recovers the node log, as after a kill.
+/// 3. At the drain deadline the cells that are left keep their records.
+/// 4. The accepted connections flush.
+/// 5. The node log is sealed, only when every shipped frame is covered by the
+///    bucket and no stream left an undrained tail. A log that is not sealed
+///    stays open, and the successor recovers it.
+/// 6. A preserved restart closes its cells after their proofs
+///    (`close_for_reload`) and writes the certificate that the next process
+///    reads.
+/// 7. The replicator shuts down (`shutdown_local_fallback`): the handles it
+///    still holds are taken without a proof and without their tails recorded
+///    (`Standing::TakenByShutdown`).
+/// 8. The process exits.
+///
+/// No record is released after step 7 and none without step 2's proof, which is
+/// what `absent_stream` keeps: a stop that finds its stream's handle gone asks
+/// how it ended, and fails for a stream that step 7 took, so that the retry of
+/// a stop that was cut by the deadline cannot release a record that the
+/// proof never covered. A crash between any two steps leaves the records of
+/// the cells it had not released, and the open node log, for the successor.
+///
+/// What a stop does with a stream whose handle is gone from the replicator.
+///
+/// The absence of a handle never says the stream was proven. A stop that
+/// ended it says how (`Standing::Ended`), and a stream that was never here has
+/// nothing to stop. A stream that shutdown took was neither proven nor
+/// recorded: the stop fails, so that the cell's record is not released and the
+/// next owner recovers the node log that may hold the acknowledged tail. A
+/// stop that closes in place for want of authority releases nothing, and a
+/// failed start that never ran has acknowledged nothing.
+fn absent_stream(
+    standing: crate::ltx_repl::Standing,
+    mode: &StopMode,
+    stream: &str,
+    epoch: u64,
+) -> anyhow::Result<()> {
+    use crate::ltx_repl::Standing;
+    match standing {
+        Standing::Resident | Standing::Ended(_) | Standing::NeverHere => Ok(()),
+        Standing::TakenByShutdown
+            if matches!(
+                mode,
+                StopMode::CloseInPlace | StopMode::FailedStart { prove: false, .. }
+            ) =>
+        {
+            Ok(())
+        }
+        Standing::TakenByShutdown => Err(anyhow!(
+            "shutdown took {stream} epoch {epoch} before its stop proved it: its record stays \
+             for the next owner, which recovers the node log first"
+        )),
+    }
 }
 
 /// What the driver of an event with `started` for ops wakes for first, for a
@@ -4221,6 +4298,78 @@ fn container_release(mode: &StopMode) -> crate::container::Release {
 #[cfg(test)]
 mod tests {
     use crate::container::Release;
+    use crate::ltx_repl::{Ending, Standing};
+
+    fn modes() -> Vec<(&'static str, StopMode)> {
+        vec![
+            (
+                "evict",
+                StopMode::Evict {
+                    retained: crate::ltx_repl::Retained::Base,
+                    abandon: None,
+                },
+            ),
+            ("rebase", StopMode::Rebase),
+            (
+                "failed start after a swap",
+                StopMode::FailedStart {
+                    prove: true,
+                    deadline_mono_ms: None,
+                },
+            ),
+            ("discard", StopMode::Discard),
+        ]
+    }
+
+    /// A stream that a stop ended, or that was never here, is stopped: its
+    /// retry has nothing left to do, in every mode.
+    #[test]
+    fn a_stream_that_was_stopped_or_never_here_needs_no_stop() {
+        for (name, mode) in modes()
+            .into_iter()
+            .chain([("close in place", StopMode::CloseInPlace)])
+        {
+            for standing in [
+                Standing::Resident,
+                Standing::Ended(Ending::Proven),
+                Standing::Ended(Ending::Discarded),
+                Standing::NeverHere,
+            ] {
+                assert!(
+                    absent_stream(standing, &mode, "a", 1).is_ok(),
+                    "{name} with {standing:?}"
+                );
+            }
+        }
+    }
+
+    /// A stream that shutdown took is not stopped, whatever the mode that asks:
+    /// the stop fails, the record of the cell stays, and the next owner
+    /// recovers the log.
+    #[test]
+    fn a_stream_that_shutdown_took_fails_the_stop_that_would_release_its_record() {
+        for (name, mode) in modes() {
+            assert!(
+                absent_stream(Standing::TakenByShutdown, &mode, "a", 1).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A close in place releases nothing, and a failed start that never ran
+    /// has acknowledged nothing: neither has a tail to lose.
+    #[test]
+    fn a_stop_with_nothing_acknowledged_or_nothing_to_release_ends_with_the_stream_taken() {
+        for mode in [
+            StopMode::CloseInPlace,
+            StopMode::FailedStart {
+                prove: false,
+                deadline_mono_ms: None,
+            },
+        ] {
+            assert!(absent_stream(Standing::TakenByShutdown, &mode, "a", 1).is_ok());
+        }
+    }
 
     #[test]
     fn a_failed_start_keeps_the_container_that_the_idle_sweep_owns() {
