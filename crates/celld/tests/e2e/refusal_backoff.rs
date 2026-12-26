@@ -163,9 +163,12 @@ async fn a_cell_whose_log_is_damaged_again_and_again_is_not_restored_at_the_rate
     // A cell that is restored, written once and refused again waits a second
     // each time; without the wait it was refused every second request.
     assert!(refusals <= 14, "{refusals} refusals in twelve seconds");
+    // How many requests the twelve seconds hold depends on the machine, so the
+    // count is taken against the refusals: with no wait each refusal is
+    // followed by a restore and a second refusal, and no request fails at once.
     assert!(
-        failed_at_once >= 50,
-        "{failed_at_once} requests failed at once"
+        failed_at_once > 2 * refusals,
+        "{failed_at_once} requests failed at once, {refusals} refusals"
     );
     assert_eq!(neighbour_failures, 0);
     assert!(

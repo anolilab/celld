@@ -43,7 +43,7 @@ export default {
   async queue(batch, env) {
     for (const message of batch.messages) {
       const { cell, id } = message.body;
-      await env.CELL.get(env.CELL.idFromName(cell)).fetch(`https://cell/put?id=${id}`);
+      await env.CELL.get(env.CELL.idFromName(cell)).put(id);
       message.ack();
     }
   },
