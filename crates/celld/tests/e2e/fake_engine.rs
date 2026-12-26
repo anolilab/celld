@@ -121,6 +121,8 @@ struct State {
     /// is.
     delete_errors: std::collections::VecDeque<String>,
     resize_error: Option<String>,
+    /// Fail every exec inspect with this message.
+    exec_inspect_error: Option<String>,
     resizes: Vec<(String, u64, u64)>,
     /// The ports, as `8080/tcp`, that an image inspect reports the image exposes.
     exposed_ports: Vec<String>,
@@ -433,6 +435,11 @@ esac
     /// Make every exec resize fail with `message`.
     pub fn fail_resize(&self, message: &str) {
         self.state.lock().unwrap().resize_error = Some(message.to_string());
+    }
+
+    /// Make every exec inspect fail with `message`.
+    pub fn fail_exec_inspect(&self, message: &str) {
+        self.state.lock().unwrap().exec_inspect_error = Some(message.to_string());
     }
 
     /// Whether the process of the exec at `index` (in creation order) is
@@ -906,6 +913,9 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
                 proc.size = (cols, rows);
             }
             Action::Reply(200, Value::Null)
+        }
+        ("GET", ["exec", _, "json"]) if guard.exec_inspect_error.is_some() => {
+            Action::Reply(500, message(&guard.exec_inspect_error.clone().unwrap()))
         }
         ("GET", ["exec", id, "json"]) => match guard.execs.get(*id) {
             Some(proc) => Action::Reply(

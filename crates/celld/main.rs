@@ -35,7 +35,7 @@ use celld::runtime::{Replication, RuntimeFetch, RuntimeManager, RuntimeOptions, 
 use celld_logic::{RequestError, Route, WebSocketKind};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use http_body_util::{BodyExt, Empty, Full, Limited, StreamBody};
 use hyper::body::{Body as _, Bytes, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -351,7 +351,12 @@ fn runtime_response(
         }
         builder = builder.header(name, value);
     }
+    // A HEAD answer has no body, whatever the Worker put in the response: the
+    // length it states is the one of the representation.
     let body = match worker_response.stream {
+        _ if preserve_representation_length => {
+            Empty::new().map_err(|never| match never {}).boxed_unsync()
+        }
         Some(stream) => {
             let chunks = stream.map(|chunk| {
                 chunk
@@ -1591,11 +1596,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                                 !celld::js::is_connection_header(header)
                                     && header != "sec-websocket-accept"
                             })
-                            .filter_map(|(header, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (header.to_string(), value.to_string()))
+                            .map(|(header, value)| {
+                                (
+                                    header.to_string(),
+                                    celld::header_bytes::header_value_to_js(value.as_bytes()),
+                                )
                             })
                             .collect();
                         abort.disarm();
@@ -1634,11 +1639,11 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     let response_headers = response
                         .headers()
                         .iter()
-                        .filter_map(|(header, value)| {
-                            value
-                                .to_str()
-                                .ok()
-                                .map(|value| (header.to_string(), value.to_string()))
+                        .map(|(header, value)| {
+                            (
+                                header.to_string(),
+                                celld::header_bytes::header_value_to_js(value.as_bytes()),
+                            )
                         })
                         .collect();
                     let stream = forwarder_response_stream(
@@ -1892,11 +1897,11 @@ async fn request_payload(
     let headers = parts
         .headers
         .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                celld::header_bytes::header_value_to_js(value.as_bytes()),
+            )
         })
         .collect();
     Ok((
@@ -2168,11 +2173,11 @@ fn ingress_payload_parts(
     let headers: Vec<(String, String)> = parts
         .headers
         .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                celld::header_bytes::header_value_to_js(value.as_bytes()),
+            )
         })
         .collect();
     let url = request_url(&parts, trust_forwarded_headers);
@@ -2182,10 +2187,14 @@ fn ingress_payload_parts(
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // A method that carries no body does not stream. There is nothing to
-    // pull, and a stream costs the handler one operation to learn this.
-    let bodyless =
-        matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD) || declared == Some(0);
+    // A method that carries no body does not stream, nor does a request that
+    // says nothing of a body and has none (no length, no encoding). There is
+    // nothing to pull, and a stream costs the handler one operation to learn
+    // this. It would also make a Worker that passes the request on send it
+    // chunked, where one with no body sends a length of zero.
+    let bodyless = matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD)
+        || declared == Some(0)
+        || (declared.is_none() && hyper::body::Body::is_end_stream(&body));
     if bodyless || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
         return Ok((
             url,
@@ -2209,7 +2218,7 @@ fn ingress_payload_parts(
                 }
             })
         });
-    let stream_id = celld::js::register_body_stream(Box::pin(chunks))?;
+    let stream_id = celld::js::register_body_stream_of_length(Box::pin(chunks), declared)?;
     Ok((
         url,
         method,

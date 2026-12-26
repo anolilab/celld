@@ -4,6 +4,11 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
+    // A HEAD answer states the length of the representation, whatever the
+    // Worker put in the response.
+    if (url.pathname === "/head") {
+      return new Response("hello", { headers: { "content-length": "99" } });
+    }
     const origin = url.searchParams.get("origin");
     // A request passed on whole, its body a stream of the host's.
     if (url.pathname === "/proxy") return fetch(new Request(origin, request));

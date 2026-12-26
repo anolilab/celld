@@ -11,6 +11,7 @@ mod e2e {
     pub mod burst_lease;
     pub mod claim_provenance;
     pub mod client_streams;
+    pub mod clone_registry;
     pub mod container_exec;
     pub mod container_fence;
     pub mod container_images;
@@ -40,8 +41,12 @@ mod e2e {
     pub mod fetch_compat;
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
+    pub mod fetch_stream_body;
+    pub mod forged_markers;
     pub mod harness;
+    pub mod header_bytes;
     pub mod host_tee;
+    pub mod host_values;
     pub mod hyperdrive;
     pub mod inbound_email;
     pub mod invoke;
@@ -57,8 +62,10 @@ mod e2e {
     pub mod operator_branches;
     pub mod operator_token;
     pub mod ownership;
+    pub mod queue_entries;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
+    pub mod reserved_keys;
     pub mod retire;
     pub mod rewriter_limits;
     pub mod rpc_streams;
@@ -70,6 +77,7 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod static_dir_index;
     pub mod stream_ownership;
     pub mod stub_tables;
     pub mod telemetry_http;
