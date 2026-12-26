@@ -367,7 +367,13 @@ execution.
   public half, as in Node.js.
 - `KeyObject.toCryptoKey()` applies the requested algorithm, extractability,
   and usages to an asymmetric key.
-- `node:zlib` implements only the synchronous gzip and deflate functions.
+- `node:zlib` implements only the synchronous gzip and deflate functions. A
+  gzip, deflate or raw deflate input that ends before its stream does throws
+  `unexpected end of file` (`Z_BUF_ERROR`), and bytes after a gzip member throw
+  `incorrect header check` (`Z_DATA_ERROR`); a `DecompressionStream` rejects the
+  same inputs with a `TypeError`, `Called close() on a decompression stream with
+  incomplete data` or `Trailing bytes after end of compressed data`. There is no
+  brotli.
 - `node:fs` provides `access`, `mkdir`, `realpath`, `stat`, `lstat`,
   `readFile`, `writeFile`, `appendFile`, `readdir`, `unlink`, and `rm`, in
   sync, callback, and `fs.promises` forms. It exposes a request-local `/tmp` and

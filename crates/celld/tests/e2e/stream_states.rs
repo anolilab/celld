@@ -263,3 +263,20 @@ async fn an_answer_fed_by_a_pipe_that_meets_a_refused_chunk_ends_in_an_error() {
         assert!(ended, "the {kind} answer did not end in an error");
     }
 }
+
+/// Compressed input that ends before its stream does is an error, for a
+/// `DecompressionStream` and for the synchronous functions of `node:zlib`, in
+/// gzip, deflate and raw deflate, and bytes after the end are refused as
+/// workerd refuses them.
+#[tokio::test]
+async fn a_cut_off_compressed_input_is_an_error_where_workerd_says_so() {
+    agrees(
+        "zlib-truncated",
+        &[
+            "zlib-truncated-gzip",
+            "zlib-truncated-deflate",
+            "zlib-truncated-deflate-raw",
+        ],
+    )
+    .await;
+}
