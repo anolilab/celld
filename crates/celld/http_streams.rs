@@ -1577,6 +1577,34 @@ impl HttpStreamService {
         drain.dispose_suppressing();
     }
 
+    /// End every stream the isolate `isolate` owns. An isolate that was reset
+    /// runs no script again, so nothing will read what it holds: left to the
+    /// idle timeout, a body it holds unread keeps the activity that made it, and
+    /// with it the restart of the object that answered, for the whole minute.
+    pub(crate) fn release_isolate(&self, isolate: u64) {
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            let mut owned = state
+                .owners
+                .iter()
+                .filter(|(_, held)| held.isolate == isolate)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            owned.sort_unstable();
+            for id in owned {
+                Self::remove_locked(
+                    &mut state,
+                    id,
+                    HttpStreamTerminationReason::Cancelled,
+                    &mut drain,
+                );
+            }
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_suppressing();
+    }
+
     pub(crate) fn cancel_source(&self, stream_id: u64) {
         let mut drain = HttpStreamDrain::default();
         {

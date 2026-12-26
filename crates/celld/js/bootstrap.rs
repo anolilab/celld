@@ -1044,10 +1044,7 @@ pub(super) fn adopt_cell(
     compat: Compat,
 ) -> Result<Option<i64>> {
     let owned = cell_storage.is_some();
-    anyhow::ensure!(
-        !owned || !super::isolate_is_reset(tc),
-        "the isolate of this cell reached its memory limit and was reset"
-    );
+    anyhow::ensure!(!owned || !super::isolate_is_reset(tc), super::IsolateReset);
     if owned {
         super::forget_restart_note(cell);
     }
@@ -1079,10 +1076,7 @@ pub(super) fn adopt_embedded_cell(
     startup: EmbeddedStartup,
     compat: Compat,
 ) -> Result<Option<i64>> {
-    anyhow::ensure!(
-        !super::isolate_is_reset(tc),
-        "the isolate of this cell reached its memory limit and was reset"
-    );
+    anyhow::ensure!(!super::isolate_is_reset(tc), super::IsolateReset);
     storage::open_embedded(cell, parent, name, &startup.path, compat.sqlite_vec)
         .context("facet storage open failed")?;
     let alarm = finish_cell_adoption(tc, cell, true)?;

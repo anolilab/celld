@@ -89,6 +89,9 @@ fn remove_drained(
 const RECLAIM_RETRY: Duration = Duration::from_millis(10);
 /// How many times a swap-out asks to free the condemned isolate it emptied.
 const RECLAIM_ATTEMPTS: usize = 100;
+/// How many times a cell start places the cell again after the isolate it chose
+/// was reset under it.
+const MAX_PLACEMENTS_AFTER_RESET: usize = 8;
 
 /// How often a suspended request re-reads its cancellation flag. Matches the
 /// blocking run loop's own cap, which exists for the same reason: a client
@@ -1402,29 +1405,6 @@ impl RuntimeManager {
         // Building an isolate compiles the script, so it runs on a blocking
         // thread: the pool builds before taking its lock, but the caller is a
         // tokio worker either way.
-        let placed = {
-            let isolates = isolates.clone();
-            tokio::task::spawn_blocking(move || isolates.place_cell())
-                .await
-                .context("cell placement panicked")?
-        };
-        let residency = match placed {
-            Ok(residency) => residency,
-            Err(error) => {
-                startup_timing.emit("error", "worker_load");
-                return Err(error);
-            }
-        };
-        let placed_in = residency.slot().heap_id();
-
-        // Everything the cell needs that the isolate must do: open its
-        // SQLite — which the isolate owns, not the caller — and restore its
-        // persisted id name. A paged restore leaves the file sparse behind
-        // the activation's VFS, so the actor's connection must open through
-        // it too.
-        //
-        // A direct call rather than a job: adoption is not an event, it runs
-        // no handler, and it needs one turn.
         // The activation's own answer, not a guess from an absent handle: a
         // cell removed between restore and adoption must not be opened
         // plainly over a sparse or missing file.
@@ -1438,22 +1418,55 @@ impl RuntimeManager {
             },
             None => None,
         };
-        let adopted = residency
-            .adopt(
-                &cell,
-                CellStorage {
-                    path: path_text(&db_path),
-                    epoch,
-                    replicated_wake: self.wake.is_some(),
-                    vfs: paged_vfs.as_deref(),
-                },
-            )
-            .await;
-        let (residency, alarm) = match adopted {
-            Ok(adopted) => adopted,
-            Err(error) => {
-                startup_timing.emit("error", "storage_open");
-                return Err(error);
+        // An isolate that was reset between the placement and the adoption
+        // refuses the cell; placement skips it now, so the cell goes to
+        // another one instead of failing its start.
+        let mut replaced = 0;
+        let (placed_in, residency, alarm) = loop {
+            // Building an isolate compiles the script, so it runs on a
+            // blocking thread: the pool builds before taking its lock, but the
+            // caller is a tokio worker either way.
+            let placed = {
+                let isolates = isolates.clone();
+                tokio::task::spawn_blocking(move || isolates.place_cell())
+                    .await
+                    .context("cell placement panicked")?
+            };
+            let residency = match placed {
+                Ok(residency) => residency,
+                Err(error) => {
+                    startup_timing.emit("error", "worker_load");
+                    return Err(error);
+                }
+            };
+            let placed_in = residency.slot().heap_id();
+            // Everything the cell needs that the isolate must do: open its
+            // SQLite, which the isolate owns, not the caller, and restore its
+            // persisted id name. A direct call rather than a job: adoption is
+            // not an event, it runs no handler, and it needs one turn.
+            let adopted = residency
+                .adopt(
+                    &cell,
+                    CellStorage {
+                        path: path_text(&db_path),
+                        epoch,
+                        replicated_wake: self.wake.is_some(),
+                        vfs: paged_vfs.as_deref(),
+                    },
+                )
+                .await;
+            match adopted {
+                Ok((residency, alarm)) => break (placed_in, residency, alarm),
+                Err(error)
+                    if error.downcast_ref::<crate::js::IsolateReset>().is_some()
+                        && replaced < MAX_PLACEMENTS_AFTER_RESET =>
+                {
+                    replaced += 1;
+                }
+                Err(error) => {
+                    startup_timing.emit("error", "storage_open");
+                    return Err(error);
+                }
             }
         };
         let startup_us = startup_timing.emit("ready", "");
