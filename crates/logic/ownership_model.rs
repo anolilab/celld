@@ -189,6 +189,10 @@ pub(crate) enum ShellMutant {
     /// The capture refused inside the stop of an eviction is not reported to
     /// the core: the stop only gives up.
     StopRefusalNotReported,
+    /// A stop that is retried after the replicator took the handles at the
+    /// drain deadline finds no stream, takes that for a stop that ended, and
+    /// releases the record without a proof.
+    StopAfterDeadlineReleases,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +221,12 @@ pub(crate) struct ModelConfig {
     pub refuse_in_stop: bool,
     /// The report of that refusal reaches the core after the stop's failure.
     pub report_late: bool,
+    /// The drain may reach its deadline, where the replicator shuts down and
+    /// takes the handles it still holds, whatever they have proven.
+    pub deadline: bool,
+    /// An eviction's gate proves by the fleet alone, and its stop uploads the
+    /// rows to the bucket before it ends.
+    pub upload_at_stop: bool,
     /// Nodes may renew their leases, and a renewal that finds its lease
     /// fenced ends the process.
     pub renew: bool,
@@ -248,6 +258,8 @@ impl ModelConfig {
             refusals: 0,
             refuse_in_stop: false,
             report_late: false,
+            deadline: false,
+            upload_at_stop: false,
             renew: false,
             token: TokenKind::PerWrite,
             durability: Durability::Mixed,
@@ -491,6 +503,8 @@ struct Proc {
     /// The cells a preserved restart left on disk for this process.
     marker: Vec<LocalCell>,
     pred_log_sealed: bool,
+    /// The replicator shut down at the drain deadline and took the handles.
+    taken: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -563,6 +577,8 @@ pub(crate) enum Action {
     Evict(Node),
     /// A capture of the resident cell is refused for its log.
     Refuse(Node),
+    /// The drain reaches its deadline: the replicator shuts down.
+    Deadline(Node),
     Drain(Node),
     /// A planned replacement of the process that keeps its cells.
     PreservedRestart(Node),
@@ -609,6 +625,7 @@ impl Ownership {
             local: None,
             marker: Vec::new(),
             pred_log_sealed: false,
+            taken: false,
         }
     }
 
@@ -1063,6 +1080,27 @@ impl Ownership {
                 }
             }
             Effect::ReleaseOwner { op, epoch, .. } => {
+                // A record is released only for a cell whose rows the bucket
+                // holds: the stop that precedes the release is the proof.
+                if let Some(local) = world.procs[node]
+                    .as_ref()
+                    .and_then(|proc| proc.local.as_ref())
+                    .filter(|local| local.epoch == epoch)
+                {
+                    let held = world.store.bucket.get(&epoch);
+                    if local
+                        .rows
+                        .iter()
+                        .any(|row| !held.is_some_and(|rows| rows.contains(row)))
+                    {
+                        world.ghost.violations.push(Violation::new(
+                            "released_without_proof",
+                            format!(
+                                "node {node} released epoch {epoch} with rows the bucket lacks"
+                            ),
+                        ));
+                    }
+                }
                 let proc = world.procs[node].as_ref().expect("proc");
                 let (generation, lineage, legacy) = (proc.generation, proc.lineage, proc.legacy);
                 world.writes.push(Wr {
@@ -1102,6 +1140,28 @@ impl Ownership {
             Effect::StopRuntime {
                 op, epoch, cause, ..
             } => {
+                // The replicator shut down at the drain deadline and took the
+                // handles. A stop that retries now finds no stream. It never
+                // ends: the process is going, and the record stays for the
+                // next owner. The old shell took the missing stream for one
+                // that had stopped, and reported it.
+                if world.procs[node].as_ref().is_some_and(|proc| proc.taken)
+                    && !matches!(cause, StopCause::Fence)
+                {
+                    labels.push("stop_after_deadline");
+                    if self.cfg.mutant == ShellMutant::StopAfterDeadlineReleases {
+                        if let Some(local) =
+                            world.procs[node].as_mut().and_then(|p| p.local.as_mut())
+                        {
+                            local.open = false;
+                        }
+                        queue.push(Event::RuntimeStopped { op });
+                    }
+                    return;
+                }
+                if self.cfg.upload_at_stop && matches!(cause, StopCause::Evict { .. }) {
+                    self.upload_local(world, node, epoch);
+                }
                 if self.cfg.mutant == ShellMutant::FailedStartLeavesOpen
                     && matches!(cause, StopCause::StartFailed { .. })
                 {
@@ -1135,6 +1195,7 @@ impl Ownership {
                             Event::CaptureRefused {
                                 cell: CELL.into(),
                                 epoch,
+                                now_mono_ms: 0,
                             }
                         });
                     if self.cfg.report_late {
@@ -1169,8 +1230,9 @@ impl Ownership {
                 queue.push(Event::RuntimeStopped { op });
             }
             Effect::EnsureDurable { op, epoch, .. } => {
-                // An eviction's proof: everything committed is in the bucket.
-                if self.cfg.mutant != ShellMutant::ReleaseWithoutFlush {
+                // An eviction's proof: everything committed is in the bucket,
+                // unless the gate proves by the fleet alone and the stop uploads.
+                if self.cfg.mutant != ShellMutant::ReleaseWithoutFlush && !self.cfg.upload_at_stop {
                     self.upload_local(world, node, epoch);
                 }
                 queue.push(Event::DurabilityChecked { op, result: Ok(()) });
@@ -2086,6 +2148,9 @@ impl Model for Ownership {
             if world.budget.drains > 0 && !proc.state.draining() {
                 actions.push(Action::Drain(node));
             }
+            if self.cfg.deadline && !proc.taken && proc.state.draining() {
+                actions.push(Action::Deadline(node));
+            }
             if world.budget.preserved > 0 && !proc.state.draining() {
                 let covered = world
                     .store
@@ -2229,12 +2294,17 @@ impl Model for Ownership {
                     Event::CaptureRefused {
                         cell: CELL.into(),
                         epoch,
+                        now_mono_ms: 0,
                     },
                 ));
             }
             Action::Evict(node) => {
                 world.budget.evicts -= 1;
                 labels.extend(self.send(&mut world, *node, Event::Evict { cell: CELL.into() }));
+            }
+            Action::Deadline(node) => {
+                labels.push("drain_deadline");
+                world.procs[*node].as_mut().expect("proc").taken = true;
             }
             Action::Drain(node) => {
                 world.budget.drains -= 1;

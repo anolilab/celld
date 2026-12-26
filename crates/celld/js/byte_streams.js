@@ -544,7 +544,8 @@ class ReadableStreamBYOBReader {
       throw new TypeError(
         'ReadableStreamBYOBReader requires a byte ReadableStream');
     if (stream._locked)
-      throw new TypeError('ReadableStream is locked');
+      throw new TypeError(
+        'This ReadableStream is currently locked to a reader.');
     this._s = stream;
     this._c = c;
     stream._locked = true;

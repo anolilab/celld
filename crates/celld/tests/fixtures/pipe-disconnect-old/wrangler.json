@@ -1,0 +1,1 @@
+{ "name": "pipe-disconnect-old", "main": "worker.js", "no_bundle": true, "compatibility_date": "2026-11-16" }

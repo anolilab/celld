@@ -1,0 +1,221 @@
+{
+  "allThree": {
+    "threw": {
+      "message": "The measure options cannot include start, end and duration together.",
+      "name": "TypeError"
+    }
+  },
+  "constructor": {
+    "threw": {
+      "message": "Illegal constructor",
+      "name": "TypeError"
+    }
+  },
+  "detailOnly": {
+    "threw": {
+      "message": "The measure options must include start or end.",
+      "name": "TypeError"
+    }
+  },
+  "dupMark": {
+    "detail": null,
+    "duration": 24,
+    "entryType": "measure",
+    "json": {
+      "duration": 24,
+      "entryType": "measure",
+      "name": "m19",
+      "startTime": 1
+    },
+    "name": "m19",
+    "startTime": 1,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "entries": [
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5",
+    "m6",
+    "m7",
+    "m8",
+    "m17",
+    "m18",
+    "m19"
+  ],
+  "isMeasure": true,
+  "marks": {
+    "detail": null,
+    "duration": 15,
+    "entryType": "measure",
+    "json": {
+      "duration": 15,
+      "entryType": "measure",
+      "name": "m1",
+      "startTime": 10
+    },
+    "name": "m1",
+    "startTime": 10,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "missingEnd": {
+    "threw": {
+      "message": "The mark \"nope\" does not exist.",
+      "name": "SyntaxError"
+    }
+  },
+  "missingMark": {
+    "threw": {
+      "message": "The mark \"nope\" does not exist.",
+      "name": "SyntaxError"
+    }
+  },
+  "negative": {
+    "threw": {
+      "message": "The start cannot be negative.",
+      "name": "TypeError"
+    }
+  },
+  "negativeDuration": {
+    "threw": {
+      "message": "The duration cannot be negative.",
+      "name": "TypeError"
+    }
+  },
+  "noMarks": {
+    "detail": null,
+    "duration": "now",
+    "entryType": "measure",
+    "json": {
+      "duration": "now",
+      "entryType": "measure",
+      "name": "m3",
+      "startTime": 0
+    },
+    "name": "m3",
+    "startTime": 0,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "noName": {
+    "threw": {
+      "message": "Failed to execute 'measure' on 'Performance': parameter 1 is not of type 'string'.",
+      "name": "TypeError"
+    }
+  },
+  "options": {
+    "detail": null,
+    "duration": 8,
+    "entryType": "measure",
+    "json": {
+      "duration": 8,
+      "entryType": "measure",
+      "name": "m4",
+      "startTime": 1
+    },
+    "name": "m4",
+    "startTime": 1,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "optionsAndEnd": {
+    "threw": {
+      "message": "measure() cannot take both an options object and an end mark.",
+      "name": "TypeError"
+    }
+  },
+  "optionsDetail": {
+    "detail": {
+      "k": "v"
+    },
+    "duration": 1,
+    "entryType": "measure",
+    "json": {
+      "detail": {
+        "k": "v"
+      },
+      "duration": 1,
+      "entryType": "measure",
+      "name": "m7",
+      "startTime": 1
+    },
+    "name": "m7",
+    "startTime": 1,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "optionsDuration": {
+    "detail": null,
+    "duration": 5,
+    "entryType": "measure",
+    "json": {
+      "duration": 5,
+      "entryType": "measure",
+      "name": "m5",
+      "startTime": 2
+    },
+    "name": "m5",
+    "startTime": 2,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "optionsEndDuration": {
+    "detail": null,
+    "duration": 5,
+    "entryType": "measure",
+    "json": {
+      "duration": 5,
+      "entryType": "measure",
+      "name": "m6",
+      "startTime": 15
+    },
+    "name": "m6",
+    "startTime": 15,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "optionsMarkNames": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "measure",
+    "json": {
+      "duration": 0,
+      "entryType": "measure",
+      "name": "m8",
+      "startTime": null
+    },
+    "name": "m8",
+    "startTime": null,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "reversed": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "measure",
+    "json": {
+      "duration": 0,
+      "entryType": "measure",
+      "name": "m17",
+      "startTime": 25
+    },
+    "name": "m17",
+    "startTime": 25,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "startOnly": {
+    "detail": null,
+    "duration": "now",
+    "entryType": "measure",
+    "json": {
+      "duration": "now",
+      "entryType": "measure",
+      "name": "m2",
+      "startTime": 10
+    },
+    "name": "m2",
+    "startTime": 10,
+    "tag": "[object PerformanceMeasure]"
+  },
+  "timingName": {
+    "threw": {
+      "message": "Cannot convert \"navigationStart\" to a timestamp: PerformanceTiming attributes exist only in a Window.",
+      "name": "TypeError"
+    }
+  }
+}

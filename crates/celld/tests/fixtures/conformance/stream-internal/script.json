@@ -12,6 +12,7 @@
     { "name": "identity-pipe-object", "method": "GET", "path": "/pipe-chunks?kind=identity&chunks=bytes,num,bytes" },
     { "name": "compression-pipe-string", "method": "GET", "path": "/pipe-chunks?kind=gzip&chunks=str" },
     { "name": "compression-pipe-object", "method": "GET", "path": "/pipe-chunks?kind=gzip&chunks=bytes,obj,bytes" },
+    { "name": "compression-pipe-object-unread", "method": "GET", "path": "/pipe-chunks?kind=gzip&chunks=bytes,obj,bytes&reader=none" },
     { "name": "fixed-pipe-string", "method": "GET", "path": "/pipe-chunks?kind=fixed8&chunks=str,str" },
     { "name": "fixed-pipe-object", "method": "GET", "path": "/pipe-chunks?kind=fixed9&chunks=bytes,obj" },
     { "name": "transform-abort-order", "method": "GET", "path": "/abort-order" }

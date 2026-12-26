@@ -2808,6 +2808,8 @@ struct HeapLimitState {
     /// Why the isolate was reset, as a [`ResetReason`], so that the events it
     /// ends are told that and not the heap's text.
     reason: AtomicU8,
+    /// The id the isolate registers its HTTP streams under, once it has one.
+    stream_owner: AtomicU64,
 }
 
 /// Why an isolate was reset.
@@ -2917,6 +2919,20 @@ fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
 fn forget_restart_note(cell: &str) {
     restart_notes().remove(cell);
 }
+
+/// A cell was put into an isolate that was reset a moment before. Placement
+/// skips a condemned isolate, so this is the race between the two: the start
+/// places the cell again.
+#[derive(Debug)]
+pub(crate) struct IsolateReset;
+
+impl std::fmt::Display for IsolateReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the isolate of this cell reached its memory limit and was reset")
+    }
+}
+
+impl std::error::Error for IsolateReset {}
 
 /// What a turn that an isolate refuses is told.
 fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
@@ -3037,6 +3053,13 @@ struct TimerWake {
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    /// Whether an event of this isolate was ever ended by its own code, so that
+    /// an isolate where none was pays one load for an op.
+    any_ended_by_script: AtomicBool,
+    /// Bounds what the code of an event runs after it ended the event, until the
+    /// turn is over: V8 goes on, and a loop that retries a refused call would
+    /// hold the isolate. Cut off, the isolate is reset, as after a cleanup.
+    watch_after_abort: std::sync::Mutex<Option<CpuWatchdog>>,
     /// Whether V8 has begun to run the promise jobs of the turn in progress: a
     /// termination before that, in synchronous code, leaves the queue as it
     /// was, and one after it can have dropped it. See [`arm_microtask_probe`].
@@ -3155,6 +3178,18 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
 }
 
 impl ActorRuntimeState {
+    /// The turn in which an event was ended by its own code is over.
+    fn end_watch_after_abort(&self) {
+        if self.any_ended_by_script.load(Ordering::Relaxed) {
+            let watch = self
+                .watch_after_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(watch);
+        }
+    }
+
     fn tmp_context(&self, id: u64) -> Option<Arc<IoContext>> {
         let mut contexts = self.tmp_contexts.lock().unwrap();
         let context = contexts.get(&id)?.upgrade();
@@ -3419,9 +3454,7 @@ impl EndedContexts {
 
 struct ExecutionTermination {
     error: String,
-    actor_scope: Option<String>,
-    context_id: Option<u64>,
-    /// The limit that ended the script, when one did.
+    /// The limit that ended the script.
     limit: Option<StopLimit>,
 }
 
@@ -3575,8 +3608,6 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
             if termination.is_none() {
                 *termination = Some(ExecutionTermination {
                     error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
-                    actor_scope: None,
-                    context_id: None,
                     limit: Some(StopLimit::Cpu),
                 });
                 drop(termination);
@@ -3597,12 +3628,6 @@ fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Op
         scope.thread_safe_handle(),
         runtime_state,
     )
-}
-
-fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) {
-    context.force_retire_cross_entry_gates();
-    let _ = abandon_context_input_gates(context);
-    retire_input_gate_js_context_within_budget(scope, context, None);
 }
 
 /// Retire the gates of an ended event in the harness, with no watch of an event
@@ -3748,27 +3773,22 @@ fn take_execution_termination_in_context(
         }
     }
     if let Some(termination) = termination {
-        if termination.actor_scope.is_some() {
-            if let Some(context_id) = termination.context_id {
-                if let Some(context) = state
-                    .as_ref()
-                    .and_then(|state| state.io_context(context_id))
-                {
-                    finish_terminated_actor_event(scope, &context);
-                }
-            } else if let Some(context) = context {
-                finish_terminated_actor_event(scope, context);
-            } else {
-                finish_terminated_actor_event(scope, &current_context());
-            }
-        }
         return Some(if termination.limit.is_some() {
             anyhow::Error::new(LimitStop(termination.error))
         } else {
             anyhow!(termination.error)
         });
     }
-    is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
+    if is_terminating {
+        return Some(anyhow!("JavaScript execution was terminated"));
+    }
+    // An event whose code ended it (`ctx.abort()`, `process.exit()`) failed with
+    // that, whatever its code did afterwards.
+    let context = context.map_or_else(
+        || current_context().ended_by_script(),
+        |context| context.ended_by_script(),
+    );
+    context.map(|reason| anyhow!(reason))
 }
 
 /// Retire the input gates of every live event of this isolate and drop the
@@ -3952,8 +3972,20 @@ fn reset_isolate(
         return;
     }
     heap.reason.store(reason as u8, Ordering::Relaxed);
+    // Before anything else, so that placement stops choosing this isolate at
+    // once: a cell put into it after this point fails its start.
+    let slot = crate::pool::current_slot();
+    if let Some(slot) = &slot {
+        slot.condemn(if reason.dropped_queue() {
+            "a stop dropped the work that waited in it"
+        } else {
+            "the heap reached its limit"
+        });
+    }
     let roots = storage::reset_open_cells();
     end_gates_and_puts(runtime_state);
+    // What the isolate holds unread will not be read now.
+    http_stream_service().release_isolate(heap.stream_owner.load(Ordering::Relaxed));
     heap.hosted_cells
         .store(!roots.is_empty(), Ordering::Relaxed);
     tracing::warn!(
@@ -3967,12 +3999,7 @@ fn reset_isolate(
         },
         "isolate was reset: it is replaced and its objects restart"
     );
-    if let Some(slot) = crate::pool::current_slot() {
-        slot.condemn(if reason.dropped_queue() {
-            "a stop dropped the work that waited in it"
-        } else {
-            "the heap reached its limit"
-        });
+    if let Some(slot) = slot {
         slot.replace_loaded_worker();
         slot.reset_events();
     }
@@ -4050,8 +4077,6 @@ unsafe extern "C" fn stop_script_over_heap_limit(
         if let Ok(mut termination) = stop.runtime_state.termination.lock() {
             termination.get_or_insert_with(|| ExecutionTermination {
                 error: HEAP_LIMIT_ERROR.to_string(),
-                actor_scope: None,
-                context_id: None,
                 limit: Some(StopLimit::Heap),
             });
         }
@@ -5917,6 +5942,7 @@ fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::V
     // thread's queue is handed to the events that started it, not to whichever
     // turn comes next on the thread.
     let state = actor_runtime_state(scope);
+    state.end_watch_after_abort();
     state
         .microtasks
         .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
@@ -6025,6 +6051,44 @@ const fn writes_storage(op: &str) -> bool {
             | b"__alarm_set"
             | b"__alarm_delete"
     )
+}
+
+/// Whether an op, beside those of the storage, does something that an event
+/// which its own code ended may not do any more. What it starts for later is
+/// dropped with the event; these act at once.
+const fn acts_at_once(op: &str) -> bool {
+    matches!(
+        op.as_bytes(),
+        b"__ws_send"
+            | b"__ws_send_binary"
+            | b"__ws_close"
+            | b"__ws_accept"
+            | b"__ws_accept_regular"
+            | b"__ws_attachment_set"
+            | b"__ws_auto_response_set"
+            | b"__gate_acquire"
+    )
+}
+
+/// Refuse an op called by an event that its own code ended: the object is gone,
+/// or its process exited, and V8 goes on only for the other events.
+fn event_ended_by_script_refuses(
+    op: &str,
+    args: &v8::FunctionCallbackArguments,
+    scope: &mut v8::PinScope,
+) -> bool {
+    let state = actor_runtime_state(scope);
+    if !state.any_ended_by_script.load(Ordering::Relaxed)
+        || is_cleanup_op(op, || args.get(1).to_rust_string_lossy(scope))
+    {
+        return false;
+    }
+    let ended = current_reaction_or_untracked_io_context(scope)
+        .is_some_and(|context| context.ended_by_script().is_some());
+    if ended {
+        loader_throw(scope, "the event that calls this was ended by its own code");
+    }
+    ended
 }
 
 const FOREIGN_TRANSACTION: &str =
@@ -6350,6 +6414,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        inner.runtime_state.end_watch_after_abort();
         hand_over_left_ops(tc, &inner.runtime_state);
         inner
             .runtime_state
@@ -6616,6 +6681,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
         tc.perform_microtask_checkpoint();
     }
+    entry.runtime_state.end_watch_after_abort();
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
@@ -6701,6 +6767,19 @@ fn hand_over_left_ops(scope: &mut v8::PinScope, runtime_state: &Arc<ActorRuntime
             }
             Some(())
         });
+        // What catches a refusal can start an operation again, and code that
+        // retries does so each time. It is not refused again: an operation of an
+        // event that has ended is forgotten, and the code that waits for it with
+        // it. One of a live event goes to that event.
+        for (id, future, lifetime, owner) in asyncrt::drain_spawns() {
+            let delivered = owner
+                .and_then(|owner| runtime_state.io_context(owner))
+                .is_some_and(|context| context.hand_op(id, future, lifetime));
+            if !delivered {
+                runtime_state.hand_back_rehomed_timer_ops(std::iter::once(id));
+                runtime_state.promises.lock().unwrap().remove(&id);
+            }
+        }
     }
 }
 
@@ -8253,6 +8332,11 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
 /// Answer a request whose handler promise has settled, and retire its
 /// `waitUntil` work once that settles too.
 fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    // The script ended the event itself: a handler that goes on after its object
+    // aborted does not get to answer. `finish_turn` fails the event.
+    if entry.context.ended_by_script().is_some() {
+        return;
+    }
     if entry.reply.is_some() {
         let promise = v8::Local::new(tc, &entry.promise);
         match promise.state() {
@@ -8442,6 +8526,7 @@ impl Worker {
             reset: AtomicBool::new(false),
             hosted_cells: AtomicBool::new(false),
             reason: AtomicU8::new(0),
+            stream_owner: AtomicU64::new(0),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -8463,6 +8548,9 @@ impl Worker {
             runtime_state: runtime_state.clone(),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
+        heap_limit_state
+            .stream_owner
+            .store(loader_owner.id, Ordering::Relaxed);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
         isolate.set_slot(heap_limit_state);
@@ -9038,10 +9126,7 @@ impl Worker {
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let (mut locker, _cells) = self.lock();
-        anyhow::ensure!(
-            !isolate_is_reset(&locker),
-            "the isolate of this cell reached its memory limit and was reset"
-        );
+        anyhow::ensure!(!isolate_is_reset(&locker), IsolateReset);
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
@@ -9106,6 +9191,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        inner.runtime_state.end_watch_after_abort();
         hand_over_left_ops(tc, &inner.runtime_state);
         inner
             .runtime_state
@@ -9258,6 +9344,11 @@ macro_rules! ops {
                     }
                     if touches_storage($name)
                         && ended_event_refuses($name, &args, scope)
+                    {
+                        return;
+                    }
+                    if (touches_storage($name) || acts_at_once($name))
+                        && event_ended_by_script_refuses($name, &args, scope)
                     {
                         return;
                     }
@@ -9591,6 +9682,7 @@ ops! { OP_NAMES, install_op_functions,
         "__asset_fetch" => op_asset_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
+        "__http_stream_abort" => op_http_stream_abort,
         "__http_stream_tee" => op_http_stream_tee,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
@@ -12481,7 +12573,17 @@ fn op_fetch(
             }
             Err(e) => {
                 let error = fetch_request_error(&e);
-                finish(false, None, Some(error.clone()));
+                // The marker is for the harness; a span says what failed.
+                finish(
+                    false,
+                    None,
+                    Some(
+                        error
+                            .strip_prefix(FETCH_TYPED_ERROR_MARKER)
+                            .unwrap_or(&error)
+                            .to_string(),
+                    ),
+                );
                 Err(error)
             }
         }
@@ -12685,6 +12787,19 @@ fn op_http_stream_cancel(
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     if owns_stream(scope, stream_id) {
         http_stream_service().cancel_source(stream_id);
+    }
+}
+
+/// `__http_stream_abort(id)`: the signal of the fetch aborted. Whoever reads the
+/// body now, the client it was passed on to included, finds it cut off.
+fn op_http_stream_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if owns_stream(scope, stream_id) {
+        http_stream_service().abort_source(stream_id);
     }
 }
 
@@ -13918,63 +14033,72 @@ fn op_actor_abort(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(context) = current_reaction_io_context(scope) else {
-        return;
-    };
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let reason = args.get(1).to_rust_string_lossy(scope);
-    let state = actor_runtime_state(scope);
-    state
+    let message = args.get(1).to_rust_string_lossy(scope);
+    actor_runtime_state(scope)
         .pending_puts
         .lock()
         .expect("pending puts lock poisoned")
         .remove(&cell);
-    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
-        actor_scope: Some(cell),
-        context_id: context.continuation_id(),
-        limit: None,
-    });
-    scope.terminate_execution();
+    if let Some(context) = current_reaction_io_context(scope) {
+        end_event_by_script(scope, &context, message);
+    }
 }
 
+/// End `context` with `reason` for its own code, and bound what the code still
+/// runs in this turn.
+fn end_event_by_script(scope: &mut v8::PinScope, context: &IoContext, reason: String) {
+    let _ = context.ended_by_script.set(reason);
+    let state = actor_runtime_state(scope);
+    state.any_ended_by_script.store(true, Ordering::Relaxed);
+    let watch = CpuWatchdog::start(
+        Some(STOP_CLEANUP_BUDGET),
+        Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
+        scope.thread_safe_handle(),
+        state.clone(),
+    );
+    *state
+        .watch_after_abort
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = watch;
+}
+
+/// `__process_exit(code, cell)`: answers whether the call ends the running
+/// event. The script then stops with an error of its own, and the event fails
+/// with it; V8 is not stopped, because ending a loop of promise jobs drops the
+/// jobs of every other event.
 fn op_process_exit(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let code = args.get(0).integer_value(scope).unwrap_or(0);
-    let Some(context) = current_reaction_or_untracked_io_context(scope) else {
+    let active =
+        current_reaction_or_untracked_io_context(scope).is_some_and(|context| context.depth() != 0);
+    if !active {
         tracing::warn!(
             code,
             "process.exit called without an active request; ignoring"
         );
-        return;
-    };
-    if context.depth() == 0 {
-        tracing::warn!(
-            code,
-            "process.exit called without an active request; ignoring"
-        );
+        rv.set_bool(false);
         return;
     }
-    let actor_scope = args.get(1).to_rust_string_lossy(scope);
-    let actor_scope = (!actor_scope.is_empty()).then_some(actor_scope);
-    let state = actor_runtime_state(scope);
-    if let Some(actor_scope) = actor_scope.as_deref() {
-        state
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    if let Some(context) = current_reaction_or_untracked_io_context(scope) {
+        end_event_by_script(
+            scope,
+            &context,
+            format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
+        );
+    }
+    if !cell.is_empty() {
+        actor_runtime_state(scope)
             .pending_puts
             .lock()
             .expect("pending puts lock poisoned")
-            .remove(actor_scope);
+            .remove(&cell);
     }
-    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
-        actor_scope,
-        context_id: context.continuation_id(),
-        limit: None,
-    });
-    scope.terminate_execution();
+    rv.set_bool(true);
 }
 
 /// `__mark_span_error(message)`: the current event's span ends as an error
@@ -14743,6 +14867,10 @@ pub struct IoContext {
     /// marks the span as an error without failing the event, which would drop
     /// the frames and close the socket.
     listener_error: OnceLock<String>,
+    /// Why this event is ended: its object aborted, or its code called
+    /// `process.exit()`. The event fails with it at the end of its turn, whatever
+    /// the handler returns, since V8 is not stopped to end it.
+    ended_by_script: OnceLock<String>,
     /// Send slots of this event that a `send_email` call took before reading
     /// its stream. They are given back with the event, so a stream that never
     /// yields cannot keep them when the event ends.
@@ -14758,6 +14886,11 @@ type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
 impl IoContext {
     /// The cell this event runs in, or the facet it runs in: the scope its first
     /// frame stores under. `None` for an event of no cell.
+    /// Why its own code ended this event, if it did.
+    fn ended_by_script(&self) -> Option<String> {
+        self.ended_by_script.get().cloned()
+    }
+
     fn event_cell(&self) -> Option<String> {
         self.egress
             .lock()
@@ -14952,6 +15085,7 @@ impl IoContext {
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
             listener_error: OnceLock::new(),
+            ended_by_script: OnceLock::new(),
             reserved_sends: Mutex::new(Vec::new()),
             inbound_email: OnceLock::new(),
         })
@@ -15003,6 +15137,7 @@ impl IoContext {
             tail_reporting: false,
             tail_logs: Mutex::new(TailLogCapture::default()),
             listener_error: OnceLock::new(),
+            ended_by_script: OnceLock::new(),
             reserved_sends: Mutex::new(Vec::new()),
             inbound_email: OnceLock::new(),
         });

@@ -1,0 +1,459 @@
+{
+ "after": {
+  "answers": {
+   "abort-reasons": [
+    200,
+    {
+     "boolean-read": {
+      "message": "false",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "boolean-text": {
+      "message": "false",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "custom-read": {
+      "message": "a custom error",
+      "name": "Custom",
+      "same": false,
+      "type": "Error"
+     },
+     "custom-text": {
+      "message": "a custom error",
+      "name": "Custom",
+      "same": false,
+      "type": "Error"
+     },
+     "dom-abort-read": {
+      "message": "stopped",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-abort-text": {
+      "message": "stopped",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-read": {
+      "message": "a dom exception",
+      "name": "DataCloneError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-text": {
+      "message": "a dom exception",
+      "name": "DataCloneError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-timeout-read": {
+      "message": "too slow",
+      "name": "TimeoutError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-timeout-text": {
+      "message": "too slow",
+      "name": "TimeoutError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "empty-read": {
+      "message": "",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "empty-text": {
+      "message": "",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-read": {
+      "message": "an error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-text": {
+      "message": "an error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-with-cause-read": {
+      "cause": "inner",
+      "message": "outer",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-with-cause-text": {
+      "cause": "inner",
+      "message": "outer",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "named-read": {
+      "message": "a named error",
+      "name": "Named",
+      "same": false,
+      "type": "Error"
+     },
+     "named-text": {
+      "message": "a named error",
+      "name": "Named",
+      "same": false,
+      "type": "Error"
+     },
+     "null-read": {
+      "message": "null",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "null-text": {
+      "message": "null",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "number-read": {
+      "message": "7",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "number-text": {
+      "message": "7",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "object-read": {
+      "message": "[object Object]",
+      "same": false,
+      "type": "Object"
+     },
+     "object-text": {
+      "message": "[object Object]",
+      "same": false,
+      "type": "Object"
+     },
+     "range-read": {
+      "message": "a range error",
+      "name": "RangeError",
+      "same": false,
+      "type": "RangeError"
+     },
+     "range-text": {
+      "message": "a range error",
+      "name": "RangeError",
+      "same": false,
+      "type": "RangeError"
+     },
+     "reference-read": {
+      "message": "a reference error",
+      "name": "ReferenceError",
+      "same": false,
+      "type": "ReferenceError"
+     },
+     "reference-text": {
+      "message": "a reference error",
+      "name": "ReferenceError",
+      "same": false,
+      "type": "ReferenceError"
+     },
+     "string-read": {
+      "message": "a string",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "string-text": {
+      "message": "a string",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "syntax-read": {
+      "message": "a syntax error",
+      "name": "SyntaxError",
+      "same": false,
+      "type": "SyntaxError"
+     },
+     "syntax-text": {
+      "message": "a syntax error",
+      "name": "SyntaxError",
+      "same": false,
+      "type": "SyntaxError"
+     },
+     "type-error-read": {
+      "message": "a type error",
+      "name": "TypeError",
+      "same": false,
+      "type": "TypeError"
+     },
+     "type-error-text": {
+      "message": "a type error",
+      "name": "TypeError",
+      "same": false,
+      "type": "TypeError"
+     },
+     "undefined-read": {
+      "message": "The operation was aborted",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "undefined-text": {
+      "message": "The operation was aborted",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     }
+    }
+   ]
+  },
+  "date": "2026-04-21",
+  "flags": []
+ },
+ "before": {
+  "answers": {
+   "abort-reasons": [
+    200,
+    {
+     "boolean-read": {
+      "message": "false",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "boolean-text": {
+      "message": "false",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "custom-read": {
+      "message": "Custom: a custom error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "custom-text": {
+      "message": "Custom: a custom error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "dom-abort-read": {
+      "message": "stopped",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-abort-text": {
+      "message": "stopped",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-read": {
+      "message": "a dom exception",
+      "name": "DataCloneError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-text": {
+      "message": "a dom exception",
+      "name": "DataCloneError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-timeout-read": {
+      "message": "too slow",
+      "name": "TimeoutError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "dom-timeout-text": {
+      "message": "too slow",
+      "name": "TimeoutError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "empty-read": {
+      "message": "",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "empty-text": {
+      "message": "",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-read": {
+      "message": "an error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-text": {
+      "message": "an error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-with-cause-read": {
+      "message": "outer",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "error-with-cause-text": {
+      "message": "outer",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "named-read": {
+      "message": "Named: a named error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "named-text": {
+      "message": "Named: a named error",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "null-read": {
+      "message": "null",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "null-text": {
+      "message": "null",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "number-read": {
+      "message": "7",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "number-text": {
+      "message": "7",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "object-read": {
+      "message": "#<Object>",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "object-text": {
+      "message": "#<Object>",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "range-read": {
+      "message": "a range error",
+      "name": "RangeError",
+      "same": false,
+      "type": "RangeError"
+     },
+     "range-text": {
+      "message": "a range error",
+      "name": "RangeError",
+      "same": false,
+      "type": "RangeError"
+     },
+     "reference-read": {
+      "message": "a reference error",
+      "name": "ReferenceError",
+      "same": false,
+      "type": "ReferenceError"
+     },
+     "reference-text": {
+      "message": "a reference error",
+      "name": "ReferenceError",
+      "same": false,
+      "type": "ReferenceError"
+     },
+     "string-read": {
+      "message": "a string",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "string-text": {
+      "message": "a string",
+      "name": "Error",
+      "same": false,
+      "type": "Error"
+     },
+     "syntax-read": {
+      "message": "a syntax error",
+      "name": "SyntaxError",
+      "same": false,
+      "type": "SyntaxError"
+     },
+     "syntax-text": {
+      "message": "a syntax error",
+      "name": "SyntaxError",
+      "same": false,
+      "type": "SyntaxError"
+     },
+     "type-error-read": {
+      "message": "a type error",
+      "name": "TypeError",
+      "same": false,
+      "type": "TypeError"
+     },
+     "type-error-text": {
+      "message": "a type error",
+      "name": "TypeError",
+      "same": false,
+      "type": "TypeError"
+     },
+     "undefined-read": {
+      "message": "The operation was aborted",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     },
+     "undefined-text": {
+      "message": "The operation was aborted",
+      "name": "AbortError",
+      "same": false,
+      "type": "DOMException"
+     }
+    }
+   ]
+  },
+  "date": "2026-04-20",
+  "flags": []
+ },
+ "fixture": "conformance/request-response",
+ "flag": "enhanced_error_serialization",
+ "workerd": "1.20261211.1"
+}

@@ -20,6 +20,8 @@ pub(crate) struct Shell {
     pub failing_resumes: BTreeSet<CellId>,
     /// Runtime starts of these cells fail, as when the application will not load.
     pub failing_starts: BTreeSet<CellId>,
+    /// Runtime starts of these cells wait in the inbox for the test to answer.
+    pub held_starts: BTreeSet<CellId>,
     next_request: RequestId,
     /// The monotonic and wall clock, in milliseconds, advanced per event.
     pub now: u64,
@@ -40,6 +42,7 @@ impl Shell {
             failing_restores: BTreeSet::new(),
             failing_resumes: BTreeSet::new(),
             failing_starts: BTreeSet::new(),
+            held_starts: BTreeSet::new(),
             next_request: 1,
             now: 1_000_000,
         }
@@ -66,6 +69,7 @@ impl Shell {
             failing_restores: BTreeSet::new(),
             failing_resumes: BTreeSet::new(),
             failing_starts: BTreeSet::new(),
+            held_starts: BTreeSet::new(),
             next_request: 1,
             now: 1_000_000,
         };
@@ -172,15 +176,16 @@ impl Shell {
     /// Answer activation effects until none is left.
     pub(crate) fn settle(&mut self) {
         loop {
-            let Some(index) = self.inbox.iter().position(|effect| {
-                matches!(
+            let held = &self.held_starts;
+            let Some(index) = self.inbox.iter().position(|effect| match effect {
+                Effect::StartRuntime { cell, .. } => !held.contains(cell),
+                effect => matches!(
                     effect,
                     Effect::ReadOwner { .. }
                         | Effect::CasOwner { .. }
                         | Effect::Restore { .. }
-                        | Effect::StartRuntime { .. }
                         | Effect::Publish { .. }
-                )
+                ),
             }) else {
                 return;
             };

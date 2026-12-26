@@ -338,9 +338,28 @@ pub struct Compat {
     /// `no_fetch_redirect_error`): a `Request` accepts `redirect: "error"`, and
     /// a fetch that is redirected under it rejects with a `TypeError`.
     pub fetch_redirect_error: bool,
+    /// `fetch_standard_url` (default on for dates >= 2024-06-03, off with
+    /// `fetch_legacy_url`): a `Request` and a `fetch()` refuse a URL that is not
+    /// absolute with `Invalid URL: <url>`. Without it a `Request` keeps the
+    /// text it was given and `fetch()` refuses a relative one with `Fetch API
+    /// cannot load: <url>`.
+    pub fetch_standard_url: bool,
+    /// `enhanced_error_serialization` (default on for dates >= 2026-04-21): an
+    /// error that an aborted fetch's body fails with keeps its name and cause,
+    /// and an object reason is copied.
+    pub enhanced_error_serialization: bool,
+    /// `strict_crypto_checks` (default on for dates >= 2023-08-01, off with
+    /// `no_strict_crypto_checks`): an imported RSA key must have an exponent of
+    /// 3, 17, 37 or 65537.
+    pub strict_crypto: bool,
     /// `fetch_invalid_response_type_error`: a response head that is not HTTP
     /// rejects a `fetch()` with a `TypeError`, not an `Error`.
     pub fetch_invalid_response_type_error: bool,
+    /// `pipe_to_backward_propagation` (default on for dates >= 2026-11-17, off
+    /// with `no_pipe_to_backward_propagation`): a `pipeTo()` whose destination
+    /// fails rejects with that failure, after cancelling the source. Before
+    /// it, the pipe cancels the source and resolves.
+    pub pipe_to_backward_propagation: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

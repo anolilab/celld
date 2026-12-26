@@ -140,7 +140,9 @@ const checks = {
     const write = writer.write("a");
     const cancelled = state(readable.cancel(new Error("reason")));
     equal(await cancelled, "rejected:cancel failed", "readable.cancel");
-    equal(await state(write), "rejected:cancel failed", "parked write");
+    // The write fails with workerd's message for a readable that went away;
+    // closed carries the failure.
+    equal(await state(write), "rejected:The readable side of this TransformStream is no longer readable.", "parked write");
     equal(await state(writer.closed), "rejected:cancel failed", "closed");
   },
   async a_transformer_cancel_that_succeeds_errors_the_writable_with_the_reason() {
@@ -148,7 +150,7 @@ const checks = {
     const writer = writable.getWriter();
     const write = writer.write("a");
     equal(await state(readable.cancel(new Error("reason"))), "resolved", "readable.cancel");
-    equal(await state(write), "rejected:reason", "parked write");
+    equal(await state(write), "rejected:The readable side of this TransformStream is no longer readable.", "parked write");
     equal(await state(writer.closed), "rejected:reason", "closed");
   },
   // The readable's pull follows the queued weight, not the chunk count: with

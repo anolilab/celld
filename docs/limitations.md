@@ -252,6 +252,17 @@ and its value.
   is a buffer or none. A `POST` or a `PATCH` of which some was sent fails with
   `Network connection lost.`, since the peer may have acted on it; the Worker
   decides what to do. A streamed body is never sent again.
+- A `Request` and a `Response` check what workerd checks: a status outside 200
+  to 599 (a 101 only with a `webSocket`), a body for a 204, 205 or 304, a
+  `statusText` with a control character, a body for a `GET` or a `HEAD`, and a
+  body stream that is held by a reader, was read from or was cancelled. A body
+  is read once, and `new Request(prior)` takes the body of `prior`. A string
+  body gives `content-type: text/plain;charset=UTF-8`. A URL that is not
+  absolute is refused by a `Request` from 2024-06-03 (`fetch_standard_url`). A
+  `fetch()` aborted while its body is read fails the reads with an error made
+  from the reason, not the reason itself, and closes the connection; a body that was passed on to the client reaches it as one that was cut off, not as a whole one. The signal of another request, or of an object's earlier call, does the same to a fetch that this one is reading. An answer of 204, 205 or 304 has no body, whoever gives it (an object, a service, a loaded Worker, the assets, or the network). Before 2024-06-03 an
+  address that does not parse is answered by workerd with an internal error that
+  carries a reference of its own; celld says `Invalid URL`.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of
@@ -286,6 +297,11 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- An isolate keeps at most 10,000 `performance.mark()` and `measure()` entries,
+  for as long as the isolate lives and nothing clears them. When the list is
+  full, the older half goes first, so `getEntries()` returns the newest. The
+  bound counts entries, not bytes: the `detail` of each is a structured clone of
+  what the Worker gave, and 10,000 large details are held in full.
 - A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
   with "Worker exceeded memory limit", and its isolate is reset: it runs no
   script again, and it is replaced (a Worker Loader's Worker is built again for
@@ -332,8 +348,17 @@ and its value.
   seconds sees about 7 resets in them, not 35. A Worker that a Worker Loader
   built has no such hold: each of its stops resets its isolate, which the Worker
   Loader builds again, and the requests in flight in it end with the reset.
-  `ctx.abort()` ends its object only and does not reset the isolate; an event
-  that waits on a promise the aborting event settled can be left waiting.
+- `ctx.abort()` and `process.exit()` end the event that called them, and
+  nothing else: the call throws an error with the abort's reason, the event
+  fails with it whatever the handler returns, the object's storage ends and its
+  instance is dropped, and what the event held is released. V8 is not stopped,
+  so the other events of the isolate go on, with the promises that the aborting
+  event settled. The error can be caught, as any other can, but the event is
+  over: its storage, alarm, WebSocket and gate calls are refused (a rollback is
+  allowed), and its code has 100 ms of CPU for the rest of the turn, after which
+  the isolate is reset as after a cleanup that ran too long. workerd resets
+  every object of the isolate for an abort and tells the events that wait;
+  celld does not.
 - The caller of a script that was stopped is told which limit it was: "Worker
   exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
   objects of an isolate that was reset for its heap, "Durable Object's isolate

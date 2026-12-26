@@ -58,11 +58,48 @@ use object_store::PutPayload;
 use object_store::RetryConfig;
 use object_store::UpdateVersion;
 use std::borrow::Cow;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The clients of a bucket: reads and writes, the same through the paginated
+/// listing, conditional writes, and the upload of an image.
+type Clients = (
+    Arc<dyn ObjectStore>,
+    Arc<dyn PaginatedListStore>,
+    Arc<dyn ObjectStore>,
+    Arc<dyn ObjectStore>,
+);
+
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
+
+/// How long one request to the store may take, whatever it carries: the
+/// bound the node's self-fence relies on.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long one request of an image upload may take. A deploy holds no lease,
+/// so it does not need the bound of [`REQUEST_TIMEOUT`], and a part of 5 MiB
+/// that must end inside that bound makes about 2.8 Mbit/s the slowest uplink
+/// that can deploy an image. With this one a part needs about 50 kbit/s. Only
+/// [`Bucket::put_multipart_bytes`] sends through the client with this limit,
+/// and only `celld deploy` calls it: no node does.
+const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The part size of [`Bucket::put_multipart_bytes`], and the size of a range
+/// that [`Bucket::get_in_ranges`] reads. Every part but the last must clear the
+/// object stores' 5 MiB floor, so this is also the least a request carries.
+/// The ranges of a node's read end inside [`REQUEST_TIMEOUT`], which is why a
+/// node needs about 2.8 Mbit/s to load an image.
+const MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
+
+/// Most parts of one [`Bucket::put_multipart_bytes`] upload in flight at once,
+/// on a link that carries them.
+const MULTIPART_MAX_PARTS_IN_FLIGHT: usize = 4;
+
+/// The stores' limits on the parts of one upload.
+const MULTIPART_MAX_PARTS: usize = 10_000;
+const MULTIPART_MAX_PART_BYTES: usize = 5 * 1024 * 1024 * 1024;
 
 /// Writers that race one conditional write in the startup probe.
 const CAS_RACERS: usize = 8;
@@ -190,6 +227,10 @@ pub struct Bucket {
     /// 412 — converting "may have committed" into a false rejection. The
     /// ambiguity must surface as `Err` so the caller reconciles.
     pub cas_store: Arc<dyn ObjectStore>,
+    /// The same store with the limits of an upload that a deploy sends, which
+    /// has no lease to keep: a request may take [`UPLOAD_REQUEST_TIMEOUT`].
+    /// Nothing but [`Self::put_multipart_bytes`] uses it.
+    upload_store: Arc<dyn ObjectStore>,
     pub backend: StorageBackend,
     /// Bucket name, for messages — the store is already bound to it.
     pub name: String,
@@ -749,7 +790,8 @@ impl Bucket {
         Bucket {
             store: store.clone(),
             paginated,
-            cas_store: store,
+            cas_store: store.clone(),
+            upload_store: store,
             backend,
             name: "test".to_owned(),
             prefix: prefix.to_owned(),
@@ -764,7 +806,8 @@ impl Bucket {
         Ok(Bucket {
             store: store.clone(),
             paginated: store.clone(),
-            cas_store: store,
+            cas_store: store.clone(),
+            upload_store: store,
             backend: StorageBackend::Local,
             name: database.display().to_string(),
             prefix: String::new(),
@@ -802,7 +845,7 @@ impl Bucket {
         // condition for the node self-fence, not tuning. The read-timeout
         // knob collapses into the per-request bound.
         let mut options = ClientOptions::new()
-            .with_timeout(Duration::from_secs(15))
+            .with_timeout(REQUEST_TIMEOUT)
             .with_connect_timeout(Duration::from_secs(3))
             .with_allow_http(true);
         if let Some(app) = app {
@@ -832,11 +875,15 @@ impl Bucket {
             retry_timeout: Duration::from_secs(30),
             ..RetryConfig::default()
         };
-        let (store, paginated, cas_store): (
-            Arc<dyn ObjectStore>,
-            Arc<dyn PaginatedListStore>,
-            Arc<dyn ObjectStore>,
-        ) = match backend {
+        // An image upload has no lease to keep: a part may take as long as it
+        // needs, and a failure may be retried for as long as one request takes.
+        let upload_options = options.clone().with_timeout(UPLOAD_REQUEST_TIMEOUT);
+        let upload_retry = RetryConfig {
+            max_retries: 2,
+            retry_timeout: UPLOAD_REQUEST_TIMEOUT * 2,
+            ..RetryConfig::default()
+        };
+        let (store, paginated, cas_store, upload_store): Clients = match backend {
             StorageBackend::S3 => {
                 // An endpoint can also arrive through the environment:
                 // `AmazonS3Builder::from_env` reads the AWS SDK's standard
@@ -873,11 +920,16 @@ impl Bucket {
                     }
                 }
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let upload_builder = builder
+                    .clone()
+                    .with_retry(upload_retry)
+                    .with_client_options(upload_options);
                 let client = Arc::new(builder.build().context("build s3 client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build s3 cas client")?),
+                    Arc::new(upload_builder.build().context("build s3 upload client")?),
                 )
             }
             StorageBackend::Gcs => {
@@ -903,11 +955,16 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let upload_builder = builder
+                    .clone()
+                    .with_retry(upload_retry)
+                    .with_client_options(upload_options);
                 let client = Arc::new(builder.build().context("build gcs client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build gcs cas client")?),
+                    Arc::new(upload_builder.build().context("build gcs upload client")?),
                 )
             }
             StorageBackend::Azure => {
@@ -932,11 +989,20 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let upload_builder = builder
+                    .clone()
+                    .with_retry(upload_retry)
+                    .with_client_options(upload_options);
                 let client = Arc::new(builder.build().context("build azure client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build azure cas client")?),
+                    Arc::new(
+                        upload_builder
+                            .build()
+                            .context("build azure upload client")?,
+                    ),
                 )
             }
             StorageBackend::Local => {
@@ -947,6 +1013,7 @@ impl Bucket {
             store,
             paginated,
             cas_store,
+            upload_store,
             backend,
             name: bucket.to_string(),
             prefix,
@@ -1080,6 +1147,192 @@ impl Bucket {
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
+    }
+
+    /// Upload `body` in parts instead of one PUT. One PUT carries the whole
+    /// body under the client's single-try timeout, so a slow multi-gigabyte
+    /// body, such as a container image, fails every time and a retry cannot
+    /// help. Each part rides its own request.
+    ///
+    /// When `stop` ends first, the upload is aborted and an error returned. A
+    /// command that is interrupted needs that: the process would otherwise
+    /// exit and leave parts in the bucket that nothing lists or deletes.
+    pub async fn put_multipart_bytes(
+        &self,
+        key: &str,
+        body: &[u8],
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<()> {
+        self.put_multipart_in_parts(key, body, MULTIPART_PART_BYTES, stop)
+            .await
+    }
+
+    async fn put_multipart_in_parts(
+        &self,
+        key: &str,
+        body: &[u8],
+        part_bytes: usize,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<()> {
+        let mut stop = std::pin::pin!(stop);
+        if body.is_empty() {
+            return self.put(key, Vec::new()).await;
+        }
+        let key = self.key(key);
+        let part_bytes = part_bytes_for(body.len(), part_bytes)
+            .with_context(|| format!("upload {}://{}/{key}", self.scheme(), self.name))?;
+        let mut most_in_flight = MULTIPART_MAX_PARTS_IN_FLIGHT;
+        loop {
+            match self
+                .put_multipart_attempt(&key, body, part_bytes, most_in_flight, stop.as_mut())
+                .await
+            {
+                Attempt::Done(result) => return result,
+                // A part that failed beside others may have failed for the
+                // sharing: the link got slower than the parts that went before it.
+                // The store numbers a part by the order of its calls, so the one
+                // that failed cannot be sent again, and the upload starts over
+                // with one part on the wire.
+                Attempt::Shared(error) => {
+                    tracing::warn!(%error, "a part failed beside others, sending the image one part at a time");
+                    most_in_flight = 1;
+                }
+            }
+        }
+    }
+
+    async fn put_multipart_attempt(
+        &self,
+        key: &str,
+        body: &[u8],
+        part_bytes: usize,
+        most_in_flight: usize,
+        mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+    ) -> Attempt {
+        let upload = match self
+            .upload_store
+            .put_multipart_opts(&Path::from(key), PutMultipartOptions::default())
+            .await
+        {
+            Ok(upload) => upload,
+            Err(error) => {
+                return Attempt::Done(Err(anyhow!(error).context(format!(
+                    "begin multipart upload {}://{}/{key}",
+                    self.scheme(),
+                    self.name
+                ))));
+            }
+        };
+        let mut parts = MultipartParts::new(upload);
+        let part_failed = |error: Error| {
+            anyhow!(error).context(format!(
+                "write part {}://{}/{key} (a part of 5 MiB has 15 minutes; if parts keep \
+                 failing, deploy from a machine with a faster link to the bucket, or check \
+                 the store's own limits and its lifecycle rule for incomplete uploads)",
+                self.scheme(),
+                self.name
+            ))
+        };
+        // One part at a time until the link shows it carries more.
+        let mut limit = 1;
+        // Whether a part on the wire has shared the link with another.
+        let mut shared = false;
+        let mut failed = None;
+        'parts: for chunk in body.chunks(part_bytes) {
+            parts.start(chunk.to_vec().into());
+            shared = parts.in_flight() > 1;
+            while parts.in_flight() >= limit {
+                match parts.next(stop.as_mut(), part_failed).await {
+                    Next::Done(took) => {
+                        limit = parts_in_flight_after(limit, took).min(most_in_flight);
+                    }
+                    Next::Failed(error) => {
+                        failed = Some((error, shared));
+                        break 'parts;
+                    }
+                    Next::Stopped(error) => {
+                        failed = Some((error, false));
+                        break 'parts;
+                    }
+                }
+            }
+        }
+        while failed.is_none() && parts.in_flight() > 0 {
+            match parts.next(stop.as_mut(), part_failed).await {
+                Next::Done(_) => {}
+                Next::Failed(error) => failed = Some((error, shared)),
+                Next::Stopped(error) => failed = Some((error, false)),
+            }
+        }
+        if let Some((error, shared)) = failed {
+            parts.abort().await;
+            return if shared && most_in_flight > 1 {
+                Attempt::Shared(error)
+            } else {
+                Attempt::Done(Err(error))
+            };
+        }
+        match parts.complete().await {
+            Ok(()) => Attempt::Done(Ok(())),
+            Err(error) => {
+                parts.abort().await;
+                Attempt::Done(Err(anyhow!(error).context(format!(
+                    "complete multipart upload {}://{}/{key}",
+                    self.scheme(),
+                    self.name
+                ))))
+            }
+        }
+    }
+
+    /// Read `key` as a stream of ranges, each its own request, so a large
+    /// object does not have to arrive inside one request's timeout and is never
+    /// held whole. The size comes with it. `None` when the key does not exist.
+    /// Every range is of the object that was there first: a write between two of
+    /// them is an error, not a mixture of both.
+    pub async fn get_in_ranges(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<(u64, BoxStream<'static, anyhow::Result<Bytes>>)>> {
+        let store = self.store.clone();
+        let key = self.key(key);
+        let path = Path::from(key.as_str());
+        let label = format!("{}://{}/{key}", self.scheme(), self.name);
+        let meta = match store.head(&path).await {
+            Ok(meta) => meta,
+            Err(Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(anyhow!(error).context(format!("head {label}"))),
+        };
+        let size = meta.size;
+        let etag = meta
+            .e_tag
+            .with_context(|| format!("{label} has no ETag to read its ranges by"))?;
+        let ranges = futures_util::stream::try_unfold(0_u64, move |start| {
+            let (store, path, label) = (store.clone(), path.clone(), label.clone());
+            let etag = etag.clone();
+            async move {
+                if start >= size {
+                    return Ok(None);
+                }
+                let end = size.min(start + MULTIPART_PART_BYTES as u64);
+                let options = GetOptions {
+                    range: Some((start..end).into()),
+                    if_match: Some(etag),
+                    ..GetOptions::default()
+                };
+                let read = async { store.get_opts(&path, options).await?.bytes().await };
+                let bytes = read
+                    .await
+                    .with_context(|| format!("read bytes {start}..{end} of {label}"))?;
+                anyhow::ensure!(
+                    bytes.len() as u64 == end - start,
+                    "bytes {start}..{end} of {label} came short: {}",
+                    bytes.len()
+                );
+                Ok(Some((bytes, end)))
+            }
+        });
+        Ok(Some((size, Box::pin(ranges))))
     }
 
     /// Size plus one user-metadata value (`x-amz-meta-*` / `x-goog-meta-*`
@@ -2540,6 +2793,149 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
             || text.contains("status code: 403 Forbidden")
             || text.contains("status code: 401 Unauthorized")
     })
+}
+
+/// A multipart upload and the parts of it still in flight.
+///
+/// An upload that ends without completing is aborted only after every part in
+/// flight has settled. A store that takes an abort while a part is on the
+/// wire can still write that part afterwards, and nothing owns it then. The
+/// wait runs in a task of its own, so a caller that stops waiting, such as one
+/// that timed out, drops the upload and the parts are still drained and the
+/// abort still sent.
+struct MultipartParts {
+    upload: Option<Box<dyn MultipartUpload>>,
+    inflight: futures_util::stream::FuturesUnordered<TimedPart>,
+}
+
+/// A part in flight, answering with how long it took.
+type TimedPart = futures_util::future::BoxFuture<'static, (object_store::Result<()>, Duration)>;
+
+/// What waiting for the next part found.
+enum Next {
+    /// A part ended well, after this long.
+    Done(Duration),
+    /// A part failed.
+    Failed(anyhow::Error),
+    /// `stop` ended first.
+    Stopped(anyhow::Error),
+}
+
+/// How one run of a multipart upload ended.
+enum Attempt {
+    /// The upload is over, well or not.
+    Done(anyhow::Result<()>),
+    /// A part failed while more than one was on the wire, and the upload is
+    /// aborted.
+    Shared(anyhow::Error),
+}
+
+impl MultipartParts {
+    fn new(upload: Box<dyn MultipartUpload>) -> Self {
+        Self {
+            upload: Some(upload),
+            inflight: futures_util::stream::FuturesUnordered::new(),
+        }
+    }
+
+    fn start(&mut self, part: PutPayload) {
+        if let Some(upload) = self.upload.as_mut() {
+            let sending = upload.put_part(part);
+            self.inflight.push(Box::pin(async move {
+                let started = crate::asyncrt::mono_ms();
+                let result = sending.await;
+                let took = crate::asyncrt::mono_ms().saturating_sub(started);
+                (result, Duration::from_millis(took))
+            }));
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.inflight.len()
+    }
+
+    /// Wait for the next part, or for `stop`.
+    async fn next(
+        &mut self,
+        stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+        part_failed: impl Fn(Error) -> anyhow::Error,
+    ) -> Next {
+        use futures_util::future::Either;
+        match futures_util::future::select(self.inflight.next(), stop).await {
+            Either::Left((Some((Err(error), _)), _)) => Next::Failed(part_failed(error)),
+            Either::Left((Some((Ok(()), took)), _)) => Next::Done(took),
+            Either::Left((None, _)) => Next::Done(Duration::ZERO),
+            Either::Right(_) => Next::Stopped(anyhow!("the upload was interrupted")),
+        }
+    }
+
+    /// Complete the upload. It stays aborted-on-drop until this succeeds.
+    async fn complete(&mut self) -> object_store::Result<()> {
+        let Some(upload) = self.upload.as_mut() else {
+            return Ok(());
+        };
+        upload.complete().await?;
+        self.upload = None;
+        Ok(())
+    }
+
+    async fn abort(mut self) {
+        if let Some(upload) = self.upload.take() {
+            drain_and_abort(upload, std::mem::take(&mut self.inflight)).await;
+        }
+    }
+}
+
+impl Drop for MultipartParts {
+    fn drop(&mut self) {
+        if let Some(upload) = self.upload.take() {
+            let inflight = std::mem::take(&mut self.inflight);
+            crate::asyncrt::spawn(drain_and_abort(upload, inflight)).detach();
+        }
+    }
+}
+
+async fn drain_and_abort(
+    mut upload: Box<dyn MultipartUpload>,
+    mut inflight: futures_util::stream::FuturesUnordered<TimedPart>,
+) {
+    while inflight.next().await.is_some() {}
+    if let Err(error) = upload.abort().await {
+        tracing::warn!(%error, "a failed multipart upload could not be aborted");
+    }
+}
+
+/// How many parts to keep in flight after one of the `limit` in flight took
+/// `took`. The parts share the link, so one more makes each take about
+/// `(limit + 1) / limit` as long: it is added only while that still ends well
+/// inside the timeout, and one is given back when a part took more than half of
+/// it. A fast link gets all it can use, and a slow one gets a part at a time.
+fn parts_in_flight_after(limit: usize, took: Duration) -> usize {
+    if took * 2 > REQUEST_TIMEOUT {
+        return limit.saturating_sub(1).max(1);
+    }
+    let with_one_more = took * (limit as u32 + 1) / limit as u32;
+    if limit < MULTIPART_MAX_PARTS_IN_FLIGHT && with_one_more * 3 <= REQUEST_TIMEOUT {
+        limit + 1
+    } else {
+        limit
+    }
+}
+
+/// The part size for a body of `length` bytes: `base`, or more when that
+/// would take over 10,000 parts. An error when no part size the stores accept
+/// holds it.
+fn part_bytes_for(length: usize, base: usize) -> anyhow::Result<usize> {
+    if length.div_ceil(base) <= MULTIPART_MAX_PARTS {
+        return Ok(base);
+    }
+    const MIB: usize = 1024 * 1024;
+    let bytes = length.div_ceil(MULTIPART_MAX_PARTS).div_ceil(MIB) * MIB;
+    anyhow::ensure!(
+        bytes <= MULTIPART_MAX_PART_BYTES,
+        "{length} bytes need parts of {bytes} bytes, over the {MULTIPART_MAX_PART_BYTES} an upload takes"
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]

@@ -164,6 +164,19 @@ properties of `globalThis`:
 CELLD_CONFORMANCE_CORPUS=conformance-broken cargo bench -p celld --bench conformance --profile lab
 ```
 
+## Answers recorded from workerd
+
+A fixture whose answer depends on a compatibility date or flag cannot be checked
+by one run against workerd, which the run does at the date of the fixture. The
+answers of `conformance/request-response` are therefore also recorded, as data,
+in `crates/celld/tests/fixtures/request-response-golden`: `base.json` for a
+Worker dated 2026-01-01, and for each flag whose date changes an answer
+(`fetch_standard_url`, 2024-06-03; `enhanced_error_serialization`, 2026-04-21) a
+file with the answers the day before, the day of, and, where the flag has an
+opt-out, with the opt-out. The e2e group `request_response` starts a Worker
+at each of those dates and compares what it answers with the record, without a
+workerd binary. `record.py` writes the files again from the pinned workerd.
+
 ## The workerd binary
 
 `.github/scripts/install-workerd.sh` fetches the `@cloudflare/workerd-<platform>`
