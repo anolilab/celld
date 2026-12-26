@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The object-store side of an `r2_buckets` binding: the R2 object record,
 //! the request shapes, and the reads and writes that `celld r2` and the cell
@@ -26,6 +27,30 @@ use std::time::Instant;
 
 /// A page of an R2 listing. R2's own default and maximum is 1,000.
 const LIST_LIMIT: usize = 1000;
+
+/// What every cursor a listing answers starts with. The rest is the last key of
+/// the page, base64url without padding, so a client takes the cursor as the
+/// opaque string it is and never as a key it could write by hand.
+const CURSOR_V1: &str = "celld-r2-cursor-v1.";
+
+fn cursor_token(key: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "{CURSOR_V1}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+    )
+}
+
+/// The key a cursor names, or `None` for a string that is not one this node
+/// would have answered.
+fn cursor_key(cursor: &str) -> Option<String> {
+    use base64::Engine as _;
+    let encoded = cursor.strip_prefix(CURSOR_V1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 /// How many of a listing page's heads are in flight at once when the
 /// caller asked for `include`. A page can hold a thousand objects, and
@@ -409,7 +434,15 @@ pub(crate) async fn read(
     store()?
         .get_blob(&blob_key(bucket_name, key), range, conditions)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(
+            |error| match crate::bucket::is_range_not_satisfiable(&error) {
+                // R2's own answer for a range past the end of the object. The
+                // store's context string names the node's state path and says
+                // nothing a Worker can act on.
+                true => "get: The requested range is not satisfiable (10039)".to_string(),
+                false => error.to_string(),
+            },
+        )
 }
 
 /// Remove every named key. Shared with `celld r2 delete`.
@@ -451,13 +484,27 @@ pub(crate) async fn list(
     };
     let scoped = blob_key(bucket_name, &request.prefix);
     // R2 resumes from the cursor when it has one and ignores
-    // `startAfter`, which is the same knob for a first page.
-    let after = request
-        .cursor
-        .filter(|cursor| !cursor.is_empty())
-        .or(request.start_after)
-        .filter(|after| !after.is_empty())
-        .map(|after| blob_key(bucket_name, &after));
+    // `startAfter`, which is the same knob for a first page. A cursor that is
+    // not a token of this format is not a position in the listing: R2 answers
+    // the empty page for one, and restarting from the first page instead would
+    // loop a client that pages until the listing ends.
+    let after = match request.cursor.filter(|cursor| !cursor.is_empty()) {
+        Some(cursor) => match cursor_key(&cursor) {
+            Some(key) => Some(key),
+            None => {
+                return Ok(serde_json::json!({
+                    "objects": [],
+                    "prefixes": [],
+                    "truncated": false,
+                    "cursor": null,
+                    "cursorError": true,
+                }))
+            }
+        },
+        None => request.start_after,
+    }
+    .filter(|after| !after.is_empty())
+    .map(|after| blob_key(bucket_name, &after));
     let page = store
         .list_page(
             &scoped,
@@ -521,7 +568,7 @@ pub(crate) async fn list(
         "objects": objects,
         "prefixes": page.prefixes.iter().map(|prefix| unscope(prefix)).collect::<Vec<_>>(),
         "truncated": page.truncated,
-        "cursor": page.cursor.as_deref().map(unscope),
+        "cursor": page.cursor.as_deref().map(|cursor| cursor_token(&unscope(cursor))),
     }))
 }
 

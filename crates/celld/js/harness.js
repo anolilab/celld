@@ -1183,10 +1183,21 @@ const __r2Reject = (bucket, method, detail) => {
       (detail ? `: ${detail}` : ""),
   );
 };
+// R2's own error shape: `<method>: <text> (<code>)`. A Worker matches the code
+// and the text, so an error R2 defines is rendered as R2 words it.
+const __r2Failure = (method, text, code) =>
+  new Error(`${method}: ${text} (${code})`);
 // R2's key rules, checked here so a key the real thing refuses is refused
 // here too rather than quietly written.
 const __r2Key = (binding, method, key) => {
   const text = String(key);
+  // A `.` or `..` segment is not an object name to R2, and the key is mapped
+  // into the store as `r2/<bucket>/<key>`, so a segment the store would
+  // resolve is refused before any write. Checked before the length, because R2
+  // reports a long key that holds one as an invalid name too.
+  if (text.split("/").some((segment) => segment === "." || segment === "..")) {
+    throw __r2Failure(method, "The specified object name is not valid.", 10020);
+  }
   const length = new TextEncoder().encode(text).length;
   if (length === 0 || length > 1024) {
     throw new Error(
@@ -1194,6 +1205,43 @@ const __r2Key = (binding, method, key) => {
     );
   }
   return text;
+};
+// The options of `list()`, converted as workerd's JSG converts a dictionary: an
+// absent or null argument is the empty one, an object is the dictionary its own
+// properties spell, and any other argument is refused.
+const __r2ListOptions = (value) => {
+  if (value === undefined || value === null) return {};
+  const kind = typeof value;
+  if (kind === "object" || kind === "function") return value;
+  throw new TypeError(
+    "Failed to execute 'list' on 'R2Bucket': parameter 1 is not of type " +
+      "'ListOptions'.");
+};
+const __r2ListFieldType = (field, type) =>
+  new TypeError(
+    `Incorrect type for the '${field}' field on 'ListOptions': the provided ` +
+      `value is not of type '${type}'.`);
+// A string field of the options: another type is refused, and a missing one
+// leaves the default.
+const __r2ListString = (options, field, absent) => {
+  const value = options[field];
+  if (value === undefined) return absent;
+  if (typeof value !== "string") throw __r2ListFieldType(field, "string");
+  return value;
+};
+// One numeric field, converted as JSG converts an `int`: a non-finite value is
+// 0, a finite one outside int32 is refused, and a fraction truncates.
+const __r2Int32 = (value) => {
+  if (typeof value === "bigint")
+    throw new TypeError("Cannot convert a BigInt value to a number");
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  if (number < -2147483648 || number > 2147483647) {
+    throw new TypeError(
+      "Value out of range. Must be between -2147483648 and 2147483647 " +
+        "(inclusive).");
+  }
+  return Math.trunc(number);
 };
 const __r2Hex = (value) => {
   if (typeof value === "string") return value.trim().toLowerCase();
@@ -1396,8 +1444,21 @@ const __r2WriteOptions = (binding, method, options) => {
     );
   }
   const custom = {};
+  let customBytes = 0;
+  const encoder = new TextEncoder();
   for (const [name, value] of Object.entries(o.customMetadata ?? {})) {
     custom[name] = String(value);
+    customBytes += encoder.encode(name).length +
+      encoder.encode(custom[name]).length;
+  }
+  // R2 caps the user metadata headers at 8 KiB of names and values; past the
+  // cap a bucket refuses the write.
+  if (customBytes > 8192) {
+    throw __r2Failure(
+      method,
+      "Your metadata headers exceed the maximum allowed metadata size.",
+      10012,
+    );
   }
   const verify = {};
   for (const name of ["md5", "sha1", "sha256", "sha384", "sha512"]) {
@@ -1551,26 +1612,42 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
     if (list.length) await __r2_delete(bucketName, JSON.stringify(list));
   },
   async list(options) {
-    const o = options ?? {};
-    const include = Array.isArray(o.include) ? o.include : [];
+    const o = __r2ListOptions(options);
+    // `limit` is an int: a non-finite value is 0, a fraction truncates, and
+    // R2's MaxKeys rule refuses a bound that converts to zero or is over 1000.
+    // Only -1 is R2's "use the default page" sentinel, and an absent limit is
+    // that same page.
+    let limit = 0;
+    if (o.limit !== undefined) {
+      const requested = __r2Int32(o.limit);
+      if (requested === 0 || requested > 1000 || requested < -1) {
+        throw __r2Failure(
+          "list", "MaxKeys params must be positive integer <= 1000.", 10022);
+      }
+      limit = requested > 0 ? requested : 0;
+    }
+    const include = o.include === undefined ? [] : o.include;
+    if (!Array.isArray(include)) throw __r2ListFieldType("include", "Array");
     for (const entry of include) {
       if (!["httpMetadata", "customMetadata"].includes(entry)) {
         __r2Reject(binding, "list(include)", `${entry} is not an R2 listing extra`);
       }
     }
     const request = {
-      prefix: o.prefix === undefined || o.prefix === null ? "" : String(o.prefix),
-      cursor: o.cursor === undefined || o.cursor === null ? null : String(o.cursor),
-      startAfter: o.startAfter === undefined || o.startAfter === null
-        ? null
-        : String(o.startAfter),
-      limit: o.limit === undefined || o.limit === null ? 0 : o.limit | 0,
-      delimiter: o.delimiter === undefined || o.delimiter === null
-        ? null
-        : String(o.delimiter),
+      prefix: __r2ListString(o, "prefix", ""),
+      cursor: __r2ListString(o, "cursor", null),
+      startAfter: __r2ListString(o, "startAfter", null),
+      limit,
+      delimiter: __r2ListString(o, "delimiter", null),
       include: include.length > 0,
     };
     const r = JSON.parse(await __r2_list(bucketName, JSON.stringify(request)));
+    // A cursor this node did not answer with is not a position in the listing.
+    // R2 answers the empty page for one; starting over instead would loop a
+    // client that pages until the listing ends.
+    if (r.cursorError === true) {
+      return { objects: [], truncated: false, delimitedPrefixes: [] };
+    }
     const objects = r.objects.map((object) => {
       // A listing carries the extras it was asked for and nothing else,
       // so a caller cannot mistake an empty map for an empty object.
@@ -2336,7 +2413,8 @@ class SqlStorage {
         );
       }
       if (bytes === undefined) {
-        jsonBinds.push(value);
+        jsonBinds.push(typeof value === "boolean" && __cell.compat.sqlBooleanText
+          ? (value ? "true" : "false") : value);
       } else {
         // Copy every buffer before JSON.stringify can call a later value's
         // toJSON(). That callback can resize, detach, or mutate this backing
@@ -8059,6 +8137,7 @@ const __cell = __celld.__cell = {
   compat: {
     jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false,
     cacheOption: false,
+    sqlBooleanText: false,
   },
   makeNamespace,
   release: __cellRelease,

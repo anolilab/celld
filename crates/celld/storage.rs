@@ -2415,6 +2415,11 @@ struct SqlStarted<'a> {
     rows_written: u64,
 }
 
+/// What SQLite prepared nothing from: empty, blank, or only semicolons and
+/// comments. workerd's sentence, which the cursor-start throw site passes on
+/// without the `SQL error: ` it puts before every other failure.
+pub(crate) const EMPTY_STATEMENT_ERROR: &str = "SQL code did not contain a statement.";
+
 /// Prepare and step a SQL statement once. The returned cursor owns the native
 /// statement and yields at most one copied row per subsequent call.
 pub fn sql_cursor_start(
@@ -2503,7 +2508,7 @@ pub(crate) fn sql_cursor_start_values(
                         }
                     }
                     if statement.is_null() {
-                        return Err(anyhow::anyhow!("SQL code did not contain a statement"));
+                        return Err(anyhow::anyhow!(EMPTY_STATEMENT_ERROR));
                     }
 
                     let has_more = !using_cached
@@ -2872,6 +2877,8 @@ pub struct D1PreparedRequest {
 #[derive(serde::Serialize)]
 pub struct D1Meta {
     duration: f64,
+    /// The same measurement as `duration`, under the name D1 documents for it.
+    timings: D1Timings,
     rows_read: u64,
     rows_written: u64,
     last_row_id: i64,
@@ -2883,6 +2890,11 @@ pub struct D1Meta {
     /// One writer, no replicas: every read is served by the primary, and
     /// saying so honestly beats omitting the field.
     served_by_primary: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct D1Timings {
+    sql_duration_ms: f64,
 }
 
 /// One result set: positional rows plus the column names to shape them with.
@@ -3540,18 +3552,25 @@ unsafe fn d1_run_prepared(
         return Err(d1_error(over));
     }
     let rows_written = total_changes_for_handle(database).saturating_sub(changes_before);
+    // The rows this statement changed: the delta of `total_changes`. The
+    // connection's own `changes()` repeats the count of the last statement that
+    // wrote, so a statement that changed nothing (a `CREATE TABLE`) reported it.
     let (last_row_id, changes) = if readonly {
         (0, 0)
     } else {
-        (connection.last_insert_rowid(), connection.changes())
+        (connection.last_insert_rowid(), rows_written)
     };
+    let duration = started.elapsed().as_secs_f64() * 1000.0;
     let changed_db =
         !readonly && (rows_written > 0 || d1_schema_version(connection) != schema_before);
     Ok(D1PreparedResult {
         columns,
         rows: stepped.rows,
         meta: D1Meta {
-            duration: started.elapsed().as_secs_f64() * 1000.0,
+            duration,
+            timings: D1Timings {
+                sql_duration_ms: duration,
+            },
             rows_read: rows_read.unwrap_or(stepped.rows_read),
             rows_written,
             last_row_id,

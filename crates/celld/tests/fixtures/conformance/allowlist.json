@@ -11,6 +11,12 @@
       "request": "early-answer-stalled",
       "field": "body",
       "reason": "The peer answered before the body was sent and the producer is parked in a read, so nothing is written to the peer. celld notices that the peer is gone, and cancels the producer with a lost connection, to free what it holds. workerd leaves the producer parked and never cancels it. The result of the fetch and the lock on the body are the same."
+    },
+    {
+      "fixture": "do-sql-statements",
+      "request": "booleans",
+      "field": "body",
+      "reason": "A boolean bound in SQL is the text 'true' or 'false' in workerd, and the integer 1 or 0 in celld unless the `sql_boolean_text` flag is set: the rows of a deployment that exist keep their type, so the default does not change. The flag is celld's own, so workerd cannot be run with it; the `sql_booleans` e2e tests hold workerd's values against celld with the flag set."
     }
   ]
 }

@@ -1193,6 +1193,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.websocketStandardBinaryType = {};\n\
          c.compat.queueJsonMessages = {};\n\
          c.compat.cacheOption = {};\n\
+         c.compat.sqlBooleanText = {};\n\
          c.handlerBudgetMs = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1200,6 +1201,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.websocket_standard_binary_type,
         compat.queue_json_messages,
         compat.cache_option,
+        compat.sql_boolean_text,
         super::handler_budget().as_millis(),
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

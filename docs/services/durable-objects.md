@@ -25,7 +25,14 @@ separate counter. A name that the caller already has is the case for
   `getByName(name)` performs both steps.
 - `ctx.storage.get()`, `put()`, `delete()`, `list()`, and `deleteAll()` are
   the key-value methods.
-- `ctx.storage.sql.exec()` runs SQL on the database of the object.
+- `ctx.storage.sql.exec()` runs SQL on the database of the object. An input that
+  holds no statement (empty, blank, or only semicolons and comments) fails with
+  workerd's sentence, `SQL code did not contain a statement.`, with no
+  `SQL error:` before it. A `true` or `false` that is bound is the integer 1 or 0,
+  as it has been; the `sql_boolean_text` flag binds the text `'true'` or
+  `'false'` as workerd does, and `no_sql_boolean_text` turns it off. A column that
+  holds both kinds is matched by `= 1` for one and by `= 'true'` for the other,
+  so set the flag on a new database, or rewrite the column first.
 - `transaction()` and `transactionSync()` group several writes.
 - `storage.setAlarm()`, `getAlarm()`, and `deleteAlarm()` manage one alarm per
   object, and celld calls the `alarm(alarmInfo)` handler.

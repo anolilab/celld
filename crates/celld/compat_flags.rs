@@ -154,6 +154,15 @@ pub static FLAGS: &[Flag] = &[
         Honoured,
         "celld only: loads the sqlite-vec extension into Durable Object SQLite.",
     ),
+    // lib.rs `worker_compat` -> `Compat::sql_boolean_text`, read by js/harness.js
+    // `SqlStorage.exec`. A celld flag, not a workerd one: workerd always binds a
+    // boolean as text, and celld keeps its integer for the rows that exist.
+    row(
+        "sql_boolean_text",
+        Honoured,
+        "celld only: a `true` or `false` bound in Durable Object SQL is stored as the text `'true'` or `'false'`, as workerd does. Without it the bind is the integer 1 or 0, as before; a column that holds both kinds matches each kind only on its own.",
+    )
+    .opt_out("no_sql_boolean_text"),
     // lib.rs `worker_compat` -> `Compat::queue_json_messages`.
     row(
         "queues_json_messages",
