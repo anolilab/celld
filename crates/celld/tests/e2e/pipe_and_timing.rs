@@ -100,19 +100,112 @@ async fn user_timing_entries_and_observers_follow_workerd() {
     agrees(
         "conformance",
         "user-timing",
-        &["surface", "entries", "clear", "observer", "observer-order"],
+        &[
+            "surface",
+            "entries",
+            "clear",
+            "observer",
+            "observer-order",
+            "mark",
+            "measure",
+            "supported-entry-types",
+        ],
     )
     .await;
 }
 
-/// Validation and recording of marks and measures, as in a workerd that
-/// is newer than the one the corpus is pinned to.
+/// How a pipe into the stream of an answer ended once the client of the answer
+/// had gone: the client reads a first chunk and drops the connection.
+async fn after_the_client_left(server: &Server, kind: &str) -> String {
+    let client = super::harness::client();
+    let mut response = client
+        .get(server.url(&format!("/?kind={kind}")))
+        .send()
+        .await
+        .expect("start the answer");
+    // Read for a moment, then go away in the middle of the answer.
+    let reading = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        while response.chunk().await.expect("read a chunk").is_some() {}
+    });
+    let _ = reading.await;
+    drop(response);
+    // The pipe settles within moments of the connection going; one that has not
+    // after a few seconds is pending for good.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let last = server.get_text("/last").await;
+        if last != "pending" {
+            return last;
+        }
+    }
+    "pending".to_string()
+}
+
+/// Whatever the date, a pipe whose destination is a stream the runtime builds
+/// does not report success when its client is gone: it rejects, or stays
+/// pending. A stream a script builds ends it with a success before
+/// `pipe_to_backward_propagation` and with a failure from it.
 #[tokio::test]
-async fn user_timing_marks_and_measures_follow_the_newer_workerd() {
-    agrees(
-        "conformance-next",
-        "user-timing-next",
-        &["mark", "measure", "supported-entry-types"],
-    )
-    .await;
+async fn a_pipe_that_lost_its_client_does_not_report_success_for_a_byte_stream() {
+    for (fixture, resolves_for_a_script_stream) in
+        [("pipe-disconnect-old", true), ("pipe-disconnect", false)]
+    {
+        let server = Server::start(fixture, &[]).await;
+        for kind in ["identity", "gzip"] {
+            let last = after_the_client_left(&server, kind).await;
+            assert!(!last.starts_with("RESOLVED"), "{fixture} {kind}: {last}");
+        }
+        let last = after_the_client_left(&server, "transform").await;
+        assert_eq!(
+            last.starts_with("RESOLVED"),
+            resolves_for_a_script_stream,
+            "{fixture} transform: {last}"
+        );
+    }
+}
+
+/// A pipe into a stream that was closed before it began rejects on both sides
+/// of the date, whether the source is an answer or the body of the request.
+#[tokio::test]
+async fn a_pipe_into_a_stream_closed_before_it_began_rejects_on_both_sides_of_the_date() {
+    for fixture in ["pipe-disconnect-old", "pipe-disconnect"] {
+        let server = Server::start(fixture, &[]).await;
+        let client = super::harness::client();
+        let own = server.get_text("/closed").await;
+        let posted = client
+            .post(server.url("/closed"))
+            .body("hello")
+            .send()
+            .await
+            .expect("post a body")
+            .text()
+            .await
+            .expect("read the answer");
+        for answer in [own, posted] {
+            assert_eq!(
+                answer, "rejected This destination writable stream is closed.",
+                "{fixture}"
+            );
+        }
+    }
+}
+
+/// The marks of a Worker that never clears them are bounded: a request that makes
+/// a million of them neither fails nor resets the isolate, and the entries that
+/// are kept are the newest.
+#[tokio::test]
+async fn marks_past_the_bound_neither_fail_a_request_nor_reset_the_isolate() {
+    let server = Server::start("mark-storm", &[]).await;
+    let first: Value = server.get_json("/storm?n=1000000").await;
+    assert_eq!(first["counter"], 1, "{first}");
+    assert!(first["entries"].as_u64().unwrap() <= 10_000, "{first}");
+    let second: Value = server.get_json("/storm?n=10").await;
+    assert_eq!(
+        second["counter"], 2,
+        "the isolate kept its memory: {second}"
+    );
+    let state: Value = server.get_json("/state").await;
+    assert_eq!(state["counter"], 2, "{state}");
+    assert_eq!(state["newest"], "m9", "{state}");
+    assert_ne!(state["oldest"], "m0", "the oldest go first: {state}");
 }

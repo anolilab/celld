@@ -332,6 +332,7 @@ User Timing follows workerd (the newer behaviour, from workerd 1.20261211.1):
   not exist, a `PerformanceTiming` name such as `navigationStart`, and options
   that name start, end and duration together throw as workerd's errors do.
   `measure()` starts at the first mark of a name, not the latest.
+- An isolate keeps at most 10,000 entries; see [Limitations](limitations.md#isolate-memory).
 - `clearMarks(name)` and `clearMeasures(name)` remove the entries with that name
   of either type; without a name they remove only marks, or only measures.
 - A `PerformanceObserver` never runs its callback inside a request and buffers

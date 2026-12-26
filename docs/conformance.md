@@ -164,22 +164,6 @@ properties of `globalThis`:
 CELLD_CONFORMANCE_CORPUS=conformance-broken cargo bench -p celld --bench conformance --profile lab
 ```
 
-## Fixtures that need a newer workerd
-
-A behaviour that only a workerd newer than the pin has cannot be in the main
-corpus, because the pull request job and the nightly run compare with the pin.
-Such fixtures live in `crates/celld/tests/fixtures/conformance-next/` and run
-against a workerd you name:
-
-```text
-CELLD_WORKERD=/path/to/newer/workerd CELLD_CONFORMANCE_CORPUS=conformance-next \
-  cargo bench -p celld --bench conformance --profile lab
-```
-
-When the pin moves to a release that has the behaviour, move the fixture into
-`conformance/`. Today the one fixture there, `user-timing-next`, passes with
-workerd 1.20261211.1 and not with 1.20261117.1.
-
 ## The workerd binary
 
 `.github/scripts/install-workerd.sh` fetches the `@cloudflare/workerd-<platform>`

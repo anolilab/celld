@@ -13542,6 +13542,20 @@ if (!globalThis.structuredClone) {
 const __primStructuredClone = globalThis.structuredClone;
 const __perfData = new WeakMap();
 const __perfEntries = [];
+// An isolate serves requests for as long as the node runs, and nothing makes a
+// Worker clear its entries, so the list is bounded: at the limit the older half
+// goes. Without a bound the entries reach the heap limit, which resets the
+// isolate and its objects.
+const __PERF_MAX_ENTRIES = 10000;
+const __perfAdd = (entry) => {
+  if (__perfEntries.length >= __PERF_MAX_ENTRIES) {
+    const from = __PERF_MAX_ENTRIES / 2;
+    for (let i = from; i < __perfEntries.length; i++)
+      __perfEntries[i - from] = __perfEntries[i];
+    __perfEntries.length -= from;
+  }
+  __append(__perfEntries, entry);
+};
 const __perfToken = Symbol("Performance");
 const __perfEntryToken = Symbol("PerformanceEntry");
 const __perfListToken = Symbol("PerformanceObserverEntryList");
@@ -13759,7 +13773,7 @@ class Performance extends EventTarget {
       name, entryType: "mark", startTime: fields.startTime, duration: 0,
       detail: fields.detail,
     });
-    __append(__perfEntries, entry);
+    __perfAdd(entry);
     return entry;
   }
   measure(...args) {
@@ -13831,7 +13845,7 @@ class Performance extends EventTarget {
       name, entryType: "measure", startTime,
       duration: endTime >= startTime ? endTime - startTime : 0, detail,
     });
-    __append(__perfEntries, entry);
+    __perfAdd(entry);
     return entry;
   }
   get [Symbol.toStringTag]() { return "Performance"; }

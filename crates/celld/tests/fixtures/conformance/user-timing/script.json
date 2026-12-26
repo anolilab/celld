@@ -1,5 +1,5 @@
 {
-  "description": "performance entries and what a PerformanceObserver does, which agree on every workerd the pin has had.",
+  "description": "performance.mark, measure and the entry list, and what a PerformanceObserver does.",
   "requests": [
     {
       "name": "surface",
@@ -25,6 +25,21 @@
       "name": "observer-order",
       "method": "GET",
       "path": "/observer-order"
+    },
+    {
+      "name": "mark",
+      "method": "GET",
+      "path": "/mark"
+    },
+    {
+      "name": "measure",
+      "method": "GET",
+      "path": "/measure"
+    },
+    {
+      "name": "supported-entry-types",
+      "method": "GET",
+      "path": "/supported-entry-types"
     }
   ]
 }

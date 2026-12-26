@@ -823,9 +823,17 @@ class ReadableStream {
     // Whether the pipe itself is closing the destination, after the source
     // ended.
     let closingDestination = false;
-    // A destination that had failed before the pipe began is refused up front,
-    // as a failed write is: it is not a failure that arrives under the pipe.
-    const destinationFailedAtStart = destination._state === 'errored';
+    // A destination that had failed, or begun to fail, before the pipe began is
+    // refused up front, as a failed write is: it is not a failure that arrives
+    // under the pipe.
+    const destinationFailedAtStart = destination._state === 'errored' ||
+      destination._state === 'erroring';
+    // Before pipe_to_backward_propagation a pipe resolves only when a
+    // script's stream fails or closes under it. One that was closed before the
+    // pipe began, and any byte stream the runtime builds, rejects the pipe on
+    // both sides of the date.
+    const closedAtStart = destination._state === 'closed';
+    const alwaysRejects = closedAtStart || destination._validateChunk !== null;
     return new Promise((resolve, reject) => {
       let abortListener;
       if (signal) {
@@ -871,7 +879,8 @@ class ReadableStream {
             // source's own failure when cancelling it failed; before it, the
             // pipe resolves whatever happened.
             if (destinationFailed && !writeFailed) {
-              if (!__celld.__cell.compat.pipeToBackwardPropagation)
+              if (!alwaysRejects &&
+                  !__celld.__cell.compat.pipeToBackwardPropagation)
                 return finish(false);
               if (cancelFailure !== undefined)
                 return finish(true, cancelFailure.error);
@@ -894,11 +903,21 @@ class ReadableStream {
       // once the source has ended, so a close that reaches here came from
       // elsewhere: the destination is gone under the pipe, which counts as a
       // destination failure.
+      // A destination that is still closing when the pipe begins first lets a
+      // chunk the source has ready reach it, as workerd does: the write then
+      // fails with the destination's own message and ends the pipe with an
+      // error, where acting on the close at once would end it as a success and
+      // lose the chunk. One that was closed already refuses the pipe at once.
       writer.closed.then(() => {
-        if (shuttingDown || closingDestination) return;
-        shutdownWith(
-          new TypeError("This destination writable stream is closed."),
-          false, !preventCancel, true);
+        let turns = closedAtStart ? 1 : 16;
+        const settle = () => {
+          if (shuttingDown || closingDestination) return;
+          if (--turns > 0) return Promise.resolve().then(settle);
+          shutdownWith(
+            new TypeError("This destination writable stream is closed."),
+            false, !preventCancel, true);
+        };
+        settle();
       }, () => {});
       function waitForReady() {
         if (shuttingDown) return;
@@ -914,6 +933,15 @@ class ReadableStream {
               writer.close().then(
                 () => finish(false),
                 e => finish(true, e));
+            } else if ((destination._validateChunk !== null ||
+                        destination._closedFirst) &&
+                       (destination._state === 'closed' ||
+                        destination._closing())) {
+              // The source ended, but a stream of a transform pair that was
+              // closed under the pipe took none of what it was sent: the pipe
+              // did not succeed.
+              finish(true, new TypeError(
+                "This destination writable stream is closed."));
             } else {
               finish(false);
             }
@@ -936,7 +964,13 @@ class ReadableStream {
                     "This WritableStream only supports writing byte types."),
                   true, !preventCancel, false);
               else
-                shutdownWith(e, false, !preventCancel, false);
+                // A byte stream that already failed keeps its own reason; the
+                // write can report what the ended codec said instead.
+                shutdownWith(
+                  destination._validateChunk !== null &&
+                  destination._state !== 'closed'
+                    ? destination._storedError : e,
+                  false, !preventCancel, false);
             });
           currentWrite = writeP;
           writeP.then(() => {
