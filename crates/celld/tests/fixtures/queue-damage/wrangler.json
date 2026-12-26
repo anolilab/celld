@@ -1,0 +1,23 @@
+{
+  "name": "queue-damage",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "no_bundle": true,
+  "durable_objects": { "bindings": [{ "name": "CELL", "class_name": "Cell" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell"] }],
+  "queues": {
+    "producers": [
+      { "binding": "Q", "queue": "damage-src" },
+      { "binding": "DEAD", "queue": "damage-dead" }
+    ],
+    "consumers": [
+      {
+        "queue": "damage-src",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 3,
+        "dead_letter_queue": "damage-dead"
+      }
+    ]
+  }
+}

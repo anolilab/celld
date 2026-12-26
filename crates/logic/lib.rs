@@ -159,10 +159,16 @@ const RECYCLE_BACKOFF_MS: u64 = 5_000;
 /// How long a cell waits after its capture was refused before it is restored
 /// again, and how far that doubles while the refusals go on. A log that is
 /// damaged again as soon as the cell serves again restarts it at the rate of
-/// the requests it is given; the requests it is given meanwhile fail at once,
-/// and one write that is proven ends the wait.
+/// the requests it is given; the requests it is given meanwhile fail at once.
+/// The first refusal waits for nothing: damage that happened once is over when
+/// the cell is restored, and a caller with few attempts (a queue consumer) would
+/// spend them all in the wait. A write that is proven a while after the last
+/// refusal ends the count.
 const REFUSAL_BACKOFF_BASE_MS: u64 = 1_000;
 const REFUSAL_BACKOFF_MAX_MS: u64 = 30_000;
+/// How long after its last refusal a proven write ends a cell's count. A log
+/// that is damaged every few seconds lets a write through in between.
+const REFUSAL_FORGET_MS: u64 = 60_000;
 
 /// How long a failed start waits before retrying an uncovered restored alarm.
 /// The wake scan rediscovers covered alarms at about this pace; an uncovered
@@ -581,8 +587,10 @@ struct Cell {
     /// and reports `RuntimeStopFailed`; a stop without one gives up only when
     /// its capture was refused.
     stop_bounded: bool,
-    /// How many refusals the cell has had since a write of it was last proven.
+    /// How many refusals the cell has had in a row (`REFUSAL_FORGET_MS`).
     refusals: u32,
+    /// When the last of them came.
+    last_refusal_mono_ms: u64,
     /// Until when requests for the cell fail instead of restoring it.
     refusal_backoff_until_mono_ms: u64,
     /// When this cell was last nominated for a recycle.
@@ -747,6 +755,7 @@ impl Default for Cell {
             capture_refused: false,
             stop_bounded: false,
             refusals: 0,
+            last_refusal_mono_ms: 0,
             refusal_backoff_until_mono_ms: 0,
             last_recycle_mono_ms: None,
             queued_generation: None,
@@ -5789,6 +5798,14 @@ impl State {
             self.adopting_cells.insert(id.clone());
         }
         cell.releasing = None;
+        if settled {
+            // The wait is about this node's copy of the cell. Once the record
+            // is released another node may own it, and a request here must be
+            // routed there.
+            cell.refusals = 0;
+            cell.last_refusal_mono_ms = 0;
+            cell.refusal_backoff_until_mono_ms = 0;
+        }
         if let (Some(released_epoch), Some(adopt)) = (released_epoch, adoption) {
             set_phase(
                 &mut self.occupied,
@@ -6171,9 +6188,13 @@ impl State {
         // A refusal counts once, however many streams of the cell report it.
         if !cell.capture_refused {
             cell.refusals = cell.refusals.saturating_add(1);
-            let wait = REFUSAL_BACKOFF_BASE_MS
-                .saturating_mul(1 << (cell.refusals - 1).min(10))
-                .min(REFUSAL_BACKOFF_MAX_MS);
+            cell.last_refusal_mono_ms = self.now_mono_ms;
+            let wait = match cell.refusals {
+                1 => 0,
+                repeated => REFUSAL_BACKOFF_BASE_MS
+                    .saturating_mul(1 << (repeated - 2).min(10))
+                    .min(REFUSAL_BACKOFF_MAX_MS),
+            };
             cell.refusal_backoff_until_mono_ms = self.now_mono_ms.saturating_add(wait);
         }
         cell.capture_refused = true;
@@ -7923,6 +7944,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::RestoreCompleted { now_mono_ms, .. }
         | Event::RuntimeStarted { now_mono_ms, .. }
         | Event::RuntimeBroken { now_mono_ms, .. }
+        | Event::CaptureRefused { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
     }
@@ -8116,7 +8138,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
         Event::RuntimeBroken { cell, backoff, .. } => state.runtime_broken(&cell, backoff),
-        Event::CaptureRefused { cell, epoch } => state.capture_refused(&cell, epoch, &mut effects),
+        Event::CaptureRefused { cell, epoch, .. } => {
+            state.capture_refused(&cell, epoch, &mut effects)
+        }
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
@@ -8415,6 +8439,8 @@ mod output_gate_tests;
 mod ownership_model;
 #[cfg(test)]
 mod ownership_model_tests;
+#[cfg(test)]
+mod refusal_backoff_tests;
 #[cfg(test)]
 mod renewal_readback_tests;
 #[cfg(test)]

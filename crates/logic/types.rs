@@ -924,6 +924,7 @@ pub enum Event {
     CaptureRefused {
         cell: CellId,
         epoch: Epoch,
+        now_mono_ms: u64,
     },
     Published {
         op: OpId,

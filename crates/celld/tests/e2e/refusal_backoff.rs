@@ -4,7 +4,8 @@
 //! A disk that damages the log of a cell every time it has one must not
 //! restart the cell at the rate of the requests it is given. The requests fail
 //! at once while it waits, a cell of the same node is not slowed, and nothing
-//! that was acknowledged is lost.
+//! that was acknowledged is lost. One damage event, on the other hand, costs a
+//! request no wait: a queue message that meets it is delivered.
 
 // The test damages the files of a running server from the outside, so it is not
 // part of the execution boundary that the disallowed-methods policy protects.
@@ -171,4 +172,72 @@ async fn a_cell_whose_log_is_damaged_again_and_again_is_not_restored_at_the_rate
         slowest_neighbour < Duration::from_secs(2),
         "the neighbour took {slowest_neighbour:?}"
     );
+}
+
+/// One damage event is one refusal, and the retry that follows it is restored
+/// at once. A queue consumer spends its attempts within a second, so a wait
+/// after the first refusal would send the message to its dead-letter queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_message_that_meets_one_damaged_log_is_delivered_and_not_dead_lettered() {
+    const CELLS: u64 = 20;
+    let server = Server::start("queue-damage", &[]).await;
+    let client = reqwest::Client::new();
+    for cell in 0..CELLS {
+        for id in 1..=3 {
+            get(&client, server.url(&format!("/put?o={cell}&id={id}")))
+                .await
+                .unwrap();
+        }
+    }
+    // Every cell has a log of its own; the queue's cells are not touched.
+    let mut damaged = 0;
+    let mut found = Vec::new();
+    files(&server.project().join(".celld/dev/runtime"), &mut found);
+    for log in found {
+        let name = log.to_string_lossy().into_owned();
+        if name.ends_with("db.sqlite-wal") && name.contains("Cell") {
+            let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+            damage_logs(server.project(), &name);
+            damaged += usize::from(before >= HEADER + 2 * FRAME);
+        }
+    }
+    assert_eq!(damaged as u64, CELLS, "every cell's log was damaged once");
+    for cell in 0..CELLS {
+        get(
+            &client,
+            server.url(&format!("/send?o={cell}&id={}", 500 + cell)),
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut missing = Vec::new();
+    for _ in 0..90 {
+        missing.clear();
+        for cell in 0..CELLS {
+            let rows = get(&client, server.url(&format!("/?o={cell}")))
+                .await
+                .unwrap_or_default();
+            if !rows.split(',').any(|row| row == (500 + cell).to_string()) {
+                missing.push(cell);
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let dead = get(&client, server.url("/dead-letters")).await.unwrap();
+    let refusals = server
+        .log_text()
+        .lines()
+        .filter(|line| line.contains("event=\"capture_refused\""))
+        .count();
+    eprintln!("refusals {refusals}, not delivered {missing:?}, dead letters {dead}");
+    assert!(
+        refusals >= 1,
+        "the damage was never found, so the test proved nothing"
+    );
+    assert!(missing.is_empty(), "not delivered: {missing:?}");
+    assert_eq!(dead, "0", "messages reached the dead-letter queue");
 }

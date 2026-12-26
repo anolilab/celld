@@ -1135,6 +1135,7 @@ impl Ownership {
                             Event::CaptureRefused {
                                 cell: CELL.into(),
                                 epoch,
+                                now_mono_ms: 0,
                             }
                         });
                     if self.cfg.report_late {
@@ -2229,6 +2230,7 @@ impl Model for Ownership {
                     Event::CaptureRefused {
                         cell: CELL.into(),
                         epoch,
+                        now_mono_ms: 0,
                     },
                 ));
             }

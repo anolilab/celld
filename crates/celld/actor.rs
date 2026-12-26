@@ -3255,7 +3255,14 @@ impl Actor {
                 }
             }
             Message::CaptureRefused { cell, epoch } => {
-                self.drive(Event::CaptureRefused { cell, epoch }, out);
+                self.drive(
+                    Event::CaptureRefused {
+                        cell,
+                        epoch,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    },
+                    out,
+                );
             }
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
