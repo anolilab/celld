@@ -8,7 +8,7 @@ const held = [];
 
 export class Far extends DurableObject {
   async fetch(request) {
-    if (new URL(request.url).pathname === "/stream") {
+    if (new URL(request.url).pathname.endsWith("/stream")) {
       let sent = 0;
       return new Response(
         new ReadableStream({
@@ -42,6 +42,23 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
+    // A stateless handler, in an isolate of its own: a slow body of forty chunks
+    // from script, and a loop that fills the heap.
+    if (url.pathname === "/stateless/stream") {
+      let sent = 0;
+      return new Response(
+        new ReadableStream({
+          async pull(controller) {
+            await pause(100);
+            if (sent++ === 40) return controller.close();
+            controller.enqueue(new TextEncoder().encode("x"));
+          },
+        }),
+      );
+    }
+    if (url.pathname === "/stateless/grow") {
+      for (const a = []; ; ) a.push({});
+    }
     const [, kind, name] = url.pathname.split("/");
     const binding = { far: env.FAR, hold: env.HOLDER, grow: env.GROWER }[kind];
     if (!binding) return new Response("not found", { status: 404 });
