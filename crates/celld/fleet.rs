@@ -770,6 +770,30 @@ pub async fn current_cron_cell(bucket: &Bucket) -> anyhow::Result<Option<String>
         .then(|| celld_logic::cron::reserved_cell(&manifest.script_name)))
 }
 
+/// Every reserved cron cell the bucket holds, which is the cell of every script
+/// that ever had a schedule.
+pub async fn cron_cells(bucket: &Bucket) -> anyhow::Result<Vec<String>> {
+    const PAGE_SIZE: usize = 256;
+    let prefix = format!("cells/{}:", celld_logic::cron::RESERVED_CLASS);
+    let mut cells = Vec::new();
+    let mut token = None;
+    loop {
+        let page = bucket
+            .common_prefixes_page(&prefix, None, token, PAGE_SIZE)
+            .await
+            .context("list the reserved cron cells")?;
+        cells.extend(crate::cell_cli::cell_scopes_from_prefixes(
+            page.prefixes,
+            Some(celld_logic::cron::RESERVED_CLASS),
+            None,
+        ));
+        match page.page_token {
+            Some(next) => token = Some(next),
+            None => return Ok(cells),
+        }
+    }
+}
+
 /// Load a service-binding target. The fleet pointer's component map names
 /// its deployment when it lists the script; otherwise the script's own
 /// pointer does, which is how every deployment resolved before the map.

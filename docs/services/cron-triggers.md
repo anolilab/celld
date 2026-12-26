@@ -86,6 +86,11 @@ the schedule runs on one node of the fleet: while that is a node that still
 serves a manifest without the schedule, the schedule does not run, and a node
 that still serves the old manifest arms a schedule that was removed again.
 
+A primary script that is renamed while its node is down leaves the cell of the old
+name armed. The node that starts again arms the cell of the new name and, once
+that has succeeded, disarms the cell of every other script in the bucket, so each
+occurrence runs once.
+
 An occurrence that falls due while a deployment is being adopted is matched
 against the expressions of the new deployment, and is dropped when none of them
 matches it.

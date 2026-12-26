@@ -824,6 +824,9 @@ async fn disarm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()
 #[derive(Clone, Default)]
 struct CronArmer {
     state: Arc<Mutex<CronArmState>>,
+    /// The deployment bucket, for the sweep of cells that belong to no schedule
+    /// any more. A node with none has none to sweep.
+    bucket: Option<Bucket>,
 }
 
 #[derive(Default)]
@@ -841,9 +844,18 @@ struct CronArmState {
     /// Another arm was asked for while a round was running, or after that
     /// round had already recorded its generation.
     stale: bool,
+    /// The sweep of the other scripts' cells has been started.
+    swept: bool,
 }
 
 impl CronArmer {
+    fn with_bucket(bucket: Option<Bucket>) -> Self {
+        Self {
+            bucket,
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, CronArmState> {
         // A few options: a panic elsewhere must not stop the node from ever
         // arming again.
@@ -907,11 +919,21 @@ impl CronArmer {
                     return;
                 }
             }
+            let own = cell.clone();
             {
                 let mut state = self.state();
                 state.armed = Some(id);
                 state.armed_at = Some(Instant::now());
                 state.armed_cell = cell;
+            }
+            // Once a process has armed its own schedule, it looks for the
+            // schedules that are not its own.
+            if let (Some(own), Some(bucket)) = (own, self.bucket.clone()) {
+                if !std::mem::replace(&mut self.state().swept, true) {
+                    let armer = self.clone();
+                    let app = app.clone();
+                    tokio::spawn(async move { armer.sweep_others(app, bucket, own).await });
+                }
             }
             // An adoption that landed during the arm must not wait a whole
             // poll interval for its own, and a forced arm is covered by
@@ -987,6 +1009,51 @@ impl CronArmer {
         let mut state = self.state();
         if state.armed_cell.as_deref() == Some(armed.as_str()) {
             state.armed_cell = None;
+        }
+    }
+
+    /// Disarm the reserved cells of other scripts, once, when the node starts.
+    ///
+    /// A cell keeps its alarm until a node disarms it, and the node that does
+    /// is the one that armed it and then adopts a deployment without it. A
+    /// primary script renamed while its node was down leaves such a cell: the
+    /// new node never armed it, and it wakes under the new script's schedule,
+    /// so every tick runs twice. The manifest that the bucket names now decides
+    /// which cell is the schedule's, as for a disarm, and one that cannot be
+    /// read sweeps nothing now and is tried again by the next round.
+    async fn sweep_others(&self, app: AppHandle, bucket: Bucket, own: String) {
+        let swept_again_later = || self.state().swept = false;
+        match celld::fleet::current_cron_cell(&bucket).await {
+            Ok(Some(current)) if current == own => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(cell = own, %error, "cron cells of other scripts not swept");
+                swept_again_later();
+                return;
+            }
+        }
+        let cells = match celld::fleet::cron_cells(&bucket).await {
+            Ok(cells) => cells,
+            Err(error) => {
+                tracing::warn!(cell = own, %error, "cron cells of other scripts not listed");
+                swept_again_later();
+                return;
+            }
+        };
+        for cell in cells.into_iter().filter(|cell| *cell != own) {
+            let disarmed = self
+                .call(
+                    app.clone(),
+                    cell.clone(),
+                    disarm_cron_schedule,
+                    "disarm",
+                    Duration::from_secs(5),
+                    Some(CRON_DISARM_BUDGET),
+                )
+                .await;
+            if disarmed {
+                tracing::info!(cell, "cron schedule of another script disarmed");
+            }
         }
     }
 
@@ -5772,7 +5839,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // Arm the schedule, then watch the pointer. Adoption arms it again, and
     // the watcher retries an arm that failed, so a cron change travels with
     // the deployment that carries it.
-    let cron = CronArmer::default();
+    let cron = CronArmer::with_bucket(deploy_bucket.clone());
     cron.ensure(app.clone());
     {
         let cron = cron.clone();

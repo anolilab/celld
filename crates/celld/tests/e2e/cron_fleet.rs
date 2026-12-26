@@ -36,6 +36,12 @@ const ENV: &[(&str, &str)] = &[
 /// Deploy the fixture to the fleet's bucket with `crons`, and `tag` in its code
 /// so that a different tag is a different version.
 fn deploy(fleet: &Fleet, crons: &[&str], tag: &str) {
+    deploy_as(fleet, "cron-fleet", crons, tag, false);
+}
+
+/// [`deploy`] under another script name, which becomes the primary when
+/// `primary` is set.
+fn deploy_as(fleet: &Fleet, name: &str, crons: &[&str], tag: &str, primary: bool) {
     let directory = tempfile::tempdir().expect("temp dir");
     copy(&fixture_dir(FIXTURE), directory.path());
     let code = std::fs::read_to_string(directory.path().join("index.js")).expect("read index.js");
@@ -44,14 +50,15 @@ fn deploy(fleet: &Fleet, crons: &[&str], tag: &str) {
         code.replace("\"v1\"", &format!("\"{tag}\"")),
     )
     .expect("write index.js");
+    let path = directory.path().join("wrangler.json");
+    let mut wrangler: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read wrangler.json"))
+            .expect("parse wrangler.json");
+    wrangler["name"] = serde_json::json!(name);
     if !crons.is_empty() {
-        let path = directory.path().join("wrangler.json");
-        let mut wrangler: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read wrangler.json"))
-                .expect("parse wrangler.json");
         wrangler["triggers"] = serde_json::json!({ "crons": crons });
-        std::fs::write(&path, wrangler.to_string()).expect("write wrangler.json");
     }
+    std::fs::write(&path, wrangler.to_string()).expect("write wrangler.json");
     let store = std::env::var("AWS_ENDPOINT_URL").expect("AWS_ENDPOINT_URL names the store");
     let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into());
     let output = Command::new(env!("CARGO_BIN_EXE_celld"))
@@ -59,6 +66,7 @@ fn deploy(fleet: &Fleet, crons: &[&str], tag: &str) {
         .arg(directory.path())
         .args(["--bucket", &fleet.spec, "--endpoint", &store])
         .args(["--region", &region])
+        .args(primary.then_some("--primary"))
         .env("CELLD_CONFIG_DIR", fleet.home.path().join("deploy"))
         .current_dir(fleet.home.path())
         .output()
@@ -215,4 +223,84 @@ async fn rolled_back(fleet: &mut Fleet) {
         .await;
         assert!(started.elapsed() < Duration::from_secs(240));
     }
+}
+
+/// The occurrences the nodes ran, one entry for each run.
+fn occurrences(fleet: &Fleet) -> Vec<u64> {
+    let mut found = Vec::new();
+    for node in &fleet.nodes {
+        for line in node.log().lines() {
+            if let Some((_, rest)) = line.split_once("TICK ") {
+                if let Some(time) = rest.split_whitespace().last() {
+                    found.extend(time.parse::<u64>());
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// A primary script that is renamed while its node is down leaves the reserved
+/// cell of the old name armed. The node that starts again arms the new cell and
+/// never saw the old one, and the old cell wakes under the new script's
+/// schedule: each tick would run twice.
+#[tokio::test]
+async fn a_primary_renamed_while_its_node_was_down_runs_each_tick_once() {
+    let Some(mut fleet) = Fleet::start(FIXTURE, 1, ENV).await else {
+        return;
+    };
+    let outcome = std::panic::AssertUnwindSafe(renamed_while_down(&mut fleet))
+        .catch_unwind()
+        .await;
+    finish(fleet, outcome).await;
+}
+
+async fn renamed_while_down(fleet: &mut Fleet) {
+    deploy(fleet, &[EVERY_MINUTE], "v1");
+    reload(fleet, 0).await;
+    wait_until("the first tick", Duration::from_secs(150), || async {
+        (ticks(fleet, 0) > 0).then_some(())
+    })
+    .await;
+
+    // The node goes down, and the script is deployed again under another name
+    // as the primary. The old cell keeps its alarm.
+    fleet.nodes[0].stop();
+    deploy_as(fleet, "cron-renamed", &[EVERY_MINUTE], "v1", true);
+    let node = Node::spawn(fleet.home.path(), 0, &fleet.spec, &fleet.endpoint, ENV);
+    node.wait_ready(&fleet.client).await;
+    fleet.nodes[0] = node;
+    let restarted = occurrences(fleet).len();
+
+    // Three occurrences after the start, the first of which may fall before the
+    // old cell is disarmed: none of the later ones may run twice.
+    let deadline = Instant::now() + Duration::from_secs(240);
+    loop {
+        let mut times = occurrences(fleet);
+        times.dedup();
+        if times.len() >= restarted + 3 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let log = fleet.nodes[0].log();
+            let tail: Vec<&str> = log
+                .lines()
+                .filter(|line| {
+                    line.contains("cron") || line.contains("TICK") || line.contains("ERROR")
+                })
+                .collect();
+            panic!(
+                "{} occurrences after the restart, {restarted} before: {:#?}",
+                times.len() - restarted,
+                &tail[tail.len().saturating_sub(40)..]
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let times = occurrences(fleet);
+    let later: Vec<u64> = times.iter().skip(restarted + 1).copied().collect();
+    let mut once = later.clone();
+    once.dedup();
+    assert_eq!(later, once, "an occurrence ran twice: {times:?}");
 }
