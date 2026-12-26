@@ -114,6 +114,10 @@ A secret is a string binding like a `vars` entry; `celld dev` reads it from
 
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
+- A script that runs past its CPU limit gets "Worker exceeded CPU limit of N ms",
+  and, as in workerd, its isolate is reset: every Durable Object that shared it
+  restarts with what it had committed, and the events running in it end with an
+  error that says so. See [Limitations](limitations.md).
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
 
@@ -256,10 +260,17 @@ unavailable.
 
 ### [Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/)
 
-- HMAC accepts MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512.
+- A Web Crypto HMAC key takes SHA-1, SHA-256, SHA-384, SHA-512 and MD5 (an MD5 key
+  has no `jwk` form). A SHA-224 key is a `NotSupportedError`, as in workerd.
 - ECDSA signs and verifies on P-256, P-384 and P-521 with SHA-256, SHA-384 or
   SHA-512.
-- AES-GCM accepts authentication tags from 96 through 128 bits in 8-bit steps.
+- AES-GCM, AES-CBC and AES-CTR take 128-, 192- and 256-bit keys. AES-GCM takes an
+  IV of any length but zero, and tags of 32, 64, and 96 through 128 bits in 8-bit
+  steps. The `length` of AES-CTR counts the low bits of the counter block that
+  wrap around, and a message that would need more blocks than they give is an
+  `OperationError`. The parameters of the modes are checked with workerd's errors
+  (a missing or non-buffer `iv` or `counter` is a `TypeError`, an IV or counter of
+  the wrong size is an `OperationError`).
 - RSA-OAEP accepts SHA-1, SHA-256, SHA-384, and SHA-512. A nonempty label must
   contain valid UTF-8.
 - AES-KW (RFC 3394) wraps and unwraps with 128-, 192- and 256-bit keys through
@@ -275,7 +286,15 @@ unavailable.
   `sign()` uses. `CryptoKey.call()` is an `Illegal constructor` too.
   `structuredClone()` refuses a key with a `DataCloneError`, and
   `KeyObject.export()` refuses a key that is not extractable.
-- A secret key cannot use `jwk` with `exportKey()` or `wrapKey()`.
+- A secret key (HMAC, AES) imports from and exports to `jwk` (`kty` `oct`), with
+  workerd's fields (`kty`, `key_ops`, `alg`, `ext`, `k`) and checks, in its order:
+  `ext`, the usages asked for, `kty`, `k` (base64url, padding and the standard
+  alphabet accepted), the length of the key, `alg`, and for AES `use` (`enc`)
+  and `key_ops` (no value twice, every usage asked for present). An HMAC key
+  checks neither `use` nor `key_ops`. A key's `jwk` lists its usages as `key_ops`.
+  An HMAC key without a `hash` in its algorithm is a `TypeError`, and its `length`
+  is no more than the bits of the key and no less than seven bits fewer. AES keys of
+  any other size than 128, 192 or 256 bits are a `DataError` at import.
 - An EC public key uses its uncompressed point (`0x04 || X || Y`) for the
   `raw` format, for ECDSA and ECDH on P-256, P-384 and P-521. `importKey()`
   rejects a compressed point with a `NotSupportedError`, and a point that is not
@@ -435,7 +454,9 @@ User Timing follows workerd (the newer behaviour, from workerd 1.20261211.1):
 
 celld provides an always-miss cache because it has no shared edge cache.
 `put()` validates and consumes a response but stores nothing, `match()` returns
-`undefined`, and `delete()` returns `false`.
+`undefined`, and `delete()` returns `false`. `match()` and `delete()` refuse the
+`ignoreSearch` and `ignoreVary` options with the error that workerd throws, since
+ignoring one would answer another question than the one asked.
 
 ### [TCP sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
 

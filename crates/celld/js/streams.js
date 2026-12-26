@@ -823,6 +823,10 @@ class ReadableStream {
     // Whether the pipe itself is closing the destination, after the source
     // ended.
     let closingDestination = false;
+    // Whether the pipe has asked the source for a chunk. A destination that
+    // never had room fails with the whole source still unsent, which is no
+    // success on either side of the date.
+    let readStarted = false;
     // A destination that had failed, or begun to fail, before the pipe began is
     // refused up front, as a failed write is: it is not a failure that arrives
     // under the pipe.
@@ -833,6 +837,7 @@ class ReadableStream {
     // pipe began, and any byte stream the runtime builds, rejects the pipe on
     // both sides of the date.
     const closedAtStart = destination._state === 'closed';
+    const closingAtStart = destination._closing();
     const alwaysRejects = closedAtStart || destination._validateChunk !== null;
     return new Promise((resolve, reject) => {
       let abortListener;
@@ -879,7 +884,7 @@ class ReadableStream {
             // source's own failure when cancelling it failed; before it, the
             // pipe resolves whatever happened.
             if (destinationFailed && !writeFailed) {
-              if (!alwaysRejects &&
+              if (!alwaysRejects && readStarted &&
                   !__celld.__cell.compat.pipeToBackwardPropagation)
                 return finish(false);
               if (cancelFailure !== undefined)
@@ -896,8 +901,15 @@ class ReadableStream {
       });
       // Watch for dest error.
       writer.closed.catch(we => {
-        if (shuttingDown) return;
-        shutdownWith(we, false, !preventCancel, !destinationFailedAtStart);
+        // One that was closing when the pipe began and whose close failed gets
+        // the same grace as one whose close succeeded, below.
+        let turns = closingAtStart ? 16 : 1;
+        const settle = () => {
+          if (shuttingDown) return;
+          if (--turns > 0) return Promise.resolve().then(settle);
+          shutdownWith(we, false, !preventCancel, !destinationFailedAtStart);
+        };
+        settle();
       });
       // Watch for dest close. The pipe closes the destination itself only
       // once the source has ended, so a close that reaches here came from
@@ -925,6 +937,7 @@ class ReadableStream {
       }
       function pumpRead() {
         if (shuttingDown) return;
+        readStarted = true;
         reader.read().then(({ value, done }) => {
           if (shuttingDown) return;
           if (done) {

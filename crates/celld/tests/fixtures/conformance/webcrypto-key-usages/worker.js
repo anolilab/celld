@@ -388,6 +388,19 @@ const routes = {
       const jwkWrapped = await crypto.subtle.wrapKey("jwk", inner, kek, "AES-KW").catch(() => null);
       if (jwkWrapped) await crypto.subtle.unwrapKey("jwk", jwkWrapped, kek, "AES-KW", { name: "AES-GCM" }, false, ["encrypt"]).catch(() => {});
     });
+    // A secret key read from a JSON Web Key: the bytes decoded from `k` are the
+    // key's, and no function a script can replace is handed them.
+    const jwkBytes = secret(bytes(32, 13));
+    const jwkOct = {
+      kty: "oct",
+      alg: "HS256",
+      k: btoa(String.fromCharCode(...jwkBytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", ""),
+    };
+    const hmacFromJwk = await crypto.subtle.importKey("jwk", jwkOct, HMAC, false, ["sign"]);
+    out.importJwkOct = await spied(() => crypto.subtle.importKey("jwk", jwkOct, HMAC, false, ["sign"]));
+    out.importJwkAes = await spied(() =>
+      crypto.subtle.importKey("jwk", { ...jwkOct, alg: undefined, k: jwkOct.k.slice(0, 22) }, "AES-GCM", false, ["encrypt"]));
+    out.signWithJwkKey = await spied(() => crypto.subtle.sign("HMAC", hmacFromJwk, small));
     out.generateEcdsa = await spied(() => crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]));
     out.generateAes = await spied(() => crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]));
     out.generateHmac = await spied(() => crypto.subtle.generateKey(HMAC, false, ["sign"]));

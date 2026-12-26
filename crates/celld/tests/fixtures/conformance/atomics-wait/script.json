@@ -1,0 +1,8 @@
+{
+  "description": "Atomics.wait is refused on a Worker's main thread; the operations that do not block still work.",
+  "requests": [
+    { "name": "wait", "method": "GET", "path": "/wait" },
+    { "name": "notify", "method": "GET", "path": "/notify" },
+    { "name": "op", "method": "GET", "path": "/op" }
+  ]
+}

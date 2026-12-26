@@ -7,6 +7,7 @@
     { "name": "dest-write-fails", "method": "GET", "path": "/dest-write-fails" },
     { "name": "dest-already-errored", "method": "GET", "path": "/dest-already-errored" },
     { "name": "source-error", "method": "GET", "path": "/source-error" },
+    { "name": "never-room", "method": "GET", "path": "/never-room" },
     { "name": "dest-error-idle", "method": "GET", "path": "/dest-error-idle" },
     { "name": "dest-closing-idle", "method": "GET", "path": "/dest-closing-idle" },
     { "name": "dest-closing-write", "method": "GET", "path": "/dest-closing-write" },
