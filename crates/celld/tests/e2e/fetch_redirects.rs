@@ -220,8 +220,9 @@ async fn redirecting_origins() -> String {
 }
 
 /// A redirect to another origin takes `Authorization` off, as on workerd, and
-/// with `CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS` the other credentials too. One
-/// that stays at its origin, or at the target of a binding, keeps them.
+/// with `CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS` the other credentials too, also
+/// when a binding's target passes the request on. One that stays at its origin
+/// keeps them.
 #[tokio::test]
 async fn the_credentials_that_leave_with_a_redirect_are_the_operators_choice() {
     const ALL: [&str; 4] = [
@@ -241,14 +242,17 @@ async fn the_credentials_that_leave_with_a_redirect_are_the_operators_choice() {
         )
         .await;
         for (path, sent) in [("away", sent_away), ("here", [true; 4])] {
-            let head = server
-                .get_text(&format!("/network?to={origin}/{path}"))
-                .await;
-            let found = ALL.map(|header| head.lines().any(|line| line == header));
-            assert_eq!(found, sent, "{setting} {path}: {head}");
+            for through in ["network", "network-through"] {
+                let head = server
+                    .get_text(&format!("/{through}?to={origin}/{path}"))
+                    .await;
+                let found = ALL.map(|header| head.lines().any(|line| line == header));
+                assert_eq!(found, sent, "{setting} {through} {path}: {head}");
+            }
         }
         let result = through(&server, "/object").await;
         let echoed: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
-        assert_eq!(echoed["cookie"], "c=1", "{setting}: {result}");
+        let kept = (setting == "0").then_some("c=1");
+        assert_eq!(echoed["cookie"].as_str(), kept, "{setting}: {result}");
     }
 }

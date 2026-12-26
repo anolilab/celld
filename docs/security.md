@@ -297,8 +297,9 @@ that sends one to a server it does not trust uses `redirect: "manual"` and
 checks the `Location` itself.
 
 A redirect that a service binding, an object's stub or a loaded Worker answers
-goes back to that same target, whatever host the `Location` names, so the
-setting does not apply to it.
+goes back to that same target, whatever host the `Location` names. The target can
+pass the request on to that host, as a proxy does, so the setting removes the two
+headers there too.
 
 ### Upgrade note
 

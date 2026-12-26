@@ -1028,9 +1028,8 @@ const __redirectState = (req, copy) => ({
 // state, or a function that makes it when a redirect needs it, so a fetch that
 // is not redirected never copies its body. `chainDeadline` is the deadline
 // that the host set on the first hop, which every hop of the chain shares.
-// `network` says that a hop goes to the host its `Location` names.
 const __followRedirects = async (
-  response, req, replay, dispatch, chainDeadline, network,
+  response, req, replay, dispatch, chainDeadline,
 ) => {
   if (!__REDIRECT_STATUSES.has(response.status) || req.redirect === "manual")
     return response;
@@ -1082,7 +1081,9 @@ const __followRedirects = async (
     if (new URL(url).origin !== new URL(nextUrl).origin) {
       headers.delete("authorization");
       // CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS, the operator's stricter choice.
-      if (network && __cell.stripRedirectCredentials) {
+      // A binding's target gets the hop, but it can pass the request on to the
+      // host its URL names, so this holds for a binding too.
+      if (__cell.stripRedirectCredentials) {
         headers.delete("cookie");
         headers.delete("proxy-authorization");
       }
@@ -1111,7 +1112,7 @@ const __fetcherFetch = async (input, init, send) => {
   const replay = req.redirect === "follow" ? __redirectState(req, true) : null;
   return __followRedirects(
     await send(req), req, replay,
-    (url, hop) => send(new Request(url, hop)), undefined, false);
+    (url, hop) => send(new Request(url, hop)), undefined);
 };
 const __fetchImpl = async (input, init, chainDeadline) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
@@ -1229,7 +1230,6 @@ const __fetchImpl = async (input, init, chainDeadline) => {
       return __fetchImpl(next, undefined, deadline);
     },
     hostDeadline,
-    true,
   );
 };
 globalThis.fetch = async (input, init) => __fetchImpl(input, init);
