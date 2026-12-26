@@ -88,6 +88,12 @@ An unsupported feature that does not cause an error is a defect.
   Worker response again. A Worker that forwards the response to its client
   therefore sends the decoded body, with no `Content-Encoding`. celld decodes
   `br` whatever the compatibility date is, and does not decode `deflate`.
+- A header value that arrives with bytes that are not ASCII, on a request, on
+  a Durable Object call from another node, or on a `fetch()` response, reaches
+  the Worker decoded as UTF-8, and a byte that is not valid UTF-8 becomes
+  U+FFFD, as in workerd. The header is never dropped, so a `Cookie` with one
+  such byte does not lose the other cookies. The Worker's string goes out
+  encoded as UTF-8, so a valid value comes back byte for byte.
 - A plain object or array that an RPC call returns has a non-enumerable
   `Symbol.dispose`, as in workerd. It releases nothing, and one function serves
   every result.
@@ -214,9 +220,11 @@ unavailable.
   otherwise).
 - A `CryptoKey` keeps its raw material in a slot no script can read. `new
   CryptoKey()` throws `TypeError: Illegal constructor`, an object that only
-  looks like a key is refused with a `TypeError`, and `key.algorithm` is frozen,
-  so changing what it reports cannot change what `sign()` uses. `structuredClone()`
-  refuses a key with a `DataCloneError`.
+  looks like a key is refused with a `TypeError`, and `key.algorithm` and
+  `key.usages` are copies, so changing what they report cannot change what
+  `sign()` uses. `CryptoKey.call()` is an `Illegal constructor` too.
+  `structuredClone()` refuses a key with a `DataCloneError`, and
+  `KeyObject.export()` refuses a key that is not extractable.
 - A secret key cannot use `jwk` with `exportKey()` or `wrapKey()`.
 - An EC public key uses its uncompressed point (`0x04 || X || Y`) for the
   `raw` format, for ECDSA and ECDH on P-256, P-384 and P-521. `importKey()`
@@ -227,13 +235,30 @@ unavailable.
   length it is given, and `sign()` throws `OperationError` for a length the
   modulus cannot hold, `InvalidAccessError` for a key that is not an RSA
   private key, and `NotSupportedError` for a hash it has no PSS for.
-- A key is used only with the algorithm and usage it was made for: `encrypt()`,
-  `decrypt()`, `wrapKey()` and `unwrapKey()` throw `InvalidAccessError`
-  otherwise. `exportKey()` checks extractability first, and `raw` of a private
+- `importKey()`, `generateKey()` and `deriveKey()` take only the usages the
+  algorithm defines for the key's type (a `SyntaxError` otherwise), refuse a
+  secret or private key with none, and keep them in the algorithm's order.
+- A key is used only with the algorithm and usage it was made for: `sign()`,
+  `verify()`, `encrypt()`, `decrypt()`, `wrapKey()`, `unwrapKey()`,
+  `deriveBits()` and `deriveKey()` throw `InvalidAccessError` otherwise, before
+  they do any work. `deriveKey()` needs `deriveKey` and `deriveBits()` needs
+  `deriveBits`.
+- Importing an asymmetric key as a `jwk` checks the fields that say what the key
+  is for: `ext: false` with `extractable` true, a `use` that is not the
+  algorithm's (`enc` for RSA-OAEP, ECDH and X25519, `sig` for the others), and
+  `key_ops` that lack a usage asked for are each a `DataError`. A key that is not
+  extractable gives no extractable copy through `KeyObject.toCryptoKey()` (an
+  `InvalidAccessError`), and `wrapKey()` checks the wrapping key before it
+  exports the key it wraps.
+- The bytes of a key that cannot be exported are read and written by functions
+  that a script cannot replace: a script that replaces `Array.from`,
+  `JSON.stringify`, `slice` or an iterator does not see them while a key is
+  used, imported, derived or unwrapped, through Web Crypto or `node:crypto`. `exportKey()` checks extractability first, and `raw` of a private
   key is an `InvalidAccessError`. An EC public key imports with `verify` (ECDSA)
   or no usages (ECDH).
-- Ed25519 signs and verifies, and `NODE-ED25519` names the same algorithm. A
-  signature from one spelling verifies under the other.
+- Ed25519 signs and verifies. `NODE-ED25519` is its own algorithm name, as
+  the key reports it: a key made under one spelling is not used under the
+  other.
 - X25519 derives bits and keys. A peer key of a low order gives a shared secret
   of all zero bytes, so `deriveBits()` rejects that key instead.
 - An Ed25519 or X25519 public key uses its 32-byte point for the `raw` format,
@@ -324,6 +349,10 @@ execution.
   `nodejs_compat`, so such a Worker fills `process.env` with its vars and
   secrets unless it sets `no_nodejs_compat`. It is filled before the main module
   evaluates, so module scope reads it. `node:process` and `process` are the global `process`.
+  A Worker loaded through a Worker Loader follows the same rules, with the `env`
+  its loader gave it: text as it is, and a number, a Boolean, `null`, or a plain
+  object or array of them as its JSON. A service, a `Date` or a `Map` stays on
+  `env` alone.
 - The global `process` matches workerd for each field that it defines, such
   as `process.execPath`, `process.argv`, and `process.title`. Other fields,
   such as `process.kill` and `process.features`, are undefined.

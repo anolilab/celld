@@ -2718,6 +2718,17 @@ async fn background_bell(left: Option<Duration>) {
     }
 }
 
+/// Resolves when the stream an event answered with is over, which starts the
+/// budget of its `waitUntil` work; never when there is no such stream.
+async fn answer_stream_ended(ended: Option<tokio::sync::watch::Receiver<bool>>) {
+    match ended {
+        Some(mut ended) => {
+            let _ = ended.wait_for(|over| *over).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Resolves when `on` and the event's `waitUntil` aggregate has settled, and
 /// never otherwise.
 async fn background_rung(context: &js::IoContext, on: bool) {
@@ -2931,6 +2942,9 @@ async fn wake(
                         }
                     } => return Wake::Expired,
                     _ = background_bell(background_left) => return Wake::BackgroundExpired,
+                    // The stream the event answered with is over: the budget of
+                    // its work starts now.
+                    _ = answer_stream_ended(entry.answer_stream_end()) => None,
                     // `waitUntil` work can settle through another event while
                     // an op of this one is still pending, and only a turn
                     // observes that. The bell rings when it settles, so there
@@ -2955,6 +2969,7 @@ async fn wake(
                             _ = context.handed_ready() => {},
                             _ = retire_bell(retired) => {},
                             _ = context.background_ready() => return Wake::Poll,
+                            _ = answer_stream_ended(entry.answer_stream_end()) => {},
                             _ = background_bell(background_left) => return Wake::BackgroundExpired,
                             _ = async {
                                 match lingering {

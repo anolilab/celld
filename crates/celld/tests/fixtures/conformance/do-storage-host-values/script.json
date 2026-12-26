@@ -1,0 +1,8 @@
+{
+  "description": "An object the runtime owns (a key, a stream, a form) is refused by Durable Object storage, and a key or a form is refused over RPC, each with a DataCloneError that names the type and with nothing written.",
+  "requests": [
+    { "name": "storage", "method": "GET", "path": "/storage" },
+    { "name": "rpc", "method": "GET", "path": "/rpc" },
+    { "name": "keep", "method": "GET", "path": "/keep" }
+  ]
+}

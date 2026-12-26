@@ -188,3 +188,90 @@ async fn a_large_body_passed_on_keeps_the_length_its_request_stated() {
     );
     assert!(!seen[0].headers.contains_key("transfer-encoding"));
 }
+
+/// Sends `raw` on a connection of its own and reads the answer to its end.
+async fn raw_exchange(server: &Server, raw: &str) -> String {
+    let address = server
+        .url("/")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut stream = TcpStream::connect(&address).await.unwrap();
+    stream
+        .write_all(raw.replace("HOST", &address).as_bytes())
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// A request that says nothing of a body and has none is passed on with a
+/// length of zero, as workerd does, and not chunked; one with a chunked body is
+/// passed on chunked.
+#[tokio::test]
+async fn a_client_request_without_a_body_is_passed_on_with_a_length_of_zero() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-framing", &[]).await;
+    let target = format!("http://127.0.0.1:{}/", origin.port);
+    let query = url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>();
+    for (method, framing) in [
+        ("POST", ""),
+        ("DELETE", ""),
+        ("POST", "Content-Length: 0\r\n"),
+    ] {
+        raw_exchange(
+            &server,
+            &format!(
+                "{method} /proxy?origin={query} HTTP/1.1\r\nHost: HOST\r\n{framing}Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+    }
+    raw_exchange(
+        &server,
+        &format!(
+            "POST /proxy?origin={query} HTTP/1.1\r\nHost: HOST\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    let seen = origin.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    for request in &seen[..3] {
+        assert_eq!(
+            request.headers.get("content-length").map(String::as_str),
+            Some("0"),
+            "{request:?}"
+        );
+        assert!(
+            !request.headers.contains_key("transfer-encoding"),
+            "{request:?}"
+        );
+    }
+    assert_eq!(
+        seen[3].headers.get("transfer-encoding").map(String::as_str),
+        Some("chunked"),
+        "{:?}",
+        seen[3]
+    );
+    assert_eq!(seen[3].body, b"abc");
+}
+
+/// A HEAD answer has no body, whatever the Worker put in its response, and its
+/// connection goes on: the next request on it is answered.
+#[tokio::test]
+async fn a_head_answer_has_no_body_and_leaves_the_connection_whole() {
+    let server = Server::start("fetch-framing", &[]).await;
+    let answer = raw_exchange(
+        &server,
+        "HEAD /head HTTP/1.1\r\nHost: HOST\r\n\r\nGET /__ready HTTP/1.1\r\nHost: HOST\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (first, second) = answer.split_once("\r\n\r\nHTTP/1.1").expect(&answer);
+    assert!(first.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(
+        first.to_ascii_lowercase().contains("content-length: 99"),
+        "{answer}"
+    );
+    assert!(second.ends_with("ready"), "{answer}");
+}

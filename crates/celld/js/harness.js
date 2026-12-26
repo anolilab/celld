@@ -82,6 +82,11 @@ const __wsetAdd = (set, value) => {
   return set;
 };
 const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
+// The host that a request to a container port names, which only the harness
+// sets: the `Host` a script gives an outbound request is not sent. A request
+// copied from one that has an entry has it too, so a Worker that wraps `fetch`
+// and clones what it is given still reaches the container's own virtual host.
+const __containerHosts = new WeakMap();
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -318,12 +323,24 @@ class CelldHttpBodyStream extends ReadableStream {
     const [left, right] = JSON.parse(
       __http_stream_tee(__hostStreamId(this)),
     );
-    return [
-      new CelldHttpBodyStream(left),
-      new CelldHttpBodyStream(right),
-    ];
+    return [left, right].map((id) => {
+      const branch = new CelldHttpBodyStream(id);
+      branch._expectedLength = this._expectedLength;
+      return branch;
+    });
   }
 }
+// The body stream of a message that states its length, so that a body passed on
+// is framed by that length. `headers` is a name/value list or its JSON.
+const __statedLengthStream = (streamId, headers) => {
+  const stream = new CelldHttpBodyStream(streamId);
+  const list = typeof headers === "string" ? JSON.parse(headers) : headers;
+  const stated = (list ?? []).find(
+    ([name]) => name.toLowerCase() === "content-length");
+  if (stated !== undefined && /^[0-9]+$/.test(stated[1]))
+    stream._expectedLength = Number(stated[1]);
+  return stream;
+};
 // Body streams expose the standard constructor to consumers. In particular,
 // the Python Workers SDK validates JS body types by constructor.name.
 // Keep the internal prototypes and their specialized read/tee behavior.
@@ -610,6 +627,8 @@ globalThis.Request = class Request {
       : suppliedSignal
         ? this.signal
         : (prior ? prior._signalForSubrequests : null);
+    const containerHost = prior ? __weakGet(__containerHosts, prior) : undefined;
+    if (containerHost !== undefined) __weakSet(__containerHosts, this, containerHost);
   }
   get headers() {
     if (this._headers === null) {
@@ -708,24 +727,215 @@ globalThis.console = {
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // Move one request body through a host subrequest seam. A body that already
-// names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// names a host stream keeps that stream incremental: the request adopts it,
+// so a fetched response's body can be sent on. An ordinary JavaScript stream
+// has no host owner: with `upload` it is sent as it is produced, through a
+// host stream the pump below feeds; without it the seam uses the byte fallback.
+//
+// `expectedLength` is the length the stream advertises, `cancelUpload` ends a
+// body whose dispatch was refused, and `oneTime` says that the body can be read
+// once only, so a redirect that asks for it again cannot be followed.
+const __subrequestBody = async (req, absent = false, upload = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
+  // A body that was read in part is not the body that was meant: workerd
+  // refuses it, and the length its message stated no longer holds.
+  if (req.body._disturbed)
+    throw new TypeError(
+      "This ReadableStream is disturbed (has already been read from), and " +
+      "cannot be used as a body.");
   const streamId = __hostStreamId(req.body);
-  if (streamId === undefined) {
+  if (streamId !== undefined) {
+    // Adopt the host source first: the op transfers only streams this request
+    // owns, and a fetched response's body is not one until now. The host adopts
+    // a stream only where this isolate and request may use it. The receiver
+    // then owns the one source. Lock the wrapper so a later read fails instead
+    // of racing the receiver, and expose the transfer through the standard Body
+    // flag.
+    __request_stream_own(streamId);
+    const expectedLength = __streamExpectedLength(req.body);
     req.bodyUsed = true;
-    return { body: await req._consume(), streamId: undefined };
+    req.body.getReader();
+    return {
+      body: new Uint8Array(),
+      streamId,
+      expectedLength,
+      oneTime: true,
+      // A refused dispatch leaves this source unread; cancel it, or its
+      // upstream connection waits for the sweeper.
+      cancelUpload: () => { __http_stream_cancel(streamId); },
+    };
   }
-  // The receiver now owns the one host source. Lock the wrapper so a later
-  // read fails instead of racing the receiver, and expose the transfer through
-  // the standard Body flag.
+  if (upload) return __streamingUpload(req);
   req.bodyUsed = true;
-  req.body.getReader();
-  return { body: new Uint8Array(), streamId };
+  return { body: await req._consume(), streamId: undefined };
 };
+// The length a stream advertises: a FixedLengthStream's readable, a
+// `new ReadableStream` with the `expectedLength` source extension, or a body
+// that was buffered. Anything else uploads chunked, as workerd does.
+const __streamExpectedLength = (stream) => {
+  const length = stream._expectedLength;
+  return Number.isSafeInteger(length) && length >= 0 ? length : undefined;
+};
+// What a chunk of a request body is as bytes, as workerd takes it: a string is
+// UTF-8, a buffer or a view is its bytes, and anything else adds none.
+const __uploadChunk = (chunk) => {
+  if (typeof chunk === "string") return new TextEncoder().encode(chunk);
+  if (chunk instanceof Uint8Array) return chunk;
+  if (ArrayBuffer.isView(chunk))
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  return new Uint8Array();
+};
+// Upload one JavaScript request body as it is read, with backpressure from the
+// receiver. `__subrequestBody` calls this for every stream with no host owner
+// and returns before the pump finishes, so the send starts while the source
+// still produces; the op transfers the host stream the pump feeds.
+const __streamingUpload = (req) => {
+  const body = req.body;
+  const expectedLength = __streamExpectedLength(body);
+  // Lock the body before anything is registered: a body that is locked or
+  // already used is refused here, and leaves no host stream behind.
+  req.bodyUsed = true;
+  // The body's own `getReader`: a FixedLengthStream's readable reads through
+  // its own reader. The pump hands these calls nothing but an `Error` it made.
+  const reader = body.getReader();
+  const streamId = __request_stream_create();
+  // Bytes handed to the host so far, against the advertised length when the
+  // stream carries one.
+  let sentBytes = 0;
+  // Whether the loop is parked in `read()`, and whether the receiver went away:
+  // one watch for the whole upload, not a race per read. If the receiver goes
+  // away while a read is parked on a stalled source, the watch cancels the
+  // reader so the parked read fails and the loop releases the producer instead
+  // of parking on a stream nobody reads.
+  let reading = false;
+  let gone = false;
+  // Why the upload ended badly, for the fetch that was waiting on it.
+  const upload = { __proto__: null, failure: undefined, done: undefined };
+  // Cancel the producer without waiting on it. The stream's cancel algorithm
+  // is application code: a `cancel()` that returns a promise which never
+  // settles must not keep a refused or aborted upload pending, so the caller
+  // settles now and the producer's own cleanup runs detached, its rejection
+  // observed here so it is never unhandled. The producer is cancelled once,
+  // however many paths reach here, and the reader stays locked, as workerd
+  // leaves a body that was cancelled: a later `getReader()` on it is a
+  // TypeError, not a fresh reader.
+  //
+  // The producer is told what workerd tells it: nothing when the caller aborted
+  // the fetch, and a lost connection when the peer went away, answered early,
+  // or the request could not be sent.
+  let producerCancelled = false;
+  const cancelProducer = () => {
+    if (producerCancelled) return;
+    producerCancelled = true;
+    try {
+      const cancelled = reader.cancel(
+        req._signalForSubrequests?.aborted
+          ? undefined : new Error("Network connection lost."));
+      (async () => { try { await cancelled; } catch { /* observed */ } })();
+    } catch { /* the stream refused; nothing is left to cancel */ }
+  };
+  (async () => {
+    let status;
+    try { status = await __response_stream_closed(streamId); } catch { status = "cancelled"; }
+    if (status !== "cancelled") return;
+    gone = true;
+    if (reading) cancelProducer();
+  })();
+  // The body stays locked to the pump once it has been sent, as workerd's does.
+  const endBody = async (error) => {
+    try { await __response_stream_close(streamId, error ?? ""); } catch { /* gone */ }
+  };
+  // The body ended where it stood. Short of a length it stated, the connection
+  // is lost; a producer that failed with no length to keep ends cleanly.
+  const endShort = async () => {
+    if (expectedLength !== undefined && sentBytes < expectedLength) {
+      // The connection is cut short of the length it announced, which is what
+      // workerd reports.
+      upload.failure = new Error("Network connection lost.");
+      await endBody("the request body ended before its advertised length");
+    } else {
+      await endBody();
+    }
+  };
+  upload.done = (async () => {
+    try {
+      for (;;) {
+        // The watch is one-shot: a receiver that went away while the pump was
+        // writing may have let that write succeed, so check again before a
+        // read parks on a producer nobody will consume.
+        if (gone) { cancelProducer(); return; }
+        let value;
+        reading = true;
+        try {
+          const read = await reader.read();
+          reading = false;
+          if (gone) { cancelProducer(); return; }
+          if (read.done) {
+            await endShort();
+            return;
+          }
+          value = read.value;
+        } catch {
+          // A producer that fails ends the body where it stood; workerd sends
+          // what it had and finishes the request without an error.
+          reading = false;
+          if (gone) { cancelProducer(); return; }
+          await endShort();
+          return;
+        }
+        const bytes = __uploadChunk(value);
+        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+          // Cap the wire bytes at the advertised length: no layer enforces
+          // Content-Length over HTTP/2, so the pump keeps to the same prefix
+          // on every protocol. The rest stays unread.
+          let piece = bytes.subarray(offset, offset + 64 * 1024);
+          if (expectedLength !== undefined) {
+            const remaining = expectedLength - sentBytes;
+            // The body is whole: reading on would spin on a producer that never
+            // ends, so end it here, as workerd does.
+            if (remaining <= 0) { cancelProducer(); await endBody(); return; }
+            if (piece.byteLength > remaining) piece = piece.subarray(0, remaining);
+          }
+          try {
+            await __request_stream_write(streamId, piece);
+          } catch {
+            cancelProducer();
+            await endBody("the request body could not be sent");
+            return;
+          }
+          sentBytes += piece.byteLength;
+        }
+      }
+    } catch {
+      await endBody("the request body could not be read");
+    }
+  })();
+  // Ends a dispatch that never took the receiver: a refused dispatch leaves the
+  // pump parked on a write nobody reads, so fail the parked write by closing
+  // the host stream, then cancel the producer. Only the pump's own stream
+  // carries this; an adopted host body stays the caller's to use.
+  const cancelUpload = async () => {
+    try { await __response_stream_close(streamId, "the request body was never sent"); } catch { /* gone */ }
+    cancelProducer();
+  };
+  return {
+    body: new Uint8Array(), streamId, expectedLength, oneTime: true,
+    cancelUpload, upload,
+  };
+};
+// The redirect statuses that send the body again: a 303 never does, and a 301
+// or 302 only drops it for a POST.
+const __redirectResendsBody = (status, method) =>
+  status === 307 || status === 308 ||
+  ((status === 301 || status === 302) && method !== "POST");
+const __ONE_TIME_BODY_MESSAGE =
+  "A request with a one-time-use body (it was initialized from a stream, not " +
+  "a buffer) encountered a redirect requiring the body to be retransmitted. " +
+  "To avoid this error in the future, construct this request from a " +
+  "buffer-like body initializer.";
 // A data: URL carries its response inline; RFC 2397 percent-decoding
 // happens byte-wise, so a payload that is deliberately invalid UTF-8
 // survives to the consumer (HTMLRewriter's own suite depends on it).
@@ -769,9 +979,13 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
-// The host that a request to a container port names, which only the harness sets:
-// the `Host` a script gives an outbound request is not sent.
-const __containerHosts = new WeakMap();
+// The `Host` of a request to a container port, and only while the request still
+// goes to that container: a script can change the `url` of a request it is given.
+const __containerHost = (req) => {
+  const entry = __weakGet(__containerHosts, req);
+  return entry !== undefined && new URL(req.url).host === entry.address
+    ? entry.authority : undefined;
+};
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -792,8 +1006,8 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
+  const { body, streamId, expectedLength, oneTime, cancelUpload, upload } =
+    await __subrequestBody(req, ["GET", "HEAD"].includes(req.method), true);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -805,7 +1019,8 @@ globalThis.fetch = async (input, init) => {
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
-      __weakGet(__containerHosts, input),
+      expectedLength,
+      __containerHost(req),
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -819,9 +1034,17 @@ globalThis.fetch = async (input, init) => {
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
+    // A dispatch that never answered leaves the pump parked on a write nobody
+    // reads: close its stream and cancel the producer, so neither waits for
+    // expiry. Past this point the upload already went out, and ending it would
+    // corrupt the send.
+    if (raw === undefined && cancelUpload !== undefined) await cancelUpload();
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below.
     if (signal?.aborted && error === signal.reason) throw error;
+    // The body failed while it was sent: the fetch fails with what failed it,
+    // not with the transport's account of a connection that was cut.
+    if (upload?.failure !== undefined) throw upload.failure;
     // The Fetch API represents a redirect refusal as a network error, which
     // rejects with TypeError. Keep the host message for diagnostics.
     if (req.redirect === "error") {
@@ -834,18 +1057,32 @@ globalThis.fetch = async (input, init) => {
     }
     throw error;
   }
+  // The origin answered; what is left of the upload goes on after the handler
+  // returns, as a `waitUntil`.
+  if (upload !== undefined) __registerWaitUntil(upload.done);
   const r = JSON.parse(raw);
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
   const responseBody = r.streamId !== undefined
-    ? new CelldHttpBodyStream(r.streamId)
+    ? req.method === "HEAD"
+      ? new CelldHttpBodyStream(r.streamId)
+      : __statedLengthStream(r.streamId, r.headers)
     : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
     { status: r.status, headers: r.headers },
   );
   response.url = req.url;
+  // The HTTP client sends a stream only once, so it hands back a redirect
+  // that needs the body again unfollowed. Following it would send an empty
+  // body in place of the one the Worker supplied: fetch treats it as an error.
+  if (oneTime === true && req.redirect === "follow" &&
+      __redirectResendsBody(r.status, req.method) &&
+      response.headers.has("location")) {
+    try { await response.body?.cancel(); } catch { /* the redirect still wins */ }
+    throw new TypeError(__ONE_TIME_BODY_MESSAGE);
+  }
   return response;
 };
 const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
@@ -2913,7 +3150,7 @@ class DurableObjectFacets {
             "Pipelined property paths on facets are not supported yet.");
         return __rpcDes(await __facet_rpc(
           loader, className, this._state._scope, record.owner, name, id,
-          propsSc, path[0], __rpcOut(args, false)));
+          propsSc, path[0], __rpcOut(args, false)), loader !== 0);
       }),
     };
     // Arrow closures retain the manager because `target.fetch`'s method
@@ -3307,7 +3544,7 @@ class ContainerPort {
     const authority = url.host;
     url.host = __container_address(this._scope, this._port);
     const forwarded = new Request(url.toString(), request);
-    __weakSet(__containerHosts, forwarded, authority);
+    __weakSet(__containerHosts, forwarded, { authority, address: url.host });
     try {
       return await fetch(forwarded);
     } catch (error) {
@@ -3552,6 +3789,10 @@ class Container {
 // `_scope` is a property that application code can write, so it cannot say for
 // which cell a reset may act.
 const __stateCells = new WeakMap();
+// The storage the harness made for each state. Not in the record: code can reach
+// a record through the methods of the collections, and the storage refers to the
+// state, so a record that held it would hand out the object and keep it alive.
+const __stateStorage = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
@@ -3567,22 +3808,32 @@ const __rollBackCell = (state) => {
     __cell_delegate(cell, false);
   }
 };
+// The states that were ended, kept where no script reaches. `_aborted` is a
+// field of the object a script holds, and it can make that anything.
+const __abortedStates = new WeakSet();
+const __stateOf = (scope) => __cell.instances[scope]?.__celldState;
 // For the host, when the script of an event of `scope` was stopped for its CPU
 // limit: the stop skipped every `catch` and `finally`, so what the object had
 // open is ended here as a reset does, and its next event builds the instance
-// afresh. Answers whether there was an instance to discard.
+// afresh. Answers whether there was an instance to discard. The calls go to the
+// methods the harness captured, with the state named by its own tables; a field
+// of an object a script holds is not read when it can be avoided, and the host
+// bounds what is left.
 __celld.__discardAfterStop = (scope) => {
-  const state = __cell.instances[scope]?.__celldState;
+  const state = __stateOf(scope);
   if (state === undefined) return false;
-  state._discard();
+  __primReflectApply(__primDiscard, state, []);
   return true;
 };
 // For the host, after a script was stopped and with none running: whether an
 // asynchronous transaction of `scope` still waits, so that the open transaction
 // on its connection has an owner. A synchronous one that is still published was
-// cut off, and so was one that was opened and not published yet.
+// cut off, and so was one that was opened and not published yet. The fields of
+// the storage that this reads belong to an object a script holds; the host
+// bounds the call.
 __celld.__transactionWaits = (scope) => {
-  const storage = __cell.instances[scope]?.__celldState?.storage;
+  const state = __stateOf(scope);
+  const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
 };
@@ -3905,12 +4156,13 @@ class DurableObjectState {
   // Drops this object for the next event to build anew, as a reset does, when
   // nothing has failed that an application could answer for.
   _discard() {
-    if (this._aborted) return;
-    this._endStorage();
-    this._rejectResetWaiters();
-    const instance = __cell.instances[this._scope];
+    if (__primReflectApply(__primWeakSetHas, __abortedStates, [this])) return;
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    __primReflectApply(__primEndStorage, this, []);
+    __primReflectApply(__primRejectResetWaiters, this, []);
+    const instance = __cell.instances[cell];
     if (instance && instance.__celldState === this)
-      delete __cell.instances[this._scope];
+      delete __cell.instances[cell];
   }
   // The timers this object made never run for the next one. A replacement that
   // is already built keeps its own.
@@ -3981,7 +4233,8 @@ class DurableObjectState {
     });
   }
   _rejectResetWaiters() {
-    const waits = __mapGet(__cellWaits, this._scope);
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const waits = __mapGet(__cellWaits, cell);
     if (waits !== undefined) {
       const held = __setValues(waits);
       for (let i = 0; i < held.length; i++) held[i].cancelAlive?.();
@@ -3989,7 +4242,8 @@ class DurableObjectState {
     const waiters = this._resetWaiters;
     if (waiters === undefined) return;
     this._resetWaiters = undefined;
-    for (const fail of waiters) fail();
+    const failing = __setValues(waiters);
+    for (let i = 0; i < failing.length; i++) failing[i]();
   }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
@@ -4014,21 +4268,26 @@ class DurableObjectState {
   // fails is logged: the reset goes on, since it is what ends the object.
   _endStorage(cause) {
     this._aborted = true;
+    __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
+    const record = __weakGet(__stateCells, this);
+    const cell = record?.cell ?? this._scope;
+    const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
-    this._dropTimers();
-    __storage_cancel_pending_puts(this._scope);
-    __transaction_reset(this._scope,
+    __primReflectApply(__primDropTimers, this, []);
+    __storage_cancel_pending_puts(cell);
+    __transaction_reset(cell,
       "the Durable Object was reset while this event waited for the " +
       "transaction of another event to end" +
       (cause === undefined ? "" : ": " + __describeFailure(cause)));
     try {
-      const root = this.storage._transactionRoot;
+      const root = storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
         ?._transactionControl;
+      // Indexed, not through the methods of arrays: those are code's to replace.
       const layers = [];
       for (; control; control = control.parent) __append(layers, control);
-      const outermost = layers.at(-1);
+      const outermost = layers[layers.length - 1];
       if (outermost === undefined || outermost.committed ||
           outermost.rollbackPerformed)
         return;
@@ -4036,11 +4295,11 @@ class DurableObjectState {
         __rollBackCell(this);
       } finally {
         // Whether or not it worked, no layer commits after the reset.
-        for (const layer of layers) layer.rolledBack = true;
+        for (let i = 0; i < layers.length; i++) layers[i].rolledBack = true;
       }
-      for (const layer of layers) layer.rollbackPerformed = true;
+      for (let i = 0; i < layers.length; i++) layers[i].rollbackPerformed = true;
     } catch (rollbackError) {
-      this.storage._abortAfterFailedRollback(rollbackError, cause);
+      storage._abortAfterFailedRollback(rollbackError, cause);
     }
   }
   abort(reason) {
@@ -4136,6 +4395,13 @@ class DurableObjectState {
     __registerWaitUntil(promise);
   }
 }
+// The methods of the class as they are now, for the host's entry points and
+// for the methods that call one another, which would otherwise look each up on
+// an object that a script holds.
+const __primDiscard = DurableObjectState.prototype._discard;
+const __primEndStorage = DurableObjectState.prototype._endStorage;
+const __primDropTimers = DurableObjectState.prototype._dropTimers;
+const __primRejectResetWaiters = DurableObjectState.prototype._rejectResetWaiters;
 function _instance(scope) {
   let inst = __cell.instances[scope];
   if (!inst) {
@@ -4146,6 +4412,7 @@ function _instance(scope) {
     // Frozen: the record rides on async frames that code can reach through the
     // methods of the collections, and a reset acts on the cell it names.
     const record = __primFreeze({ cell: scope });
+    __weakSet(__stateStorage, state, state.storage);
     __weakSet(__stateCells, state, record);
     state._constructing = true;
     __mapSet(__constructing, scope, record);
@@ -4302,14 +4569,15 @@ __celld.__retireInputGateContext = (context) => {
     // The open transaction is rolled back before the gate is released, so the
     // next event, which the release lets in, does not see it.
     const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._endStorage();
+    const ending = instance?.__celldState;
+    if (ending !== undefined) __primReflectApply(__primEndStorage, ending, []);
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
+    if (ending !== undefined) __primReflectApply(__primRejectResetWaiters, ending, []);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     const all = __mapValues(block.events);
@@ -4645,7 +4913,7 @@ __celld.__makeLoader = () => {
         const { id } = await loadPromise;
         return __rpcDes(
           await __loader_rpc(id, entrypoint, path[0], __rpcOut(args, false),
-            propsSc, limitsJson));
+            propsSc, limitsJson), true);
       })(),
     };
     return new Proxy(target, {
@@ -5037,6 +5305,37 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
   return binding;
 };
 
+// What `process.env` holds of a loaded Worker's environment, under the
+// compatibility settings that give a Worker's text bindings to `process.env`:
+// text as it is, and a value that JSON carries without loss (a number, a
+// Boolean, null, a plain object or array of them) as its JSON, as in workerd.
+// Anything else (a service, a Date, a Map, a value reached twice) stays on
+// `env` alone.
+const __isProcessEnvJson = (value, seen) => {
+  if (value === null || typeof value === "boolean" ||
+      typeof value === "number" || typeof value === "string") return true;
+  if (typeof value !== "object" || seen.has(value) ||
+      Object.prototype.hasOwnProperty.call(value, __loaderServiceMarker))
+    return false;
+  seen.add(value);
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === Array.prototype) &&
+    Object.values(value).every((item) => __isProcessEnvJson(item, seen));
+};
+__celld.__populateLoaderProcessEnv = (bytes) => {
+  const env = __sc_decode(bytes);
+  if (env === null || typeof env !== "object" || env instanceof Map) return;
+  for (const name of Object.keys(env)) {
+    const value = env[name];
+    if (typeof value !== "string" && !__isProcessEnvJson(value, new Set()))
+      continue;
+    Object.defineProperty(globalThis.process.env, name, {
+      value: typeof value === "string" ? value : JSON.stringify(value),
+      enumerable: true, writable: true, configurable: true,
+    });
+  }
+};
+
 __celld.__installLoaderEnv = (bytes, routes) => {
   const env = __sc_decode(bytes);
   const seen = new Set();
@@ -5310,7 +5609,31 @@ const __stubMeta = new WeakMap();
 // reject its unsupported prototype.
 const __doStubMeta = new WeakMap();
 let __nextStubId = 1;
-const __stubIsolate = Math.random().toString(36).slice(2);
+// What a marker carries to say which isolate minted the stub it names: sixteen
+// random bytes the node drew from the operating system once, and a count of
+// isolates. The name comes from the operating system, not from a generator
+// the script can also read, so a script cannot compute it. Set once by the
+// host as the harness installs.
+let __stubIsolate = "";
+__celld.__setStubIsolate = (id) => { __stubIsolate = id; };
+// Which objects of a decoded message are the runtime's own markers. The sender
+// lists them beside the value in the same clone, which keeps identity, so an
+// object of the script's that spells a marker is data. A message with no list
+// is from an older version, whose markers are known by their keys alone.
+const __marksOf = (trailer) => {
+  if (trailer === undefined) return undefined;
+  // A list that is there and cannot be read is not the absence of one: the
+  // message is refused, not read as an older version's.
+  if (trailer === null || typeof trailer !== "object" ||
+      !Array.isArray(trailer.m) ||
+      (trailer.d !== undefined && !Array.isArray(trailer.d)))
+    throw new DOMException(
+      "The list of markers of a message cannot be read.", "DataCloneError");
+  const marks = new Set();
+  for (let i = 0; i < trailer.m.length; i++) __setAdd(marks, trailer.m[i]);
+  return marks;
+};
+const __isMark = (marks, v) => marks === undefined || __setHas(marks, v);
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find
@@ -5359,16 +5682,20 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
   __dropCellTimers(scope, true);
-  __cell.instances[scope]?.ctx?.facets?._release();
+  // The object leaves the table before a field of it is read: a script can make
+  // any of them a loop, the host then cuts this call off, and the next residency
+  // must not find the object here.
+  const leaving = __cell.instances[scope];
+  delete __cell.instances[scope];
+  leaving?.ctx?.facets?._release();
   // Calls that wait for their place on this residency's object are refused:
   // nothing will run them.
-  const released = __cell.instances[scope]?.__celldState;
+  const released = leaving?.__celldState;
   if (released !== undefined) {
-    released._endStorage();
-    released._rejectResetWaiters();
+    __primReflectApply(__primEndStorage, released, []);
+    __primReflectApply(__primRejectResetWaiters, released, []);
   }
   __mapDelete(__cellWaits, scope);
-  delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __mapDelete(__brokenActors, scope);
@@ -5620,6 +5947,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   // by-value host types do not -- they pick the 0x02 envelope.
   let caps = false;
   const seen = new Map();
+  const marks = [];
+  const disposers = [];
   const ctx = __ctxNow();
   // A buffered body crosses as its bytes; a live-stream body
   // crosses as a stream handle (a capability, so the reply
@@ -5627,7 +5956,9 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   const liftBody = (v) => {
     if (v._bodyBytes !== null) return v._bodyBytes;
     caps = true;
-    return __liftStream(v.body);
+    const stream = __liftStream(v.body);
+    __append(marks, stream);
+    return stream;
   };
   const lift = (v) => {
     if (v === null ||
@@ -5648,6 +5979,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$stub": meta.entry.id,
                        t: __stubIsolate, c: meta.callable };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     const svc = __weakGet(__svcMeta, v);
@@ -5661,6 +5993,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       caps = true;
       const marker = { "__celld$svc": svc.name, t: __stubIsolate };
       seen.set(v, marker);
+      __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -5679,6 +6012,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
                        t: __stubIsolate,
                        c: typeof v === "function" };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     const doId = __weakGet(__doStubMeta, v);
@@ -5689,6 +6023,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     // HTTP host types cross by value, as in Workerd's RPC
@@ -5731,6 +6066,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     if (marker !== undefined) {
       lifted = true;
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     const proto = Object.getPrototypeOf(v);
@@ -5757,13 +6093,13 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         typeof disposer === "function" && disposer !== __noDispose) {
       lifted = true;
       caps = true;
-      out["__celld$disp"] =
-        __newEntry(__rpcBindMethod(disposer, disposerSource)).id;
+      __append(disposers,
+        __newEntry(__rpcBindMethod(disposer, disposerSource)).id);
     }
     return out;
   };
   const tree = lift(value);
-  return lifted ? { tree, caps } : null;
+  return lifted ? { tree, caps, trailer: { m: marks, d: disposers } } : null;
 };
 // Revive host-type markers into real instances, adopting the wire
 // bytes directly -- no copy beyond the clone's own.
@@ -5887,51 +6223,60 @@ const __reviveSignal = (marker, id) => {
 // The inverse: markers become live handles. `handles` collects the
 // revived stubs (for call-end param disposal or result-tree
 // disposal); `disposers` collects remote Symbol.dispose entries.
-const __stubRevive = (value) => {
+// `foreign`: the message comes from another Worker's isolate. That Worker can
+// change what its own isolate writes, the list of markers included, so such a
+// message is given no Durable Object stub and no disposer: none is ever sent
+// between two Workers. (A stub or a service names its isolate, which the
+// sender cannot know.)
+const __stubRevive = (pair, foreign) => {
+  const value = pair[0], trailer = pair[1];
+  const marks = __marksOf(trailer);
   const handles = [];
   const disposers = [];
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const stubId = v["__celld$stub"];
-    if (stubId !== undefined) {
-      const entry = v.t === __stubIsolate
-        ? __mapGet(__stubEntries, stubId) : undefined;
-      const stub = entry === undefined
-        ? __foreignStub()
-        : __makeStub(entry, v.c);
-      const meta = __weakGet(__stubMeta, stub);
-      if (meta) __append(handles, meta);
-      return stub;
+    if (__isMark(marks, v)) {
+      const stubId = v["__celld$stub"];
+      if (stubId !== undefined) {
+        const entry = v.t === __stubIsolate
+          ? __mapGet(__stubEntries, stubId) : undefined;
+        const stub = entry === undefined
+          ? __foreignStub()
+          : __makeStub(entry, v.c);
+        const meta = __weakGet(__stubMeta, stub);
+        if (meta) __append(handles, meta);
+        return stub;
+      }
+      const svcName = v["__celld$svc"];
+      if (svcName !== undefined)
+        return v.t === __stubIsolate
+          ? __entrypointStub(svcName, revive(v.p))
+          : __foreignStub();
+      const doClass = v["__celld$do"];
+      if (doClass !== undefined && !foreign) {
+        const namespace = __cell.makeNamespace(doClass);
+        return namespace.get(
+          new DurableObjectId(doClass, v.v, v.n ?? undefined));
+      }
+      const hdr = v["__celld$hdr"];
+      if (hdr !== undefined) return new Headers(hdr);
+      const blobBytes = v["__celld$blob"];
+      if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
+      const reqUrl = v["__celld$req"];
+      if (reqUrl !== undefined)
+        return __reviveRequest(v, reqUrl, revive);
+      if (v["__celld$res"] !== undefined)
+        return __reviveResponse(v, revive);
+      const rsId = v["__celld$rs"];
+      if (rsId !== undefined)
+        return __reviveStream(v, rsId, true);
+      const wsId = v["__celld$ws"];
+      if (wsId !== undefined)
+        return __reviveStream(v, wsId, false);
+      const sigId = v["__celld$sig"];
+      if (sigId !== undefined) return __reviveSignal(v, sigId);
     }
-    const svcName = v["__celld$svc"];
-    if (svcName !== undefined)
-      return v.t === __stubIsolate
-        ? __entrypointStub(svcName, revive(v.p))
-        : __foreignStub();
-    const doClass = v["__celld$do"];
-    if (doClass !== undefined) {
-      const namespace = __cell.makeNamespace(doClass);
-      return namespace.get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
-    }
-    const hdr = v["__celld$hdr"];
-    if (hdr !== undefined) return new Headers(hdr);
-    const blobBytes = v["__celld$blob"];
-    if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
-    const reqUrl = v["__celld$req"];
-    if (reqUrl !== undefined)
-      return __reviveRequest(v, reqUrl, revive);
-    if (v["__celld$res"] !== undefined)
-      return __reviveResponse(v, revive);
-    const rsId = v["__celld$rs"];
-    if (rsId !== undefined)
-      return __reviveStream(v, rsId, true);
-    const wsId = v["__celld$ws"];
-    if (wsId !== undefined)
-      return __reviveStream(v, wsId, false);
-    const sigId = v["__celld$sig"];
-    if (sigId !== undefined) return __reviveSignal(v, sigId);
     if (seen.has(v)) return v;
     seen.add(v);
     if (Array.isArray(v)) {
@@ -5941,7 +6286,7 @@ const __stubRevive = (value) => {
     const proto = Object.getPrototypeOf(v);
     if (proto !== Object.prototype && proto !== null) return v;
     for (const key of Object.keys(v)) {
-      if (key === "__celld$disp") {
+      if (marks === undefined && !foreign && key === "__celld$disp") {
         const entry = __mapGet(__stubEntries, v[key]);
         if (entry) __append(disposers, entry);
         delete v[key];
@@ -5951,7 +6296,12 @@ const __stubRevive = (value) => {
     }
     return v;
   };
-  return { value: revive(value), handles, disposers };
+  const revived = revive(value);
+  for (let i = 0; !foreign && i < (trailer?.d?.length ?? 0); i++) {
+    const entry = __mapGet(__stubEntries, trailer.d[i]);
+    if (entry) __append(disposers, entry);
+  }
+  return { value: revived, handles, disposers };
 };
 // A marker that crossed an isolate boundary: fail on use, loudly.
 const __foreignStub = () => new Proxy(function () {}, {
@@ -6186,7 +6536,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         await __entrypointOp(name, path, null, true, makeInst)))()
     : (async () => __rpcDes(
         await __svc_rpc(
-          script, name, JSON.stringify(path), null, propsSc)))(),
+          script, name, JSON.stringify(path), null, propsSc), true))(),
   call: (path, args) => (async () => {
     const argsSc = __rpcOut(args, local);
     if (local)
@@ -6194,7 +6544,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         name, path, argsSc, true, makeInst));
     return __rpcDes(
       await __svc_rpc(
-        script, name, JSON.stringify(path), argsSc, propsSc));
+        script, name, JSON.stringify(path), argsSc, propsSc), true);
   })(),
 });
 // Workerd's JsRpcPromise/JsRpcProperty: awaitable, callable, and
@@ -6333,6 +6683,7 @@ const __storedSentinel = {};
 const __storedLift = (value) => {
   let lifted = false;
   const seen = new Map();
+  const marks = [];
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
@@ -6354,6 +6705,7 @@ const __storedLift = (value) => {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
       seen.set(v, marker);
+      __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -6371,7 +6723,36 @@ const __storedLift = (value) => {
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
+    }
+    // What workerd stores of its own classes: headers, a blob (a file is not
+    // one), and a request or a response with no body. One with a body is a
+    // stream, which storage cannot keep.
+    let host;
+    if (v instanceof Headers) host = { "__celld$hdr": [...v] };
+    else if (v instanceof Blob && !(v instanceof File))
+      host = { "__celld$blob": v._bytes, y: v.type };
+    else if (v instanceof Request || v instanceof Response) {
+      // A request whose method takes a body carries an empty stream when it
+      // was given none; that is no body.
+      const bodyless = v.body === null ||
+        (v instanceof Request && v._bodyBytes !== null && v._bodyBytes.byteLength === 0);
+      if (!bodyless)
+        throw new DOMException(
+          "ReadableStream can only be serialized for RPC.", "DataCloneError");
+      host = v instanceof Request
+        ? { "__celld$req": v.url, m: v.method, h: [...v.headers],
+            r: v.redirect, c: v.cf, k: v.cache, e: v.encodeResponseBody,
+            b: new Uint8Array() }
+        : { "__celld$res": v.status, t: v.statusText, h: [...v.headers],
+            c: v.cf, e: v.type === "error", b: null };
+    }
+    if (host !== undefined) {
+      lifted = true;
+      seen.set(v, host);
+      __append(marks, host);
+      return host;
     }
     if (Array.isArray(v)) {
       const out = [];
@@ -6388,27 +6769,39 @@ const __storedLift = (value) => {
     return out;
   };
   const tree = lift(value);
-  return lifted ? tree : null;
+  return lifted ? { tree, trailer: { m: marks } } : null;
 };
 // Encode one stub-bearing value for storage. Rethrows the original
 // clone error when nothing was liftable, so plain uncloneables
 // fail exactly as they always did.
 const __storedBytes = (value, error) => {
-  const tree = __storedLift(value);
-  if (tree === null) throw error;
-  return __tagged(1, __sc_encode(tree));
+  const lifted = __storedLift(value);
+  if (lifted === null) throw error;
+  return __tagged(1, __sc_encode(lifted.tree, lifted.trailer));
 };
-const __storedRevive = (value) => {
+const __storedRevive = (value, trailer) => {
+  const marks = __marksOf(trailer);
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const svcName = v["__celld$svc"];
-    if (svcName !== undefined)
-      return __entrypointStub(svcName, revive(v.p));
-    const doClass = v["__celld$do"];
-    if (doClass !== undefined)
-      return __cell.makeNamespace(doClass).get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
+    if (__isMark(marks, v)) {
+      const svcName = v["__celld$svc"];
+      if (svcName !== undefined)
+        return __entrypointStub(svcName, revive(v.p));
+      const doClass = v["__celld$do"];
+      if (doClass !== undefined)
+        return __cell.makeNamespace(doClass).get(
+          new DurableObjectId(doClass, v.v, v.n ?? undefined));
+    }
+    // An older version stored none of these: without a list they are data.
+    if (marks !== undefined && __setHas(marks, v)) {
+      if (v["__celld$hdr"] !== undefined) return new Headers(v["__celld$hdr"]);
+      if (v["__celld$blob"] !== undefined)
+        return __reviveBlob(v, v["__celld$blob"]);
+      if (v["__celld$req"] !== undefined)
+        return __reviveRequest(v, v["__celld$req"], revive);
+      if (v["__celld$res"] !== undefined) return __reviveResponse(v, revive);
+    }
     if (seen.has(v)) return v;
     seen.add(v);
     if (Array.isArray(v)) {
@@ -6424,7 +6817,7 @@ const __storedRevive = (value) => {
 };
 const __unwrapStored = (v) =>
   Array.isArray(v) && v[0] === __storedSentinel
-    ? __storedRevive(v[1]) : v;
+    ? __storedRevive(v[1], v[2]) : v;
 // A map result is wrapped as a whole only when it holds at least
 // one tagged row, so the per-entry walk never runs on plain data.
 const __unwrapStoredMap = (v) => {
@@ -6471,7 +6864,7 @@ const __rpcOut = (value, lift) => {
     if (lifted === null) throw __dataCloneError(error);
     try {
       return __tagged(
-        lifted.caps ? 1 : 2, __sc_encode(lifted.tree));
+        lifted.caps ? 1 : 2, __sc_encode(lifted.tree, lifted.trailer));
     } catch (error_) {
       throw __dataCloneError(error_);
     }
@@ -6501,10 +6894,10 @@ const __rpcRun = async (body, lift) => {
     return __rpcErrOut(error);
   }
 };
-const __rpcDesArgs = (bytes) => {
+const __rpcDesArgs = (bytes, foreign) => {
   if (bytes[0] === 0xff)
     return { args: __sc_decode(bytes), received: [] };
-  const revived = __stubRevive(__sc_decode(bytes.subarray(1)));
+  const revived = __stubRevive(__sc_decode(bytes.subarray(1), true), foreign);
   return { args: revived.value, received: revived.handles };
 };
 // The caller half: decode a reply, rebuilding stubs and rethrowing
@@ -6525,11 +6918,11 @@ const __markPlainDisposable = (value) => {
   }
   return value;
 };
-const __rpcDes = (bytes) => {
+const __rpcDes = (bytes, foreign) => {
   if (bytes[0] === 0xff) return __markPlainDisposable(__sc_decode(bytes));
   if (bytes[0] === 1 || bytes[0] === 2) {
     const { value, handles, disposers } =
-      __stubRevive(__sc_decode(bytes.subarray(1)));
+      __stubRevive(__sc_decode(bytes.subarray(1), true), foreign);
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
@@ -6816,7 +7209,7 @@ __celld.__makeIncomingRequest = (
   url, method, body, headersJson, streamId,
 ) => __makeRequest(
   url, method,
-  streamId === undefined ? body : new CelldHttpBodyStream(streamId),
+  streamId === undefined ? body : __statedLengthStream(streamId, headersJson),
   headersJson, undefined, true);
 // Requests the host authenticated as the fleet operator's. The host says so
 // as a typed argument of the dispatch, never as a header or a property of the
@@ -6828,7 +7221,8 @@ const __dispatchTo = __celld.__dispatchTo = async (
 ) => {
   // A routed body that must not be collected crosses as a host stream id; the
   // handler here reads it in parts. A held body arrives as its bytes.
-  if (bodyStreamId !== null) body = new CelldHttpBodyStream(bodyStreamId);
+  if (bodyStreamId !== null)
+    body = __statedLengthStream(bodyStreamId, headersJson);
   // Request already allocates a default controller for an absent signal.
   // Retain that same allocation so a streamed response can report reader
   // cancellation after the handler has returned.
@@ -7266,7 +7660,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   __mapSet(__pendingEvents, pendingId, cancel);
   __pending_event_begin(pendingId);
   const running = (async () => {
-  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
+  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc, !local);
   let drain = null;
   try {
     const reply = await __rpcRun(async () => {
@@ -7868,6 +8262,9 @@ const __queueEncode = (body, requestedType) => {
       try {
         bytes = __sc_encode(body);
       } catch (error) {
+        // An object the runtime owns is refused by name, as storage refuses
+        // it; anything else the clone cannot take is a queue error.
+        if (error instanceof __celld.__primDOMException) throw error;
         throw __queueError("the message body cannot be cloned", error);
       }
       break;
@@ -7882,6 +8279,60 @@ const __queueEncode = (body, requestedType) => {
     );
   }
   return { body: bytes, contentType, size: bytes.byteLength };
+};
+
+// The cell checks every entry it is handed, whoever built it. The binding
+// encodes entries correctly, but whoever holds the queue's stub calls
+// `__queueSend` with entries of their own, so a size, a content type or a body
+// that came over RPC is never taken on trust: the size is the length of the
+// body, the content type is one the queue knows, and the bounds hold.
+const __QUEUE_CONTENT_TYPES = new Set(["text", "bytes", "json", "v8"]);
+
+const __queueEntryBody = (body) => {
+  if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(
+      body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+    );
+  }
+  throw __queueError("a message body must be an ArrayBuffer or a typed array");
+};
+
+// An entry as the cell keeps it: the body copied, the size read off the copy.
+// `entry.size`, when it is there, must say the same.
+const __queueCheckEntry = (entry) => {
+  if (entry === null || typeof entry !== "object") {
+    throw __queueError("each batch entry needs a body");
+  }
+  const { contentType } = entry;
+  if (typeof contentType !== "string" || !__setHas(__QUEUE_CONTENT_TYPES, contentType)) {
+    throw __queueError(
+      `contentType must be "text", "bytes", "json", or "v8", got ${JSON.stringify(contentType)}`,
+    );
+  }
+  const body = __queueEntryBody(entry.body);
+  const size = body.byteLength;
+  if (size > __queueLimits().maxMessageBytes) {
+    throw __queueError(
+      `a message is at most ${__queueLimits().maxMessageBytes} bytes, got ${size}`,
+    );
+  }
+  if (entry.size !== undefined && entry.size !== size) {
+    throw __queueError(
+      `a message size must equal its body byte length, got ${entry.size} for ${size} bytes`,
+    );
+  }
+  // The consumer decodes a whole batch before its handler runs, so one body
+  // that cannot be decoded would fail every message beside it.
+  if (contentType === "v8" || contentType === "json") {
+    try {
+      if (contentType === "v8") __sc_decode(body);
+      else JSON.parse(new TextDecoder().decode(body));
+    } catch (error) {
+      throw __queueError(`a ${contentType} message body cannot be decoded`, error);
+    }
+  }
+  return { body, contentType, size };
 };
 
 // A lease-scoped read must seek, not walk the backlog. The plan is the only
@@ -8402,8 +8853,28 @@ class __QueueCell {
     }
   }
 
-  __queueSend({ entries }) {
-    const bytes = entries.reduce((total, entry) => total + entry.size, 0);
+  __queueSend({ entries: sent }) {
+    if (!Array.isArray(sent) || sent.length === 0) {
+      throw __queueError("sendBatch() needs at least one message");
+    }
+    if (sent.length > __queueLimits().maxBatchMessages) {
+      throw __queueError(
+        `a batch has at most ${__queueLimits().maxBatchMessages} messages`,
+      );
+    }
+    const entries = [];
+    let bytes = 0;
+    for (let i = 0; i < sent.length; i++) {
+      const entry = __queueCheckEntry(sent[i]);
+      entry.delaySeconds = __queueDelay(sent[i].delaySeconds, 0);
+      bytes += entry.size;
+      __append(entries, entry);
+    }
+    if (bytes > __queueLimits().maxBatchBytes) {
+      throw __queueError(
+        `a batch is at most ${__queueLimits().maxBatchBytes} bytes, got ${bytes}`,
+      );
+    }
     return new Promise((resolve, reject) => {
       let group = this._producerGroup;
       if (group !== null &&
@@ -8707,16 +9178,37 @@ class __QueueCell {
         transfers.length > __queueLimits().maxBatchMessages) {
       throw __queueError("a Queue transfer batch has an invalid size");
     }
-    for (const transfer of transfers) {
-      if (transfer.deadLetterSource !== null &&
-          typeof transfer.deadLetterSource !== "string") {
+    // The transfer arrives over the stub's RPC, like a send, so what it says
+    // about an entry is checked against the entry: the body is copied and the
+    // size is its length, as in `__queueSend`.
+    const checked = [];
+    for (let i = 0; i < transfers.length; i++) {
+      const transfer = transfers[i];
+      if (transfer === null || typeof transfer !== "object") {
+        throw __queueError("a Queue transfer is malformed");
+      }
+      const { transferId, entry, deadLetterSource } = transfer;
+      if (typeof transferId !== "string" || transferId.length === 0) {
+        throw __queueError("a Queue transfer has an invalid identity");
+      }
+      if (deadLetterSource !== null && typeof deadLetterSource !== "string") {
         throw __queueError("a Queue transfer has an invalid dead-letter source");
       }
+      if (entry === null || typeof entry !== "object" ||
+          typeof entry.id !== "string" || entry.id.length === 0) {
+        throw __queueError("a Queue transfer has an invalid entry");
+      }
+      __append(checked, {
+        transferId,
+        deadLetterSource,
+        entry: { id: entry.id, ...__queueCheckEntry(entry) },
+      });
     }
     const now = Date.now();
     const sql = this._open();
     this.ctx.storage.transactionSync(() => {
-      for (const { transferId, entry, deadLetterSource } of transfers) {
+      for (let i = 0; i < checked.length; i++) {
+        const { transferId, entry, deadLetterSource } = checked[i];
         const accepted = sql.exec(
           `SELECT message_id, dead_letter_source
              FROM ${__QUEUE_TRANSFER_RECEIPTS}
@@ -12135,8 +12627,14 @@ __celld.__parseFormData = (bytes, contentType) => {
       },
     );
   };
+  const __FORM_DATA_NOT_STORED =
+    'Could not serialize object of type "FormData". This type does not support serialization.';
   globalThis.FormData = class FormData {
-    constructor() { this._entries = []; }
+    constructor() {
+      this._entries = [];
+      // On the form itself, so one whose prototype was taken away is refused too.
+      __host_type(this, __FORM_DATA_NOT_STORED, true);
+    }
     append(name, value, filename) {
       this._entries.push(
         [String(name), __formDataValue(value, filename)]);
@@ -12703,7 +13201,6 @@ if (!globalThis.scheduler)
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
   };
 if (!globalThis.structuredClone) {
-  const hostBrand = Symbol("Cells.structuredCloneHost");
   const deserializers = {
     Blob: (data) => new Blob([data.bytes], { type: data.mimeType }),
     File: (data) => new File([data.bytes], data.name, {
@@ -12719,34 +13216,32 @@ if (!globalThis.structuredClone) {
       return exception;
     },
   };
-  const defineHostType = (prototype, serialize) => {
-    if (!Object.prototype.hasOwnProperty.call(prototype, hostBrand))
-      Object.defineProperty(prototype, hostBrand, { value: serialize });
-  };
-  const defineUnsupportedType = (constructor) => {
-    if (typeof constructor === "function")
-      defineHostType(constructor.prototype, null);
-  };
-
-  defineHostType(Blob.prototype, function() {
+  // How each class that `structuredClone` knows is written, marked on its
+  // prototype where no script can reach it: a function that returns what to
+  // write, or `null` for a class that cannot be cloned. `CryptoKey` and
+  // `MessagePort` are marked where they are defined, later in the bootstrap.
+  __clone_host(Blob.prototype, function() {
     return {
       type: "Blob", bytes: this._bytes,
       mimeType: this.type,
     };
   });
-  defineHostType(File.prototype, function() {
+  __clone_host(File.prototype, function() {
     return {
       type: "File", bytes: this._bytes,
       mimeType: this.type, name: this.name,
       lastModified: this.lastModified,
     };
   });
-  defineHostType(DOMException.prototype, function() {
+  __clone_host(DOMException.prototype, function() {
     return {
       type: "DOMException", message: this.message,
       name: this.name, stack: this.stack,
     };
   });
+  for (const constructor of [
+    URL, URLSearchParams, Headers, FormData, Request, Response,
+  ]) __clone_host(constructor.prototype, null);
 
   globalThis.structuredClone = function(value, options) {
     if (arguments.length < 1)
@@ -12770,26 +13265,9 @@ if (!globalThis.structuredClone) {
       seen.add(item);
     }
 
-    // Crypto loads after this harness, and MessagePort is also installed by a
-    // later bootstrap script. Register every late type before V8 traverses the
-    // graph. The delegate then sees host objects at any depth without a second
-    // JavaScript traversal, which follows Deno's structured-clone design.
-    // A key is never cloned: a copy would be a second handle to the same
-    // material. Workerd words the refusal the same way.
-    if (typeof CryptoKey === "function")
-      defineHostType(CryptoKey.prototype, function() {
-        throw new DOMException(
-          'Could not serialize object of type "CryptoKey". This type does ' +
-            "not support serialization.", "DataCloneError");
-      });
-    for (const constructor of [
-      URL, URLSearchParams, Headers, FormData, Request, Response,
-      typeof MessagePort === "function" ? MessagePort : undefined,
-    ]) defineUnsupportedType(constructor);
-
     let result;
     try {
-      result = __structured_clone(value, hostBrand, deserializers);
+      result = __structured_clone(value, deserializers);
     } catch (error) {
       if (error instanceof TypeError)
         throw new DOMException(error.message, "DataCloneError");
@@ -12801,6 +13279,37 @@ if (!globalThis.structuredClone) {
     for (const item of transfer) item.transfer();
     return result;
   };
+}
+// What the serializer behind storage, queue `v8` bodies and RPC does with an
+// object the runtime owns. Its state is not in the object's own properties, so
+// writing the object out would store an empty one, or fail on a function it
+// holds, with the text of that function. It is refused instead, with workerd's
+// words, and nothing is written. A class is marked on its prototype, out of
+// reach of a script, before any script runs; `CryptoKey` is marked where it is
+// defined.
+{
+  const unsupported = (name) =>
+    `Could not serialize object of type "${name}". This type does not support serialization.`;
+  __celld.__primDOMException = DOMException;
+  const marks = [
+    [Request, unsupported("Request")],
+    [Response, unsupported("Response")],
+    [Headers, unsupported("Headers")],
+    [FormData, unsupported("FormData")],
+    [Blob, unsupported("Blob")],
+    [File, unsupported("File")],
+    [URL, unsupported("URL")],
+    [URLSearchParams, unsupported("URLSearchParams")],
+    [Event, unsupported("Event")],
+    [TextDecoder, unsupported("TextDecoder")],
+    [TextEncoder, unsupported("TextEncoder")],
+    [AbortController, unsupported("AbortController")],
+    [AbortSignal, "AbortSignal serialization is not enabled."],
+    [ReadableStream, "ReadableStream can only be serialized for RPC."],
+    [WritableStream, "WritableStream can only be serialized for RPC."],
+    [TransformStream, unsupported("TransformStream")],
+  ];
+  for (let i = 0; i < marks.length; i++) __host_type(marks[i][0].prototype, marks[i][1]);
 }
 // Web Crypto is installed after the rest of the harness so it can use
 // DOMException, structuredClone, and Buffer.

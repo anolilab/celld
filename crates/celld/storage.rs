@@ -322,7 +322,7 @@ pub(crate) fn instance_token(root: &str) -> Option<u64> {
 
 /// The heap memory one cell can hold in cached SQL statements. The budget
 /// counts the bytes SQLite reports for each compiled program, and
-/// `finish_open()` disables lookaside on every connection, so a reported byte
+/// every opener disables lookaside on its fresh connection, so a reported byte
 /// is a real heap byte and the budget bounds the cache.
 const SQL_STATEMENT_CACHE_MAX_SIZE: usize = 128 * 1024;
 
@@ -1170,6 +1170,7 @@ pub(crate) fn open_at_epoch(
         )?,
         None => Connection::open(path)?,
     };
+    disable_lookaside(&connection)?;
     finish_open(
         scope,
         connection,
@@ -1184,25 +1185,25 @@ pub(crate) fn open_at_epoch(
     )
 }
 
-fn finish_open(
-    scope: &str,
-    mut c: Connection,
-    epoch: u64,
-    replicated_wake: bool,
-    sqlite_vec: bool,
-    backing: StorageBacking,
-) -> anyhow::Result<()> {
-    // SQLite's default lookaside arena reserves 48 KiB for every connection.
-    // A worker keeps one connection for every resident cell, so the arenas
-    // consume 48 MiB per 1,024 cells even when the application does no SQL.
-    // General allocations preserve the same behavior and measured hot-read
-    // throughput stays within 2%, so density is more valuable than the arena.
-    //
-    // SAFETY: `c` owns a live connection, and no SQLite operation has run on
-    // it yet. SQLite can replace lookaside only while no slot is in use.
+/// Switch off a fresh connection's lookaside arena. Every opener calls this
+/// before its connection runs a statement; `finish_open` relies on it.
+///
+/// SQLite's default lookaside arena reserves 48 KiB for every connection. A
+/// worker keeps one connection for every resident cell, so the arenas
+/// consume 48 MiB per 1,024 cells even when the application does no SQL.
+/// General allocations preserve the same behavior and measured hot-read
+/// throughput stays within 2%, so density is more valuable than the arena.
+///
+/// SQLite replaces lookaside only while no slot is in use. A connection that
+/// has run a statement can hold slots, and another connection's DDL on the
+/// same file can strand them, so the same call made after the first
+/// statement can fail with `SQLITE_BUSY`.
+fn disable_lookaside(connection: &Connection) -> anyhow::Result<()> {
+    // SAFETY: `connection` owns a live connection, and the caller passes it
+    // before any SQLite operation ran on it, so no lookaside slot is in use.
     let result = unsafe {
         rusqlite::ffi::sqlite3_db_config(
-            c.handle(),
+            connection.handle(),
             rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
             std::ptr::null_mut::<std::ffi::c_void>(),
             0,
@@ -1213,6 +1214,19 @@ fn finish_open(
         result == rusqlite::ffi::SQLITE_OK,
         "failed to disable SQLite lookaside"
     );
+    Ok(())
+}
+
+fn finish_open(
+    scope: &str,
+    mut c: Connection,
+    epoch: u64,
+    replicated_wake: bool,
+    sqlite_vec: bool,
+    backing: StorageBacking,
+) -> anyhow::Result<()> {
+    // Lookaside is already off: every opener ran `disable_lookaside` on the
+    // fresh connection before its first statement.
     if sqlite_vec {
         register_vec0_extension(&c)?;
     }
@@ -1590,6 +1604,7 @@ pub(crate) fn open_embedded(
     facet_path.push(name.to_string());
     let stream = crate::engine_api::facet_cell(&parent.root_scope, &facet_path);
     let connection = Connection::open(path)?;
+    disable_lookaside(&connection)?;
     // The cap and the statement bound go on in `finish_open`, after these
     // opening writes, as for a root cell: opening never fails because the cap
     // was lowered below the file.
@@ -5026,6 +5041,62 @@ mod recycle_tests {
             vec![instance_token(root).unwrap()],
             "the root cell was not reported once"
         );
+        close(facet);
+        close(root);
+    }
+
+    /// How many allocations of the cell's connection lookaside served. SQLite
+    /// counts a hit only while the arena exists, so any hit means a statement
+    /// ran before the arena was switched off.
+    fn lookaside_hits(scope: &str) -> i32 {
+        dbs(|databases| {
+            let databases = databases.borrow();
+            let (mut current, mut high) = (0, 0);
+            // SAFETY: the connection is open and owned by the registry.
+            let result = unsafe {
+                rusqlite::ffi::sqlite3_db_status(
+                    databases[scope].connection.handle(),
+                    rusqlite::ffi::SQLITE_DBSTATUS_LOOKASIDE_HIT,
+                    &mut current,
+                    &mut high,
+                    0,
+                )
+            };
+            assert_eq!(result, rusqlite::ffi::SQLITE_OK);
+            high
+        })
+    }
+
+    /// A connection that ran a statement before its arena was switched off can
+    /// hold slots another connection's DDL strands, and the switch then fails.
+    /// So a root cell and a facet have no arena from their first statement.
+    #[test]
+    fn a_connection_has_no_lookaside_from_its_first_statement() {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let _ = reports();
+        let dir = tempfile::tempdir().unwrap();
+        let root = "lookaside-root";
+        let root_path = open_in(&dir, "root.sqlite", root);
+        assert_eq!(lookaside_hits(root), 0, "a root cell used lookaside");
+        let parent = StorageIdentity {
+            root_path,
+            root_scope: root.to_string(),
+            facet_path: Vec::new(),
+            epoch: 1,
+            root_position: 0,
+            root_observed: None,
+        };
+        let facet = "Child:00ab00ab";
+        open_embedded(
+            facet,
+            &parent,
+            "child",
+            &dir.path().join("facet.sqlite"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(lookaside_hits(facet), 0, "a facet used lookaside");
         close(facet);
         close(root);
     }

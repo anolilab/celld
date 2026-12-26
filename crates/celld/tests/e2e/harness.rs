@@ -911,6 +911,10 @@ fn try_spawn(
         .env_remove("CELLD_SECRETS_KEY_FILE")
         .env_remove("CELLD_SECRETS_KEY_PREVIOUS")
         .env_remove("CELLD_SECRETS_KEY_PREVIOUS_FILE")
+        // A node under test stays dumpable, so a crash leaves a core dump for
+        // `coredumpctl` and a debugger can attach; a test of the default says
+        // `0` in `env`.
+        .env("CELLD_ALLOW_CORE_DUMPS", "1")
         .envs(
             env.iter()
                 .filter(|(k, _)| k != "CELLD_OPERATOR_TOKEN")

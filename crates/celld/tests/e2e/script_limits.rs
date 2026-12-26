@@ -484,3 +484,28 @@ async fn a_neighbour_of_an_object_that_overran_twice_goes_on_without_waiting() {
         );
     }
 }
+
+/// A heap that is full of garbage when V8 asks for room, and is not stopped,
+/// is collected before anything is reset: the isolate and the objects in it go on.
+#[tokio::test]
+async fn an_isolate_whose_garbage_a_collection_frees_is_not_reset() {
+    let server = start(SMALL_HEAP).await;
+    assert_eq!(server.get_text("/do/n/put?v=kept").await, "stored");
+    let n = std::env::var("GARBAGE_N").unwrap_or_else(|_| "1100000".into());
+    let (status, body) = ask(&server, &format!("/do/a/garbage?n={n}")).await;
+    assert_eq!((status, body.as_str()), (200, "RangeError"));
+    // The next turn finds the flag the request set and the garbage still there.
+    assert_eq!(server.get_text("/do/n/get").await, "kept");
+    assert_eq!(server.get_text("/do/a/garbage?n=10").await, "RangeError");
+    let log = server.log_text();
+    assert!(
+        log.contains("isolate_heap_recovered"),
+        "the callback never fired, so this tests nothing:\n{}",
+        tail(&log)
+    );
+    assert!(
+        !log.contains("isolate_reset"),
+        "the isolate was reset:\n{}",
+        tail(&log)
+    );
+}

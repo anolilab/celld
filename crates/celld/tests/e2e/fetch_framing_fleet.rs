@@ -171,6 +171,32 @@ async fn a_false_length_on_a_call_to_a_peer_does_not_change_the_next_call() {
                     );
                     assert_eq!(plain["method"], "POST", "{plain}");
                 }
+                // A body passed on to the object keeps its own length whatever
+                // the script says of it, whether the object is here or on the
+                // other node.
+                for (size, chunked) in [(10, true), (5 << 20, false)] {
+                    for query in ["", "&header=3", "&header=9000000"] {
+                        let body = vec![b'q'; size];
+                        let request =
+                            client.post(format!("{}/stream?name={name}{query}", node.public));
+                        let request = if chunked {
+                            request.body(reqwest::Body::wrap_stream(futures_util::stream::iter([
+                                Ok::<_, std::io::Error>(body),
+                            ])))
+                        } else {
+                            request.body(body)
+                        };
+                        let answer: Value = request.send().await.unwrap().json().await.unwrap();
+                        assert_eq!(
+                            answer["body"].as_str().map(str::len),
+                            Some(size),
+                            "{name} through {} {size} bytes{query}: {answer}",
+                            node.public
+                        );
+                        let plain = node.call(&client, name, "plain").await;
+                        assert_eq!(plain["body"], "whole", "after {query}: {plain}");
+                    }
+                }
             }
         }
     })
