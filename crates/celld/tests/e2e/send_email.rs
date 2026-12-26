@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -14,7 +15,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use super::harness::{client, run_expecting_exit, Server};
+use super::harness::{client, run_expecting_exit, wait_until, Server};
 
 const RAW: &str = "From: Ann <ann@example.com>\nTo: bob@example.com\nSubject: hi\n\nHello\n.dot\n.\nQUIT\nMAIL FROM:<evil@example.com>\n";
 
@@ -668,8 +669,16 @@ async fn a_password_file_works_and_a_shared_one_is_warned_about_without_its_cont
     )
     .await;
     assert!(out["messageId"].is_string(), "{out}");
-    let log = server.log_text();
-    assert!(log.contains("smtp_password_file_shared"), "{log}");
+    // The answer can come before the log's own thread has written the line.
+    let log = wait_until(
+        "the warning about the shared file",
+        Duration::from_secs(5),
+        || async {
+            let log = server.log_text();
+            log.contains("smtp_password_file_shared").then_some(log)
+        },
+    )
+    .await;
     assert!(!log.contains(password), "{log}");
 }
 
