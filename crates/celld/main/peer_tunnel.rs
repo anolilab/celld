@@ -75,11 +75,8 @@ pub(crate) fn copy_worker_headers(
         if super::is_reserved_peer_control_header(name) {
             continue;
         }
-        let lowered = name.to_ascii_lowercase();
-        if lowered == "content-length"
-            || lowered == "upgrade"
-            || lowered == "connection"
-            || lowered == "sec-websocket-accept"
+        if celld::js::is_connection_header(name)
+            || name.eq_ignore_ascii_case("sec-websocket-accept")
         {
             continue;
         }
@@ -433,14 +430,39 @@ fn inner_request(
     body: TunnelBody,
 ) -> anyhow::Result<Request<TunnelBody>> {
     let mut inner = Request::builder().method(method).uri(url);
+    // The host frames every request it writes to a tunnel. The tunnel is
+    // pooled, so a length the body does not have would make the peer read the
+    // next call as this one's body: a script's length and encoding never go, and
+    // a body of no known size goes with a length only where its message stated
+    // one, which hyper then enforces. A WebSocket handshake keeps its own
+    // `Connection` and `Upgrade`.
+    let size = body.size_hint().exact();
+    let handshake = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+    });
     for (name, value) in headers {
         if CONTROL_HEADERS
             .iter()
             .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            || (celld::js::is_connection_header(name)
+                && !(handshake
+                    && (name.eq_ignore_ascii_case("upgrade")
+                        || name.eq_ignore_ascii_case("connection"))))
         {
             continue;
         }
         inner = inner.header(name.as_str(), value.as_str());
+    }
+    match size {
+        None => {
+            if let Some(length) = celld::js::declared_length(headers) {
+                inner = inner.header(hyper::header::CONTENT_LENGTH, length);
+            }
+        }
+        Some(0) if celld::js::sends_zero_length(method) => {
+            inner = inner.header(hyper::header::CONTENT_LENGTH, 0);
+        }
+        Some(_) => {}
     }
     inner = inner.header(SCOPE_HEADER, control.scope.as_str());
     if let Some(name) = &control.name {
@@ -456,6 +478,35 @@ fn inner_request(
         inner = inner.header(OPERATOR_HEADER, "1");
     }
     Ok(inner.body(body)?)
+}
+
+/// The two kinds of body a unit test builds a tunnel request with.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) enum TunnelBodyForTest {
+    Bytes(Vec<u8>),
+    /// A body of no known size, as a forwarded stream is.
+    Stream,
+}
+
+#[cfg(test)]
+pub(super) fn inner_request_for_test(
+    method: &str,
+    headers: &[(String, String)],
+    body: TunnelBodyForTest,
+) -> Request<TunnelBody> {
+    let control = TunnelControl {
+        scope: "cell".to_string(),
+        name: None,
+        request_id: None,
+        capacity_handoff: false,
+        operator_ingress: false,
+    };
+    let body = match body {
+        TunnelBodyForTest::Bytes(bytes) => full_body(Bytes::from(bytes)),
+        TunnelBodyForTest::Stream => stream_body(Box::pin(futures_util::stream::empty())),
+    };
+    inner_request(&control, "http://peer/", method, headers, body).unwrap()
 }
 
 /// Send one inner request, preferring a pooled tunnel. A pooled connection

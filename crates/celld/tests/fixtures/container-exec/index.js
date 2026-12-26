@@ -52,6 +52,18 @@ export class Runner extends DurableObject {
           const hung = new Promise((resolve) => setTimeout(() => resolve("hung"), 2500));
           return await Promise.race([monitored, hung]);
         });
+      // A request to a port of the container keeps the authority the Worker gave.
+      case "/port-fetch":
+        return run(async () => {
+          container.start();
+          await (await container.exec(["hello"])).output();
+          const port = container.getTcpPort(Number(url.searchParams.get("port")));
+          const response = await port.fetch("http://virtual-host.test/hello", {
+            method: "POST",
+            body: "payload",
+          });
+          return await response.text();
+        });
       // A destroy() the engine refuses.
       case "/destroy-refused":
         return run(async () => {
