@@ -88,6 +88,7 @@ mod e2e {
     pub mod telemetry_http;
     pub mod timer_lifecycle;
     pub mod transaction_overlap;
+    pub mod transaction_resume;
     pub mod transform_backpressure;
     pub mod version;
     pub mod version_metadata;
