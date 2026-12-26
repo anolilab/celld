@@ -3812,8 +3812,7 @@ const __stateStorage = new WeakMap();
 // op is called directly with plain values, because no application code may run
 // while that holds.
 const __rollBackCell = (state) => {
-  const cell = __weakGet(__stateCells, state)?.cell;
-  if (cell === undefined) throw new Error("this object has no storage to end");
+  const cell = __weakGet(__stateCells, state)?.cell ?? state._scope;
   __cell_delegate(cell, true);
   try {
     __storage_transaction_control(cell, "rollback", false, "");
@@ -3854,8 +3853,7 @@ __celld.__transactionWaits = (scope) => {
 // whose puts they are, because the event that drives a reset can be another
 // cell's.
 const __cancelPutsOfCell = (state) => {
-  const cell = __weakGet(__stateCells, state)?.cell;
-  if (cell === undefined) throw new Error("this object has no storage to end");
+  const cell = __weakGet(__stateCells, state)?.cell ?? state._scope;
   __cell_delegate(cell, true);
   try {
     __storage_cancel_pending_puts(cell);
