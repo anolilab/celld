@@ -20,7 +20,7 @@ use anyhow::{anyhow, Context as _, Result};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
@@ -2669,7 +2669,7 @@ impl WorkerIsolate {
             backoff.drained();
         }
         if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
-            reset_isolate(&self.runtime_state, &state, None);
+            reset_isolate(&self.runtime_state, &state, None, ResetReason::Heap);
         }
         if state.reset.load(Ordering::Relaxed) {
             return Some(refusal_error(&state));
@@ -2687,7 +2687,7 @@ impl WorkerIsolate {
             }
             locker.low_memory_notification();
             if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                reset_isolate(&self.runtime_state, &state, None);
+                reset_isolate(&self.runtime_state, &state, None, ResetReason::Heap);
                 return Some(refusal_error(&state));
             }
         }
@@ -2708,7 +2708,7 @@ impl WorkerIsolate {
     fn script_refusal(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
         let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
         if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
-            reset_isolate(&self.runtime_state, &state, None);
+            reset_isolate(&self.runtime_state, &state, None, ResetReason::Heap);
         }
         state
             .reset
@@ -2805,6 +2805,49 @@ struct HeapLimitState {
     /// Durable Objects were open in the isolate when it was reset, so what
     /// the events it ended are told is the objects' text.
     hosted_cells: AtomicBool,
+    /// Why the isolate was reset, as a [`ResetReason`], so that the events it
+    /// ends are told that and not the heap's text.
+    reason: AtomicU8,
+}
+
+/// Why an isolate was reset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetReason {
+    /// The heap reached its limit.
+    Heap,
+    /// An event was stopped for its CPU limit inside the microtask loop.
+    Cpu,
+    /// The cleanup after a stop was cut off by its budget.
+    Cleanup,
+}
+
+impl ResetReason {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Cpu,
+            2 => Self::Cleanup,
+            _ => Self::Heap,
+        }
+    }
+
+    /// Where V8 dropped its queue of promise jobs: nobody can say whose
+    /// continuations were in it, so the isolate is given up.
+    fn dropped_queue(self) -> bool {
+        self != Self::Heap
+    }
+
+    /// What the events of the isolate are told, for Durable Objects or for
+    /// Workers.
+    fn text(self, hosted: bool) -> &'static str {
+        match (self, hosted) {
+            (Self::Heap, true) => OBJECT_RESET_ERROR,
+            (Self::Heap, false) => HEAP_LIMIT_ERROR,
+            (Self::Cpu, true) => "Durable Object's isolate was reset: an event exceeded its CPU limit, and the work that waited in the isolate was lost",
+            (Self::Cpu, false) => "Worker's isolate was reset: an event exceeded its CPU limit, and the work that waited in the isolate was lost",
+            (Self::Cleanup, true) => "Durable Object's isolate was reset: the cleanup after the stop of an event ran code for too long, and the work that waited in the isolate was lost",
+            (Self::Cleanup, false) => "Worker's isolate was reset: the cleanup after the stop of an event ran code for too long, and the work that waited in the isolate was lost",
+        }
+    }
 }
 
 /// The two things `near_heap_limit` needs to end the script that filled the
@@ -2822,6 +2865,40 @@ fn isolate_is_reset(scope: &v8::Isolate) -> bool {
     scope
         .get_slot::<Arc<HeapLimitState>>()
         .is_some_and(|state| state.reset.load(Ordering::Relaxed))
+}
+
+/// How long the facets of a root wait once one of them has had its isolate reset
+/// twice within that time, as the restart back-off of the root itself.
+const OVERRUN_HOLD: Duration = Duration::from_secs(5);
+
+/// The last reset that a facet of each root caused, and until when the facets of
+/// the root stay closed. The root runs in another isolate and is healthy, so its
+/// own back-off does not keep it from opening the facet in the next one.
+static OVERRUNS: OnceLock<Mutex<HashMap<String, Overrun>>> = OnceLock::new();
+
+/// When a root last had a facet reset, and until when its facets stay closed.
+type Overrun = (Instant, Option<Instant>);
+
+fn overruns() -> std::sync::MutexGuard<'static, HashMap<String, Overrun>> {
+    OVERRUNS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn note_overrun(root: &str) {
+    let now = Instant::now();
+    let mut overruns = overruns();
+    overruns.retain(|_, (last, _)| now.duration_since(*last) < OVERRUN_HOLD);
+    let again = overruns.contains_key(root);
+    overruns.insert(root.to_string(), (now, again.then(|| now + OVERRUN_HOLD)));
+}
+
+fn held_after_overruns(root: &str) -> bool {
+    overruns()
+        .get(root)
+        .and_then(|(_, until)| *until)
+        .is_some_and(|until| Instant::now() < until)
 }
 
 /// The reason a Durable Object was restarted for, until its new instance opens.
@@ -2843,11 +2920,8 @@ fn forget_restart_note(cell: &str) {
 
 /// What a turn that an isolate refuses is told.
 fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
-    anyhow!(if state.hosted_cells.load(Ordering::Relaxed) {
-        OBJECT_RESET_ERROR
-    } else {
-        HEAP_LIMIT_ERROR
-    })
+    anyhow!(ResetReason::from_u8(state.reason.load(Ordering::Relaxed))
+        .text(state.hosted_cells.load(Ordering::Relaxed)))
 }
 
 /// End an event of a reset isolate without entering it: its script runs no
@@ -2963,6 +3037,10 @@ struct TimerWake {
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    /// Whether V8 has begun to run the promise jobs of the turn in progress: a
+    /// termination before that, in synchronous code, leaves the queue as it
+    /// was, and one after it can have dropped it. See [`arm_microtask_probe`].
+    microtasks: AtomicU8,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     /// The bells of answered events waiting on `waitUntil` work, by the id
@@ -3618,6 +3696,7 @@ fn take_execution_termination_in_context(
     let termination = state
         .as_ref()
         .and_then(|state| state.termination.lock().ok()?.take());
+    let dropped_jobs = termination_can_have_dropped_jobs(scope);
     let is_terminating = scope.is_execution_terminating();
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
@@ -3626,7 +3705,39 @@ fn take_execution_termination_in_context(
     let limit = termination
         .as_ref()
         .and_then(|termination| termination.limit);
-    if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+    let heap = scope.get_slot::<Arc<HeapLimitState>>().cloned();
+    let culprit = || match context {
+        Some(context) => context.event_cell(),
+        None => current_context().event_cell(),
+    };
+    if let (Some(state), Some(heap)) = (state.as_deref(), &heap) {
+        if heap.stopped.load(Ordering::Relaxed) {
+            reset_isolate(state, heap, culprit(), ResetReason::Heap);
+        }
+        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
+            if let Some(termination) = termination.as_mut() {
+                termination.error = OBJECT_RESET_ERROR.to_string();
+            }
+        }
+    }
+    // A CPU stop inside the loop of promise jobs drops V8's queue, and with it
+    // the continuations of every event whose promise the stopped turn settled.
+    // Nobody can say whose they were, so the isolate is reset as it is for the
+    // heap: its objects restart with what they committed, and the events in
+    // flight are told at once. A stop in synchronous code left the queue as it
+    // was, and only the stopped event is ended.
+    let isolate_reset = heap
+        .as_ref()
+        .is_some_and(|heap| heap.reset.load(Ordering::Relaxed));
+    if let (Some(state), Some(heap)) = (state.as_deref(), &heap) {
+        if dropped_jobs && !isolate_reset && limit == Some(StopLimit::Cpu) {
+            reset_isolate(state, heap, culprit(), ResetReason::Cpu);
+        }
+    }
+    let isolate_reset = heap
+        .as_ref()
+        .is_some_and(|heap| heap.reset.load(Ordering::Relaxed));
+    if let (Some(state), Some(StopLimit::Cpu), false) = (state.as_deref(), limit, isolate_reset) {
         let error = termination
             .as_ref()
             .map(|termination| termination.error.clone())
@@ -3634,23 +3745,6 @@ fn take_execution_termination_in_context(
         match context {
             Some(context) => end_cell_after_cpu_stop(scope, context, state, &error),
             None => end_cell_after_cpu_stop(scope, &current_context(), state, &error),
-        }
-    }
-    if let (Some(state), Some(heap)) = (
-        state.as_deref(),
-        scope.get_slot::<Arc<HeapLimitState>>().cloned(),
-    ) {
-        if heap.stopped.load(Ordering::Relaxed) {
-            let culprit = match context {
-                Some(context) => context.event_cell(),
-                None => current_context().event_cell(),
-            };
-            reset_isolate(state, &heap, culprit);
-        }
-        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
-            if let Some(termination) = termination.as_mut() {
-                termination.error = OBJECT_RESET_ERROR.to_string();
-            }
         }
     }
     if let Some(termination) = termination {
@@ -3715,6 +3809,14 @@ pub(super) fn within_cleanup_budget<T>(
     call: impl FnOnce(&mut v8::PinScope) -> Option<T>,
 ) -> Option<T> {
     let runtime_state = actor_runtime_state(scope);
+    // An isolate that was stopped for its heap, or reset, runs no script again:
+    // the host's own path takes over.
+    let heap = scope.get_slot::<Arc<HeapLimitState>>().cloned();
+    if heap.as_ref().is_some_and(|heap| {
+        heap.stopped.load(Ordering::Relaxed) || heap.reset.load(Ordering::Relaxed)
+    }) {
+        return None;
+    }
     let watch = CpuWatchdog::start(
         Some(STOP_CLEANUP_BUDGET),
         Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
@@ -3725,20 +3827,32 @@ pub(super) fn within_cleanup_budget<T>(
     let tc = &mut tc.init();
     let answer = call(tc);
     drop(watch);
-    let fired = runtime_state
+    let cut_off = runtime_state
         .termination
         .lock()
         .ok()
         .and_then(|mut termination| termination.take())
-        .is_some();
-    if fired || tc.is_execution_terminating() {
+        .is_some()
+        || tc.is_execution_terminating();
+    if cut_off {
         tc.cancel_terminate_execution();
     }
-    if fired {
-        None
-    } else {
-        answer
+    // The call ran code of the objects, so it can have been ended by more than
+    // its own watch: by the heap, or by an `abort()` of another event. Whatever
+    // ended it, it ended inside the call or the promise jobs that follow it, and
+    // V8 dropped its queue there, so the isolate is reset.
+    if cut_off {
+        if let Some(heap) = &heap {
+            let reason = if heap.stopped.load(Ordering::Relaxed) {
+                ResetReason::Heap
+            } else {
+                ResetReason::Cleanup
+            };
+            reset_isolate(&runtime_state, heap, current_context().event_cell(), reason);
+        }
+        return None;
     }
+    answer
 }
 
 /// Ask the harness a question about the object of `cell`, in the isolate that
@@ -3814,7 +3928,8 @@ fn end_cell_after_cpu_stop(
 }
 
 /// Reset an isolate whose script was stopped for the heap limit, or whose heap
-/// stays over its line: it runs no script again, and what it held is moved.
+/// stays over its line, or in which a termination dropped the queue of promise
+/// jobs: it runs no script again, and what it held is moved.
 ///
 /// The reset is the host's, inside the turn that found the stop, with the
 /// cells installed, because the script's own cleanup (`finally`, the harness's
@@ -3831,10 +3946,12 @@ fn reset_isolate(
     runtime_state: &ActorRuntimeState,
     heap: &HeapLimitState,
     culprit: Option<String>,
+    reason: ResetReason,
 ) {
     if heap.reset.swap(true, Ordering::Relaxed) {
         return;
     }
+    heap.reason.store(reason as u8, Ordering::Relaxed);
     let roots = storage::reset_open_cells();
     end_gates_and_puts(runtime_state);
     heap.hosted_cells
@@ -3843,17 +3960,29 @@ fn reset_isolate(
         event = "isolate_reset",
         limit_bytes = heap.limit,
         cells = roots.len(),
-        "isolate reached its heap limit and was reset: it is replaced and its objects restart"
+        reason = if reason.dropped_queue() {
+            "queue_dropped"
+        } else {
+            "heap"
+        },
+        "isolate was reset: it is replaced and its objects restart"
     );
     if let Some(slot) = crate::pool::current_slot() {
-        slot.condemn("the heap reached its limit");
+        slot.condemn(if reason.dropped_queue() {
+            "a stop dropped the work that waited in it"
+        } else {
+            "the heap reached its limit"
+        });
         slot.replace_loaded_worker();
         slot.reset_events();
     }
     let culprit = culprit.map(|cell| storage::root_of(&cell));
+    if let Some(root) = &culprit {
+        note_overrun(root);
+    }
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
-        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR.to_string());
+        restart_notes().insert(cell.clone(), reason.text(true).to_string());
         crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
@@ -5626,6 +5755,99 @@ fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>
     }
 }
 
+/// No turn is running the script of this isolate, so a termination cannot be
+/// placed.
+const MICROTASKS_NOT_ARMED: u8 = 0;
+/// A turn began, and V8 has not begun to run promise jobs since.
+const MICROTASKS_ARMED: u8 = 1;
+/// V8 began to run promise jobs after the turn began.
+const MICROTASKS_STARTED: u8 = 2;
+
+/// Mark the start of a turn. A promise job that names a function of the host is
+/// queued behind nothing, so it is the first job V8 runs when it runs them; when
+/// it has run, the jobs are being run, and a termination from then on can have
+/// landed inside them. V8 drops the queue of promise jobs when that happens, and
+/// nobody can say whose continuations it held. A termination before the probe
+/// ran fell in synchronous code, and the queue is as it was.
+fn arm_microtask_probe(scope: &mut v8::PinScope, again: bool) {
+    let state = actor_runtime_state(scope);
+    // A turn is armed once: a second install in the same turn (a begin that
+    // goes on into the turn proper) must not take back that the jobs began.
+    if !again && state.microtasks.load(Ordering::Relaxed) != MICROTASKS_NOT_ARMED {
+        return;
+    }
+    debug_assert!(
+        again || asyncrt::spawn_count() == 0,
+        "operations that script started outside a turn were left for the next one"
+    );
+    // The queue is run first. A job that stays in front of the probe would run
+    // the handler before it, and a stop inside that job would be taken for one in
+    // synchronous code. A stop that this very run meets leaves the probe unarmed,
+    // which is taken for one inside the jobs, as it was.
+    let stopped = |scope: &v8::Isolate| {
+        scope.is_execution_terminating()
+            || state
+                .termination
+                .lock()
+                .map_or(true, |termination| termination.is_some())
+    };
+    if stopped(scope) {
+        return;
+    }
+    scope.perform_microtask_checkpoint();
+    // V8 has cleared its own flag once a termination has unwound out of the
+    // jobs; the record the stop left is what tells.
+    if stopped(scope) {
+        return;
+    }
+    // One function for the isolate: a turn queues the same one again.
+    let cached = scope
+        .get_slot::<MicrotaskProbe>()
+        .map(|probe| probe.0.clone());
+    let probe = match cached {
+        Some(probe) => Some(v8::Local::new(scope, &probe)),
+        None => v8::Function::new(scope, microtask_probe_ran).inspect(|function| {
+            scope.set_slot(MicrotaskProbe(v8::Global::new(scope, *function)));
+        }),
+    };
+    let Some(probe) = probe else {
+        // Unarmed, so that a termination is taken for one inside the jobs.
+        state
+            .microtasks
+            .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
+        return;
+    };
+    state.microtasks.store(MICROTASKS_ARMED, Ordering::Relaxed);
+    scope.enqueue_microtask(probe);
+}
+
+/// The function a turn queues to mark the start of the promise jobs, kept in the
+/// isolate so that no turn makes a new one.
+struct MicrotaskProbe(v8::Global<v8::Function>);
+
+fn microtask_probe_ran(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let state = actor_runtime_state(scope);
+    let _ = state.microtasks.compare_exchange(
+        MICROTASKS_ARMED,
+        MICROTASKS_STARTED,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether the termination being handled can have dropped V8's queue of promise
+/// jobs: it did not fall in synchronous code of an armed turn.
+fn termination_can_have_dropped_jobs(scope: &mut v8::PinScope) -> bool {
+    actor_runtime_state(scope)
+        .microtasks
+        .load(Ordering::Relaxed)
+        != MICROTASKS_ARMED
+}
+
 /// Install the current cell event's native context in CPED. V8 restores this
 /// token for each reaction, including a reaction that runs during another
 /// event's microtask checkpoint.
@@ -5633,6 +5855,7 @@ fn install_io_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     context: &Arc<IoContext>,
 ) -> Option<v8::Local<'s, v8::Value>> {
+    arm_microtask_probe(scope, false);
     let Some((id, _)) = context.continuation.as_ref() else {
         return install_tmp_token(scope, context);
     };
@@ -5690,6 +5913,21 @@ fn tmp_token_id(scope: &mut v8::PinScope) -> Option<u64> {
 }
 
 fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    // A turn that ended early, or failed, adopted nothing: what it left in the
+    // thread's queue is handed to the events that started it, not to whichever
+    // turn comes next on the thread.
+    let state = actor_runtime_state(scope);
+    state
+        .microtasks
+        .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
+    hand_over_left_ops(scope, &state);
+    pause_io_context(scope, previous);
+}
+
+/// Leave the event's context between its start and the rest of its first turn.
+/// The operations it started stay where they are, for `finish_turn` to adopt,
+/// and the turn stays armed: it is the same one.
+fn pause_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
     if let Some(previous) = previous {
         scope.set_continuation_preserved_embedder_data(previous);
     }
@@ -6112,6 +6350,11 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        hand_over_left_ops(tc, &inner.runtime_state);
+        inner
+            .runtime_state
+            .microtasks
+            .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
         restore_trace(tc, previous);
         tc.set_continuation_preserved_embedder_data(slot);
         out
@@ -6233,6 +6476,7 @@ impl Worker {
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         retire_input_gate_js_context_within_budget(cs, &entry.context, None);
+        hand_over_left_ops(cs, &inner.runtime_state);
     }
 
     /// One op finished: resume the event, unless another event holds a
@@ -6399,13 +6643,65 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     //    write rather than the turn owner, because the checkpoint can run a
     //    continuation from another event.
     ws_capture_flush_touched(tc, &entry.runtime_state);
-    rehome_orphaned_timers(tc, entry);
-    let ops = adopt(tc, entry);
+    // An operation of an event that has ended is refused here, and V8 runs what
+    // catches the refusal at once: code of the script, so it is on the clock of
+    // the event whose turn runs it, like every other continuation.
+    entry.context.begin_cpu_turn();
+    let ops = {
+        let _cpu_watchdog = cpu_watchdog_for_context(tc, &entry.context);
+        rehome_orphaned_timers(tc, entry);
+        adopt(tc, entry)
+    };
+    let over = finish_cpu_turn(tc, entry).err();
+    if let Some(error) = take_execution_termination_in_context(tc, Some(&entry.context))
+        .or_else(|| over.map(|error| anyhow!(error)))
+    {
+        entry.fail_in_turn(error);
+        entry.background = None;
+        entry.abandon();
+        return Vec::new();
+    }
     // 7. **close the request's sockets** — see above.
     if entry.retired() {
         entry.context.close_sockets();
     }
     ops
+}
+
+/// Hand every op that a call outside an event's turn left on this thread to the
+/// event that started it. The queue is the thread's, not the isolate's: what
+/// stays in it is taken by the next turn on the thread, of any isolate, which
+/// does not know the event, and the promise never settles. A release and the
+/// retirement of an event settle promises that code of other events waits for,
+/// so that code can start ops in them.
+fn hand_over_left_ops(scope: &mut v8::PinScope, runtime_state: &Arc<ActorRuntimeState>) {
+    let spawns = asyncrt::drain_spawns();
+    if spawns.is_empty() || isolate_is_reset(scope) {
+        return;
+    }
+    let mut refused = Vec::new();
+    for (id, future, lifetime, owner) in spawns {
+        let delivered = owner
+            .and_then(|owner| runtime_state.io_context(owner))
+            .is_some_and(|context| context.hand_op(id, future, lifetime));
+        if delivered {
+            continue;
+        }
+        if lifetime.dropped_with_event() {
+            runtime_state.hand_back_rehomed_timer_ops(std::iter::once(id));
+            runtime_state.promises.lock().unwrap().remove(&id);
+        } else {
+            refused.push(id);
+        }
+    }
+    if !refused.is_empty() {
+        within_cleanup_budget(scope, |scope| {
+            for id in refused {
+                resolve_res(scope, id, Err(ENDED_EVENT_OP.to_string()));
+            }
+            Some(())
+        });
+    }
 }
 
 /// An op the JS enqueued, and the id whose promise it resolves.
@@ -7336,7 +7632,7 @@ fn start_cell_event<'s>(
                 answer_stream: None,
                 upgrade_requested: false,
             };
-            restore_io_context(tc, previous_io_context);
+            pause_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -8125,6 +8421,9 @@ impl Worker {
         );
         let params = v8::CreateParams::default()
             .heap_limits(0, heap_limit)
+            // A blocking `Atomics.wait` would hold the isolate and spend no CPU,
+            // so the CPU limit would not end it. workerd refuses it too.
+            .allow_atomics_wait(false)
             .array_buffer_allocator(array_buffer_budget::allocator(&backing_stores).make_shared());
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
@@ -8142,6 +8441,7 @@ impl Worker {
             stopped: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             hosted_cells: AtomicBool::new(false),
+            reason: AtomicU8::new(0),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -8479,7 +8779,10 @@ impl Worker {
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
+        let tc = &mut tc.init();
+        let adopted = adopt_cell(tc, cell, storage, compat);
+        hand_over_left_ops(tc, &self.runtime_state);
+        let alarm = adopted?;
         // The source identity belongs to this installed SQLite turn. Reading
         // it from the pool after this guard drops reaches no cell connection.
         Ok(observe_alarm(cell, alarm))
@@ -8710,6 +9013,7 @@ impl Worker {
                 outcome = outcome.and(Err(error));
             }
         }
+        hand_over_left_ops(tc, &self.runtime_state);
         (closed, outcome)
     }
 
@@ -8802,6 +9106,11 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        hand_over_left_ops(tc, &inner.runtime_state);
+        inner
+            .runtime_state
+            .microtasks
+            .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
         restore_trace(tc, previous);
         out
     }
@@ -10725,6 +11034,12 @@ struct PendingFacet {
 
 impl PendingFacet {
     fn begin(root: &str, epoch: u64) -> Result<Self, String> {
+        if held_after_overruns(root) {
+            return Err(
+                "the Durable Object facet exceeded its limits again and waits before it runs"
+                    .to_string(),
+            );
+        }
         let key = (root.to_string(), epoch);
         let mut roots = root_facets();
         let entry = roots.entry(key.clone()).or_default();
@@ -13821,6 +14136,8 @@ mod ai_ops;
 mod array_buffer_budget;
 #[cfg(test)]
 mod event_settlement_tests;
+#[cfg(test)]
+mod microtask_queue_tests;
 pub(crate) mod r2_ops;
 mod storage_ops;
 mod transaction_hold;

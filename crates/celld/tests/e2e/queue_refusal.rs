@@ -22,6 +22,9 @@ const TOKEN: &str = "queue-refusal-token";
 /// The isolate budget. `/fill` keeps 60 MiB of it, which leaves 4 MiB for
 /// everything else: one 120,000-byte message fits and a batch of 40 does not.
 const ENV: &[(&str, &str)] = &[
+    // Forty messages of 120 KB are proven in seconds by a debug build on an idle
+    // machine, and the default limit is 10 s.
+    ("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "120"),
     ("CELLD_MAX_STATELESS_ISOLATES", "1"),
     ("CELLD_V8_HEAP_LIMIT_MB", "64"),
     ("CELLD_V8_EXTERNAL_LIMIT_MB", "64"),

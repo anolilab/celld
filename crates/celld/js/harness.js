@@ -1322,8 +1322,16 @@ const __followRedirects = async (
     }
     // Workerd strips only Authorization when a redirect changes origin; the
     // other headers of the request travel to the Location unchanged.
-    if (new URL(url).origin !== new URL(nextUrl).origin)
+    if (new URL(url).origin !== new URL(nextUrl).origin) {
       headers.delete("authorization");
+      // CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS, the operator's stricter choice.
+      // A binding's target gets the hop, but it can pass the request on to the
+      // host its URL names, so this holds for a binding too.
+      if (__cell.stripRedirectCredentials) {
+        headers.delete("cookie");
+        headers.delete("proxy-authorization");
+      }
+    }
     const init = { method, headers, redirect: "manual" };
     if (body !== undefined) init.body = body;
     if (state.signal !== null) init.signal = state.signal;
@@ -1577,6 +1585,10 @@ const __r2Reject = (bucket, method, detail) => {
       (detail ? `: ${detail}` : ""),
   );
 };
+// R2's own error shape: `<method>: <text> (<code>)`. A Worker matches the code
+// and the text, so an error R2 defines is rendered as R2 words it.
+const __r2Failure = (method, text, code) =>
+  new Error(`${method}: ${text} (${code})`);
 // R2's key rules, checked here so a key the real thing refuses is refused
 // here too rather than quietly written.
 const __r2Key = (binding, method, key) => {
@@ -1588,6 +1600,43 @@ const __r2Key = (binding, method, key) => {
     );
   }
   return text;
+};
+// The options of `list()`, converted as workerd's JSG converts a dictionary: an
+// absent or null argument is the empty one, an object is the dictionary its own
+// properties spell, and any other argument is refused.
+const __r2ListOptions = (value) => {
+  if (value === undefined || value === null) return {};
+  const kind = typeof value;
+  if (kind === "object" || kind === "function") return value;
+  throw new TypeError(
+    "Failed to execute 'list' on 'R2Bucket': parameter 1 is not of type " +
+      "'ListOptions'.");
+};
+const __r2ListFieldType = (field, type) =>
+  new TypeError(
+    `Incorrect type for the '${field}' field on 'ListOptions': the provided ` +
+      `value is not of type '${type}'.`);
+// A string field of the options: another type is refused, and a missing one
+// leaves the default.
+const __r2ListString = (options, field, absent) => {
+  const value = options[field];
+  if (value === undefined) return absent;
+  if (typeof value !== "string") throw __r2ListFieldType(field, "string");
+  return value;
+};
+// One numeric field, converted as JSG converts an `int`: a non-finite value is
+// 0, a finite one outside int32 is refused, and a fraction truncates.
+const __r2Int32 = (value) => {
+  if (typeof value === "bigint")
+    throw new TypeError("Cannot convert a BigInt value to a number");
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  if (number < -2147483648 || number > 2147483647) {
+    throw new TypeError(
+      "Value out of range. Must be between -2147483648 and 2147483647 " +
+        "(inclusive).");
+  }
+  return Math.trunc(number);
 };
 const __r2Hex = (value) => {
   if (typeof value === "string") return value.trim().toLowerCase();
@@ -1790,8 +1839,21 @@ const __r2WriteOptions = (binding, method, options) => {
     );
   }
   const custom = {};
+  let customBytes = 0;
+  const encoder = new TextEncoder();
   for (const [name, value] of Object.entries(o.customMetadata ?? {})) {
     custom[name] = String(value);
+    customBytes += encoder.encode(name).length +
+      encoder.encode(custom[name]).length;
+  }
+  // R2 caps the user metadata headers at 8 KiB of names and values; past the
+  // cap a bucket refuses the write.
+  if (customBytes > 8192) {
+    throw __r2Failure(
+      method,
+      "Your metadata headers exceed the maximum allowed metadata size.",
+      10012,
+    );
   }
   const verify = {};
   for (const name of ["md5", "sha1", "sha256", "sha384", "sha512"]) {
@@ -1945,23 +2007,33 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
     if (list.length) await __r2_delete(bucketName, JSON.stringify(list));
   },
   async list(options) {
-    const o = options ?? {};
-    const include = Array.isArray(o.include) ? o.include : [];
+    const o = __r2ListOptions(options);
+    // `limit` is an int: a non-finite value is 0, a fraction truncates, and
+    // R2's MaxKeys rule refuses a bound that converts to zero or is over 1000.
+    // Only -1 is R2's "use the default page" sentinel, and an absent limit is
+    // that same page.
+    let limit = 0;
+    if (o.limit !== undefined) {
+      const requested = __r2Int32(o.limit);
+      if (requested === 0 || requested > 1000 || requested < -1) {
+        throw __r2Failure(
+          "list", "MaxKeys params must be positive integer <= 1000.", 10022);
+      }
+      limit = requested > 0 ? requested : 0;
+    }
+    const include = o.include === undefined ? [] : o.include;
+    if (!Array.isArray(include)) throw __r2ListFieldType("include", "Array");
     for (const entry of include) {
       if (!["httpMetadata", "customMetadata"].includes(entry)) {
         __r2Reject(binding, "list(include)", `${entry} is not an R2 listing extra`);
       }
     }
     const request = {
-      prefix: o.prefix === undefined || o.prefix === null ? "" : String(o.prefix),
-      cursor: o.cursor === undefined || o.cursor === null ? null : String(o.cursor),
-      startAfter: o.startAfter === undefined || o.startAfter === null
-        ? null
-        : String(o.startAfter),
-      limit: o.limit === undefined || o.limit === null ? 0 : o.limit | 0,
-      delimiter: o.delimiter === undefined || o.delimiter === null
-        ? null
-        : String(o.delimiter),
+      prefix: __r2ListString(o, "prefix", ""),
+      cursor: __r2ListString(o, "cursor", null),
+      startAfter: __r2ListString(o, "startAfter", null),
+      limit,
+      delimiter: __r2ListString(o, "delimiter", null),
       include: include.length > 0,
     };
     const r = JSON.parse(await __r2_list(bucketName, JSON.stringify(request)));
