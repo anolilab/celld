@@ -1,0 +1,7 @@
+{
+  "name": "zlib-truncated",
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-11-17",
+  "compatibility_flags": ["nodejs_compat"]
+}

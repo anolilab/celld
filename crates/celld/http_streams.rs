@@ -589,6 +589,9 @@ pub(crate) enum HttpStreamTerminationReason {
     /// The isolate that fed the stream was reset before the stream ended: what
     /// its reader has is a part, and must not pass for the whole.
     Reset = 5,
+    /// The fetch that the body belongs to was aborted: a read ends with an
+    /// error, not with a clean end that would pass a cut-off body for a whole one.
+    Aborted = 6,
 }
 
 impl HttpStreamTerminationReason {
@@ -600,6 +603,7 @@ impl HttpStreamTerminationReason {
             3 => Self::Expired,
             4 => Self::Skewed,
             5 => Self::Reset,
+            6 => Self::Aborted,
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -963,6 +967,7 @@ impl HttpStreamService {
             }
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
             HttpStreamTerminationReason::Skewed => Err(HTTP_TEE_SKEW_MESSAGE.to_string()),
+            HttpStreamTerminationReason::Aborted => Err("the fetch was aborted".to_string()),
             HttpStreamTerminationReason::Reset => Err(format!(
                 "HTTP stream {stream_id} was cut off: the isolate that produced it was reset"
             )),
@@ -1630,15 +1635,18 @@ impl HttpStreamService {
     }
 
     pub(crate) fn cancel_source(&self, stream_id: u64) {
+        self.end_source(stream_id, HttpStreamTerminationReason::Cancelled);
+    }
+
+    pub(crate) fn abort_source(&self, stream_id: u64) {
+        self.end_source(stream_id, HttpStreamTerminationReason::Aborted);
+    }
+
+    fn end_source(&self, stream_id: u64, reason: HttpStreamTerminationReason) {
         let mut drain = HttpStreamDrain::default();
         {
             let mut state = self.state.lock().unwrap();
-            Self::remove_locked(
-                &mut state,
-                stream_id,
-                HttpStreamTerminationReason::Cancelled,
-                &mut drain,
-            );
+            Self::remove_locked(&mut state, stream_id, reason, &mut drain);
         }
         self.sweeper_notify.notify_one();
         drain.dispose_propagating();

@@ -314,3 +314,35 @@ async fn pipeline_takes_web_streams_as_node_does() {
 async fn a_locked_stream_says_what_workerd_says() {
     agrees("stream-states", &["locked-messages"]).await;
 }
+
+/// Compressed input that ends before its stream does is an error, for a
+/// `DecompressionStream` and for the synchronous functions of `node:zlib`, in
+/// gzip, deflate and raw deflate, and bytes after the end are refused as
+/// workerd refuses them.
+#[tokio::test]
+async fn a_cut_off_compressed_input_is_an_error_where_workerd_says_so() {
+    agrees(
+        "zlib-truncated",
+        &[
+            "zlib-truncated-gzip",
+            "zlib-truncated-deflate",
+            "zlib-truncated-deflate-raw",
+        ],
+    )
+    .await;
+}
+
+/// Valid compressed streams that arrive in pieces, one byte at a time among them,
+/// decode to the bytes they were made from, and every cut of a stream is an error.
+#[tokio::test]
+async fn compressed_streams_that_arrive_in_pieces_decode_whole() {
+    agrees(
+        "zlib-pieces",
+        &[
+            "zlib-pieces-gzip",
+            "zlib-pieces-deflate",
+            "zlib-pieces-deflate-raw",
+        ],
+    )
+    .await;
+}

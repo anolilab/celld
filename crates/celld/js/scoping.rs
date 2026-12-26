@@ -511,6 +511,7 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__asset_fetch",
     "__http_stream_read",
     "__http_stream_cancel",
+    "__http_stream_abort",
     "__http_stream_tee",
     "__response_stream_create",
     "__response_stream_write",

@@ -41,6 +41,91 @@ impl std::fmt::Display for OutputLimit {
 
 impl std::error::Error for OutputLimit {}
 
+/// Compressed input that ended before its stream did.
+#[derive(Debug)]
+struct Incomplete;
+
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unexpected end of file")
+    }
+}
+
+impl std::error::Error for Incomplete {}
+
+/// Bytes that follow the end of the compressed stream.
+#[derive(Debug)]
+struct Trailing;
+
+impl std::fmt::Display for Trailing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("incorrect header check")
+    }
+}
+
+impl std::error::Error for Trailing {}
+
+/// A deflate or zlib decoder that knows whether it reached the end of its
+/// stream. The writer types of flate2 do not say so, and a zlib or raw stream
+/// that was cut short would read as one that ended.
+struct Inflater {
+    decoder: flate2::Decompress,
+    out: Vec<u8>,
+    ended: bool,
+}
+
+impl Inflater {
+    fn new(zlib_header: bool) -> Self {
+        Self {
+            decoder: flate2::Decompress::new(zlib_header),
+            out: Vec::new(),
+            ended: false,
+        }
+    }
+
+    /// Feed `input` and keep the output to `limit` bytes. Returns how much of
+    /// the input the stream took: less than all of it when the stream ended
+    /// inside it, in which case what is left follows the end.
+    fn push(&mut self, input: &[u8], limit: usize, failure: &'static str) -> Result<usize> {
+        use flate2::{FlushDecompress, Status};
+        let mut used = 0;
+        while !self.ended {
+            if self.out.capacity() - self.out.len() < 4096 {
+                self.out.reserve(32 * 1024);
+            }
+            let (before_in, before_out) = (self.decoder.total_in(), self.decoder.total_out());
+            let status = self
+                .decoder
+                .decompress_vec(&input[used..], &mut self.out, FlushDecompress::None)
+                .map_err(|_| anyhow!(failure))?;
+            used += (self.decoder.total_in() - before_in) as usize;
+            if self.out.len() > limit {
+                return Err(OutputLimit(limit).into());
+            }
+            if matches!(status, Status::StreamEnd) {
+                self.ended = true;
+            } else if self.decoder.total_in() == before_in && self.decoder.total_out() == before_out
+            {
+                // With its last input taken the decoder can still hold output,
+                // or bits it has not decoded: it is done only when a call does
+                // nothing.
+                if used == input.len() {
+                    break;
+                }
+                return Err(anyhow!(failure));
+            }
+        }
+        Ok(used)
+    }
+
+    fn finish(self) -> Result<Vec<u8>> {
+        if !self.ended {
+            return Err(Incomplete.into());
+        }
+        Ok(self.out)
+    }
+}
+
 /// What one decompression call may produce in this isolate.
 fn decompressed_limit(scope: &mut v8::PinScope) -> usize {
     let remaining = scope
@@ -51,17 +136,6 @@ fn decompressed_limit(scope: &mut v8::PinScope) -> usize {
     MAX_DECOMPRESSED_BYTES.min(remaining)
 }
 
-/// Read a decoder to its end, refusing more than `limit` bytes.
-fn read_capped(decoder: &mut impl std::io::Read, limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut out = Vec::new();
-    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
-    if out.len() > limit {
-        return Err(OutputLimit(limit).into());
-    }
-    Ok(out)
-}
-
 /// Throw `error`: a `RangeError` for the ceiling, otherwise a `TypeError` when
 /// `type_error` and a plain `Error` when not.
 fn throw_zlib_error(
@@ -69,6 +143,7 @@ fn throw_zlib_error(
     error: &anyhow::Error,
     text: String,
     type_error: bool,
+    code: Option<(&str, i32)>,
 ) {
     let message = v8::String::new(scope, &text).unwrap_or_else(|| v8::String::empty(scope));
     let exception = if error.downcast_ref::<OutputLimit>().is_some() {
@@ -78,6 +153,14 @@ fn throw_zlib_error(
     } else {
         v8::Exception::error(scope, message)
     };
+    if let (Some((code, errno)), Some(object)) = (code, exception.to_object(scope)) {
+        let key = v8::String::new(scope, "code").unwrap();
+        let value = v8::String::new(scope, code).unwrap();
+        object.set(scope, key.into(), value.into());
+        let key = v8::String::new(scope, "errno").unwrap();
+        let value = v8::Number::new(scope, f64::from(errno));
+        object.set(scope, key.into(), value.into());
+    }
     scope.throw_exception(exception);
 }
 
@@ -89,6 +172,7 @@ pub(super) fn op_zlib(
     use std::io::Write;
     let mode = args.get(0).to_rust_string_lossy(scope);
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let partial = args.get(2).boolean_value(scope);
     let limit = decompressed_limit(scope);
     let result = (|| -> Result<Vec<u8>> {
         match mode.as_str() {
@@ -98,33 +182,196 @@ pub(super) fn op_zlib(
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "gunzip" => read_capped(&mut flate2::read::GzDecoder::new(bytes.as_slice()), limit),
+            "gunzip" => gunzip(&bytes, limit, partial),
             "deflate" => {
                 let mut encoder =
                     flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "inflate" => read_capped(&mut flate2::read::ZlibDecoder::new(bytes.as_slice()), limit),
+            "inflate" => inflate(&bytes, true, limit, partial),
             "deflateRaw" => {
                 let mut encoder =
                     flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "inflateRaw" => read_capped(
-                &mut flate2::read::DeflateDecoder::new(bytes.as_slice()),
-                limit,
-            ),
+            "inflateRaw" => inflate(&bytes, false, limit, partial),
             _ => Err(anyhow!("unsupported zlib operation")),
         }
     })();
     match result {
         Ok(bytes) => webcrypto_return_bytes(scope, rv, &bytes),
         Err(error) => {
-            let text = format!("zlib: {error}");
-            throw_zlib_error(scope, &error, text, false);
+            // Node's own words and codes for input that ends too soon, and for
+            // bytes where a header should be.
+            let code = if error.downcast_ref::<Incomplete>().is_some() {
+                Some(("Z_BUF_ERROR", -5))
+            } else if error.downcast_ref::<Trailing>().is_some()
+                || error.downcast_ref::<BadHeader>().is_some()
+            {
+                Some(("Z_DATA_ERROR", -3))
+            } else {
+                None
+            };
+            let text = if code.is_some() {
+                error.to_string()
+            } else {
+                format!("zlib: {error}")
+            };
+            throw_zlib_error(scope, &error, text, false, code);
         }
+    }
+}
+
+/// Every member of a gzip input, as in Node: what follows a member is read as
+/// another, unless it is zero padding, which ends the input. `partial` takes an
+/// input that ended early for what it holds (`finishFlush: Z_SYNC_FLUSH`).
+fn gunzip(bytes: &[u8], limit: usize, partial: bool) -> Result<Vec<u8>> {
+    let mut rest = bytes;
+    let mut out = Vec::new();
+    loop {
+        let mut gzip = GzipInflater::new();
+        gzip.inflater.out = out;
+        let used = gzip.push(rest, limit, "invalid stored block lengths")?;
+        rest = &rest[used..];
+        if partial && !gzip.complete() {
+            return Ok(gzip.inflater.out);
+        }
+        out = gzip.finish()?;
+        if rest.first().is_none_or(|byte| *byte == 0) {
+            return Ok(out);
+        }
+    }
+}
+
+/// A zlib or raw deflate stream, whole. Bytes after its end are not read, as
+/// in Node; one that ended before its stream did is an error unless `partial`.
+fn inflate(bytes: &[u8], zlib_header: bool, limit: usize, partial: bool) -> Result<Vec<u8>> {
+    let mut inflater = Inflater::new(zlib_header);
+    inflater.push(bytes, limit, "invalid stored block lengths")?;
+    if partial {
+        return Ok(inflater.out);
+    }
+    inflater.finish()
+}
+
+/// Bytes where a gzip header should be that are not one.
+#[derive(Debug)]
+struct BadHeader;
+
+impl std::fmt::Display for BadHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("incorrect header check")
+    }
+}
+
+impl std::error::Error for BadHeader {}
+
+/// A gzip decoder, in the steps of the format: a header, deflate data, and a
+/// trailer of a checksum and a length. It knows where in them its input ended,
+/// which the writer type of flate2 does not say for a cut-off trailer.
+struct GzipInflater {
+    header: Vec<u8>,
+    header_done: bool,
+    inflater: Inflater,
+    crc: flate2::Crc,
+    trailer: Vec<u8>,
+}
+
+impl GzipInflater {
+    fn new() -> Self {
+        Self {
+            header: Vec::new(),
+            header_done: false,
+            inflater: Inflater::new(false),
+            crc: flate2::Crc::new(),
+            trailer: Vec::new(),
+        }
+    }
+
+    /// The length of the header the bytes so far begin, when they hold it all.
+    fn header_len(bytes: &[u8]) -> Result<Option<usize>> {
+        if bytes.len() >= 2 && (bytes[0] != 0x1f || bytes[1] != 0x8b) {
+            return Err(BadHeader.into());
+        }
+        if bytes.len() >= 3 && bytes[2] != 8 {
+            return Err(BadHeader.into());
+        }
+        if bytes.len() < 10 {
+            return Ok(None);
+        }
+        let flags = bytes[3];
+        let mut at = 10;
+        if flags & 0x04 != 0 {
+            if bytes.len() < at + 2 {
+                return Ok(None);
+            }
+            at += 2 + usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        }
+        for flag in [0x08, 0x10] {
+            if flags & flag != 0 {
+                match bytes
+                    .get(at..)
+                    .and_then(|rest| rest.iter().position(|b| *b == 0))
+                {
+                    Some(zero) => at += zero + 1,
+                    None => return Ok(None),
+                }
+            }
+        }
+        if flags & 0x02 != 0 {
+            at += 2;
+        }
+        Ok((bytes.len() >= at).then_some(at))
+    }
+
+    /// Feed `input`, in whatever pieces it comes. Returns how much of it the
+    /// member took: less than all of it when the member ended inside it.
+    fn push(&mut self, mut input: &[u8], limit: usize, failure: &'static str) -> Result<usize> {
+        let given = input.len();
+        if !self.header_done {
+            let already = self.header.len();
+            self.header.extend_from_slice(input);
+            let Some(length) = Self::header_len(&self.header)? else {
+                return Ok(given);
+            };
+            self.header_done = true;
+            input = &input[length - already..];
+            self.header = Vec::new();
+        }
+        if !self.inflater.ended {
+            let before = self.inflater.out.len();
+            let used = self.inflater.push(input, limit, failure)?;
+            self.crc.update(&self.inflater.out[before..]);
+            input = &input[used..];
+        }
+        if !self.inflater.ended || input.is_empty() || self.complete() {
+            return Ok(given - input.len());
+        }
+        let taken = input.len().min(8 - self.trailer.len());
+        self.trailer.extend_from_slice(&input[..taken]);
+        input = &input[taken..];
+        if self.complete() {
+            let crc = u32::from_le_bytes(self.trailer[..4].try_into().unwrap());
+            let length = u32::from_le_bytes(self.trailer[4..].try_into().unwrap());
+            if crc != self.crc.sum() || length != self.crc.amount() {
+                return Err(anyhow!(failure));
+            }
+        }
+        Ok(given - input.len())
+    }
+
+    /// Whether the member has been read to the end of its trailer.
+    fn complete(&self) -> bool {
+        self.trailer.len() == 8
+    }
+
+    fn finish(self) -> Result<Vec<u8>> {
+        if !self.complete() {
+            return Err(Incomplete.into());
+        }
+        Ok(self.inflater.out)
     }
 }
 
@@ -133,24 +380,24 @@ pub(super) fn op_zlib(
 /// chunk by chunk instead of arriving once at close.
 enum ZlibStream {
     GzipEncode(flate2::write::GzEncoder<Vec<u8>>),
-    GzipDecode(flate2::write::GzDecoder<Vec<u8>>),
+    /// A gzip decoder.
+    GzipDecode(GzipInflater),
     ZlibEncode(flate2::write::ZlibEncoder<Vec<u8>>),
-    ZlibDecode(flate2::write::ZlibDecoder<Vec<u8>>),
     RawEncode(flate2::write::DeflateEncoder<Vec<u8>>),
-    RawDecode(flate2::write::DeflateDecoder<Vec<u8>>),
+    /// A zlib or raw deflate decoder.
+    Inflate(Inflater),
 }
 
-/// The six writer types share `write`/`flush`/`get_mut`/`finish` but no
-/// trait, so dispatch once here.
+/// The writer types share `write`/`flush`/`get_mut`/`finish` but no trait, so
+/// dispatch once here. The deflate and zlib decoder is not one of them.
 macro_rules! zlib_each {
-    ($stream:expr, $w:ident => $body:expr) => {
+    ($stream:expr, $w:ident => $body:expr, $inflate:ident => $inflating:expr, $gzip:ident => $gunzipping:expr) => {
         match $stream {
             ZlibStream::GzipEncode($w) => $body,
-            ZlibStream::GzipDecode($w) => $body,
             ZlibStream::ZlibEncode($w) => $body,
-            ZlibStream::ZlibDecode($w) => $body,
             ZlibStream::RawEncode($w) => $body,
-            ZlibStream::RawDecode($w) => $body,
+            ZlibStream::Inflate($inflate) => $inflating,
+            ZlibStream::GzipDecode($gzip) => $gunzipping,
         }
     };
 }
@@ -162,20 +409,17 @@ impl ZlibStream {
         let sink = Vec::new;
         Some(match (format, decompress) {
             ("gzip", false) => Self::GzipEncode(z::GzEncoder::new(sink(), level)),
-            ("gzip", true) => Self::GzipDecode(z::GzDecoder::new(sink())),
+            ("gzip", true) => Self::GzipDecode(GzipInflater::new()),
             ("deflate", false) => Self::ZlibEncode(z::ZlibEncoder::new(sink(), level)),
-            ("deflate", true) => Self::ZlibDecode(z::ZlibDecoder::new(sink())),
+            ("deflate", true) => Self::Inflate(Inflater::new(true)),
             ("deflate-raw", false) => Self::RawEncode(z::DeflateEncoder::new(sink(), level)),
-            ("deflate-raw", true) => Self::RawDecode(z::DeflateDecoder::new(sink())),
+            ("deflate-raw", true) => Self::Inflate(Inflater::new(false)),
             _ => return None,
         })
     }
 
     fn decompress(&self) -> bool {
-        matches!(
-            self,
-            Self::GzipDecode(_) | Self::ZlibDecode(_) | Self::RawDecode(_)
-        )
+        matches!(self, Self::GzipDecode(_) | Self::Inflate(_))
     }
 
     /// Workerd's canonical message, matched by its conformance suite.
@@ -209,7 +453,11 @@ impl ZlibStream {
                     input
                 };
                 let n = w.write(slice).map_err(|_| anyhow!(failure))?;
-                if n == 0 { return Err(anyhow!(failure)); }
+                // A decoder that took nothing has reached the end of its
+                // stream: what is left is trailing.
+                if n == 0 {
+                    return Err(if decompress { Trailing.into() } else { anyhow!(failure) });
+                }
                 input = &input[n..];
                 if decompress && w.get_ref().len() > limit {
                     return Err(OutputLimit(limit).into());
@@ -217,14 +465,40 @@ impl ZlibStream {
             }
             if w.get_ref().len() < held { return Ok(Vec::new()); }
             Ok(std::mem::take(w.get_mut()))
+        }, inflater => {
+            let mut offset = 0;
+            while offset < input.len() {
+                let end = input.len().min(offset + STREAM_INPUT_SLICE);
+                let used = inflater.push(&input[offset..end], limit, failure)?;
+                // The stream ended inside the slice, or before it: what is
+                // left follows the end.
+                if used < end - offset {
+                    return Err(Trailing.into());
+                }
+                offset = end;
+            }
+            Ok(std::mem::take(&mut inflater.out))
+        }, gzip => {
+            let mut offset = 0;
+            while offset < input.len() {
+                let end = input.len().min(offset + STREAM_INPUT_SLICE);
+                let used = gzip.push(&input[offset..end], limit, failure)?;
+                if used < end - offset {
+                    return Err(Trailing.into());
+                }
+                offset = end;
+            }
+            Ok(std::mem::take(&mut gzip.inflater.out))
         })
     }
 
-    /// Terminate the stream and return the final output. For gzip this
-    /// also validates the trailer, so a truncated stream errors here.
+    /// Terminate the stream and return the final output. A decoder whose
+    /// input ended before its stream did, a truncated gzip trailer included,
+    /// errors here.
     fn finish(self) -> Result<Vec<u8>> {
         let failure = self.failure();
-        zlib_each!(self, w => w.finish().map_err(|_| anyhow!(failure)))
+        zlib_each!(self, w => w.finish().map_err(|_| anyhow!(failure)),
+            inflater => inflater.finish(), gzip => gzip.finish())
     }
 }
 
@@ -277,10 +551,16 @@ fn zlib_stream_return(
         Err(error) => {
             let text = if error.downcast_ref::<OutputLimit>().is_some() {
                 format!("zlib: {error}")
+            } else if error.downcast_ref::<Incomplete>().is_some() {
+                "Called close() on a decompression stream with incomplete data".to_string()
+            } else if error.downcast_ref::<Trailing>().is_some() {
+                "Trailing bytes after end of compressed data".to_string()
+            } else if error.downcast_ref::<BadHeader>().is_some() {
+                "Decompression failed.".to_string()
             } else {
                 error.to_string()
             };
-            throw_zlib_error(scope, &error, text, true);
+            throw_zlib_error(scope, &error, text, true, None);
         }
     }
 }
@@ -738,7 +1018,7 @@ export default {
             encoder.write_all(&zeros).unwrap();
         }
         let gzipped = encoder.finish().unwrap();
-        let decode = |limit| read_capped(&mut flate2::read::GzDecoder::new(&gzipped[..]), limit);
+        let decode = |limit| gunzip(&gzipped[..], limit, false);
         assert_eq!(MAX_DECOMPRESSED_BYTES, 128 << 20);
         assert!(decode(MAX_DECOMPRESSED_BYTES)
             .is_err_and(|e| e.downcast_ref::<OutputLimit>().is_some()));

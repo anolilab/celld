@@ -1,0 +1,8 @@
+{
+  "cutsNotAnError": 0,
+  "exercised": true,
+  "failures": [],
+  "streams": 200,
+  "wrongByteByByte": 0,
+  "wrongInPieces": 0
+}

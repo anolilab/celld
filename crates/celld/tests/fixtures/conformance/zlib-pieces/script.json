@@ -1,0 +1,20 @@
+{
+  "description": "Valid compressed streams that arrive in pieces decode to the bytes they were made from, and every cut of one is an error.",
+  "requests": [
+    {
+      "name": "zlib-pieces-gzip",
+      "method": "GET",
+      "path": "/?format=gzip"
+    },
+    {
+      "name": "zlib-pieces-deflate",
+      "method": "GET",
+      "path": "/?format=deflate"
+    },
+    {
+      "name": "zlib-pieces-deflate-raw",
+      "method": "GET",
+      "path": "/?format=deflate-raw"
+    }
+  ]
+}

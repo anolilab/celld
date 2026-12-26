@@ -42,7 +42,7 @@
     __content(op, content, options) {
       this.__check();
       const html = !!(options && options.html);
-      if (content instanceof ReadableStream || content instanceof Response) {
+      if (content instanceof ReadableStream || content instanceof __celld.__Response) {
         this.__state.deferred.push({ op, source: content, html });
         return;
       }
@@ -272,7 +272,7 @@
   // Stream-valued content buffers to text after the handler settles.
   // Bad UTF-8 is Workerd's parser error, thrown before the mutation.
   const collectContent = async (source) => {
-    const buffer = source instanceof Response
+    const buffer = source instanceof __celld.__Response
       ? await source.arrayBuffer()
       : await new Response(source).arrayBuffer();
     try {
@@ -299,7 +299,7 @@
     }
 
     transform(response) {
-      if (!(response instanceof Response)) {
+      if (!(response instanceof __celld.__Response)) {
         throw new TypeError(
           "HTMLRewriter.transform() requires a Response argument");
       }

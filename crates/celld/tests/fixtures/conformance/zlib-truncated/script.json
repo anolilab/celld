@@ -1,0 +1,20 @@
+{
+  "description": "A DecompressionStream and node:zlib reject compressed input that ends too soon, as workerd does.",
+  "requests": [
+    {
+      "name": "zlib-truncated-gzip",
+      "method": "GET",
+      "path": "/?format=gzip"
+    },
+    {
+      "name": "zlib-truncated-deflate",
+      "method": "GET",
+      "path": "/?format=deflate"
+    },
+    {
+      "name": "zlib-truncated-deflate-raw",
+      "method": "GET",
+      "path": "/?format=deflate-raw"
+    }
+  ]
+}

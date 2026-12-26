@@ -9682,6 +9682,7 @@ ops! { OP_NAMES, install_op_functions,
         "__asset_fetch" => op_asset_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
+        "__http_stream_abort" => op_http_stream_abort,
         "__http_stream_tee" => op_http_stream_tee,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
@@ -12572,7 +12573,17 @@ fn op_fetch(
             }
             Err(e) => {
                 let error = fetch_request_error(&e);
-                finish(false, None, Some(error.clone()));
+                // The marker is for the harness; a span says what failed.
+                finish(
+                    false,
+                    None,
+                    Some(
+                        error
+                            .strip_prefix(FETCH_TYPED_ERROR_MARKER)
+                            .unwrap_or(&error)
+                            .to_string(),
+                    ),
+                );
                 Err(error)
             }
         }
@@ -12776,6 +12787,19 @@ fn op_http_stream_cancel(
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     if owns_stream(scope, stream_id) {
         http_stream_service().cancel_source(stream_id);
+    }
+}
+
+/// `__http_stream_abort(id)`: the signal of the fetch aborted. Whoever reads the
+/// body now, the client it was passed on to included, finds it cut off.
+fn op_http_stream_abort(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if owns_stream(scope, stream_id) {
+        http_stream_service().abort_source(stream_id);
     }
 }
 

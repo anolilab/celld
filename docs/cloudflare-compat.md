@@ -439,7 +439,16 @@ User Timing follows workerd (the newer behaviour, from workerd 1.20261211.1):
   public half, as in Node.js.
 - `KeyObject.toCryptoKey()` applies the requested algorithm, extractability,
   and usages to an asymmetric key.
-- `node:zlib` implements only the synchronous gzip and deflate functions.
+- `node:zlib` implements only the synchronous gzip and deflate functions. A
+  gzip, deflate or raw deflate input that ends before its stream does throws
+  `unexpected end of file` (`Z_BUF_ERROR`). `gunzipSync` reads further gzip
+  members and takes zero padding after the last one as the end of the input; any
+  other bytes after a member throw `incorrect header check` (`Z_DATA_ERROR`).
+  `finishFlush: Z_SYNC_FLUSH` takes a cut deflate input on purpose, as in
+  Node.js. A `DecompressionStream` rejects the same cut and trailing inputs with
+  a `TypeError`, `Called close() on a decompression stream with incomplete data`
+  or `Trailing bytes after end of compressed data`, however the valid stream
+  is split into writes. There is no brotli.
 - `node:fs` provides `access`, `mkdir`, `realpath`, `stat`, `lstat`,
   `readFile`, `writeFile`, `appendFile`, `readdir`, `unlink`, and `rm`, in
   sync, callback, and `fs.promises` forms. It exposes a request-local `/tmp` and
@@ -642,6 +651,9 @@ that a Worker may test.
 | `disable_nodejs_vm_module` | **Not applicable** |  | Turns off `enable_nodejs_vm_module`; the stubs stay. |
 | `fetch_redirect_error` | **Honoured** | 2026-12-22 | A request accepts `redirect: "error"`, and a `fetch()` under it rejects with a `TypeError` when the answer is a redirect, with or without a `Location`. Without the flag the mode is refused. |
 | `no_fetch_redirect_error` | **Honoured** |  | Turns off `fetch_redirect_error`. |
+| `fetch_standard_url` | **Honoured** | 2024-06-03 | A `Request` and a `fetch()` refuse a URL that is not absolute with `Invalid URL: <url>`. Without the flag a `Request` keeps the text it was given, and `fetch()` refuses a relative URL with `Fetch API cannot load: <url>`; where workerd answers an unparseable one with an internal error, celld says `Invalid URL` in both. |
+| `fetch_legacy_url` | **Honoured** |  | Turns off `fetch_standard_url`. |
+| `enhanced_error_serialization` | **Honoured** | 2026-04-21 | The error that the body of an aborted `fetch()` fails with keeps the name and the cause of the reason, and an object reason is copied. It changes no other place that carries an error. |
 | `strict_crypto_checks` | **Honoured** | 2023-08-01 | An imported RSA key must have an exponent of 3, 17, 37 or 65537. Without the flag any exponent up to 32 bits is taken. |
 | `no_strict_crypto_checks` | **Honoured** |  | Turns off `strict_crypto_checks`. |
 | `fetch_invalid_response_type_error` | **Honoured** |  | A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`. A connection that could not be made (the name did not resolve, the TLS handshake failed) rejects with `Network connection failed: <reason>` in the same way. |
@@ -657,7 +669,7 @@ that a Worker may test.
 | `no_python_workers_20260610` | **Honoured** |  | Turns off `python_workers_20260610`, which celld does not run. |
 | `python_workers_development` | **Unsupported** |  | celld runs Pyodide 0.28 (Python 3.13). |
 
-259 more workerd flags are not classified yet; each warns like an unknown flag.
+256 more workerd flags are not classified yet; each warns like an unknown flag.
 <!-- compat-flags:end -->
 
 ## Wrangler configuration

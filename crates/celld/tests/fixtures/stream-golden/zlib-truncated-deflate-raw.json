@@ -1,0 +1,34 @@
+{
+  "cut at 1 byte": {
+    "stream": "rejected TypeError: Called close() on a decompression stream with incomplete data",
+    "sync": "rejected Error[Z_BUF_ERROR]: unexpected end of file"
+  },
+  "cut at 2 bytes": {
+    "stream": "rejected TypeError: Called close() on a decompression stream with incomplete data",
+    "sync": "rejected Error[Z_BUF_ERROR]: unexpected end of file"
+  },
+  "cut at all of it": {
+    "stream": "ok 480",
+    "sync": "ok 480"
+  },
+  "cut at half": {
+    "stream": "rejected TypeError: Called close() on a decompression stream with incomplete data",
+    "sync": "rejected Error[Z_BUF_ERROR]: unexpected end of file"
+  },
+  "cut at minus 1 byte": {
+    "stream": "rejected TypeError: Called close() on a decompression stream with incomplete data",
+    "sync": "rejected Error[Z_BUF_ERROR]: unexpected end of file"
+  },
+  "cut at minus 4 bytes": {
+    "stream": "rejected TypeError: Called close() on a decompression stream with incomplete data",
+    "sync": "rejected Error[Z_BUF_ERROR]: unexpected end of file"
+  },
+  "cut at nothing": {
+    "stream": "rejected TypeError: Called close() on a decompression stream with incomplete data",
+    "sync": "rejected Error[Z_BUF_ERROR]: unexpected end of file"
+  },
+  "three bytes after the end": {
+    "stream": "rejected TypeError: Trailing bytes after end of compressed data",
+    "sync": "ok 480"
+  }
+}
