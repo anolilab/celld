@@ -223,6 +223,45 @@ async fn a_deploy_over_a_slow_uplink_still_uploads_the_image() {
     }
 }
 
+/// A part of 5 MiB is the least a store takes. On an uplink of 1 Mbit/s it takes
+/// 42 seconds, which a deploy, that holds no lease, waits for: the 15 seconds
+/// that bound a node's request are not its bound.
+#[tokio::test]
+async fn a_deploy_over_an_uplink_that_a_part_cannot_cross_in_fifteen_seconds_still_uploads_the_image(
+) {
+    let Some((spec, endpoint, region)) = store() else {
+        return;
+    };
+    let link = ThrottledLink::start(&address_of(&endpoint), 125_000, 100_000_000).await;
+    let engine = FakeEngine::start().await;
+    engine.save_bytes(6 * MIB);
+    let home = tempfile::TempDir::new().expect("create a temp dir");
+    // On a thread of its own: the link runs on this test's runtime.
+    let mut deploy = deploy_command(&engine, home.path(), &spec, &link.url(), &region);
+    let deployed = tokio::task::spawn_blocking(move || deploy.output())
+        .await
+        .expect("join the deploy")
+        .expect("run celld deploy");
+    let store = celld::bucket::Bucket::open(&spec, Some(&endpoint), &region, None, Some("images"))
+        .expect("open the bucket");
+    let outcome = async {
+        assert!(
+            deployed.status.success(),
+            "celld deploy failed: {}",
+            String::from_utf8_lossy(&deployed.stderr)
+        );
+        let key = celld::container::image_key(&engine.image_of("Dockerfile"));
+        let (size, _) = store.head(&key).await.unwrap().expect("the image is there");
+        assert_eq!(size, (6 * MIB) as u64);
+    };
+    let outcome =
+        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+    delete_all(&store).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// A deploy that is terminated mid-upload aborts it, so its parts do not stay
 /// in the bucket.
 #[tokio::test]

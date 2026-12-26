@@ -177,11 +177,14 @@ with the `docker` CLI on `PATH` or the CLI that `CELLD_DOCKER` names. A Podman
 CLI works. It saves the image to `deploy/images/<key>.tar` in the fleet bucket,
 where the key hashes the image layers and config, so a redeploy of an unchanged
 image uploads nothing. The tar goes up in parts of 5 MiB, so a multi-gigabyte
-image does not have to cross in one request. A request to the bucket ends after
-15 seconds, so a part needs an uplink of about 3 Mbit/s, and that is the least
-a deploy works on: the stores take no part under 5 MiB. The deploy sends one
-part at a time, and sends more at once, up to four, while each ends well inside
-that time; it goes back to fewer when one takes more than half of it. A link
+image does not have to cross in one request. A request of the upload may take 15
+minutes, since a deploy holds no lease and the 15 seconds that bound a node's
+requests are not its bound: a part of 5 MiB needs an uplink of about 50 kbit/s,
+and the stores take no part under 5 MiB. A part that fails after that, or any
+other part error, says what to do: deploy from a machine with a faster link to
+the bucket. The deploy sends one part at a time, and sends more at once, up to
+four, while each ends inside 5 seconds; it goes back to fewer when one takes
+more than 7.5 seconds. A link
 that gets slower while parts share it can fail one of them: the upload is then
 aborted and started again with one part at a time, once. An image over 50,000
 MiB gets larger parts, because an upload has at most 10,000. A failed upload
