@@ -752,10 +752,12 @@ thread_local! {
     .build().unwrap();
 }
 
-/// How many connections the outbound client has started to open. A request
-/// that fails with no new connection started in between was on a connection
-/// that was already open.
-static CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// How many connections this thread's outbound client has started to open.
+    /// A request that fails with no new connection started in between was on a
+    /// connection that was already open.
+    static CONNECTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone)]
 struct CountConnects<S> {
@@ -778,7 +780,7 @@ where
     }
 
     fn call(&mut self, request: R) -> Self::Future {
-        CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CONNECTS.with(|connects| connects.set(connects.get() + 1));
         self.inner.call(request)
     }
 }
@@ -791,7 +793,7 @@ fn peer_closed_a_reused_connection(error: &reqwest::Error, connects_before: u64)
     if error.is_connect() || error.is_timeout() || error.is_builder() {
         return false;
     }
-    if CONNECTS.load(std::sync::atomic::Ordering::Relaxed) != connects_before {
+    if CONNECTS.with(std::cell::Cell::get) != connects_before {
         return false;
     }
     let mut source: &(dyn std::error::Error + 'static) = error;
@@ -11560,7 +11562,7 @@ fn op_fetch(
         // on a new one, which is what an idle connection that closes in the
         // middle of a send needs. A streamed body cannot be sent again.
         let again = rb.try_clone();
-        let connects_before = CONNECTS.load(std::sync::atomic::Ordering::Relaxed);
+        let connects_before = CONNECTS.with(std::cell::Cell::get);
         let send = tokio::time::timeout(remaining, async move {
             match rb.send().await {
                 Err(error)

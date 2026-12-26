@@ -117,3 +117,17 @@ async fn redirect_error_refuses_a_redirect_from_a_service() {
         "{result}"
     );
 }
+
+/// The facet of an object is a target like any other.
+#[tokio::test]
+async fn a_redirect_out_of_a_facet_goes_back_to_the_facet() {
+    let server = Server::start("fetch-redirect-target", &[]).await;
+    let result = through(&server, "/facet").await;
+    assert_eq!(result["ok"], true, "{result}");
+    let report: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["redirected"], true, "{result}");
+    let echoed: Value = serde_json::from_str(report["text"].as_str().unwrap()).unwrap();
+    assert_eq!(echoed["url"], "http://elsewhere.invalid/echo", "{result}");
+    assert_eq!(echoed["authorization"], Value::Null, "{result}");
+    assert_eq!(echoed["cookie"], "c=1", "{result}");
+}

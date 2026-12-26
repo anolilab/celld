@@ -11,9 +11,47 @@ const echo = async (request) =>
     keep: request.headers.get("x-keep"),
   });
 
+const FACET = `
+import { DurableObject } from "cloudflare:workers";
+export class App extends DurableObject {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/echo") {
+      return Response.json({
+        url: request.url,
+        authorization: request.headers.get("authorization"),
+        cookie: request.headers.get("cookie"),
+      });
+    }
+    return new Response(null, {
+      status: 302,
+      headers: { location: "http://elsewhere.invalid/echo" },
+    });
+  }
+}
+`;
+
 export class Mover extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
+    // A facet of this object answers with a redirect, and this object follows
+    // it back to the facet.
+    if (url.pathname === "/facet") {
+      const facet = this.ctx.facets.get("f", () => ({
+        class: this.env.LOADER.get("facet", () => ({
+          compatibilityDate: "2025-01-01",
+          mainModule: "main.js",
+          modules: { "main.js": FACET },
+        })).getDurableObjectClass("App"),
+      }));
+      const response = await facet.fetch("http://target/move", {
+        headers: { authorization: "a", cookie: "c=1" },
+      });
+      return Response.json({
+        redirected: response.redirected,
+        text: await response.text(),
+      });
+    }
     if (url.pathname === "/echo") return echo(request);
     return new Response(null, {
       status: 302,
@@ -48,7 +86,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const redirect = url.searchParams.get("redirect") ?? "follow";
-    const fetcher = url.pathname === "/object"
+    const fetcher = url.pathname === "/object" || url.pathname === "/facet"
       ? env.OBJECT.get(env.OBJECT.idFromName("m"))
       : env.LOADER.get("loaded", () => ({
         compatibilityDate: "2025-01-01",
@@ -56,7 +94,8 @@ export default {
         modules: { "main.js": LOADED },
       })).getEntrypoint();
     try {
-      const response = await fetcher.fetch("http://target/move", {
+      const response = await fetcher.fetch(
+        url.pathname === "/facet" ? "http://target/facet" : "http://target/move", {
         redirect,
         headers: { authorization: "a", cookie: "c=1", "x-keep": "k" },
       });

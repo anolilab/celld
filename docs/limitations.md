@@ -225,7 +225,9 @@ and its value.
   `redirect: "error"` needs the `fetch_redirect_error` flag (on from
   2026-12-22). A request that was sent on a connection the peer had closed, and
   got no answer, is sent again once on a new connection when its body is a
-  buffer or none.
+  buffer or none, whatever its method: the host cannot tell a peer that never
+  read the request from one that acted on it and then closed. A streamed body
+  is never sent again.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of
