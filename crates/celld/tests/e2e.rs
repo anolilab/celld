@@ -39,6 +39,7 @@ mod e2e {
     pub mod fetch_compat;
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
+    pub mod fetch_stream_body;
     pub mod harness;
     pub mod host_tee;
     pub mod hyperdrive;

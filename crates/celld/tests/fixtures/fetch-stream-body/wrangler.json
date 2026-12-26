@@ -1,0 +1,27 @@
+{
+  "name": "fetch-stream-body",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WAITER",
+        "class_name": "Waiter"
+      },
+      {
+        "name": "UPLOADER",
+        "class_name": "Uploader"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Waiter",
+        "Uploader"
+      ]
+    }
+  ]
+}
