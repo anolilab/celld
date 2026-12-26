@@ -3700,7 +3700,7 @@ struct EndWatched {
 }
 
 impl EndWatched {
-    fn new(inner: HttpChunkStream) -> (HttpChunkStream, tokio::sync::watch::Receiver<bool>) {
+    fn watch(inner: HttpChunkStream) -> (HttpChunkStream, tokio::sync::watch::Receiver<bool>) {
         let (ended, signal) = tokio::sync::watch::channel(false);
         (Box::pin(Self { inner, ended }), signal)
     }
@@ -4327,7 +4327,7 @@ impl InFlight {
                 // stream can be fed by the work. The limit starts when it is over.
                 if let Ok(response) = read.as_mut() {
                     if let Some(stream) = response.stream.take() {
-                        let (watched, ended) = EndWatched::new(stream);
+                        let (watched, ended) = EndWatched::watch(stream);
                         response.stream = Some(watched);
                         self.answer_stream = Some(ended);
                     }
