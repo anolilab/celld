@@ -8346,6 +8346,8 @@ mod failed_start_tests;
 #[cfg(test)]
 mod fence_confirming_tests;
 #[cfg(test)]
+mod gate_model_tests;
+#[cfg(test)]
 mod handoff_tests;
 #[cfg(test)]
 mod imminent_alarm_tests;
