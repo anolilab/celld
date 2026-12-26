@@ -242,6 +242,13 @@ export class Runner extends DurableObject {
           container.start();
           return await container.exec(["hold"], { pty: true }).then(() => "started");
         });
+      // An exec that never exits, for the case where the engine will not
+      // inspect it once it has started.
+      case "/exec-hold":
+        return run(async () => {
+          container.start();
+          return await container.exec(["hold"]).then(() => "started");
+        });
       // An exec whose signal is aborted before it spawns.
       case "/abort-before": {
         const controller = new AbortController();

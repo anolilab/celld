@@ -88,6 +88,12 @@ An unsupported feature that does not cause an error is a defect.
   Worker response again. A Worker that forwards the response to its client
   therefore sends the decoded body, with no `Content-Encoding`. celld decodes
   `br` whatever the compatibility date is, and does not decode `deflate`.
+- A header value that arrives with bytes that are not ASCII, on a request, on
+  a Durable Object call from another node, or on a `fetch()` response, reaches
+  the Worker decoded as UTF-8, and a byte that is not valid UTF-8 becomes
+  U+FFFD, as in workerd. The header is never dropped, so a `Cookie` with one
+  such byte does not lose the other cookies. The Worker's string goes out
+  encoded as UTF-8, so a valid value comes back byte for byte.
 - A plain object or array that an RPC call returns has a non-enumerable
   `Symbol.dispose`, as in workerd. It releases nothing, and one function serves
   every result.
