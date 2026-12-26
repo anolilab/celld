@@ -5770,16 +5770,16 @@ const MICROTASKS_STARTED: u8 = 2;
 /// nobody can say whose continuations it held. A termination before the probe
 /// ran fell in synchronous code, and the queue is as it was.
 fn arm_microtask_probe(scope: &mut v8::PinScope, again: bool) {
-    debug_assert!(
-        again || asyncrt::spawn_count() == 0,
-        "operations that script started outside a turn were left for the next one"
-    );
     let state = actor_runtime_state(scope);
     // A turn is armed once: a second install in the same turn (a begin that
     // goes on into the turn proper) must not take back that the jobs began.
     if !again && state.microtasks.load(Ordering::Relaxed) != MICROTASKS_NOT_ARMED {
         return;
     }
+    debug_assert!(
+        again || asyncrt::spawn_count() == 0,
+        "operations that script started outside a turn were left for the next one"
+    );
     // The queue is run first. A job that stays in front of the probe would run
     // the handler before it, and a stop inside that job would be taken for one in
     // synchronous code. A stop that this very run meets leaves the probe unarmed,
@@ -5913,14 +5913,21 @@ fn tmp_token_id(scope: &mut v8::PinScope) -> Option<u64> {
 }
 
 fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    // A turn that ended early, or failed, adopted nothing: what it left in the
+    // thread's queue is handed to the events that started it, not to whichever
+    // turn comes next on the thread.
     let state = actor_runtime_state(scope);
     state
         .microtasks
         .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
-    // A turn that ended early, or failed, adopted nothing: what it left in the
-    // thread's queue is handed to the events that started it, not to whichever
-    // turn comes next on the thread.
     hand_over_left_ops(scope, &state);
+    pause_io_context(scope, previous);
+}
+
+/// Leave the event's context between its start and the rest of its first turn.
+/// The operations it started stay where they are, for `finish_turn` to adopt,
+/// and the turn stays armed: it is the same one.
+fn pause_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
     if let Some(previous) = previous {
         scope.set_continuation_preserved_embedder_data(previous);
     }
@@ -6636,8 +6643,24 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     //    write rather than the turn owner, because the checkpoint can run a
     //    continuation from another event.
     ws_capture_flush_touched(tc, &entry.runtime_state);
-    rehome_orphaned_timers(tc, entry);
-    let ops = adopt(tc, entry);
+    // An operation of an event that has ended is refused here, and V8 runs what
+    // catches the refusal at once: code of the script, so it is on the clock of
+    // the event whose turn runs it, like every other continuation.
+    entry.context.begin_cpu_turn();
+    let ops = {
+        let _cpu_watchdog = cpu_watchdog_for_context(tc, &entry.context);
+        rehome_orphaned_timers(tc, entry);
+        adopt(tc, entry)
+    };
+    let over = finish_cpu_turn(tc, entry).err();
+    if let Some(error) = take_execution_termination_in_context(tc, Some(&entry.context))
+        .or_else(|| over.map(|error| anyhow!(error)))
+    {
+        entry.fail_in_turn(error);
+        entry.background = None;
+        entry.abandon();
+        return Vec::new();
+    }
     // 7. **close the request's sockets** — see above.
     if entry.retired() {
         entry.context.close_sockets();
@@ -7609,7 +7632,7 @@ fn start_cell_event<'s>(
                 answer_stream: None,
                 upgrade_requested: false,
             };
-            restore_io_context(tc, previous_io_context);
+            pause_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }

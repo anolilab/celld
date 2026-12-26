@@ -955,3 +955,47 @@ async fn an_object_that_overruns_for_twenty_seconds_resets_the_isolate_a_bounded
     assert!(bad <= 14, "the neighbour got {bad} errors");
     assert!(good >= 100, "the neighbour got {good} answers");
 }
+
+/// An event answers and leaves a continuation that waits for a promise another
+/// event settles; when it runs, it starts an operation that is refused, because
+/// the event that started it is gone, and handles the refusal. `query` is what
+/// the handler does, and `resolver` the request that settles the promise.
+async fn assert_left_continuation(query: &str, resolver: &str, resets: bool) {
+    let server = start().await;
+    for object in ["n", "a", "b"] {
+        let (status, _) = ask(&server, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+    let (status, body) = ask(&server, &format!("/do/b/leave?cpu=1&{query}")).await;
+    assert_eq!((status, body.as_str()), (200, "left"));
+    // The loop runs in a turn of its own, so the event that settled the promise
+    // may have answered by then; it is the isolate that is reset.
+    let (status, body) = ask(&server, &format!("/do/a/{resolver}?cpu=1")).await;
+    if !resets {
+        assert_eq!(status, 200, "the event that settled it answered: {body}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(logged_a_reset(&server), resets);
+    assert_eq!(rows(&server, "n", "&cpu=1").await, ["base"]);
+    assert_eq!(rows(&server, "a", "&cpu=1").await, ["base"]);
+}
+
+/// Honest work in the handler of a refusal, longer than a cleanup is given, is
+/// the script's own, on the clock of the event whose turn runs it: it is not a
+/// cleanup that ran too long, and no object is reset.
+#[tokio::test]
+async fn honest_work_in_what_catches_a_refused_operation_resets_nothing() {
+    assert_left_continuation("honest=800", "resolve", false).await;
+}
+
+#[tokio::test]
+async fn honest_work_in_what_catches_a_refused_operation_in_a_later_turn_resets_nothing() {
+    assert_left_continuation("honest=800", "resolvelater", false).await;
+}
+
+/// A loop there is stopped by the CPU limit of the event whose turn runs it, in
+/// a later turn too, and the isolate is reset.
+#[tokio::test]
+async fn a_loop_in_what_catches_a_refused_operation_is_stopped_and_resets_the_isolate() {
+    assert_left_continuation("loop=1", "resolvelater", true).await;
+}

@@ -183,6 +183,25 @@ export class Cell extends DurableObject {
         work(Number(q.get("units") ?? 0));
         storage.sql.exec("INSERT INTO t VALUES ('waiter')");
         return new Response("waiter done");
+      // An answered event leaves a continuation that starts an operation and
+      // handles its refusal with honest work or with a loop.
+      case "leave": {
+        sharedPromise().then(async () => {
+          try {
+            await fetch("http://127.0.0.1:9/");
+          } catch {
+            if (q.get("honest")) work(Number(q.get("honest")));
+            if (q.get("loop")) for (;;);
+          }
+        });
+        return new Response("left");
+      }
+      // Settles the promise after a timer, in a later turn.
+      case "resolvelater":
+        sharedPromise();
+        await scheduler.wait(10);
+        sharedResolve();
+        return new Response("resolved later");
       case "waiters":
         return new Response(String(waiters));
       // Settles it, and then runs out of CPU time, before its first await or
