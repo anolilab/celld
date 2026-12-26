@@ -4,6 +4,7 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
+    if (url.pathname.startsWith("/mode")) return Response.json({ redirect: request.redirect });
     if (url.pathname === "/echo") {
       const header = (name) => request.headers.get(name);
       return Response.json({

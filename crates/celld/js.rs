@@ -11685,10 +11685,6 @@ fn op_fetch(
         let idempotent_method = m.clone();
         let connects_before = connects.load(std::sync::atomic::Ordering::Relaxed);
         let send = tokio::time::timeout(remaining, async move {
-            // Lets the tasks of the pooled connections read a close that has
-            // already arrived, so the pool does not hand out a connection the
-            // peer has just closed.
-            tokio::task::yield_now().await;
             match rb.send().await {
                 Err(error)
                     if again.is_some()

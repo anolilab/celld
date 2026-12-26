@@ -53,6 +53,7 @@ export class Mover extends DurableObject {
       });
     }
     if (url.pathname === "/echo") return echo(request);
+    if (url.pathname === "/mode") return Response.json({ redirect: request.redirect });
     return new Response(null, {
       status: 302,
       headers: { location: "http://elsewhere.invalid/echo" },
@@ -85,6 +86,27 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
+    // The redirect mode of a request: the one that came in, copies of it, and
+    // what an object sees of a request passed to it.
+    if (url.pathname.startsWith("/mode/")) {
+      const stub = env.OBJECT.get(env.OBJECT.idFromName("m"));
+      const mode = new URL("/mode", request.url);
+      switch (url.pathname) {
+        case "/mode/incoming": return Response.json({ redirect: request.redirect });
+        case "/mode/copy": return Response.json({ redirect: new Request(request).redirect });
+        case "/mode/copy-follow":
+          return Response.json({ redirect: new Request(request, { redirect: "follow" }).redirect });
+        case "/mode/fresh": return Response.json({ redirect: new Request("http://x/").redirect });
+        case "/mode/clone": return Response.json({ redirect: request.clone().redirect });
+        case "/mode/object-incoming": return stub.fetch(new Request(mode, request));
+        case "/mode/object-copy": return stub.fetch(new Request(mode, new Request(request)));
+        case "/mode/object-fresh": return stub.fetch("http://x/mode");
+        case "/mode/object-follow": return stub.fetch(new Request(mode, { redirect: "follow" }));
+      }
+    }
+    // The client's own request passed on to the object, as a router does.
+    if (url.pathname === "/passed-on")
+      return env.OBJECT.get(env.OBJECT.idFromName("m")).fetch(request);
     const redirect = url.searchParams.get("redirect") ?? "follow";
     const fetcher = url.pathname === "/object" || url.pathname === "/facet"
       ? env.OBJECT.get(env.OBJECT.idFromName("m"))

@@ -700,6 +700,9 @@ const __makeRequest = __celld.__makeRequest = (
   // the forwarded-authority trust flag does not establish geolocation trust.
   method, body, __headersJson: headersJson, signal, cf: {},
   __celldIncomingSignal: incomingSignal,
+  // A redirect that a target answers to a request passed on is the client's to
+  // follow, as in workerd: the object's or the service's 302 reaches it.
+  redirect: "manual",
 });
 const __fmt = (a) => a.map((x) => {
   if (typeof x === "string") return x;

@@ -468,7 +468,7 @@ async fn twice_on_one_connection(
     method: &str,
     pause: u64,
 ) -> (Value, Vec<(usize, String)>) {
-    for _ in 0..20 {
+    for _ in 0..80 {
         let (port, seen) = closing_origin(then).await;
         let target = format!("http://127.0.0.1:{port}/");
         let result: Value = server

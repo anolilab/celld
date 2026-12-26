@@ -131,3 +131,47 @@ async fn a_redirect_out_of_a_facet_goes_back_to_the_facet() {
     assert_eq!(echoed["authorization"], Value::Null, "{result}");
     assert_eq!(echoed["cookie"], "c=1", "{result}");
 }
+
+/// A redirect that an object answers to a client's own request is the client's
+/// to follow: a Worker that passes the request on passes the `302` back.
+#[tokio::test]
+async fn a_redirect_for_the_client_is_passed_back_and_not_followed() {
+    let server = Server::start("fetch-redirect-target", &[]).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let answer = client.get(server.url("/passed-on")).send().await.unwrap();
+    assert_eq!(answer.status(), 302);
+    assert_eq!(
+        answer.headers()["location"],
+        "http://elsewhere.invalid/echo"
+    );
+}
+
+/// The redirect mode of a request that comes in is `manual`, as is the mode of
+/// a copy of it, until a copy says `follow`; a service or an object always sees
+/// `manual`, since whoever calls it follows. As recorded from workerd.
+#[tokio::test]
+async fn a_request_that_comes_in_is_manual_and_a_target_always_sees_manual() {
+    let server = Server::start("fetch-redirect-target", &[]).await;
+    for (path, mode) in [
+        ("incoming", "manual"),
+        ("copy", "manual"),
+        ("copy-follow", "follow"),
+        ("fresh", "follow"),
+        ("clone", "manual"),
+        ("object-incoming", "manual"),
+        ("object-copy", "manual"),
+        ("object-fresh", "manual"),
+        ("object-follow", "manual"),
+    ] {
+        let result = through(&server, &format!("/mode/{path}")).await;
+        assert_eq!(result["redirect"], mode, "{path}: {result}");
+    }
+    let services = start().await;
+    for path in ["incoming", "copy", "follow", "fresh"] {
+        let result = through(&services, &format!("/mode/service-{path}")).await;
+        assert_eq!(result["redirect"], "manual", "service-{path}: {result}");
+    }
+}

@@ -6,6 +6,15 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
+    // The redirect mode that the service sees of a request passed to it.
+    if (url.pathname.startsWith("/mode/")) {
+      switch (url.pathname) {
+        case "/mode/service-incoming": return env.B.fetch(request);
+        case "/mode/service-copy": return env.B.fetch(new Request(request));
+        case "/mode/service-follow": return env.B.fetch(new Request(request, { redirect: "follow" }));
+        case "/mode/service-fresh": return env.B.fetch("http://x/mode");
+      }
+    }
     const query = url.searchParams;
     const to = query.get("far") === "1" ? "http://elsewhere.invalid/echo" : "http://b/echo";
     const body = query.get("body") === "stream"
