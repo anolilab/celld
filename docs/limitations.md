@@ -204,7 +204,9 @@ and its value.
   that a Worker sets on a request is not sent, nor is one it sets on its own
   response. A Worker that sets `Host` on an outbound `fetch()` to reach a virtual
   host loses it, as on workerd: the request names the host of its URL. A request
-  with no body that is not a `GET` or a `HEAD` states a length of zero.
+  that a Worker makes with no body states a length of zero, unless it is a `GET`
+  or a `HEAD`. A client's request without a length that a Worker forwards goes
+  out chunked.
 
 ## Object storage credentials
 
