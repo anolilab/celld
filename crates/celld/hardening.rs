@@ -11,9 +11,10 @@
 //! `ptrace` it.
 //!
 //! `prctl(PR_SET_DUMPABLE, 0)` marks the process non-dumpable. The kernel then
-//! refuses those files to everyone but root (or a process holding
-//! `CAP_SYS_PTRACE`), refuses `ptrace` from a non-root sibling, and writes no
-//! core dump. A root operator keeps all of it, and so does anyone who sets
+//! refuses those files to every process without `CAP_SYS_PTRACE` over the
+//! process's user namespace, refuses `ptrace` from them, and writes no core dump.
+//! Root on the host keeps all of it, the user who created the user namespace of
+//! a rootless container does too, and so does anyone who sets
 //! [`ALLOW_CORE_DUMPS`] to `1` for the run.
 //!
 //! `execve` resets the flag, so every process that serves sets it again as it
@@ -38,12 +39,13 @@
 pub const ALLOW_CORE_DUMPS: &str = "CELLD_ALLOW_CORE_DUMPS";
 
 /// Start a child of a serving process from an empty environment plus the
-/// variables an ordinary program needs to run: `PATH`, `HOME` and `TMPDIR`.
-/// None of them authenticates; everything the serving process holds stays out
+/// variables an ordinary program needs to run: `PATH`, `HOME` and `TMPDIR`,
+/// and `NODE_PATH`, where esbuild also looks for packages. None of them
+/// authenticates; everything the serving process holds stays out
 /// of the child.
 pub fn minimal_child_environment(command: &mut std::process::Command) {
     command.env_clear();
-    for name in ["PATH", "HOME", "TMPDIR"] {
+    for name in ["PATH", "HOME", "TMPDIR", "NODE_PATH"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -60,12 +62,9 @@ pub fn harden_serving_process() {
     }
     if let Err(error) = set_non_dumpable() {
         // Not fatal: a node on a kernel that refuses it still serves, and its
-        // operator is told.
-        tracing::warn!(
-            event = "non_dumpable_refused",
-            %error,
-            "could not mark the process non-dumpable"
-        );
+        // operator is told. On stderr: `main` calls this before it installs the
+        // log subscriber, so a log event here would reach nobody.
+        crate::note!("celld: could not mark the process non-dumpable: {error}");
     }
 }
 
@@ -193,7 +192,7 @@ mod environment_tests {
     use super::*;
 
     /// A child of a serving process must not see the node's variables: it
-    /// starts from `PATH`, `HOME` and `TMPDIR` alone.
+    /// starts from `PATH`, `HOME`, `TMPDIR` and `NODE_PATH` alone.
     #[test]
     fn a_child_gets_an_emptied_environment() {
         let secret = "CELLD_HARDENING_TEST_SECRET";
@@ -207,7 +206,7 @@ mod environment_tests {
         for line in text.lines() {
             let name = line.split('=').next().unwrap_or_default();
             assert!(
-                ["PATH", "HOME", "TMPDIR"].contains(&name),
+                ["PATH", "HOME", "TMPDIR", "NODE_PATH"].contains(&name),
                 "an unexpected variable reached the child: {line}"
             );
         }

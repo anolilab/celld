@@ -676,6 +676,9 @@ pub(crate) struct HttpStreamEntry {
     active_writes: usize,
     active_closes: usize,
     closing: bool,
+    /// The length the message that carried this body stated, when it stated one
+    /// and the transport checked it: a body that is passed on keeps it.
+    stated_length: Option<u64>,
 }
 
 pub(crate) struct ResponseStreamWriter {
@@ -694,6 +697,7 @@ impl HttpStreamEntry {
             active_writes: 0,
             active_closes: 0,
             closing: false,
+            stated_length: None,
         }
     }
 
@@ -1551,6 +1555,26 @@ impl HttpStreamService {
             &lease.termination,
             HttpStreamTerminationReason::Cancelled,
         );
+    }
+
+    /// End an upload whose request is over while its body is still open: nothing
+    /// feeds it any more, and a transferred source never expires. The body fails
+    /// instead of ending, so the peer does not take the part it has for the whole.
+    pub(crate) fn abandon_upload(&self, stream_id: u64) {
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.response_writers.contains_key(&stream_id) {
+                Self::remove_locked(
+                    &mut state,
+                    stream_id,
+                    HttpStreamTerminationReason::Expired,
+                    &mut drain,
+                );
+            }
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_suppressing();
     }
 
     pub(crate) fn cancel_source(&self, stream_id: u64) {
@@ -3198,6 +3222,36 @@ pub(crate) fn prepare_http_stream_tee(
 pub fn register_body_stream(stream: HttpChunkStream) -> Result<u64, String> {
     register_http_stream(HttpStreamSource::Stream(stream))
         .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())
+}
+
+/// [`register_body_stream`] for a body whose message stated its length, which a
+/// call that passes the body on sends it with.
+pub fn register_body_stream_of_length(
+    stream: HttpChunkStream,
+    stated_length: Option<u64>,
+) -> Result<u64, String> {
+    let id = register_body_stream(stream)?;
+    if let Some(entry) = http_stream_service()
+        .state
+        .lock()
+        .unwrap()
+        .sources
+        .get_mut(&id)
+    {
+        entry.stated_length = stated_length;
+    }
+    Ok(id)
+}
+
+/// The length that the message of a registered body stated, if it did.
+pub fn stated_length_of(stream_id: u64) -> Option<u64> {
+    http_stream_service()
+        .state
+        .lock()
+        .unwrap()
+        .sources
+        .get(&stream_id)
+        .and_then(|entry| entry.stated_length)
 }
 
 #[cfg(test)]

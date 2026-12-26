@@ -123,6 +123,61 @@ fn a_stream_no_request_claimed_stays_usable_by_later_requests_of_its_isolate() {
     });
 }
 
+/// A request takes a stream as its body only when the isolate it runs in owns
+/// it, and the stream it opens for an upload belongs to that isolate alone.
+#[test]
+fn a_request_adopts_only_a_stream_its_isolate_owns() {
+    on_engine_thread(|| {
+        let (mut mine, mut other) = (load("adopt-mine"), load("adopt-other"));
+        let id = make_stream(&mut mine);
+        let context = IoContext::new();
+        let _guard = CurrentGuard::enter(context.clone());
+        other.eval_internal_for_test(&format!("__celld.__request_stream_own({id}); return '';"));
+        assert!(
+            !context.owns_body_stream(id),
+            "a request adopted a stream of another isolate"
+        );
+        mine.eval_internal_for_test(&format!("__celld.__request_stream_own({id}); return '';"));
+        assert!(context.owns_body_stream(id), "the owner could not adopt it");
+        assert_eq!(
+            http_stream_service().request_of(id),
+            Some(context.owner_id())
+        );
+    });
+}
+
+#[test]
+fn an_upload_stream_is_written_and_ended_by_its_isolate_alone() {
+    on_engine_thread(|| {
+        let (mut mine, mut other) = (load("upload-mine"), load("upload-other"));
+        let context = IoContext::new();
+        let _guard = CurrentGuard::enter(context.clone());
+        let id: u64 = mine
+            .eval_internal_for_test("return String(__celld.__request_stream_create());")
+            .parse()
+            .expect("a stream id");
+        assert!(
+            context.owns_body_stream(id),
+            "the request does not hold its upload"
+        );
+        assert!(registered(id));
+        // Another isolate's write and close answer as for a stream that is gone,
+        // and leave it as it was.
+        other.eval_internal_for_test(&format!(
+            "__celld.__request_stream_write({id}, new Uint8Array([1])); \
+             __celld.__response_stream_close({id}, ''); \
+             __celld.__http_stream_cancel({id}); return '';"
+        ));
+        settle();
+        assert!(
+            registered(id),
+            "another isolate wrote to or ended the upload"
+        );
+        mine.eval_internal_for_test(&format!("__celld.__http_stream_cancel({id}); return '';"));
+        assert!(!registered(id), "the owner could not end its upload");
+    });
+}
+
 #[test]
 fn a_body_stream_keeps_its_id_where_a_script_cannot_write_it() {
     on_engine_thread(|| {

@@ -52,6 +52,7 @@ pub(crate) mod fresh_ids;
 pub mod generation;
 pub(crate) mod grant_wait_store;
 pub mod hardening;
+pub mod header_bytes;
 pub mod host_channels;
 pub mod host_services;
 pub mod http_streams;

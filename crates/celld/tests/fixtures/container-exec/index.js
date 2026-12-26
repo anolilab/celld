@@ -64,6 +64,57 @@ export class Runner extends DurableObject {
           });
           return await response.text();
         });
+      // The same, with a `fetch` that copies the request it is given, as a
+      // Worker's wrapper may.
+      case "/port-fetch-wrapped":
+        return run(async () => {
+          if (!container.running) {
+            container.start();
+            await (await container.exec(["hello"])).output();
+          }
+          const original = globalThis.fetch;
+          globalThis.fetch = (input, init) =>
+            original(input instanceof Request ? new Request(input.clone()) : input, init);
+          try {
+            const port = container.getTcpPort(Number(url.searchParams.get("port")));
+            const response = await port.fetch("http://virtual-host.test/hello");
+            return await response.text();
+          } finally {
+            globalThis.fetch = original;
+          }
+        });
+      // A `fetch` that sends the request it is given somewhere else.
+      case "/port-fetch-moved":
+        return run(async () => {
+          if (!container.running) {
+            container.start();
+            await (await container.exec(["hello"])).output();
+          }
+          const other = url.searchParams.get("other");
+          const how = url.searchParams.get("how");
+          const original = globalThis.fetch;
+          globalThis.fetch = (input, init) => {
+            if (!(input instanceof Request)) return original(input, init);
+            if (how === "copy") return original(new Request(other, input), init);
+            if (how === "url") { input.url = other; return original(input, init); }
+            if (how === "url-copy") {
+              const copy = input.clone();
+              copy.url = other;
+              return original(new Request(copy), init);
+            }
+            return original(input, init);
+          };
+          try {
+            const port = container.getTcpPort(Number(url.searchParams.get("port")));
+            const response = await port.fetch(
+              how === "redirect"
+                ? `http://virtual-host.test/redirect?to=${encodeURIComponent(other)}`
+                : "http://virtual-host.test/hello");
+            return await response.text();
+          } finally {
+            globalThis.fetch = original;
+          }
+        });
       // A destroy() the engine refuses.
       case "/destroy-refused":
         return run(async () => {
@@ -190,6 +241,13 @@ export class Runner extends DurableObject {
         return run(async () => {
           container.start();
           return await container.exec(["hold"], { pty: true }).then(() => "started");
+        });
+      // An exec that never exits, for the case where the engine will not
+      // inspect it once it has started.
+      case "/exec-hold":
+        return run(async () => {
+          container.start();
+          return await container.exec(["hold"]).then(() => "started");
         });
       // An exec whose signal is aborted before it spawns.
       case "/abort-before": {

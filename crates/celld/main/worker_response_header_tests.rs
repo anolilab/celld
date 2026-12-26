@@ -167,21 +167,27 @@ mod tunnel_requests {
     }
 
     #[test]
-    fn a_body_of_no_known_size_keeps_only_a_length_its_message_stated() {
-        let stream = peer_tunnel::TunnelBodyForTest::Stream;
-        let sent = inner("PUT", &[("content-length", "3145728")], stream.clone());
-        assert_eq!(sent["content-length"], "3145728");
+    fn a_body_of_no_known_size_keeps_only_the_length_its_message_stated() {
+        // The length is the one the registry kept for the body; what a script put
+        // in its headers decides nothing.
         let sent = inner(
             "PUT",
-            &[("content-length", "2"), ("content-length", "3")],
-            stream.clone(),
+            &[("content-length", "3")],
+            peer_tunnel::TunnelBodyForTest::Stream(Some(3_145_728)),
         );
-        assert!(!sent.contains_key("content-length"));
-        let sent = inner("PUT", &[("content-length", "+5")], stream.clone());
-        assert!(!sent.contains_key("content-length"));
-        let sent = inner("PUT", &[("transfer-encoding", "chunked")], stream);
-        assert!(!sent.contains_key("transfer-encoding"));
-        assert!(!sent.contains_key("content-length"));
+        assert_eq!(sent["content-length"], "3145728");
+        for headers in [
+            vec![("content-length", "3")],
+            vec![("transfer-encoding", "chunked")],
+        ] {
+            let sent = inner(
+                "PUT",
+                &headers,
+                peer_tunnel::TunnelBodyForTest::Stream(None),
+            );
+            assert!(!sent.contains_key("content-length"), "{headers:?}");
+            assert!(!sent.contains_key("transfer-encoding"), "{headers:?}");
+        }
     }
 
     #[test]

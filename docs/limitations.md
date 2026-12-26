@@ -205,8 +205,19 @@ and its value.
   response. A Worker that sets `Host` on an outbound `fetch()` to reach a virtual
   host loses it, as on workerd: the request names the host of its URL. A request
   that a Worker makes with no body states a length of zero, unless it is a `GET`
-  or a `HEAD`. A client's request without a length that a Worker forwards goes
-  out chunked.
+  or a `HEAD`. A client's request with a chunked body that a Worker forwards goes
+  out chunked, as on workerd.
+- A `fetch()` whose request body is a stream sends the body as the Worker's
+  stream produces it, and the 120 s limit of `CELLD_FETCH_TIMEOUT_S` runs from
+  the start of the request, so a producer that is slow past it fails the fetch.
+  Before, the body was read to its end first and the limit ran only from the
+  send.
+  An upload that is still sending when the handler returns goes on as
+  `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S` (`CELLD_HANDLER_BUDGET_S`
+  for an object); when that ends, the body fails instead of ending, so the peer
+  does not take the part it has for the whole. An event that answered with a
+  stream has no such limit while the stream goes on, and the budget counts from
+  the moment the stream has ended or failed, or the client has left.
 
 ## Object storage credentials
 

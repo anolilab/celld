@@ -73,13 +73,18 @@ async fn a_loaded_worker_reads_its_text_bindings_from_process_env() {
     let server = Server::start("loader-abort-env", &[]).await;
     let out: Value = server.get_json("/process-env?mode=on").await;
     assert_eq!(out["atLoad"]["atLoad"], "hi", "{out:#}");
-    assert_eq!(out["now"]["keys"], json!(["GREETING"]), "{out:#}");
+    assert_eq!(
+        out["now"]["keys"],
+        json!(["GREETING", "NUMBER", "OBJECT"]),
+        "{out:#}"
+    );
     assert_eq!(out["now"]["now"], "hi", "{out:#}");
     // The binding itself is as it was.
     assert_eq!(out["envGreeting"], "hi", "{out:#}");
     assert_eq!(out["envNumber"], 7, "{out:#}");
-    // Only text is copied: a number and an object are not there.
-    assert_eq!(out["envObjectInProcessEnv"], false, "{out:#}");
+    // A number and a plain object are there as their JSON.
+    assert_eq!(out["now"]["number"], "7", "{out:#}");
+    assert_eq!(out["now"]["object"], r#"{"a":1}"#, "{out:#}");
 }
 
 #[tokio::test]

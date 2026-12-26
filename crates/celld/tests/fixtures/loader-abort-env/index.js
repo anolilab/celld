@@ -7,6 +7,8 @@ const CHILD = `
   const read = () => ({
     atLoad: globalThis.process?.env?.GREETING ?? null,
     now: globalThis.process?.env?.GREETING ?? null,
+    number: globalThis.process?.env?.NUMBER ?? null,
+    object: globalThis.process?.env?.OBJECT ?? null,
     keys: Object.keys(globalThis.process?.env ?? {}).sort(),
   });
   const atLoad = read();
@@ -21,7 +23,6 @@ const CHILD = `
           processEnvType: typeof globalThis.process?.env,
           envGreeting: env.GREETING ?? null,
           envNumber: env.NUMBER ?? null,
-          envObjectInProcessEnv: "OBJECT" in (globalThis.process?.env ?? {}),
         });
       }
       if (url.pathname === "/hang") {

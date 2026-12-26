@@ -39,7 +39,9 @@ mod e2e {
     pub mod fetch_compat;
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
+    pub mod fetch_stream_body;
     pub mod harness;
+    pub mod header_bytes;
     pub mod host_tee;
     pub mod hyperdrive;
     pub mod inbound_email;
@@ -71,6 +73,7 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod static_dir_index;
     pub mod stream_ownership;
     pub mod stub_tables;
     pub mod telemetry_http;

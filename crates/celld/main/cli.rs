@@ -55,6 +55,13 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// Whether this invocation is a process that serves (a node, or the
+    /// `celld dev` supervisor), which holds credentials in its environment and
+    /// is made non-dumpable. The commands an operator runs are not.
+    pub(crate) fn serves(&self) -> bool {
+        matches!(self, Self::Run(_) | Self::Dev(_))
+    }
+
     /// Whether this invocation's stdout carries data rather than a log stream.
     ///
     /// A node's stdout *is* its log, and Docker and journald read it. A CLI
@@ -65,13 +72,6 @@ impl Action {
     /// how this was found -- an allocator warning landed in front of a value.
     /// `--help` and `--version` answer on stdout too, so their logs (such as
     /// the allocator's startup warning on macOS) go to stderr.
-    /// Whether this invocation is a process that serves (a node, or the
-    /// `celld dev` supervisor), which holds credentials in its environment and
-    /// is made non-dumpable. The commands an operator runs are not.
-    pub(crate) fn serves(&self) -> bool {
-        matches!(self, Self::Run(_) | Self::Dev(_))
-    }
-
     pub(crate) fn stdout_is_data(&self) -> bool {
         !self.serves()
     }

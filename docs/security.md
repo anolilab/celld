@@ -745,14 +745,24 @@ kernel calls dumpable.
 A node (`celld` with no command) and the `celld dev` supervisor therefore call
 `prctl(PR_SET_DUMPABLE, 0)` as the first thing they do. The kernel then:
 
-- refuses `/proc/<pid>/environ`, `mem` and `maps` to everyone but root;
+- refuses `/proc/<pid>/environ`, `mem`, `maps`, `smaps`, `io`, `fd`, `cwd` and
+  `exe` to every process without `CAP_SYS_PTRACE`, so `lsof` and a metrics agent
+  that runs as the same user see less of the node;
 - refuses `ptrace` from a process of the same user, so `gdb -p`, `strace -p` and
   `perf record -p` cannot attach to the node;
 - writes no core dump when the node crashes, so `coredumpctl` and a crash
   reporter find nothing of it.
 
-Root, and a process that holds `CAP_SYS_PTRACE`, keep all of it. The commands an
-operator runs (`celld deploy`, `d1`, `kv`, `r2` and the rest) stay dumpable.
+Root on the host, and a process that holds `CAP_SYS_PTRACE`, keep all of it.
+Root inside a container does not hold that capability by default, so
+`docker exec` needs `--privileged` or the container `--cap-add SYS_PTRACE`.
+
+The flag does not protect a node in a rootless container (rootless Podman or
+Docker) from its host user. That user created the container's user namespace and
+holds every capability over it, so any process of the user on the host still reads
+the node's environment. Run the builds of tenants under another user there.
+
+The commands an operator runs (`celld deploy`, `d1`, `kv`, `r2` and the rest) stay dumpable.
 
 To debug a node, or to keep its core dumps, start it with
 `CELLD_ALLOW_CORE_DUMPS=1`: the node then stays dumpable, and the rest of this
@@ -767,7 +777,7 @@ runs closes the window; celld does not ship one.
 A child of the node is dumpable again after its own `execve`, and it inherits the
 environment. The processes celld starts that need none of the node's variables
 (esbuild when a node builds or scans a bundle, and `hostname`) start with an
-emptied environment that holds `PATH`, `HOME` and `TMPDIR`. `docker` and
+emptied environment that holds `PATH`, `HOME`, `TMPDIR` and `NODE_PATH`. `docker` and
 `podman`, which read their own settings from the environment, are not among
 them.
 
