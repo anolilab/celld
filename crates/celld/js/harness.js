@@ -346,28 +346,45 @@ const __bodyAbortError = (reason) => {
   return new Error(String(reason));
 };
 // The signal that ends a body stream of a fetch: what is read from it after
-// the signal aborts fails with the reason.
+// the signal aborts fails with the reason. The stream is remembered with it,
+// to move it to the copies when the stream is tee'd.
 const __bodySignals = new WeakMap();
+// A body that nobody reads or cancels never ends, so the listener it put on a
+// long-lived signal would stay as long as the signal does. The listener holds
+// the stream only weakly, and this takes it off the signal once the stream has
+// been collected.
+const __bodyListenerRelease = new FinalizationRegistry(
+  ({ signal, listener }) => signal.removeEventListener("abort", listener));
+const __bodyListenerFinalize = FinalizationRegistry.prototype.register;
+const __bodyListenerForget = FinalizationRegistry.prototype.unregister;
 class CelldHttpBodyStream extends ReadableStream {
   constructor(streamId, signal) {
     const id = Number(streamId);
-    let onAbort;
+    let listener;
+    const token = {};
     // The stream has ended, failed or been cancelled: the signal no longer
     // matters to it, and does not hold it.
     const detach = () => {
-      if (onAbort === undefined) return;
-      signal.removeEventListener("abort", onAbort);
-      onAbort = undefined;
+      if (listener === undefined) return;
+      signal.removeEventListener("abort", listener);
+      listener = undefined;
+      __primReflectApply(__bodyListenerForget, __bodyListenerRelease, [token]);
     };
     super({
       start(controller) {
         if (signal === undefined) return;
-        onAbort = () => {
-          onAbort = undefined;
-          __http_stream_cancel(id);
+        if (signal.aborted) {
+          __http_stream_abort(id);
           controller.error(__bodyAbortError(signal.reason));
+          return;
+        }
+        const weak = new WeakRef(controller);
+        listener = () => {
+          listener = undefined;
+          __http_stream_abort(id);
+          weak.deref()?.error(__bodyAbortError(signal.reason));
         };
-        signal.addEventListener("abort", onAbort, { once: true });
+        signal.addEventListener("abort", listener, { once: true });
       },
       async pull(controller) {
         // A chunk arrives as a Uint8Array. The host moves it in without
@@ -379,6 +396,7 @@ class CelldHttpBodyStream extends ReadableStream {
           // The signal aborted while this read waited: its reason has failed
           // the stream, and the host's answer to the cancel is not news.
           if (controller.desiredSize === null) return;
+          detach();
           throw error;
         }
         if (controller.desiredSize === null) return;
@@ -393,18 +411,26 @@ class CelldHttpBodyStream extends ReadableStream {
       },
     }, { highWaterMark: 0 });
     __weakSet(__hostStreamIds, this, id);
-    if (signal !== undefined) __weakSet(__bodySignals, this, signal);
+    if (signal !== undefined) {
+      __weakSet(__bodySignals, this, { signal, detach });
+      if (listener !== undefined)
+        __primReflectApply(
+          __bodyListenerFinalize, __bodyListenerRelease,
+          [this, { signal, listener }, token]);
+    }
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
     this._locked = true;
     this._disturbed = true;
-    const signal = __weakGet(__bodySignals, this);
+    // The signal ends the two copies from here on, and no longer this stream.
+    const held = __weakGet(__bodySignals, this);
+    held?.detach();
     const [left, right] = JSON.parse(
       __http_stream_tee(__hostStreamId(this)),
     );
     return [left, right].map((id) => {
-      const branch = new CelldHttpBodyStream(id, signal);
+      const branch = new CelldHttpBodyStream(id, held?.signal);
       branch._expectedLength = this._expectedLength;
       return branch;
     });
@@ -434,12 +460,20 @@ for (const bodyStream of [CelldBodyStream, CelldHttpBodyStream]) {
 function __bodyIsUsed(owner) {
   return owner._bodyUsed || (owner.body !== null && owner.body._disturbed === true);
 }
-// Keys that only the harness can put on the init of a Response or a Request:
-// an init that a script builds cannot name them. A trusted init is built from
-// a message that already exists, so its status is not checked again; a lent
-// one leaves the body of the message it copies where it was.
-const __TRUSTED = Symbol("trusted");
-const __LEND = Symbol("lend");
+// The inits that only the harness builds: a trusted one is made from a message
+// that already exists, so its status is not checked again; a lent one makes a
+// copy that leaves the body of the message it copies where it was. They are
+// remembered here, by identity, and not by a key on the init: a script cannot
+// name this table, and an init that it builds is neither.
+const __trustedInits = new WeakSet();
+const __lentInits = new WeakSet();
+const __inInits = (set, init) => __primReflectApply(__primWeakSetHas, set, [init]);
+const __markInit = (set, init) => {
+  __primReflectApply(__primWeakSetAdd, set, [init]);
+  return init;
+};
+const __trusted = (init) => __markInit(__trustedInits, init);
+const __lent = (init) => __markInit(__lentInits, init);
 const __DISTURBED_BODY_MESSAGE =
   "This ReadableStream is disturbed (has already been read from), and " +
   "cannot be used as a body.";
@@ -451,6 +485,17 @@ function __checkBodyStream(stream) {
   if (stream._disturbed === true) throw new TypeError(__DISTURBED_BODY_MESSAGE);
   if (stream.locked) throw new TypeError(__LOCKED_BODY_MESSAGE);
 }
+// The statuses whose answer has no body, as in workerd, whoever answers.
+const __hasNoBody = (status) => status === 204 || status === 205 || status === 304;
+// The body of an answer that the host hands over, or null for such a status.
+const __answerBody = (r) => {
+  if (__hasNoBody(r.status)) {
+    if (r.streamId !== undefined) __http_stream_cancel(r.streamId);
+    return null;
+  }
+  if (r.streamId !== undefined) return new CelldHttpBodyStream(r.streamId);
+  return r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+};
 const __BODY_USED_MESSAGE =
   "Body has already been used. It can only be used once. " +
   "Use tee() first if you need to read it twice.";
@@ -483,6 +528,10 @@ const __bodyUsedAccessor = {
 };
 // The content type that a string body gives its message.
 const __TEXT_CONTENT_TYPE = "text/plain;charset=UTF-8";
+const __PLAIN_TEXT_HEADERS = [["content-type", __TEXT_CONTENT_TYPE]];
+const __PLAIN_TEXT_HEADERS_JSON = JSON.stringify(__PLAIN_TEXT_HEADERS);
+const __headersDefaultType = __celld.__headersDefaultType;
+const __headersOnlyDefaultType = __celld.__headersOnlyDefaultType;
 const __INVALID_STATUS_TEXT = /[\u0000-\u0008\u000a-\u001f\u007f]/;
 // The status of a Response as the `unsigned short` of its dictionary: the
 // integer part, modulo 65536.
@@ -516,7 +565,7 @@ globalThis.Response = class Response {
         else if (iterable !== null) body = iterable;
       }
     }
-    if (stream !== null && init[__TRUSTED] !== true) __checkBodyStream(stream);
+    if (stream !== null && !__inInits(__trustedInits, init)) __checkBodyStream(stream);
     this._bodyBytes = stream !== null
       ? null
       : typed ? typed.bytes : __bodyBytes(body);
@@ -539,17 +588,23 @@ globalThis.Response = class Response {
         ? stream
         : new CelldBodyStream(this);
     this.status = init.status === undefined ? 200 : __statusCode(init.status);
-    if (init[__TRUSTED] !== true) {
+    // A 200 passes every check, and is nearly every answer.
+    if (this.status !== 200 && !__inInits(__trustedInits, init)) {
       __checkResponseStatus(this.status, body != null, init.webSocket != null);
     }
     this.statusText = init.statusText === undefined ? "" : String(init.statusText);
-    if (__INVALID_STATUS_TEXT.test(this.statusText))
+    if (this.statusText !== "" && __INVALID_STATUS_TEXT.test(this.statusText))
       throw new TypeError("Invalid statusText");
     this.headers = new Headers(init.headers);
     if (typed && typed.type && !this.headers.has("content-type"))
       this.headers.set("content-type", typed.type);
-    else if (typeof body === "string" && !this.headers.has("content-type"))
-      this.headers.set("content-type", __TEXT_CONTENT_TYPE);
+    else if (typeof body === "string") {
+      // With no headers given there is none to name a type: the list takes it
+      // when something reads or changes the headers, and not before.
+      if (init.headers === undefined) __headersDefaultType(this.headers);
+      else if (!this.headers.has("content-type"))
+        this.headers.set("content-type", __TEXT_CONTENT_TYPE);
+    }
     this.webSocket = init.webSocket ?? null;
     this._wsTarget = init.__wsTarget || init._wsTarget || null;
     this.ok = this.status >= 200 && this.status <= 299;
@@ -626,17 +681,19 @@ globalThis.Response = class Response {
     const body = __cloneBody(this);
     const response = new Response(
       body,
-      {
+      __trusted({
         status: this.status, statusText: this.statusText, headers: this.headers,
         webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
-        [__TRUSTED]: true,
-      },
+      }),
     );
     response.type = this.type;
     return response;
   }
 };
 Object.defineProperty(Response.prototype, "bodyUsed", __bodyUsedAccessor);
+// The class itself, for the answers the harness builds: a script that replaces
+// `globalThis.Response` does not see them or their inits.
+const __Response = Response;
 // Hoisted: this would otherwise allocate an array and scan it on
 // every Request construction, which is the HTTP hot path.
 const __HTTP_METHODS = new Set(
@@ -699,9 +756,9 @@ globalThis.Request = class Request {
     let body = hasBody ? init.body : null;
     // A request copied from another takes its body, so the other has none to
     // give again; one that was read or is held by a reader cannot be copied.
-    // `[__LEND]` is the host's own copy, which leaves the other as it was.
+    // a lent init is the host's own copy, which leaves the other as it was.
     const takes = !hasBody && prior !== null && prior.body !== null &&
-      init[__LEND] !== true;
+      !__inInits(__lentInits, init);
     if (takes) {
       if (__bodyIsUsed(prior))
         throw new TypeError("Cannot reconstruct a Request with a used body.");
@@ -732,7 +789,7 @@ globalThis.Request = class Request {
       // Adopt the prior request's stream; per spec the prior body
       // is disturbed by the new request.
       stream = prior.body;
-      markPrior = init[__LEND] !== true;
+      markPrior = !__inInits(__lentInits, init);
     }
     this._bodyBytes = stream !== null
       ? null
@@ -764,13 +821,20 @@ globalThis.Request = class Request {
       this._headersInit = init.headers;
     }
     this._headers = null;
+    // Whether the content type of a string body is yet to be put in the list,
+    // which the first read of `headers` does. A copy keeps what its original
+    // had not yet put there.
+    this._textType = init.headers === undefined && init.__headersJson === undefined &&
+      prior !== null && prior._headers === null && prior._textType === true;
     // A typed body's default content-type must land now; only user-built
     // typed bodies reach this, never the incoming request path.
     if (typed && typed.type && !this.headers.has("content-type")) {
       this.headers.set("content-type", typed.type);
-    } else if (hasBody && typeof body === "string" &&
-               !this.headers.has("content-type")) {
-      this.headers.set("content-type", __TEXT_CONTENT_TYPE);
+    } else if (hasBody && typeof body === "string") {
+      if (init.headers === undefined && init.__headersJson === undefined &&
+          prior === null) this._textType = true;
+      else if (!this.headers.has("content-type"))
+        this.headers.set("content-type", __TEXT_CONTENT_TYPE);
     }
     this._bodyUsed = false;
     // The body stream and the signal stay eager, own properties: the RPC and
@@ -828,10 +892,15 @@ globalThis.Request = class Request {
       this._headers = new Headers(src);
       this._headersJson = undefined;
       this._headersInit = undefined;
+      if (this._textType) {
+        this._textType = false;
+        __headersDefaultType(this._headers);
+      }
     }
     return this._headers;
   }
   set headers(value) {
+    this._textType = false;
     this._headers = value instanceof Headers ? value : new Headers(value);
     this._headersJson = undefined;
     this._headersInit = undefined;
@@ -866,8 +935,8 @@ globalThis.Request = class Request {
   clone() {
     const body = __cloneBody(this);
     return body === this._bodyBytes
-      ? new Request(this, { [__LEND]: true })
-      : new Request(this, { body, [__LEND]: true });
+      ? new Request(this, __lent({}))
+      : new Request(this, __lent({ body }));
   }
 };
 Object.defineProperty(Request.prototype, "bodyUsed", __bodyUsedAccessor);
@@ -1386,18 +1455,14 @@ const __fetchImpl = async (input, init, chainDeadline) => {
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
   // The answer to a request that cannot have a body has none, as in workerd.
-  const hasNoBody = r.status === 204 || r.status === 205 || r.status === 304;
-  if (hasNoBody && r.streamId !== undefined) __http_stream_cancel(r.streamId);
-  const responseBody = hasNoBody
-    ? null
-    : r.streamId !== undefined
-      ? req.method === "HEAD"
-        ? new CelldHttpBodyStream(r.streamId, signal ?? undefined)
-        : __statedLengthStream(r.streamId, r.headers, signal ?? undefined)
-      : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
-  const response = new Response(
+  const responseBody = __hasNoBody(r.status) || r.streamId === undefined
+    ? __answerBody(r)
+    : req.method === "HEAD"
+      ? new CelldHttpBodyStream(r.streamId)
+      : __statedLengthStream(r.streamId, r.headers, signal ?? undefined);
+  const response = new __Response(
     responseBody,
-    { status: r.status, headers: r.headers, [__TRUSTED]: true },
+    __trusted({ status: r.status, headers: r.headers }),
   );
   response.url = req.url;
   const hostDeadline =
@@ -1460,16 +1525,16 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
         start: (controller) => controller.error(new TypeError(raw.bodyError)),
       })
       : new Uint8Array(raw.body);
-    const response = new Response(body, {
+    const response = new __Response(body, __trusted({
       status: raw.status,
       headers: raw.headers,
-      [__TRUSTED]: true,
-    });
+      
+    }));
     response.url = req.url;
     return response;
   }
   socket.protocol = raw.protocol ?? "";
-  const response = new Response(null, { status: 101, [__TRUSTED]: true });
+  const response = new __Response(null, __trusted({ status: 101 }));
   response.webSocket = socket;
   response.url = req.url;
   return response;
@@ -1483,12 +1548,10 @@ __celld.__makeAssetsBinding = (script) => ({
       req.url,
       JSON.stringify(Array.from(req.headers)),
     ));
-    const responseBody = r.streamId !== undefined
-      ? new CelldHttpBodyStream(r.streamId)
-      : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
-    const response = new Response(
+    const responseBody = __answerBody(r);
+    const response = new __Response(
       responseBody,
-      { status: r.status, headers: r.headers, [__TRUSTED]: true },
+      __trusted({ status: r.status, headers: r.headers }),
     );
     response.url = req.url;
     return response;
@@ -3519,19 +3582,16 @@ class DurableObjectFacets {
         const response = JSON.parse(await __facet_fetch(
           loader, className, manager._state._scope, record.owner, name, id,
           propsSc, req.url, req.method, body, headers, streamId));
-        const responseBody = response.streamId !== undefined
-          ? new CelldHttpBodyStream(response.streamId)
-          : response.body !== undefined ? response.body
-          : Uint8Array.from(response.bodyBytes || []);
+        const responseBody = __answerBody(response);
         // The facet's socket lives in the facet's isolate. The target lets
         // the root return the upgrade, or accept the client end that the
         // wrapper binds to the facet's socket.
-        return __wrapServiceResponse(new Response(responseBody, {
+        return __wrapServiceResponse(new __Response(responseBody, __trusted({
           status: response.status,
           headers: response.headers,
           __wsTarget: response.wsTarget,
-          [__TRUSTED]: true,
-        }), req.url);
+          
+        })), req.url);
       }));
     };
     record.stub = new Proxy(target, {
@@ -5075,19 +5135,20 @@ const __wrapServiceResponse = (res, url) => {
   const bound = !res.webSocket && res._wsTarget && res.status === 101
     ? new WebSocket(undefined, [], res._wsTarget)
     : undefined;
-  const wrapped = new Response(
+  const wrapped = new __Response(
     // Buffered bodies re-stream (an empty buffer still yields a
     // stream, as over real HTTP); a streaming body passes through.
-    res._bodyBytes !== null ? res._bodyBytes : res.body,
-    {
+    __hasNoBody(res.status) ? null
+      : res._bodyBytes !== null ? res._bodyBytes : res.body,
+    __trusted({
       status: res.status,
       statusText:
         res.statusText || __STATUS_TEXT[res.status] || "",
       headers: res.headers,
       webSocket: res.webSocket || bound,
       __wsTarget: res._wsTarget,
-      [__TRUSTED]: true,
-    },
+      
+    }),
   );
   // The constructor copies headers, so mark the copy.
   Object.defineProperty(wrapped.headers, "_immutable", { value: true });
@@ -5215,14 +5276,12 @@ __celld.__makeLoader = () => {
           __registerWaitUntil(delivery);
         }
         const r = JSON.parse(await response);
-        const responseBody = r.streamId !== undefined
-          ? new CelldHttpBodyStream(r.streamId)
-          : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+        const responseBody = __answerBody(r);
         return __wrapServiceResponse(
-          new Response(responseBody, {
+          new __Response(responseBody, __trusted({
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
-            [__TRUSTED]: true,
-          }),
+            
+          })),
           req.url);
         });
       },
@@ -5565,16 +5624,11 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       : __svc_call(
         script, req.url, req.method, body, headers, streamId, entrypoint,
         propsSc)));
-    const responseBody = r.streamId !== undefined
-      ? new CelldHttpBodyStream(r.streamId)
-      : r.body !== undefined
-        ? r.body
-        : Uint8Array.from(r.bodyBytes || []);
+    const responseBody = __answerBody(r);
     return __wrapServiceResponse(
-      new Response(responseBody, {
+      new __Response(responseBody, __trusted({
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
-        [__TRUSTED]: true,
-      }),
+      })),
       req.url);
     });
   },
@@ -6469,10 +6523,11 @@ const __reviveRequest = (marker, url, revive) => {
 };
 const __reviveResponse = (marker, revive) => {
   const bytes = marker.b instanceof Uint8Array;
-  const res = new Response(
-    marker.b === null ? null : bytes ? "" : revive(marker.b), {
+  const res = new __Response(
+    // Not a string, which would give the answer a content type of its own.
+    marker.b === null ? null : bytes ? new Uint8Array(0) : revive(marker.b), __trusted({
       status: marker["__celld$res"], statusText: marker.t,
-      headers: marker.h, cf: marker.c, [__TRUSTED]: true });
+      headers: marker.h, cf: marker.c }));
   if (bytes) __adoptBody(res, marker.b);
   if (marker.e) res.type = "error";
   return res;
@@ -7442,25 +7497,21 @@ class DurableObjectNamespace {
             signal,
           );
         }));
-        const body = r.streamId !== undefined
-          ? new CelldHttpBodyStream(r.streamId)
-          : r.body !== undefined
-            ? r.body
-            : Uint8Array.from(r.bodyBytes || []);
+        const body = __answerBody(r);
         // An upgrade the cell answered with. The pair straddles two isolates,
         // so the client end cannot be the peer object itself -- it is a new
         // socket the host joins to the cell's on `accept()`. A caller that
         // returns this response instead of accepting keeps the direct route
         // `__wsTarget` already describes, and binds nothing.
-        return new Response(body, {
+        return new __Response(body, __trusted({
           status: r.status,
           headers: r.headers,
           __wsTarget: r.wsTarget,
-          [__TRUSTED]: true,
+          
           webSocket: r.status === 101 && r.wsTarget
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
-        });
+        }));
     });
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;
@@ -14583,7 +14634,10 @@ __celld.__readResponse = (r) => {
   // it instead of a pair's server end. An accepted socket is the Worker's own
   // to read, and keeps its isolate-side pump.
   let upstreamSocketId = 0;
-  let headers = Array.from(r.headers);
+  // A string answer with the headers it was given by default is the common
+  // answer: its one header is known, so nothing is built to say it.
+  const plain = __headersOnlyDefaultType(r.headers);
+  let headers = plain ? __PLAIN_TEXT_HEADERS : Array.from(r.headers);
   const upstream = r.webSocket;
   if (r.status === 101 && upstream && wsTarget === null && workerSocketId === 0 &&
       !upstream._peer && upstream._outbound && upstream._polled &&
@@ -14618,7 +14672,7 @@ __celld.__readResponse = (r) => {
       status: r.status,
       bodyBytes: new Uint8Array(),
       bodyStreamId,
-      headersJson: JSON.stringify(headers),
+      headersJson: plain ? __PLAIN_TEXT_HEADERS_JSON : JSON.stringify(headers),
       wsTargetJson: JSON.stringify(wsTarget),
       workerSocketId,
       upstreamSocketId,
@@ -14629,7 +14683,7 @@ __celld.__readResponse = (r) => {
     status: r.status,
     bodyBytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
     bodyStreamId: 0,
-    headersJson: JSON.stringify(headers),
+    headersJson: plain ? __PLAIN_TEXT_HEADERS_JSON : JSON.stringify(headers),
     wsTargetJson: JSON.stringify(wsTarget),
     workerSocketId,
     upstreamSocketId,

@@ -116,8 +116,32 @@ function _pairs(state) {
   return pairs;
 }
 
+// The content type that a string body gives its message, until a header of
+// the message is read or changed: only then is it put in the list.
+const _TEXT_TYPE = "text/plain;charset=UTF-8";
+
 class Headers {
   #list = _newList();
+  // True while the list is empty and the content type of a string body is yet
+  // to be put in it. Every method settles it first, so a reader sees the header
+  // and one that adds a header finds it first in the list.
+  #pending = false;
+
+  static {
+    // Only the harness, which holds `__celld`, can ask for it.
+    __celld.__headersDefaultType = (headers) => { headers.#pending = true; };
+    __celld.__headersOnlyDefaultType = (headers) =>
+      headers.#pending && headers.#list.list.length === 0;
+  }
+
+  #settle() {
+    if (!this.#pending) return;
+    this.#pending = false;
+    const state = this.#list;
+    state.list.push(["content-type", _TEXT_TYPE]);
+    state.lower.push("content-type");
+    state.pairs = null;
+  }
 
   #checkMutable() {
     if (this._immutable)
@@ -180,12 +204,14 @@ class Headers {
   }
 
   append(name, value) {
+    this.#settle();
     this.#checkMutable();
     const k = _checkName(name);
     const v = _checkValue(value);
     this.#push(k, v);
   }
   get(name) {
+    this.#settle();
     const lower = _lower(_checkName(name));
     const state = this.#list;
     let value = null;
@@ -197,6 +223,7 @@ class Headers {
     return value;
   }
   set(name, value) {
+    this.#settle();
     this.#checkMutable();
     name = _checkName(name);
     const v = _checkValue(value);
@@ -230,10 +257,12 @@ class Headers {
     state.pairs = null;
   }
   has(name) {
+    this.#settle();
     const lower = _lower(_checkName(name));
     return this.#list.lower.includes(lower);
   }
   delete(name) {
+    this.#settle();
     this.#checkMutable();
     const lower = _lower(_checkName(name));
     const state = this.#list;
@@ -250,6 +279,7 @@ class Headers {
     state.pairs = null;
   }
   getSetCookie() {
+    this.#settle();
     const state = this.#list;
     const out = [];
     for (let i = 0; i < state.lower.length; i++)
@@ -267,6 +297,7 @@ class Headers {
   // what it received cannot rewrite the header list or desynchronize it
   // from the parallel lower-cased names.
   get __celldHeaderList() {
+    this.#settle();
     const list = this.#list.list;
     const out = new Array(list.length);
     for (let i = 0; i < list.length; i++)
@@ -278,9 +309,9 @@ class Headers {
   // `pairs` memo above. Uses a hand-rolled iterator so
   // `next` has enumerable=true per WebIDL (generators
   // would be enumerable=false).
-  entries() { return _makeHeadersIter(this.#list, 2); }
-  keys() { return _makeHeadersIter(this.#list, 0); }
-  values() { return _makeHeadersIter(this.#list, 1); }
+  entries() { this.#settle(); return _makeHeadersIter(this.#list, 2); }
+  keys() { this.#settle(); return _makeHeadersIter(this.#list, 0); }
+  values() { this.#settle(); return _makeHeadersIter(this.#list, 1); }
   [Symbol.iterator]() { return this.entries(); }
   forEach(cb, thisArg) {
     if (typeof cb !== "function")

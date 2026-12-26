@@ -358,3 +358,235 @@ async fn an_abort_during_the_body_closes_the_connection_to_the_peer() {
             .expect("the origin said so");
     }
 }
+
+const TARGETS: &str = "response-targets";
+
+async fn status_and_seen(server: &Server, path: &str) -> (u16, Option<String>) {
+    let response = client()
+        .get(server.url(path))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("GET {path}: {error}"));
+    let seen = response
+        .headers()
+        .get("x-seen")
+        .map(|value| value.to_str().unwrap().to_string());
+    (response.status().as_u16(), seen)
+}
+
+/// An answer of 204, 205 or 304 has no body, whoever gives it: an object, a
+/// service, a loaded Worker or the assets, so a Worker that rebuilds it or
+/// passes it to `HTMLRewriter` gets an answer and not a failure.
+#[tokio::test]
+async fn an_answer_without_a_body_has_none_whoever_gives_it() {
+    let server = Server::start(TARGETS, &[]).await;
+    let mut wrong = Vec::new();
+    for kind in ["obj", "self", "named", "loader"] {
+        for status in [204_u16, 205, 304] {
+            let rebuilt =
+                status_and_seen(&server, &format!("/rebuild/{kind}?status={status}")).await;
+            if rebuilt != (status, Some(format!("{status} null"))) {
+                wrong.push(format!("rebuild {kind} {status}: {rebuilt:?}"));
+            }
+            let rewritten =
+                status_and_seen(&server, &format!("/rewrite/{kind}?status={status}")).await;
+            if rewritten.0 != status {
+                wrong.push(format!("rewrite {kind} {status}: {rewritten:?}"));
+            }
+        }
+    }
+    // The `304` that an unchanged asset gives.
+    let rebuilt = status_and_seen(&server, "/rebuild/assets?status=304").await;
+    if rebuilt != (304, Some("304 null".to_string())) {
+        wrong.push(format!("rebuild assets: {rebuilt:?}"));
+    }
+    let rewritten = status_and_seen(&server, "/rewrite/assets?status=304").await;
+    if rewritten.0 != 304 {
+        wrong.push(format!("rewrite assets: {rewritten:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An answer of bytes that an object returns over RPC has the headers it was
+/// given, not the content type of a string.
+#[tokio::test]
+async fn an_answer_of_bytes_over_rpc_has_no_content_type_of_its_own() {
+    let server = Server::start(TARGETS, &[]).await;
+    let bytes: Value = server.get_json("/rpc/bytes").await;
+    assert_eq!(bytes, json!({ "status": 200, "type": null, "length": 2 }));
+    let string: Value = server.get_json("/rpc/string").await;
+    assert_eq!(
+        string,
+        json!({ "status": 200, "type": "text/plain;charset=UTF-8", "length": 1 })
+    );
+    let nothing: Value = server.get_json("/rpc/null").await;
+    assert_eq!(nothing["status"], 204, "{nothing}");
+}
+
+/// A body that is passed on to the client while the signal of its fetch aborts
+/// reaches the client as a body that was cut off, never as a whole one.
+#[tokio::test]
+async fn an_abort_while_the_body_is_passed_on_cuts_the_client_off() {
+    let server = Server::start(TARGETS, &[]).await;
+    let (port, closed) = origin_that_stalls(b"first piece".to_vec(), None).await;
+    let origin = format!("http://127.0.0.1:{port}");
+    let response = client()
+        .get(server.url(&format!(
+            "/abortpass?origin={}",
+            url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>()
+        )))
+        .send()
+        .await
+        .expect("the head arrives");
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await;
+    assert!(
+        body.is_err(),
+        "the client was given a whole body of {:?}",
+        body.map(|bytes| bytes.len())
+    );
+    tokio::time::timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("the origin saw the connection close")
+        .expect("the origin said so");
+}
+
+/// What a script that watches the init of a message, or replaces `Response`, is
+/// shown: nothing that marks an init as one that is not checked.
+#[tokio::test]
+async fn a_script_sees_no_mark_on_the_inits_the_host_builds() {
+    let server = Server::start(TARGETS, &[]).await;
+    let result: Value = server.get_json("/init/x").await;
+    assert_eq!(result["seen"], json!([]), "{result}");
+    let forged = result["forged"].as_array().unwrap();
+    assert!(!forged.is_empty(), "{result}");
+    assert!(
+        forged.iter().all(|status| status == "RangeError"),
+        "a status that is not one was made: {result}"
+    );
+}
+
+/// An origin that answers a `GET` with four bytes and a `HEAD` with none, on a
+/// connection it keeps.
+async fn tiny_origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffered = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    while let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buffered[..end]).into_owned();
+                        buffered.drain(..end + 4);
+                        let reply: &[u8] = if head.starts_with("HEAD") {
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ntiny"
+                        };
+                        if stream.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => buffered.extend_from_slice(&chunk[..read]),
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A fetch puts a listener on its signal for as long as its body can still
+/// fail with it. When the body has been read, cancelled, tee'd, cloned, or there
+/// was none (a `HEAD`), the signal holds none: a thousand fetches with one
+/// signal leave nothing behind.
+#[tokio::test]
+async fn a_thousand_fetches_with_one_signal_leave_no_listener_behind() {
+    let server = Server::start(TARGETS, &[]).await;
+    let port = tiny_origin().await;
+    let origin = format!("http://127.0.0.1:{port}");
+    let encoded = url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>();
+    for how in ["read", "tee", "clone", "head", "cancel"] {
+        let result: Value = server
+            .get_json(&format!("/leak/{how}?origin={encoded}&n=1000"))
+            .await;
+        assert_eq!(result["left"], 0, "{how}: {result}");
+    }
+}
+
+/// A body that nobody reads or cancels is collected with the listener it put on
+/// the signal.
+#[tokio::test]
+async fn the_listeners_of_bodies_nobody_read_go_when_the_bodies_are_collected() {
+    let server = Server::start(TARGETS, &[]).await;
+    let port = tiny_origin().await;
+    let origin = format!("http://127.0.0.1:{port}");
+    let encoded = url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>();
+    let result: Value = server
+        .get_json(&format!("/leak/unread?origin={encoded}&n=1000"))
+        .await;
+    // One answer may still be held by the engine's own last reference to it;
+    // the thousand that nobody held are gone.
+    assert!(result["afterwards"].as_u64().unwrap() <= 3, "{result}");
+}
+
+/// The signal of another request, or of an object that lives on between its
+/// calls, aborts a fetch that this one is reading: the pending read fails with
+/// the reason at once, and the peer sees the connection close.
+#[tokio::test]
+async fn a_signal_that_another_request_aborts_fails_the_read_of_this_one() {
+    let server = std::sync::Arc::new(Server::start(TARGETS, &[]).await);
+    for (scope, start, state, abort) in [
+        (
+            "a Worker",
+            "/shared/start",
+            "/shared/state",
+            "/shared/abort",
+        ),
+        (
+            "an object",
+            "/object/start",
+            "/object/state",
+            "/object/abort",
+        ),
+    ] {
+        let (port, closed) = origin_that_stalls(b"first piece".to_vec(), None).await;
+        let origin = format!("http://127.0.0.1:{port}");
+        let encoded = url::form_urlencoded::byte_serialize(origin.as_bytes()).collect::<String>();
+        let reading = tokio::spawn({
+            let server = server.clone();
+            let path = format!("{start}?origin={encoded}");
+            async move { server.get_json::<Value>(&path).await }
+        });
+        super::harness::wait_until(
+            "the first request waits for the next piece",
+            Duration::from_secs(10),
+            || {
+                let server = server.clone();
+                async move {
+                    let state: Value = server.get_json(state).await;
+                    (state["reading"] == true).then_some(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(server.get_text(abort).await, "aborted", "{scope}");
+        let result = tokio::time::timeout(Duration::from_secs(10), reading)
+            .await
+            .unwrap_or_else(|_| panic!("{scope}: the read never failed"))
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({ "ok": false, "name": "Error", "message": if scope == "a Worker" { "another request" } else { "another call" } }),
+            "{scope}"
+        );
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .unwrap_or_else(|_| panic!("{scope}: the origin never saw the connection close"))
+            .expect("the origin said so");
+    }
+}

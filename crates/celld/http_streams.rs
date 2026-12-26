@@ -586,6 +586,9 @@ pub(crate) enum HttpStreamTerminationReason {
     /// A tee branch failed after a long stall while a read of it was in flight:
     /// that read ends with the budget message, not with a clean end.
     Skewed = 4,
+    /// The fetch that the body belongs to was aborted: a read ends with an
+    /// error, not with a clean end that would pass a cut-off body for a whole one.
+    Aborted = 5,
 }
 
 impl HttpStreamTerminationReason {
@@ -596,6 +599,7 @@ impl HttpStreamTerminationReason {
             2 => Self::Cancelled,
             3 => Self::Expired,
             4 => Self::Skewed,
+            5 => Self::Aborted,
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -959,6 +963,7 @@ impl HttpStreamService {
             }
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
             HttpStreamTerminationReason::Skewed => Err(HTTP_TEE_SKEW_MESSAGE.to_string()),
+            HttpStreamTerminationReason::Aborted => Err("the fetch was aborted".to_string()),
             HttpStreamTerminationReason::Live => Err(Self::unknown_error(stream_id)),
         }
     }
@@ -1578,15 +1583,18 @@ impl HttpStreamService {
     }
 
     pub(crate) fn cancel_source(&self, stream_id: u64) {
+        self.end_source(stream_id, HttpStreamTerminationReason::Cancelled);
+    }
+
+    pub(crate) fn abort_source(&self, stream_id: u64) {
+        self.end_source(stream_id, HttpStreamTerminationReason::Aborted);
+    }
+
+    fn end_source(&self, stream_id: u64, reason: HttpStreamTerminationReason) {
         let mut drain = HttpStreamDrain::default();
         {
             let mut state = self.state.lock().unwrap();
-            Self::remove_locked(
-                &mut state,
-                stream_id,
-                HttpStreamTerminationReason::Cancelled,
-                &mut drain,
-            );
+            Self::remove_locked(&mut state, stream_id, reason, &mut drain);
         }
         self.sweeper_notify.notify_one();
         drain.dispose_propagating();

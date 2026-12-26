@@ -255,7 +255,7 @@ and its value.
   body gives `content-type: text/plain;charset=UTF-8`. A URL that is not
   absolute is refused by a `Request` from 2024-06-03 (`fetch_standard_url`). A
   `fetch()` aborted while its body is read fails the reads with an error made
-  from the reason, not the reason itself, and closes the connection. Before 2024-06-03 an
+  from the reason, not the reason itself, and closes the connection; a body that was passed on to the client reaches it as one that was cut off, not as a whole one. The signal of another request, or of an object's earlier call, does the same to a fetch that this one is reading. An answer of 204, 205 or 304 has no body, whoever gives it (an object, a service, a loaded Worker, the assets, or the network). Before 2024-06-03 an
   address that does not parse is answered by workerd with an internal error that
   carries a reference of its own; celld says `Invalid URL`.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
