@@ -2259,7 +2259,12 @@ fn read_project(
     // any `d1_databases`: the harness registers its own `__D1Database` class
     // in every isolate, so a durable_objects binding naming it would silently
     // resolve to the D1 database cell instead of the user's class.
-    if let Some(class) = do_classes.iter().find(|class| is_reserved_class(class)) {
+    // The class of the cron cells is not in that predicate, but a class can be
+    // exported under any string, and its objects would be taken for schedules.
+    if let Some(class) = do_classes
+        .iter()
+        .find(|class| is_reserved_class(class) || *class == celld_logic::cron::RESERVED_CLASS)
+    {
         bail!("`{class}` is a runtime class; rename the Durable Object class");
     }
     for database in d1_databases {

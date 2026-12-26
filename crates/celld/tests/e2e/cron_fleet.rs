@@ -304,3 +304,104 @@ async fn renamed_while_down(fleet: &mut Fleet) {
     once.dedup();
     assert_eq!(later, once, "an occurrence ran twice: {times:?}");
 }
+
+/// A sweep takes a while, because each disarm can activate a cell. The pointer can
+/// go back to a script whose cell the sweep has not reached yet: that schedule is
+/// live again, and the nodes that armed it trust the arm for minutes.
+#[tokio::test]
+async fn a_rollback_during_the_sweep_keeps_the_schedule_it_puts_back() {
+    let env = &ENV[..2];
+    let Some(mut fleet) = Fleet::start(FIXTURE, 1, env).await else {
+        return;
+    };
+    let outcome = std::panic::AssertUnwindSafe(async {
+        deploy(&fleet, &[EVERY_MINUTE], "v1");
+        reload(&fleet, 0).await;
+        // Cells of scripts that are long gone, which sort before `cron-fleet`.
+        for n in 0..40 {
+            put_alarm(&fleet, &format!(".cron:a{n:04}")).await;
+        }
+        deploy_as(&fleet, "cron-renamed", &[EVERY_MINUTE], "v1", true);
+        reload(&fleet, 0).await;
+        let node = Node::spawn(fleet.home.path(), 1, &fleet.spec, &fleet.endpoint, env);
+        node.wait_ready(&fleet.client).await;
+        fleet.nodes.push(node);
+        wait_until("the sweep to start", Duration::from_secs(60), || async {
+            fleet.nodes[1]
+                .log()
+                .contains("cron schedule of another script disarmed")
+                .then_some(())
+        })
+        .await;
+        deploy_as(&fleet, "cron-fleet", &[EVERY_MINUTE], "v1", true);
+        reload(&fleet, 0).await;
+        reload(&fleet, 1).await;
+        let before = occurrences(&fleet).len();
+        wait_until("two ticks", Duration::from_secs(150), || async {
+            (occurrences(&fleet).len() >= before + 2).then_some(())
+        })
+        .await;
+    })
+    .catch_unwind()
+    .await;
+    finish(fleet, outcome).await;
+}
+
+/// A wake entry that names `cell`, far in the future: the cell has an alarm.
+async fn put_alarm(fleet: &Fleet, cell: &str) {
+    fleet
+        .bucket
+        .put(
+            &format!("wake/entries/2099-01-01T00:00/{cell}/0000000000000001-0000000000000001"),
+            b"x".to_vec(),
+        )
+        .await
+        .expect("put a wake entry");
+}
+
+/// Every start would visit every cell of a script that is gone, and activate it.
+/// Only a cell with a wake entry has an alarm that a disarm removes.
+#[tokio::test]
+async fn a_sweep_visits_the_cells_that_have_an_alarm_and_no_others() {
+    let env = &ENV[..2];
+    let Some(mut fleet) = Fleet::start(FIXTURE, 1, env).await else {
+        return;
+    };
+    let outcome = std::panic::AssertUnwindSafe(async {
+        deploy(&fleet, &[EVERY_MINUTE], "v1");
+        reload(&fleet, 0).await;
+        fleet
+            .bucket
+            .put("cells/.cron:quiet/old", b"x".to_vec())
+            .await
+            .expect("put a cell with no alarm");
+        put_alarm(&fleet, ".cron:loud").await;
+        let node = Node::spawn(fleet.home.path(), 1, &fleet.spec, &fleet.endpoint, env);
+        node.wait_ready(&fleet.client).await;
+        fleet.nodes.push(node);
+        wait_until(
+            "the sweep to visit the cell",
+            Duration::from_secs(60),
+            || async {
+                fleet.nodes[1]
+                    .log()
+                    .contains("cron schedule of another script disarmed cell=\".cron:loud\"")
+                    .then_some(())
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let log = fleet.nodes[1].log();
+        assert!(
+            !log.contains(".cron:quiet"),
+            "a cell with no alarm was visited: {}",
+            log.lines()
+                .filter(|line| line.contains(".cron:quiet"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    })
+    .catch_unwind()
+    .await;
+    finish(fleet, outcome).await;
+}

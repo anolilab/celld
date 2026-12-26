@@ -846,6 +846,15 @@ struct CronArmState {
     stale: bool,
     /// The sweep of the other scripts' cells has been started.
     swept: bool,
+    /// A sweep that left a cell behind is asked for again from then on.
+    sweep_retry_at: Option<Instant>,
+}
+
+impl CronArmState {
+    /// A sweep that left a cell behind is due again.
+    fn sweep_due(&self) -> bool {
+        self.sweep_retry_at.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 impl CronArmer {
@@ -883,7 +892,12 @@ impl CronArmer {
                 || state
                     .armed_at
                     .is_some_and(|at| at.elapsed() < cron_arm_refresh());
-            if state.armed == Some(generation) && fresh && !std::mem::take(&mut state.stale) {
+            let sweep_due = state.sweep_due();
+            if state.armed == Some(generation)
+                && fresh
+                && !sweep_due
+                && !std::mem::take(&mut state.stale)
+            {
                 return;
             }
             state.running = true;
@@ -929,7 +943,12 @@ impl CronArmer {
             // Once a process has armed its own schedule, it looks for the
             // schedules that are not its own.
             if let (Some(own), Some(bucket)) = (own, self.bucket.clone()) {
-                if !std::mem::replace(&mut self.state().swept, true) {
+                let started = {
+                    let mut state = self.state();
+                    state.sweep_retry_at = None;
+                    std::mem::replace(&mut state.swept, true)
+                };
+                if !started {
                     let armer = self.clone();
                     let app = app.clone();
                     tokio::spawn(async move { armer.sweep_others(app, bucket, own).await });
@@ -1012,35 +1031,68 @@ impl CronArmer {
         }
     }
 
-    /// Disarm the reserved cells of other scripts, once, when the node starts.
+    /// Disarm the reserved cells of other scripts that still have a wake entry,
+    /// when the node starts.
     ///
     /// A cell keeps its alarm until a node disarms it, and the node that does
     /// is the one that armed it and then adopts a deployment without it. A
     /// primary script renamed while its node was down leaves such a cell: the
     /// new node never armed it, and it wakes under the new script's schedule,
-    /// so every tick runs twice. The manifest that the bucket names now decides
-    /// which cell is the schedule's, as for a disarm, and one that cannot be
-    /// read sweeps nothing now and is tried again by the next round.
+    /// so every tick runs twice. A cell with no wake entry has no alarm to wake
+    /// it and is not visited, so a start after a sweep visits the cells that
+    /// the sweep missed and no others.
+    ///
+    /// The manifest that the bucket names decides which cell is the schedule's,
+    /// as for a disarm. It is read again before every cell, because a disarm
+    /// activates the cell and takes a while, and the pointer can go back to a
+    /// script whose cell is still to come. A manifest that cannot be read, a
+    /// listing that fails and a disarm that fails stop nothing for good: the
+    /// sweep is asked again, after a delay for the last two.
     async fn sweep_others(&self, app: AppHandle, bucket: Bucket, own: String) {
-        let swept_again_later = || self.state().swept = false;
-        match celld::fleet::current_cron_cell(&bucket).await {
-            Ok(Some(current)) if current == own => {}
-            Ok(_) => return,
-            Err(error) => {
-                tracing::warn!(cell = own, %error, "cron cells of other scripts not swept");
-                swept_again_later();
-                return;
-            }
+        let swept_again = |retry_after: Option<Duration>| {
+            let mut state = self.state();
+            state.swept = false;
+            state.sweep_retry_at = retry_after.map(|wait| Instant::now() + wait);
+        };
+        // A bundle that exports the class of the cron cells has objects of its
+        // own under that name, and none of them is a schedule.
+        if app
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.generation().cron_class_is_users())
+        {
+            return;
         }
-        let cells = match celld::fleet::cron_cells(&bucket).await {
-            Ok(cells) => cells,
-            Err(error) => {
-                tracing::warn!(cell = own, %error, "cron cells of other scripts not listed");
-                swept_again_later();
-                return;
+        let owns_the_pointer = || async {
+            match celld::fleet::current_cron_cell(&bucket).await {
+                Ok(current) => Ok(current.as_deref() == Some(own.as_str())),
+                Err(error) => Err(error),
             }
         };
+        match owns_the_pointer().await {
+            Ok(true) => {}
+            Ok(false) => return swept_again(None),
+            Err(error) => {
+                tracing::warn!(cell = own, %error, "cron cells of other scripts not swept");
+                return swept_again(Some(CRON_SWEEP_RETRY));
+            }
+        }
+        let cells =
+            match celld::wake::cells_with_entries(&bucket, celld_logic::cron::RESERVED_CLASS).await
+            {
+                Ok(cells) => cells,
+                Err(error) => {
+                    tracing::warn!(cell = own, %error, "cron cells of other scripts not listed");
+                    return swept_again(Some(CRON_SWEEP_RETRY));
+                }
+            };
+        let mut failed = false;
         for cell in cells.into_iter().filter(|cell| *cell != own) {
+            match owns_the_pointer().await {
+                Ok(true) => {}
+                Ok(false) => return swept_again(None),
+                Err(_) => return swept_again(Some(CRON_SWEEP_RETRY)),
+            }
             let disarmed = self
                 .call(
                     app.clone(),
@@ -1053,7 +1105,20 @@ impl CronArmer {
                 .await;
             if disarmed {
                 tracing::info!(cell, "cron schedule of another script disarmed");
+            } else {
+                failed = true;
             }
+            // The pointer moved to this script during its own disarm: the nodes
+            // that serve it have armed the cell already and trust that arm.
+            if let Ok(Some(current)) = celld::fleet::current_cron_cell(&bucket).await {
+                if current == cell {
+                    self.arm(app.clone(), cell).await;
+                    return swept_again(None);
+                }
+            }
+        }
+        if failed {
+            swept_again(Some(CRON_SWEEP_RETRY));
         }
     }
 
@@ -1147,6 +1212,9 @@ fn cron_arm_refresh() -> Duration {
 /// One disarm attempt's budget, so a removal adoption cannot stall for the
 /// core's operation deadline twice over.
 const CRON_DISARM_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long after a sweep left a cell behind it is asked for again.
+const CRON_SWEEP_RETRY: Duration = Duration::from_secs(30);
 
 /// Clears the armer's running flag however the task ends, so a panic cannot
 /// leave the schedule permanently unreconciled.
@@ -6877,6 +6945,10 @@ fn forwarder_response_stream(
         },
     ))
 }
+
+#[cfg(test)]
+#[path = "main/cron_sweep_tests.rs"]
+mod cron_sweep_tests;
 
 #[cfg(test)]
 #[path = "main/retryable_cancel_tests.rs"]

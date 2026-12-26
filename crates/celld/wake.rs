@@ -750,6 +750,31 @@ pub async fn retire_cell(bucket: &Bucket, cell: &str) -> anyhow::Result<usize> {
     }
 }
 
+/// The cells of `class` that a wake entry names: the ones that have an alarm.
+/// One walk of the entry space, like [`retire_cell`].
+pub async fn cells_with_entries(bucket: &Bucket, class: &str) -> anyhow::Result<BTreeSet<String>> {
+    const PAGE_SIZE: usize = 256;
+    let prefix = format!("{class}:");
+    let mut cells = BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let page = bucket
+            .objects_page(ENTRY_PREFIX, cursor.clone(), PAGE_SIZE)
+            .await?;
+        for object in &page.objects {
+            if let Some(entry) = parse_entry_key(object.location.as_ref()) {
+                if entry.cell.starts_with(&prefix) {
+                    cells.insert(entry.cell);
+                }
+            }
+        }
+        match page.page_token {
+            Some(token) => cursor = Some(token),
+            None => return Ok(cells),
+        }
+    }
+}
+
 /// One bounded pass through the provider's opaque LIST continuation token.
 /// Keep the next token only on success, and wrap after the last page: a late
 /// PUT can appear behind any cursor, even after a successful DELETE.
