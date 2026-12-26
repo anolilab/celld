@@ -61,7 +61,21 @@ impl Node {
         endpoint: &str,
         env: &[(&str, &str)],
     ) -> Node {
-        let (public, internal) = (free_port(), free_port());
+        Node::spawn_at(home, index, bucket, endpoint, env, None)
+    }
+
+    /// [`Self::spawn`] on given ports `(public, internal)`: a restarted process
+    /// that comes back at the address of the one it replaces, as an orchestrator
+    /// restarts it.
+    pub fn spawn_at(
+        home: &Path,
+        index: usize,
+        bucket: &str,
+        endpoint: &str,
+        env: &[(&str, &str)],
+        ports: Option<(u16, u16)>,
+    ) -> Node {
+        let (public, internal) = ports.unwrap_or_else(|| (free_port(), free_port()));
         let home = home.join(format!("node-{index}"));
         std::fs::create_dir_all(&home).expect("create the node directory");
         let log = std::fs::OpenOptions::new()
@@ -159,6 +173,17 @@ impl Node {
             .json()
             .await
             .ok()
+    }
+
+    /// The ports `(public, internal)` of the node.
+    pub fn ports(&self) -> (u16, u16) {
+        let port = |url: &str| {
+            url.rsplit(':')
+                .next()
+                .and_then(|port| port.parse().ok())
+                .expect("a port in the address")
+        };
+        (port(&self.public), port(&self.internal))
     }
 
     pub fn log(&self) -> String {
@@ -348,6 +373,22 @@ impl Fleet {
     pub async fn respawn(&mut self, index: usize, env: &[(&str, &str)]) {
         self.nodes[index].kill();
         let node = Node::spawn(self.home.path(), index, &self.spec, &self.endpoint, env);
+        node.wait_ready(&self.client).await;
+        self.nodes[index] = node;
+    }
+
+    /// [`Self::respawn`] at the address of the process that is replaced.
+    pub async fn respawn_at_the_same_address(&mut self, index: usize, env: &[(&str, &str)]) {
+        let ports = self.nodes[index].ports();
+        self.nodes[index].kill();
+        let node = Node::spawn_at(
+            self.home.path(),
+            index,
+            &self.spec,
+            &self.endpoint,
+            env,
+            Some(ports),
+        );
         node.wait_ready(&self.client).await;
         self.nodes[index] = node;
     }
@@ -2278,9 +2319,22 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
         let publish = |fleet: &Fleet| {
             *addresses.lock().unwrap() = fleet.nodes.iter().map(|n| n.public.clone()).collect();
         };
+        // A node that is about to stop leaves the list first, as an orchestrator
+        // takes it out of its balancer: its address is not offered to a client
+        // that has not yet been told that the node goes.
+        let withdraw = |fleet: &Fleet, index: usize| {
+            *addresses.lock().unwrap() = fleet
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, node)| node.public.clone())
+                .collect();
+        };
         // A rolling restart by a drain.
         for index in 0..3 {
             let t = Instant::now();
+            withdraw(&fleet, index);
             fleet.nodes[index].stop();
             fleet.respawn(index, env).await;
             publish(&fleet);
@@ -2291,6 +2345,7 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
             for index in 0..3 {
                 let t = Instant::now();
                 let client = fleet.client.clone();
+                withdraw(&fleet, index);
                 fleet.nodes[index].preserve(&client).await;
                 let node = Node::spawn(fleet.home.path(), index, &fleet.spec, &fleet.endpoint, env);
                 node.wait_ready(&fleet.client).await;
@@ -2374,6 +2429,251 @@ async fn s8_rolling_and_preserved_restarts_under_a_stream_of_new_agents() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// A node that begins a stop says so in its lease while it is still running, so
+/// that the nodes that choose log members pass over it. A preserved stop gives no
+/// cell away, so it is the stop for which nothing else would say it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_begins_a_stop_publishes_it_in_its_lease_before_it_exits() {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let mut node = fleet.nodes.remove(0);
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        let client = fleet.client.clone();
+        let exited = std::sync::atomic::AtomicBool::new(false);
+        let saw = std::sync::atomic::AtomicBool::new(false);
+        let watch = async {
+            while !exited.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(lease) = fleet.object("nodes/lazy-0.json").await {
+                    if lease["load"]["draining"] == true {
+                        saw.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        };
+        let stop = async {
+            node.preserve(&client).await;
+            exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        tokio::join!(watch, stop);
+        assert!(
+            saw.load(std::sync::atomic::Ordering::SeqCst),
+            "the stopping node never published `draining` before it exited"
+        );
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    drop(node);
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A member of an ensemble restarts while the fleet is idle. Its lease then names
+/// another process, and the ship loop drops every mark that it would carry to
+/// the old one; nothing is appended, so nothing fails and nothing evicts the old
+/// member. New agents on the minting node must not wait for the proof of a mark
+/// that cannot come (a 503 after 10 s each, for as long as the fleet stays
+/// quiet): the grant gate sees the new process, the id takes the standard path,
+/// and the ensemble is formed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_restarted_while_the_fleet_was_idle_does_not_hold_new_agents() {
+    let Some(mut fleet) = Fleet::start("do-ids", 3, READ).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let epoch = fleet.object("nodes/lazy-0.json").await.unwrap()["log"]["epoch"]
+            .as_u64()
+            .expect("the epoch of the log");
+        // At its old address, as an orchestrator restarts it: a probe of the old
+        // address finds a live process, and only its lease says it is another.
+        fleet.respawn_at_the_same_address(2, READ).await;
+        for turn in 0..6 {
+            let asked = Instant::now();
+            let out = fleet.try_get_json(0, "/spawn?n=1").await;
+            assert!(
+                out.is_ok(),
+                "agent {turn} after the restart was refused after {:?}: {out:?}",
+                asked.elapsed()
+            );
+            assert!(
+                asked.elapsed() < Duration::from_secs(6),
+                "agent {turn} after the restart took {:?}",
+                asked.elapsed()
+            );
+        }
+        // The ensemble is formed again, though no append ever failed.
+        wait_until(
+            "node 0 to form its ensemble again",
+            Duration::from_secs(30),
+            || async {
+                let lease = fleet.object("nodes/lazy-0.json").await?;
+                (lease["log"]["state"] == "open" && lease["log"]["epoch"].as_u64()? > epoch)
+                    .then_some(())
+            },
+        )
+        .await;
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A proxy to the store that holds the answer of every PUT of an `own.json` for as
+/// long as the returned number says (milliseconds, 0 for none). The request itself
+/// reaches the store at once, so the record is in the bucket while its writer
+/// waits for the answer.
+async fn holding_proxy(upstream: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let upstream = upstream
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hold = std::sync::Arc::new(AtomicU64::new(0));
+    let held = hold.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((inbound, _)) = listener.accept().await else {
+                return;
+            };
+            let (upstream, held) = (upstream.clone(), held.clone());
+            tokio::spawn(async move {
+                let Ok(outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_store, mut to_store) = outbound.into_split();
+                let hold_answer = std::sync::Arc::new(AtomicBool::new(false));
+                let mark = hold_answer.clone();
+                let upstream_half = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    while let Ok(n) = from_client.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let head = String::from_utf8_lossy(&buf[..n.min(600)]).to_string();
+                        let first = head.lines().next().unwrap_or("");
+                        if first.starts_with("PUT ") && first.contains("own.json") {
+                            mark.store(true, Ordering::SeqCst);
+                        }
+                        if to_store.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut buf = vec![0u8; 65536];
+                while let Ok(n) = from_store.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if hold_answer.swap(false, Ordering::SeqCst) {
+                        let ms = held.load(Ordering::SeqCst);
+                        if ms == 1 {
+                            break; // the answer is lost
+                        }
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                upstream_half.abort();
+            });
+        }
+    });
+    (url, hold)
+}
+
+/// The answer of the record of a birth is slow, the core gives the claim up after
+/// 15 s and reads the record back, and the members of the ensemble are gone, so no
+/// grant can be proven. The agent must not act: it is refused, or its grant is in
+/// its chunk (and then it survives a restart of the fleet). A cell that ran with no
+/// grant, and an acknowledged write that no chunk holds, are the failure.
+async fn a_claim_given_up_does_not_act_without_a_grant(hold_ms: u64) {
+    let Ok(store) = std::env::var("AWS_ENDPOINT_URL") else {
+        return;
+    };
+    let (url, hold) = holding_proxy(&store).await;
+    let Some(mut fleet) = Fleet::start_each_at("do-ids", &[READ; 3], Some(url)).await else {
+        return;
+    };
+    let body = async {
+        wait_for_ensemble(&fleet).await;
+        assert_eq!(spawn_agents(&fleet, 1).await.len(), 1);
+        hold.store(hold_ms, std::sync::atomic::Ordering::SeqCst);
+        let slow = reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .unwrap();
+        let asked = Instant::now();
+        let ask = tokio::spawn(
+            slow.get(format!("{}/spawn?n=1", fleet.nodes[0].public))
+                .send(),
+        );
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        fleet.nodes[1].kill();
+        fleet.nodes[2].kill();
+        let answer = ask.await.unwrap().unwrap();
+        let (status, text) = (answer.status(), answer.text().await.unwrap_or_default());
+        eprintln!("CLAIM answer {status} after {:?}: {text}", asked.elapsed());
+        hold.store(0, std::sync::atomic::Ordering::SeqCst);
+        if !status.is_success() {
+            return;
+        }
+        let id = serde_json::from_str::<Value>(&text).unwrap()["ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let tag = &id[..16];
+        let header = fleet
+            .object(&format!("fleet/sessions/{tag}.json"))
+            .await
+            .unwrap();
+        let chunk = fleet
+            .object(&format!("fleet/sessions/{tag}/c/0"))
+            .await
+            .unwrap();
+        let counter = counter_of(&header, &id);
+        assert!(
+            chunk["granted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|bit| bit.as_u64() == Some(counter)),
+            "the agent was acknowledged and its grant is in no chunk: {chunk}"
+        );
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_given_up_while_it_waits_for_the_ensemble_does_not_act_without_a_grant() {
+    a_claim_given_up_does_not_act_without_a_grant(13_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_given_up_while_its_record_is_written_does_not_act_without_a_grant() {
+    a_claim_given_up_does_not_act_without_a_grant(16_000).await;
 }
 
 /// S15, the `shadow` and `read` halves. Sessions in `shadow`, then in `read`,
@@ -3448,4 +3748,136 @@ async fn a_later_claim_of_a_cell_that_a_session_granted_writes_a_marker_after_a_
         fleet
     })
     .await;
+}
+
+/// One request for an id that was minted and not yet called, with its status.
+async fn first_call(fleet: &Fleet, id: &str) -> (u16, Duration) {
+    let slow = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let asked = Instant::now();
+    let answer = slow
+        .get(format!("{}/bump?id={id}", fleet.nodes[0].public))
+        .send()
+        .await
+        .unwrap();
+    (answer.status().as_u16(), asked.elapsed())
+}
+
+/// The first call of a minted id on node 0, while the proxy holds the answer of the
+/// write of its record for `hold_ms` (1 loses the answer instead), and the answers of
+/// the calls after it. With `seal`, the header of the session is sealed three seconds
+/// into the first call, as a recovery by another node would.
+async fn claim_case(nodes: usize, hold_ms: u64, seal: bool) -> Vec<u16> {
+    let Ok(store) = std::env::var("AWS_ENDPOINT_URL") else {
+        return Vec::new();
+    };
+    let (url, hold) = holding_proxy(&store).await;
+    let Some(mut fleet) = Fleet::start_each_at("do-ids", &vec![READ; nodes], Some(url)).await
+    else {
+        return Vec::new();
+    };
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = answers.clone();
+    let body = async {
+        if nodes > 1 {
+            wait_for_ensemble(&fleet).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let id = fleet.get_json(0, "/mint").await.unwrap()["ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tag = id[..16].to_string();
+        hold.store(hold_ms, std::sync::atomic::Ordering::SeqCst);
+        let sealer = async {
+            if seal {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let key = format!("fleet/sessions/{tag}.json");
+                let (bytes, etag) = fleet.bucket.get(&key).await.unwrap().unwrap();
+                let mut header: Value = serde_json::from_slice(&bytes).unwrap();
+                header["state"] = "sealed".into();
+                let sealed = fleet
+                    .bucket
+                    .put_cas(&key, serde_json::to_vec(&header).unwrap(), Some(&etag))
+                    .await
+                    .unwrap();
+                assert!(sealed.is_some(), "the header was sealed");
+            }
+        };
+        let (first, ()) = tokio::join!(first_call(&fleet, &id), sealer);
+        kept.lock().unwrap().push(first.0);
+        hold.store(0, std::sync::atomic::Ordering::SeqCst);
+        for wait in [3u64, 12] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let (status, _) = first_call(&fleet, &id).await;
+            kept.lock().unwrap().push(status);
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    fleet.nodes.clear();
+    fleet.clean().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    let answers = answers.lock().unwrap().clone();
+    answers
+}
+
+/// The answer of the write of a record is lost after the write applied. The grant of a
+/// birth is proven by the read-back, so the agent answers, and every later call too:
+/// an error that the claim still returns is not a reason to refuse an agent whose
+/// grant is proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_birth_whose_answer_is_lost_after_it_applied_is_served() {
+    let answers = claim_case(3, 1, false).await;
+    assert!(
+        answers.is_empty() || answers.iter().all(|status| *status == 200),
+        "{answers:?}"
+    );
+}
+
+/// The answer is held past the 15 s after which the core gives the claim up: the
+/// first call is refused, the grant is proven in the end, and the agent answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_birth_whose_answer_is_held_past_the_deadline_is_refused_once_and_then_served() {
+    let answers = claim_case(3, 16_000, false).await;
+    assert!(
+        answers.is_empty() || (answers[0] == 503 && answers[1..].iter().all(|s| *s == 200)),
+        "{answers:?}"
+    );
+}
+
+/// The same for an id that was waived (a node on its own has no ensemble): the
+/// session acts on its record only with evidence that its header was open when the
+/// record applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waived_id_whose_answer_is_held_past_the_deadline_is_refused_once_and_then_served() {
+    let answers = claim_case(1, 16_000, false).await;
+    assert!(
+        answers.is_empty() || (answers[0] == 503 && answers[1..].iter().all(|s| *s == 200)),
+        "{answers:?}"
+    );
+}
+
+/// A header that is sealed while the write is held leaves no evidence: the waived
+/// id is refused, and no call acts on a record that may have landed after the seal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waived_id_whose_header_is_sealed_while_its_record_is_held_is_never_served() {
+    let answers = claim_case(1, 16_000, true).await;
+    assert!(
+        answers.is_empty() || answers.iter().all(|status| *status != 200),
+        "{answers:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waived_id_whose_answer_is_lost_after_it_applied_is_served() {
+    let answers = claim_case(1, 1, false).await;
+    assert!(
+        answers.is_empty() || answers.iter().all(|status| *status == 200),
+        "{answers:?}"
+    );
 }

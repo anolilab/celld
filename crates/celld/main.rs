@@ -4826,6 +4826,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             bucket_ownership.set_ensemble_probe(move || {
                 probe.upgrade().is_some_and(|manager| manager.proving())
             });
+            let members = Arc::downgrade(&manager);
+            bucket_ownership.set_ensemble_members(move || {
+                members
+                    .upgrade()
+                    .map(|manager| manager.installed_members())
+                    .unwrap_or_default()
+            });
             let gate = bucket_ownership.clone();
             celld::session::set_mark_gate(Box::new(move |members, min_format| {
                 gate.members_cached_at(members, min_format)
@@ -5616,6 +5623,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // cells outside the current batch must remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Tell the fleet through the lease, renewed at once, before the node
+    // exits: a node that recruits log members passes over a stopping peer.
+    if let Some(ownership) = &ready_ownership {
+        ownership
+            .live()
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.tx.send(Message::NudgeNodeLease);
+    }
     let stall_window = std::time::Duration::from_millis(drain_ms);
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
