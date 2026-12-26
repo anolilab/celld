@@ -987,7 +987,7 @@ export default {
             encoder.write_all(&zeros).unwrap();
         }
         let gzipped = encoder.finish().unwrap();
-        let decode = |limit| read_capped(&mut flate2::read::GzDecoder::new(&gzipped[..]), limit);
+        let decode = |limit| gunzip(&gzipped[..], limit);
         assert_eq!(MAX_DECOMPRESSED_BYTES, 128 << 20);
         assert!(decode(MAX_DECOMPRESSED_BYTES)
             .is_err_and(|e| e.downcast_ref::<OutputLimit>().is_some()));
