@@ -2475,22 +2475,53 @@ fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     }
 }
 
-/// `source` as a stream that fails when it sends nothing for `idle`. Every chunk
-/// starts the wait again, so a body that keeps sending is never cut.
+/// A stream that fails when the peer sends nothing for `idle` while the reader
+/// waits for it. The clock starts when a read finds nothing to return, and
+/// stops with the next chunk: the time in which nobody reads is not the peer's
+/// fault, and is not counted.
+struct IdleBounded {
+    inner: HttpChunkStream,
+    idle: std::time::Duration,
+    clock: Option<asyncrt::Sleep>,
+}
+
+impl futures_util::Stream for IdleBounded {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if let std::task::Poll::Ready(next) = this.inner.as_mut().poll_next(context) {
+            this.clock = None;
+            return std::task::Poll::Ready(next);
+        }
+        let idle = this.idle;
+        let clock = this.clock.get_or_insert_with(|| asyncrt::sleep(idle));
+        if std::future::Future::poll(clock.as_mut(), context).is_ready() {
+            this.clock = None;
+            return std::task::Poll::Ready(Some(Err(format!(
+                "response stream: no data for {} seconds",
+                idle.as_secs()
+            ))));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+/// `source` as a stream that fails when it sends nothing for `idle` while its
+/// reader waits. Every chunk starts the wait again, so a body that keeps
+/// sending is never cut.
 pub(crate) fn idle_bounded(
     source: HttpStreamSource,
     idle: std::time::Duration,
 ) -> HttpStreamSource {
-    HttpStreamSource::Stream(Box::pin(
-        tokio_stream::StreamExt::timeout(http_chunk_stream(source), idle).map(move |chunk| {
-            chunk.unwrap_or_else(|_| {
-                Err(format!(
-                    "response stream: no data for {} seconds",
-                    idle.as_secs()
-                ))
-            })
-        }),
-    ))
+    HttpStreamSource::Stream(Box::pin(IdleBounded {
+        inner: http_chunk_stream(source),
+        idle,
+        clock: None,
+    }))
 }
 
 /// Host-native tee for a request body stream. Both branches are represented

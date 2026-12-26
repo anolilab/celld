@@ -29,6 +29,24 @@ export default {
           return Response.json({ ...failure(error), chunks, ms: elapsed() });
         }
       }
+      // `paused` reads one piece, does not read for `pause` milliseconds, and
+      // then reads the rest.
+      if (url.pathname === "/paused") {
+        const reader = response.body.getReader();
+        let chunks = 0;
+        try {
+          for (;;) {
+            const read = await reader.read();
+            if (read.done) return Response.json({ ok: true, chunks, ms: elapsed() });
+            chunks += 1;
+            if (chunks === 1) {
+              await new Promise((resolve) => setTimeout(resolve, Number(url.searchParams.get("pause"))));
+            }
+          }
+        } catch (error) {
+          return Response.json({ ...failure(error), chunks, ms: elapsed() });
+        }
+      }
       return Response.json({ ok: true, status: response.status, text: await response.text(), ms: elapsed() });
     } catch (error) {
       return Response.json({ ...failure(error), ms: elapsed() });

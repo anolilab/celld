@@ -95,6 +95,14 @@ async fn answer(mut stream: TcpStream) {
             };
             let _ = stream.write_all(reply.as_bytes()).await;
         }
+        // One piece at once, the second after `wait` milliseconds.
+        "/two-pieces" => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n4\r\nabcd\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(number("wait"))).await;
+            let _ = stream.write_all(b"4\r\nefgh\r\n0\r\n\r\n").await;
+        }
         // Not HTTP.
         "/garbage" => {
             let _ = stream.write_all(b"this is not http\r\n\r\n").await;
@@ -152,6 +160,24 @@ async fn a_body_that_stops_ends_at_its_idle_deadline() {
     );
     let ms = result["ms"].as_u64().unwrap();
     assert!((1_500..9_000).contains(&ms), "{result}");
+}
+
+/// The idle clock runs while the script waits for the peer, and not while the
+/// script does not read: the second piece comes 4 s after the first, the idle
+/// deadline is 2 s, and the script reads again only after 3 s, so it waits 1 s.
+#[tokio::test]
+async fn the_idle_clock_does_not_run_while_the_script_does_not_read() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-deadline", &[("CELLD_FETCH_BODY_IDLE_S", "2")]).await;
+    let result: Value = server
+        .get_json(&format!(
+            "/paused?pause=3000&url={}",
+            url::form_urlencoded::byte_serialize(origin.url("/two-pieces?wait=4000").as_bytes())
+                .collect::<String>()
+        ))
+        .await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["chunks"], 2, "{result}");
 }
 
 #[tokio::test]

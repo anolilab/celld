@@ -217,8 +217,10 @@ and its value.
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of
   redirects shares that one budget. The body of the response is bounded by
-  `CELLD_FETCH_BODY_IDLE_S` (60 s without a chunk) and by nothing else, so a
-  long stream is not cut at a fixed time.
+  `CELLD_FETCH_BODY_IDLE_S` (120 s without a chunk while the script waits
+  for one, which is what the whole request had before) and by nothing else, so a
+  long stream is not cut at a fixed time. The time in which the script does not
+  read is not counted.
   An upload that is still sending when the handler returns goes on as
   `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S` (`CELLD_HANDLER_BUDGET_S`
   for an object); when that ends, the body fails instead of ending, so the peer

@@ -11069,10 +11069,11 @@ fn fetch_timeout() -> std::time::Duration {
     )
 }
 
-/// How long the body of a fetched response may send nothing before it ends.
+/// How long the body of a fetched response may send nothing, while its reader
+/// waits for it, before it ends.
 fn fetch_body_idle() -> std::time::Duration {
     std::time::Duration::from_secs(
-        crate::env_vars::timeout_seconds("CELLD_FETCH_BODY_IDLE_S", 60)
+        crate::env_vars::timeout_seconds("CELLD_FETCH_BODY_IDLE_S", 120)
             .expect("validated CELLD_FETCH_BODY_IDLE_S"),
     )
 }
