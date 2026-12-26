@@ -562,6 +562,9 @@ that a Worker may test.
 | `disable_nodejs_tty_module` | **Not applicable** |  | Turns off `enable_nodejs_tty_module`; the stubs stay. |
 | `enable_nodejs_vm_module` | **Partial** |  | `node:vm` loads, and its first call throws. |
 | `disable_nodejs_vm_module` | **Not applicable** |  | Turns off `enable_nodejs_vm_module`; the stubs stay. |
+| `fetch_redirect_error` | **Honoured** | 2026-12-22 | A request accepts `redirect: "error"`, and a `fetch()` under it rejects with a `TypeError` when the answer is a redirect, with or without a `Location`. Without the flag the mode is refused. |
+| `no_fetch_redirect_error` | **Honoured** |  | Turns off `fetch_redirect_error`. |
+| `fetch_invalid_response_type_error` | **Honoured** |  | A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`. A connection that could not be made (the name did not resolve, the TLS handshake failed) rejects with `Network connection failed: <reason>` in the same way. |
 | `cache_option_enabled` | **Honoured** | 2024-11-11 | A request accepts `cache: "no-store"`, a no-op because celld has no outbound HTTP cache. Any other mode throws. |
 | `cache_option_disabled` | **Honoured** |  | Turns off `cache_option_enabled`. |
 | `no_nodejs_compat_v2` | **Unsupported** |  | celld has no polyfill-based `nodejs_compat` to fall back to. |

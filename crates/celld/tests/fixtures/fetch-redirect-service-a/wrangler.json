@@ -1,0 +1,8 @@
+{
+  "name": "redirect-a",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "services": [{ "binding": "B", "service": "redirect-b" }]
+}
