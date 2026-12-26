@@ -110,6 +110,16 @@
       "name": "connection-refused",
       "method": "GET",
       "path": "/connection-refused"
+    },
+    {
+      "name": "userinfo-direct",
+      "method": "GET",
+      "path": "/userinfo-direct"
+    },
+    {
+      "name": "userinfo-redirect",
+      "method": "GET",
+      "path": "/userinfo-redirect"
     }
   ],
   "normalise": {

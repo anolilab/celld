@@ -132,6 +132,8 @@ rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
+tower-layer = "0.3"
+tower-service = "0.3"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 # Already in the tree through elliptic-curve; named directly to write a SEC1
 # key with its curve, which elliptic-curve leaves out.

@@ -230,6 +230,17 @@ async fn the_container_host_goes_to_no_other_address() {
             wrong.push(how);
         }
     }
+    // A redirect that stays in the container keeps the host the Worker gave.
+    let out: Value = server
+        .get_json(&format!(
+            "/port-fetch-moved?port={container}&how=redirect&other=%2Fnext"
+        ))
+        .await;
+    assert_eq!(
+        out,
+        json!({ "ok": "container host=virtual-host.test" }),
+        "{out}"
+    );
     assert!(
         wrong.is_empty(),
         "the container's host reached another address: {wrong:?}"

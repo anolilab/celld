@@ -1,25 +1,13 @@
 // Calls a service whose answer is a redirect, and reports how the redirect was
-// followed. The redirect leaves through this Worker's own `/echo`.
+// followed. The redirect names the service's own `/echo`, or another host.
 const encoder = new TextEncoder();
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
-    if (url.pathname === "/echo") {
-      const header = (name) => request.headers.get(name);
-      return Response.json({
-        method: request.method,
-        authorization: header("authorization"),
-        cookie: header("cookie"),
-        keep: header("x-keep"),
-        body: await request.text(),
-      });
-    }
     const query = url.searchParams;
-    const target = new URL(request.url);
-    if (query.get("far") === "1") target.hostname = "localhost";
-    const to = new URL("/echo", target).toString();
+    const to = query.get("far") === "1" ? "http://elsewhere.invalid/echo" : "http://b/echo";
     const body = query.get("body") === "stream"
       ? new ReadableStream({
         start(controller) {

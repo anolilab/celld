@@ -207,12 +207,25 @@ and its value.
   that a Worker makes with no body states a length of zero, unless it is a `GET`
   or a `HEAD`. A client's request with a chunked body that a Worker forwards goes
   out chunked, as on workerd.
-- A redirect that a `fetch()` follows (the network's or a service's) goes through
-  one follower: up to 20 hops, a relative `Location`, and the `Authorization`
-  header removed on a change of origin and no other header, as on workerd. A body
-  that can be read once (a stream) is not sent again: a 303 drops it, any other
-  redirect that needs it is a `TypeError`. `redirect: "error"` needs the
-  `fetch_redirect_error` flag (on from 2026-12-22).
+- A redirect that a `fetch()` follows goes through one follower: up to 20 hops,
+  a relative `Location`, and the `Authorization` header removed on a change of
+  origin and no other header, as on workerd. The first hop goes where the
+  request went, and so does every hop after it: a request to a service binding,
+  an object's stub or a loaded Worker comes back to that service, object or
+  Worker, whatever host the `Location` names, so a header never leaves for the
+  network that way. A redirect from an object's stub or a loaded Worker was
+  returned unfollowed before; it is followed now, as on workerd, and a Worker
+  that handled the `302` itself gets the answer of its target instead (use
+  `redirect: "manual"` to keep the `302`). `Authorization` is removed on every
+  change of origin; workerd does that from 2025-09-01 under
+  `strip_authorization_on_cross_origin_redirect`, and celld does it without the
+  date. The credentials in an address (`user:password@`) are not sent, as on
+  workerd. A body that can be read once (a stream) is not sent again: a 303
+  drops it, any other redirect that needs it is a `TypeError`.
+  `redirect: "error"` needs the `fetch_redirect_error` flag (on from
+  2026-12-22). A request that was sent on a connection the peer had closed, and
+  got no answer, is sent again once on a new connection when its body is a
+  buffer or none.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of

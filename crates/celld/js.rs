@@ -747,26 +747,116 @@ thread_local! {
     // client never does: a hop is charged, checked against the egress policy
     // and bound by the chain's deadline like the first request.
     static HTTP: reqwest::Client = crate::egress_filter::worker_egress_builder(crate::egress_filter::active().as_ref())
-    .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    .redirect(reqwest::redirect::Policy::none())
+    .connector_layer(tower_layer::layer_fn(|inner| CountConnects { inner }))
+    .build().unwrap();
 }
 
-/// Starts the text of a response head that is not HTTP, so the harness can type
-/// the error by the compatibility flags of the Worker.
-const FETCH_INVALID_RESPONSE_MARKER: &str = "CELLD_FETCH_INVALID_RESPONSE:";
+/// How many connections the outbound client has started to open. A request
+/// that fails with no new connection started in between was on a connection
+/// that was already open.
+static CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone)]
+struct CountConnects<S> {
+    inner: S,
+}
+
+impl<S, R> tower_service::Service<R> for CountConnects<S>
+where
+    S: tower_service::Service<R>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.call(request)
+    }
+}
+
+/// Whether a failed request was on a connection the peer closed while it sat
+/// idle: the failure came with no answer, from the connection and not from the
+/// connect, so nothing of an answer was read and the request can go again on a
+/// new connection.
+fn peer_closed_a_reused_connection(error: &reqwest::Error, connects_before: u64) -> bool {
+    if error.is_connect() || error.is_timeout() || error.is_builder() {
+        return false;
+    }
+    if CONNECTS.load(std::sync::atomic::Ordering::Relaxed) != connects_before {
+        return false;
+    }
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(hyper) = source.downcast_ref::<hyper::Error>() {
+            if hyper.is_incomplete_message() || hyper.is_canceled() || hyper.is_closed() {
+                return true;
+            }
+        }
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::{
+                BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof,
+            };
+            if matches!(
+                io.kind(),
+                BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        match source.source() {
+            Some(next) => source = next,
+            None => return false,
+        }
+    }
+}
+
+/// Starts the text of a failure that workerd types by a compatibility flag, so
+/// the harness can type the error by the flags of the Worker: a response head
+/// that is not HTTP, and a connection that could not be made.
+const FETCH_TYPED_ERROR_MARKER: &str = "CELLD_FETCH_TYPED_ERROR:";
 
 /// What a failed outbound request says, as workerd says it: a refusal by the
 /// egress policy keeps its own text, a response head that is not HTTP is
-/// reported as that, and any other failure is a lost connection.
+/// reported as that, a connection that could not be made (the name did not
+/// resolve, the TLS handshake failed) gives its reason, and any other failure is
+/// a lost connection.
 fn fetch_request_error(error: &reqwest::Error) -> String {
     let mut source: &(dyn std::error::Error + 'static) = error;
     loop {
         if let Some(refused) = source.downcast_ref::<crate::egress_filter::Refused>() {
             return format!("fetch: {refused}");
         }
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            // The handshake's error sits under one or two layers of `io::Error`.
+            let mut inner = io.get_ref();
+            while let Some(wrapped) = inner {
+                if let Some(tls) = wrapped.downcast_ref::<rustls::Error>() {
+                    return format!("{FETCH_TYPED_ERROR_MARKER}Network connection failed: {tls}");
+                }
+                inner = wrapped
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref);
+            }
+            if io
+                .to_string()
+                .starts_with("failed to lookup address information")
+            {
+                return format!("{FETCH_TYPED_ERROR_MARKER}Network connection failed: {io}");
+            }
+        }
         if let Some(parse) = source.downcast_ref::<hyper::Error>() {
             if parse.is_parse() {
                 return format!(
-                    "{FETCH_INVALID_RESPONSE_MARKER}Server returned invalid HTTP response: {parse}"
+                    "{FETCH_TYPED_ERROR_MARKER}Server returned invalid HTTP response: {parse}"
                 );
             }
         }
@@ -11378,7 +11468,23 @@ fn op_fetch(
         // and the wait for the head of the response, not the body that follows.
         let remaining =
             std::time::Duration::from_millis(deadline_ms.saturating_sub(fetch_clock_ms()));
-        let send = tokio::time::timeout(remaining, rb.send());
+        // A request that can be sent again is kept for the case that it was
+        // sent on a connection the peer had already closed: it goes once more
+        // on a new one, which is what an idle connection that closes in the
+        // middle of a send needs. A streamed body cannot be sent again.
+        let again = rb.try_clone();
+        let connects_before = CONNECTS.load(std::sync::atomic::Ordering::Relaxed);
+        let send = tokio::time::timeout(remaining, async move {
+            match rb.send().await {
+                Err(error)
+                    if again.is_some()
+                        && peer_closed_a_reused_connection(&error, connects_before) =>
+                {
+                    again.expect("checked above").send().await
+                }
+                result => result,
+            }
+        });
         let sent = match cancel {
             Some(cancel) => crate::asyncrt::select_biased! {
                 "a cancel that is ready wins a tie, so an aborted request never \

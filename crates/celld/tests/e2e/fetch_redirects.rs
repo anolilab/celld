@@ -39,14 +39,51 @@ async fn a_redirect_from_a_service_is_followed_and_reports_where_it_went() {
     );
 }
 
+/// A hop goes to the same target as the first request, whatever host the
+/// `Location` names: nothing the Worker put on the request reaches the network.
 #[tokio::test]
-async fn a_change_of_origin_removes_the_authorization_header_and_no_other() {
+async fn a_redirect_out_of_a_service_goes_back_to_the_service() {
     let server = start().await;
     let result = call(&server, "status=302&far=1").await;
+    assert_eq!(result["redirected"], true, "{result}");
     let echoed: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
+    assert_eq!(echoed["url"], "http://elsewhere.invalid/echo", "{result}");
+    // The service answered, so the caller's headers stayed in the host. Only
+    // `Authorization` goes on a change of origin.
     assert_eq!(echoed["authorization"], Value::Null, "{result}");
     assert_eq!(echoed["cookie"], "c=1", "{result}");
     assert_eq!(echoed["keep"], "k", "{result}");
+}
+
+async fn through(server: &Server, path: &str) -> Value {
+    server.get_json(path).await
+}
+
+/// The same for an object's stub and for a Worker that was loaded.
+#[tokio::test]
+async fn a_redirect_out_of_an_object_or_a_loaded_worker_goes_back_to_it() {
+    let server = Server::start("fetch-redirect-target", &[]).await;
+    for path in ["/object", "/loaded"] {
+        let result = through(&server, path).await;
+        assert_eq!(result["ok"], true, "{path}: {result}");
+        assert_eq!(result["redirected"], true, "{path}: {result}");
+        let echoed: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            echoed["url"], "http://elsewhere.invalid/echo",
+            "{path}: {result}"
+        );
+        assert_eq!(echoed["authorization"], Value::Null, "{path}: {result}");
+        assert_eq!(echoed["cookie"], "c=1", "{path}: {result}");
+
+        // `manual` is the Worker's to follow.
+        let result = through(&server, &format!("{path}?redirect=manual")).await;
+        assert_eq!(result["status"], 302, "{path}: {result}");
+        assert_eq!(result["redirected"], false, "{path}: {result}");
+        assert_eq!(
+            result["location"], "http://elsewhere.invalid/echo",
+            "{path}: {result}"
+        );
+    }
 }
 
 #[tokio::test]

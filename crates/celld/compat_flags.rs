@@ -450,7 +450,7 @@ pub static FLAGS: &[Flag] = &[
     row(
         "fetch_invalid_response_type_error",
         Honoured,
-        "A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`.",
+        "A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`. A connection that could not be made (the name did not resolve, the TLS handshake failed) rejects with `Network connection failed: <reason>` in the same way.",
     ),
     // lib.rs `worker_compat` -> `Compat::cache_option`, read by js/harness.js `Request`.
     row(

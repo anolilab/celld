@@ -10,10 +10,23 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const target = url.searchParams.get("url");
+    // `twice` asks the same origin twice, one after the other, the second time
+    // with the method and the body the test gives.
+    if (url.pathname === "/twice") {
+      try {
+        const first = await (await fetch(target)).text();
+        const body = url.searchParams.get("method") === "GET" ? undefined : "payload";
+        const second = await fetch(target, { method: url.searchParams.get("method"), body });
+        return Response.json({ ok: true, first, second: await second.text() });
+      } catch (error) {
+        return Response.json(failure(error));
+      }
+    }
     const started = Date.now();
     const elapsed = () => Date.now() - started;
     try {
-      const response = await fetch(target);
+      const response = await fetch(
+        target, url.pathname === "/manual" ? { encodeResponseBody: "manual" } : {});
       // `chunks` reads the body piece by piece and says how many came before it
       // ended; `text` reads it whole.
       if (url.pathname === "/chunks") {

@@ -83,6 +83,21 @@ export default {
           location: response.headers.get("location"),
         };
       }),
+      // The credentials of an address are not sent as `Authorization`.
+      "/userinfo-direct": () => settle(async () => {
+        const target = new URL(near);
+        target.username = "u";
+        target.password = "p";
+        const response = await fetch(target.toString());
+        return { echoed: await response.json(), url: response.url.replace(/:\d+/, ":<port>") };
+      }),
+      "/userinfo-redirect": () => settle(async () => {
+        const target = new URL(near);
+        target.username = "u";
+        target.password = "p";
+        const response = await fetch(moved(302, target.toString()));
+        return { echoed: await response.json(), url: response.url.replace(/:\d+/, ":<port>") };
+      }),
       "/plain": () => settle(async () => {
         const response = await fetch(near);
         return { redirected: response.redirected, url: response.url };
