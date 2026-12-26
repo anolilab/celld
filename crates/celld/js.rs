@@ -746,22 +746,28 @@ thread_local! {
     // The harness follows redirects itself, one op for each hop, so the
     // client never does: a hop is charged, checked against the egress policy
     // and bound by the chain's deadline like the first request.
-    static HTTP: reqwest::Client = crate::egress_filter::worker_egress_builder(crate::egress_filter::active().as_ref())
-    .redirect(reqwest::redirect::Policy::none())
-    .connector_layer(tower_layer::layer_fn(|inner| CountConnects { inner }))
-    .build().unwrap();
-}
-
-thread_local! {
-    /// How many connections this thread's outbound client has started to open.
-    /// A request that fails with no new connection started in between was on a
-    /// connection that was already open.
-    static CONNECTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // With it, how many connections the client has started to open: a request
+    // that fails with no new connection started in between was on a connection
+    // that was already open.
+    static HTTP: (reqwest::Client, Arc<std::sync::atomic::AtomicU64>) = {
+        let connects = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = connects.clone();
+        let client = crate::egress_filter::worker_egress_builder(crate::egress_filter::active().as_ref())
+            .redirect(reqwest::redirect::Policy::none())
+            .connector_layer(tower_layer::layer_fn(move |inner| CountConnects {
+                inner,
+                connects: counted.clone(),
+            }))
+            .build()
+            .unwrap();
+        (client, connects)
+    };
 }
 
 #[derive(Clone)]
 struct CountConnects<S> {
     inner: S,
+    connects: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<S, R> tower_service::Service<R> for CountConnects<S>
@@ -780,7 +786,8 @@ where
     }
 
     fn call(&mut self, request: R) -> Self::Future {
-        CONNECTS.with(|connects| connects.set(connects.get() + 1));
+        self.connects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.call(request)
     }
 }
@@ -789,11 +796,15 @@ where
 /// idle: the failure came with no answer, from the connection and not from the
 /// connect, so nothing of an answer was read and the request can go again on a
 /// new connection.
-fn peer_closed_a_reused_connection(error: &reqwest::Error, connects_before: u64) -> bool {
+fn peer_closed_a_reused_connection(
+    error: &reqwest::Error,
+    connects: &std::sync::atomic::AtomicU64,
+    connects_before: u64,
+) -> bool {
     if error.is_connect() || error.is_timeout() || error.is_builder() {
         return false;
     }
-    if CONNECTS.with(std::cell::Cell::get) != connects_before {
+    if connects.load(std::sync::atomic::Ordering::Relaxed) != connects_before {
         return false;
     }
     let mut source: &(dyn std::error::Error + 'static) = error;
@@ -11430,7 +11441,7 @@ fn op_fetch(
     }
     // Select the client only for direct egress: a broker must not initialize
     // an unused network client and its TLS stack.
-    let client = HTTP.with(|client| client.clone());
+    let (client, connects) = HTTP.with(|(client, connects)| (client.clone(), connects.clone()));
     // The creating context, read here while JS is still running: the op
     // future resolves on whatever worker polls it, far from any CPED.
     let trace = current_trace_context(scope);
@@ -11562,12 +11573,12 @@ fn op_fetch(
         // on a new one, which is what an idle connection that closes in the
         // middle of a send needs. A streamed body cannot be sent again.
         let again = rb.try_clone();
-        let connects_before = CONNECTS.with(std::cell::Cell::get);
+        let connects_before = connects.load(std::sync::atomic::Ordering::Relaxed);
         let send = tokio::time::timeout(remaining, async move {
             match rb.send().await {
                 Err(error)
                     if again.is_some()
-                        && peer_closed_a_reused_connection(&error, connects_before) =>
+                        && peer_closed_a_reused_connection(&error, &connects, connects_before) =>
                 {
                     again.expect("checked above").send().await
                 }
