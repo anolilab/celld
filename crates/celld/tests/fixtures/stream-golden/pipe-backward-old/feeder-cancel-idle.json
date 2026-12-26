@@ -1,0 +1,13 @@
+{
+  "cancelled": "bye",
+  "first": {
+    "done": false,
+    "value": "a"
+  },
+  "outcome": "done",
+  "second": {
+    "done": false,
+    "value": "b"
+  },
+  "sourceLocked": false
+}

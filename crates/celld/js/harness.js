@@ -8049,7 +8049,7 @@ const __cell = __celld.__cell = {
   handlerBudgetMs: 300000,
   compat: {
     jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false,
-    cacheOption: false,
+    cacheOption: false, pipeToBackwardPropagation: false,
   },
   makeNamespace,
   release: __cellRelease,
@@ -13168,12 +13168,6 @@ Object.defineProperty(__NativeDate.prototype, "constructor", {
   configurable: true,
 });
 globalThis.Date = __CloudflareDate;
-globalThis.performance = {
-  now: () => __ioTimestamp,
-  timeOrigin: 0,
-  mark() {},
-  measure() {},
-};
 __celld.__advanceIoTime = (timestamp) => {
   __ioTimestamp = timestamp;
 };
@@ -13271,6 +13265,315 @@ if (!globalThis.structuredClone) {
     return result;
   };
 }
+// User Timing. The clock is the time of the last I/O (see `__ioTimestamp`), so
+// a mark made while JavaScript runs reads the same time as the last one. The
+// entry list is read and written only through the captured primitives above:
+// a script can replace the methods of `Array`, and an entry is a record.
+const __primStructuredClone = globalThis.structuredClone;
+const __perfData = new WeakMap();
+const __perfEntries = [];
+const __perfToken = Symbol("Performance");
+const __perfEntryToken = Symbol("PerformanceEntry");
+const __perfListToken = Symbol("PerformanceObserverEntryList");
+const __perfMarkToken = Symbol("PerformanceMark");
+// The read-only attributes of PerformanceTiming. The User Timing text takes
+// these names from navigation timing, which a Window has and a Worker does
+// not, so measure() refuses them even when a mark of that name exists.
+const __perfTimingNames = [
+  "navigationStart", "unloadEventStart", "unloadEventEnd", "redirectStart",
+  "redirectEnd", "fetchStart", "domainLookupStart", "domainLookupEnd",
+  "connectStart", "connectEnd", "secureConnectionStart", "requestStart",
+  "responseStart", "responseEnd", "domLoading", "domInteractive",
+  "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
+  "loadEventStart", "loadEventEnd",
+];
+const __perfString = (value) => `${value}`;
+const __perfOptions = (value, method, iface, index) => {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" && typeof value !== "function")
+    throw new TypeError(
+      `Failed to execute '${method}' on '${iface}': parameter ${index} is ` +
+      "not of type 'Options'.");
+  return value;
+};
+const __perfTimestamp = (time, what) => {
+  if (time < 0) throw new TypeError(`The ${what} cannot be negative.`);
+  return time;
+};
+// The detail is `any`: a structured clone is kept on the entry, a value that
+// cannot be cloned throws before an entry is recorded, and an absent detail
+// reads back as null.
+const __perfCloneDetail = (detail) =>
+  detail === undefined ? undefined : __primStructuredClone(detail);
+const __perfMarkFields = (options) => {
+  const detail = options.detail;
+  const given = options.startTime;
+  const startTime = given === undefined ? __ioTimestamp : +given;
+  __perfTimestamp(startTime, "startTime");
+  return { startTime, detail: __perfCloneDetail(detail) };
+};
+const __perfConvertMark = (name) => {
+  for (let i = 0; i < __perfTimingNames.length; i++)
+    if (__perfTimingNames[i] === name)
+      throw new TypeError(
+        `Cannot convert "${name}" to a timestamp: PerformanceTiming ` +
+        "attributes exist only in a Window.");
+  // The first mark of that name, not the latest.
+  for (let i = 0; i < __perfEntries.length; i++) {
+    const entry = __weakGet(__perfData, __perfEntries[i]);
+    if (entry.entryType === "mark" && entry.name === name)
+      return entry.startTime;
+  }
+  throw new DOMException(`The mark "${name}" does not exist.`, "SyntaxError");
+};
+const __perfRecord = (entry) => __weakGet(__perfData, entry);
+const __perfEntryJson = (entry) => {
+  const out = {
+    name: entry.name, entryType: entry.entryType,
+    startTime: entry.startTime, duration: entry.duration,
+  };
+  if (entry.detail !== undefined) out.detail = entry.detail;
+  return out;
+};
+const __perfFilter = (name, type) => {
+  const out = [];
+  for (let i = 0; i < __perfEntries.length; i++) {
+    const entry = __weakGet(__perfData, __perfEntries[i]);
+    if (name !== undefined && entry.name !== name) continue;
+    if (type !== undefined && entry.entryType !== type) continue;
+    __append(out, __perfEntries[i]);
+  }
+  return out;
+};
+const __perfClear = (entryType, name) => {
+  const kept = [];
+  for (let i = 0; i < __perfEntries.length; i++) {
+    const entry = __weakGet(__perfData, __perfEntries[i]);
+    // Given a name, workerd removes the entries of that name whatever their
+    // type; without one, only those of the type the call is named for.
+    if (name === undefined ? entry.entryType === entryType : entry.name === name)
+      continue;
+    __append(kept, __perfEntries[i]);
+  }
+  __perfEntries.length = 0;
+  for (let i = 0; i < kept.length; i++) __append(__perfEntries, kept[i]);
+};
+
+class PerformanceEntry {
+  constructor(...args) {
+    if (args[0] !== __perfEntryToken) throw new TypeError("Illegal constructor");
+  }
+  get name() { return __perfRecord(this).name; }
+  get entryType() { return __perfRecord(this).entryType; }
+  get startTime() { return __perfRecord(this).startTime; }
+  get duration() { return __perfRecord(this).duration; }
+  toJSON() {
+    const entry = __perfRecord(this);
+    return {
+      name: entry.name, entryType: entry.entryType,
+      startTime: entry.startTime, duration: entry.duration,
+    };
+  }
+  get [Symbol.toStringTag]() { return "PerformanceEntry"; }
+}
+
+// The one entry a script can construct; mark() builds its entry through it.
+class PerformanceMark extends PerformanceEntry {
+  constructor(...args) {
+    if (args[0] === __perfMarkToken) {
+      super(__perfEntryToken);
+      __weakSet(__perfData, this, args[1]);
+      return;
+    }
+    if (args.length === 0)
+      throw new TypeError(
+        "Failed to construct 'PerformanceMark': constructor parameter 1 is " +
+        "not of type 'string'.");
+    const name = __perfString(args[0]);
+    if (args[1] !== undefined && args[1] !== null &&
+        typeof args[1] !== "object" && typeof args[1] !== "function")
+      throw new TypeError(
+        "Failed to construct 'PerformanceMark': constructor parameter 2 is " +
+        "not of type 'Options'.");
+    const fields = __perfMarkFields(args[1] == null ? {} : args[1]);
+    super(__perfEntryToken);
+    __weakSet(__perfData, this, {
+      name, entryType: "mark", startTime: fields.startTime, duration: 0,
+      detail: fields.detail,
+    });
+  }
+  get detail() {
+    const detail = __perfRecord(this).detail;
+    return detail === undefined ? null : detail;
+  }
+  toJSON() { return __perfEntryJson(__perfRecord(this)); }
+  get [Symbol.toStringTag]() { return "PerformanceMark"; }
+}
+
+class PerformanceMeasure extends PerformanceEntry {
+  constructor(...args) {
+    if (args[0] !== __perfEntryToken) throw new TypeError("Illegal constructor");
+    super(__perfEntryToken);
+  }
+  get detail() {
+    const detail = __perfRecord(this).detail;
+    return detail === undefined ? null : detail;
+  }
+  toJSON() { return __perfEntryJson(__perfRecord(this)); }
+  get [Symbol.toStringTag]() { return "PerformanceMeasure"; }
+}
+
+class PerformanceResourceTiming extends PerformanceEntry {
+  constructor(...args) {
+    if (args[0] !== __perfEntryToken) throw new TypeError("Illegal constructor");
+    super(__perfEntryToken);
+  }
+  get [Symbol.toStringTag]() { return "PerformanceResourceTiming"; }
+}
+
+class PerformanceObserverEntryList {
+  constructor(...args) {
+    if (args[0] !== __perfListToken) throw new TypeError("Illegal constructor");
+  }
+  getEntries() { return []; }
+  getEntriesByType() { return []; }
+  getEntriesByName() { return []; }
+  get [Symbol.toStringTag]() { return "PerformanceObserverEntryList"; }
+}
+
+// An observer never runs its callback inside a request, whatever is marked
+// and however many turns of the event loop pass, and it buffers nothing.
+// `supportedEntryTypes` is installed by the bootstrap, as a native property.
+class PerformanceObserver {
+  constructor(...args) {
+    if (args.length === 0)
+      throw new TypeError(
+        "Failed to construct 'PerformanceObserver': constructor parameter 1 " +
+        "is not of type 'Value'.");
+  }
+  observe() {}
+  disconnect() {}
+  takeRecords() { return []; }
+  get [Symbol.toStringTag]() { return "PerformanceObserver"; }
+}
+
+class Performance extends EventTarget {
+  constructor(...args) {
+    if (args[0] !== __perfToken) throw new TypeError("Illegal constructor");
+    super();
+  }
+  get timeOrigin() { return 0; }
+  now() { return __ioTimestamp; }
+  toJSON() { return { timeOrigin: 0 }; }
+  clearMarks(name) {
+    __perfClear("mark", name === undefined ? undefined : __perfString(name));
+  }
+  clearMeasures(name) {
+    __perfClear("measure", name === undefined ? undefined : __perfString(name));
+  }
+  getEntries() { return __perfFilter(undefined, undefined); }
+  getEntriesByName(name, type) {
+    return __perfFilter(
+      __perfString(name), type === undefined ? undefined : __perfString(type));
+  }
+  getEntriesByType(type) { return __perfFilter(undefined, __perfString(type)); }
+  mark(...args) {
+    if (args.length === 0)
+      throw new TypeError(
+        "Failed to execute 'mark' on 'Performance': parameter 1 is not of " +
+        "type 'string'.");
+    const name = __perfString(args[0]);
+    const options = __perfOptions(args[1], "mark", "Performance", 2);
+    const fields = __perfMarkFields(options);
+    const entry = new PerformanceMark(__perfMarkToken, {
+      name, entryType: "mark", startTime: fields.startTime, duration: 0,
+      detail: fields.detail,
+    });
+    __append(__perfEntries, entry);
+    return entry;
+  }
+  measure(...args) {
+    if (args.length === 0)
+      throw new TypeError(
+        "Failed to execute 'measure' on 'Performance': parameter 1 is not " +
+        "of type 'string'.");
+    const name = __perfString(args[0]);
+    const second = args[1];
+    let options = null;
+    let startMark;
+    if (second === undefined || second === null) {
+      // No options and no start mark.
+    } else if (typeof second === "object" || typeof second === "function") {
+      options = second;
+    } else {
+      startMark = __perfString(second);
+    }
+    let start;
+    let end;
+    let duration;
+    let hasStart = false;
+    let hasEnd = false;
+    let hasDuration = false;
+    let hasDetail = false;
+    let detailRaw;
+    if (options !== null) {
+      detailRaw = options.detail;
+      const startRaw = options.start;
+      const durationRaw = options.duration;
+      const endRaw = options.end;
+      hasDetail = detailRaw !== undefined;
+      hasStart = startRaw !== undefined;
+      hasEnd = endRaw !== undefined;
+      hasDuration = durationRaw !== undefined;
+      if (hasStart) start = +startRaw;
+      if (hasEnd) end = +endRaw;
+      if (hasDuration) duration = +durationRaw;
+    }
+    // The options dictionary is converted before the end-mark argument.
+    const endMark = args[2] === undefined ? undefined : __perfString(args[2]);
+    if (options !== null && (hasStart || hasEnd || hasDuration || hasDetail)) {
+      if (endMark !== undefined)
+        throw new TypeError(
+          "measure() cannot take both an options object and an end mark.");
+      if (!hasStart && !hasEnd)
+        throw new TypeError("The measure options must include start or end.");
+      if (hasStart && hasEnd && hasDuration)
+        throw new TypeError(
+          "The measure options cannot include start, end and duration " +
+          "together.");
+    }
+    if (hasStart) __perfTimestamp(start, "start");
+    if (hasEnd) __perfTimestamp(end, "end");
+    if (hasDuration) __perfTimestamp(duration, "duration");
+    let endTime;
+    if (endMark !== undefined) endTime = __perfConvertMark(endMark);
+    else if (hasEnd) endTime = end;
+    else if (hasStart && hasDuration) endTime = start + duration;
+    else endTime = __ioTimestamp;
+    let startTime;
+    if (hasStart) startTime = start;
+    else if (hasDuration && hasEnd) startTime = end - duration;
+    else if (startMark !== undefined) startTime = __perfConvertMark(startMark);
+    else startTime = 0;
+    const detail = hasDetail ? __perfCloneDetail(detailRaw) : undefined;
+    const entry = new PerformanceMeasure(__perfEntryToken);
+    __weakSet(__perfData, entry, {
+      name, entryType: "measure", startTime,
+      duration: endTime >= startTime ? endTime - startTime : 0, detail,
+    });
+    __append(__perfEntries, entry);
+    return entry;
+  }
+  get [Symbol.toStringTag]() { return "Performance"; }
+}
+globalThis.PerformanceEntry = PerformanceEntry;
+globalThis.PerformanceMark = PerformanceMark;
+globalThis.PerformanceMeasure = PerformanceMeasure;
+globalThis.PerformanceResourceTiming = PerformanceResourceTiming;
+globalThis.PerformanceObserverEntryList = PerformanceObserverEntryList;
+globalThis.PerformanceObserver = PerformanceObserver;
+globalThis.Performance = Performance;
+globalThis.performance = new Performance(__perfToken);
 // What the serializer behind storage, queue `v8` bodies and RPC does with an
 // object the runtime owns. Its state is not in the object's own properties, so
 // writing the object out would store an empty one, or fail on a function it

@@ -262,6 +262,10 @@ class WritableStream {
   // side of a plain TransformStream; every other stream settles the abort
   // first.
   _closedFirst = false;
+  // What the writes and the ready promise fail with when the stream errors
+  // because the readable side of its TransformStream was cancelled, where
+  // closed and the stored error carry the cancel reason.
+  _writeError = null;
 
   constructor(underlyingSink, queuingStrategy) {
     // Per spec: extract strategy fields first. Size is
@@ -449,7 +453,7 @@ class WritableStream {
     this._state = 'erroring';
     const unblockWrite = _unblockWriteHooks.get(this);
     if (unblockWrite) unblockWrite();
-    if (this._writer) this._writer._rejectReady(reason);
+    if (this._writer) this._writer._rejectReady(this._writeError ?? reason);
     if (this._started && !this._inFlightWrite &&
         !this._inFlightClose)
       this._finishErroring();
@@ -458,10 +462,12 @@ class WritableStream {
   _finishErroring() {
     this._state = 'errored';
     const err = this._storedError;
+    const writeErr = this._writeError ?? err;
+    this._writeError = null;
     // Reject queued writes in order, then settle abort,
     // then reject close/closed -- the spec's promise
     // resolution order.
-    for (const entry of this._queue) entry.reject(err);
+    for (const entry of this._queue) entry.reject(writeErr);
     this._queue = [];
     this._queueSize = 0;
     const abortReq = this._pendingAbort;
@@ -539,6 +545,8 @@ class WritableStream {
     if (writer) {
       writer._rejectClosed(reason);
       writer._resolveReady();
+      // Ready stays fulfilled: nothing rejects it when the stream errors next.
+      writer._resolveReadyFresh();
     }
     for (const entry of this._queue) {
       this._queueSize -= entry.size;
@@ -806,12 +814,24 @@ class TransformStream {
         // failure when that fails, and then a write parked on the handshake
         // is released with that error. A transformer cancel that never
         // settles keeps the parked write parked, as the spec does.
+        // The writes that wait, and ready, fail with workerd's own error for
+        // a readable that went away; closed and the stored error keep the
+        // reason. The compression streams are left as they were.
+        const failWrites = () => {
+          if (writable?._state === 'writable' &&
+              !readableRef._cancelRejectsReads)
+            writable._writeError = new TypeError(
+              "The readable side of this TransformStream is no longer " +
+              "readable.");
+        };
         try {
           await runCancel(reason);
         } catch (e) {
+          failWrites();
           writable?._errorStream(e);
           throw e;
         }
+        failWrites();
         writable?._errorStream(reason);
       },
     }, {
@@ -902,7 +922,7 @@ class TransformStream {
           // with the stored error instead of transforming into a dead
           // readable.
           if (writable._state === 'erroring')
-            throw writable._storedError;
+            throw writable._writeError ?? writable._storedError;
           return performTransform(chunk);
         });
       },

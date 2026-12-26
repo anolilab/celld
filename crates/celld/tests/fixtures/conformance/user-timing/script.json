@@ -1,0 +1,30 @@
+{
+  "description": "performance entries and what a PerformanceObserver does, which agree on every workerd the pin has had.",
+  "requests": [
+    {
+      "name": "surface",
+      "method": "GET",
+      "path": "/surface"
+    },
+    {
+      "name": "entries",
+      "method": "GET",
+      "path": "/entries"
+    },
+    {
+      "name": "clear",
+      "method": "GET",
+      "path": "/clear"
+    },
+    {
+      "name": "observer",
+      "method": "GET",
+      "path": "/observer"
+    },
+    {
+      "name": "observer-order",
+      "method": "GET",
+      "path": "/observer-order"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "cancelled": {
+    "message": "already",
+    "name": "Error"
+  },
+  "outcome": {
+    "message": "already",
+    "name": "Error"
+  },
+  "sourceLocked": false
+}

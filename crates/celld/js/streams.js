@@ -812,6 +812,15 @@ class ReadableStream {
     const writer = destination.getWriter();
     let shuttingDown = false;
     let currentWrite = Promise.resolve();
+    // Whether a write the pipe made was refused by the destination's sink, as
+    // against a destination that failed with no write failing.
+    let writeFailed = false;
+    // Whether the pipe itself is closing the destination, after the source
+    // ended.
+    let closingDestination = false;
+    // A destination that had failed before the pipe began is refused up front,
+    // as a failed write is: it is not a failure that arrives under the pipe.
+    const destinationFailedAtStart = destination._state === 'errored';
     return new Promise((resolve, reject) => {
       let abortListener;
       if (signal) {
@@ -836,21 +845,34 @@ class ReadableStream {
         else resolve(undefined);
       }
       function shutdownWith(
-        err, doAbort, doCancel) {
+        err, doAbort, doCancel, destinationFailed) {
         if (shuttingDown) return;
         shuttingDown = true;
         // Wait for in-flight write to complete.
         currentWrite.then(doActions, doActions);
         function doActions() {
           const actions = [];
+          let cancelFailure;
           if (doAbort)
             actions.push(writer.abort(err).then(
               () => {}, ae => { err = ae; }));
           if (doCancel)
             actions.push(reader.cancel(err)
-              .catch(() => {}));
-          Promise.all(actions)
-            .then(() => finish(true, err));
+              .catch(ce => { cancelFailure = { error: ce }; }));
+          Promise.all(actions).then(() => {
+            // A destination that failed with none of the pipe's writes
+            // failing passes the failure back to the source. From
+            // pipe_to_backward_propagation the pipe then rejects, with the
+            // source's own failure when cancelling it failed; before it, the
+            // pipe resolves whatever happened.
+            if (destinationFailed && !writeFailed) {
+              if (!__celld.__cell.compat.pipeToBackwardPropagation)
+                return finish(false);
+              if (cancelFailure !== undefined)
+                return finish(true, cancelFailure.error);
+            }
+            finish(true, err);
+          });
         }
       }
       // Watch for source error.
@@ -861,8 +883,18 @@ class ReadableStream {
       // Watch for dest error.
       writer.closed.catch(we => {
         if (shuttingDown) return;
-        shutdownWith(we, false, !preventCancel);
+        shutdownWith(we, false, !preventCancel, !destinationFailedAtStart);
       });
+      // Watch for dest close. The pipe closes the destination itself only
+      // once the source has ended, so a close that reaches here came from
+      // elsewhere: the destination is gone under the pipe, which counts as a
+      // destination failure.
+      writer.closed.then(() => {
+        if (shuttingDown || closingDestination) return;
+        shutdownWith(
+          new TypeError("This destination writable stream is closed."),
+          false, !preventCancel, true);
+      }, () => {});
       function waitForReady() {
         if (shuttingDown) return;
         writer.ready.then(pumpRead, () => {});
@@ -873,6 +905,7 @@ class ReadableStream {
           if (shuttingDown) return;
           if (done) {
             if (!preventClose) {
+              closingDestination = true;
               writer.close().then(
                 () => finish(false),
                 e => finish(true, e));
@@ -882,7 +915,12 @@ class ReadableStream {
             return;
           }
           const writeP = writer.write(value)
-            .catch(() => {});
+            .catch((e) => {
+              // A write the destination refuses ends the pipe, whether or not
+              // the destination goes on to fail.
+              writeFailed = true;
+              shutdownWith(e, false, !preventCancel, false);
+            });
           currentWrite = writeP;
           writeP.then(() => {
             if (shuttingDown) return;

@@ -1,0 +1,20 @@
+{
+  "description": "performance.mark and measure validate and record as the newer workerd does: detail is cloned, a negative or missing value throws, observers list mark then measure.",
+  "requests": [
+    {
+      "name": "mark",
+      "method": "GET",
+      "path": "/mark"
+    },
+    {
+      "name": "measure",
+      "method": "GET",
+      "path": "/measure"
+    },
+    {
+      "name": "supported-entry-types",
+      "method": "GET",
+      "path": "/supported-entry-types"
+    }
+  ]
+}

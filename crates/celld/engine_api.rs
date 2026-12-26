@@ -334,6 +334,11 @@ pub struct Compat {
     /// celld has no outbound HTTP cache, so it is a no-op; any other mode
     /// throws.
     pub cache_option: bool,
+    /// `pipe_to_backward_propagation` (default on for dates >= 2026-11-17, off
+    /// with `no_pipe_to_backward_propagation`): a `pipeTo()` whose destination
+    /// fails rejects with that failure, after cancelling the source. Before
+    /// it, the pipe cancels the source and resolves.
+    pub pipe_to_backward_propagation: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

@@ -1,0 +1,162 @@
+{
+  "badOptions": {
+    "threw": {
+      "message": "Failed to execute 'mark' on 'Performance': parameter 2 is not of type 'Options'.",
+      "name": "TypeError"
+    }
+  },
+  "constructed": {
+    "detail": "x",
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "detail": "x",
+      "duration": 0,
+      "entryType": "mark",
+      "name": "n",
+      "startTime": 7
+    },
+    "name": "n",
+    "startTime": 7,
+    "tag": "[object PerformanceMark]"
+  },
+  "constructedNoName": {
+    "threw": {
+      "message": "Failed to construct 'PerformanceMark': constructor parameter 1 is not of type 'string'.",
+      "name": "TypeError"
+    }
+  },
+  "constructedNotRecorded": 0,
+  "detail": {
+    "detail": {
+      "list": [
+        1,
+        2
+      ],
+      "n": 1
+    },
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "detail": {
+        "list": [
+          1,
+          2
+        ],
+        "n": 1
+      },
+      "duration": 0,
+      "entryType": "mark",
+      "name": "c",
+      "startTime": "now"
+    },
+    "name": "c",
+    "startTime": "now",
+    "tag": "[object PerformanceMark]"
+  },
+  "detailIsClone": true,
+  "detailNull": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "detail": null,
+      "duration": 0,
+      "entryType": "mark",
+      "name": "e",
+      "startTime": "now"
+    },
+    "name": "e",
+    "startTime": "now",
+    "tag": "[object PerformanceMark]"
+  },
+  "detailUncloneable": {
+    "threw": {
+      "message": "() => {} could not be cloned.",
+      "name": "DataCloneError"
+    }
+  },
+  "entries": [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "g",
+    "i",
+    "123",
+    "k",
+    "l"
+  ],
+  "isMark": true,
+  "nameCoerced": "123",
+  "noName": {
+    "threw": {
+      "message": "Failed to execute 'mark' on 'Performance': parameter 1 is not of type 'string'.",
+      "name": "TypeError"
+    }
+  },
+  "nowMatches": true,
+  "nullOptions": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "duration": 0,
+      "entryType": "mark",
+      "name": "k",
+      "startTime": "now"
+    },
+    "name": "k",
+    "startTime": "now",
+    "tag": "[object PerformanceMark]"
+  },
+  "plain": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "duration": 0,
+      "entryType": "mark",
+      "name": "a",
+      "startTime": "now"
+    },
+    "name": "a",
+    "startTime": "now",
+    "tag": "[object PerformanceMark]"
+  },
+  "startTime": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "duration": 0,
+      "entryType": "mark",
+      "name": "g",
+      "startTime": 42
+    },
+    "name": "g",
+    "startTime": 42,
+    "tag": "[object PerformanceMark]"
+  },
+  "startTimeNaN": {
+    "detail": null,
+    "duration": 0,
+    "entryType": "mark",
+    "json": {
+      "duration": 0,
+      "entryType": "mark",
+      "name": "i",
+      "startTime": null
+    },
+    "name": "i",
+    "startTime": null,
+    "tag": "[object PerformanceMark]"
+  },
+  "startTimeNegative": {
+    "threw": {
+      "message": "The startTime cannot be negative.",
+      "name": "TypeError"
+    }
+  }
+}
