@@ -337,8 +337,17 @@ and its value.
   seconds sees about 7 resets in them, not 35. A Worker that a Worker Loader
   built has no such hold: each of its stops resets its isolate, which the Worker
   Loader builds again, and the requests in flight in it end with the reset.
-  `ctx.abort()` ends its object only and does not reset the isolate; an event
-  that waits on a promise the aborting event settled can be left waiting.
+- `ctx.abort()` and `process.exit()` end the event that called them, and
+  nothing else: the call throws an error with the abort's reason, the event
+  fails with it whatever the handler returns, the object's storage ends and its
+  instance is dropped, and what the event held is released. V8 is not stopped,
+  so the other events of the isolate go on, with the promises that the aborting
+  event settled. The error can be caught, as any other can, but the event is
+  over: its storage, alarm, WebSocket and gate calls are refused (a rollback is
+  allowed), and its code has 100 ms of CPU for the rest of the turn, after which
+  the isolate is reset as after a cleanup that ran too long. workerd resets
+  every object of the isolate for an abort and tells the events that wait;
+  celld does not.
 - The caller of a script that was stopped is told which limit it was: "Worker
   exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
   objects of an isolate that was reset for its heap, "Durable Object's isolate
