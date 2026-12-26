@@ -44,8 +44,10 @@ mod e2e {
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;
+    pub mod fetch_deadline;
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
+    pub mod fetch_redirects;
     pub mod fetch_stream_body;
     pub mod forged_markers;
     pub mod harness;
@@ -73,6 +75,7 @@ mod e2e {
     pub mod process_hardening;
     pub mod queue_entries;
     pub mod queue_refusal;
+    pub mod r2_upload_ids;
     pub mod r2_validation;
     pub mod ratelimit;
     pub mod ratelimit_fleet;

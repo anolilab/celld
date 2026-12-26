@@ -9,6 +9,9 @@
 // through a prototype would pass the table itself to that code. The host
 // checks each route it receives as well (see `scoping.rs`).
 const __primReflectApply = Reflect.apply;
+const __primReflectGet = Reflect.get;
+const __primReflectHas = Reflect.has;
+const __primFunctionBind = Function.prototype.bind;
 const __primFreeze = Object.freeze;
 const __primWeakMapGet = WeakMap.prototype.get;
 const __primWeakMapHas = WeakMap.prototype.has;
@@ -31,6 +34,7 @@ const __primSetHas = Set.prototype.has;
 const __primSetDelete = Set.prototype.delete;
 const __primSetForEach = Set.prototype.forEach;
 const __primSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const __primMapClear = Map.prototype.clear;
 const __primWeakSetAdd = WeakSet.prototype.add;
 const __primWeakSetHas = WeakSet.prototype.has;
 // Appending to an array with `array[array.length] = value` or `push` looks the
@@ -53,6 +57,7 @@ const __mapSet = (map, key, value) => {
 const __mapHas = (map, key) => __primReflectApply(__primMapHas, map, [key]);
 const __mapDelete = (map, key) => __primReflectApply(__primMapDelete, map, [key]);
 const __mapSize = (map) => __primReflectApply(__primMapSize, map, []);
+const __mapClear = (map) => __primReflectApply(__primMapClear, map, []);
 const __mapEntries = (map) => {
   const out = [];
   __primReflectApply(__primMapForEach, map, [(value, key) => {
@@ -504,7 +509,17 @@ Object.defineProperty(Response.prototype, "bodyUsed", __bodyUsedAccessor);
 // every Request construction, which is the HTTP hot path.
 const __HTTP_METHODS = new Set(
   ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
-const __FETCH_REDIRECT_MODES = new Set(["follow", "manual", "error"]);
+// `redirect: "error"` needs the fetch_redirect_error compat flag; without it
+// workerd names the flag, and with it lists the three modes.
+function __checkRedirectMode(mode) {
+  const modes = __cell.compat.fetchRedirectError
+    ? ["follow", "manual", "error"] : ["follow", "manual"];
+  if (modes.includes(mode)) return;
+  throw new TypeError(__cell.compat.fetchRedirectError
+    ? 'Invalid redirect value, must be one of "follow", "manual", or "error".'
+    : 'Invalid redirect value. Use "follow" or "manual". To use "error", ' +
+      "enable the fetch_redirect_error compatibility flag.");
+}
 // The cache option needs the cache_option_enabled compat flag. celld has
 // no outbound HTTP cache, so only "no-store" is accepted, as a no-op.
 function __checkCacheOption(cache) {
@@ -605,9 +620,7 @@ globalThis.Request = class Request {
     this.redirect = String(init.redirect === undefined
       ? (prior ? prior.redirect : "follow")
       : init.redirect);
-    if (!__FETCH_REDIRECT_MODES.has(this.redirect)) {
-      throw new TypeError(`Invalid redirect mode: ${this.redirect}`);
-    }
+    __checkRedirectMode(this.redirect);
     const encodeResponseBody = init.encodeResponseBody === undefined
       ? (prior?.encodeResponseBody ?? "automatic")
       : String(init.encodeResponseBody);
@@ -692,6 +705,9 @@ const __makeRequest = __celld.__makeRequest = (
   // the forwarded-authority trust flag does not establish geolocation trust.
   method, body, __headersJson: headersJson, signal, cf: {},
   __celldIncomingSignal: incomingSignal,
+  // A redirect that a target answers to a request passed on is the client's to
+  // follow, as in workerd: the object's or the service's 302 reaches it.
+  redirect: "manual",
 });
 const __fmt = (a) => a.map((x) => {
   if (typeof x === "string") return x;
@@ -928,11 +944,6 @@ const __streamingUpload = (req) => {
     cancelUpload, upload,
   };
 };
-// The redirect statuses that send the body again: a 303 never does, and a 301
-// or 302 only drops it for a POST.
-const __redirectResendsBody = (status, method) =>
-  status === 307 || status === 308 ||
-  ((status === 301 || status === 302) && method !== "POST");
 const __ONE_TIME_BODY_MESSAGE =
   "A request with a one-time-use body (it was initialized from a stream, not " +
   "a buffer) encountered a redirect requiring the body to be retransmitted. " +
@@ -988,7 +999,114 @@ const __containerHost = (req) => {
   return entry !== undefined && new URL(req.url).host === entry.address
     ? entry.authority : undefined;
 };
-globalThis.fetch = async (input, init) => {
+// Must match the host's `FETCH_TYPED_ERROR_MARKER` exactly.
+const __TYPED_ERROR_MARKER = "CELLD_FETCH_TYPED_ERROR:";
+const __REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+// Workerd follows up to 20 redirects, and its over-limit TypeError names the
+// requests already sent.
+const __MAX_REDIRECTS = 20;
+const __INVALID_LOCATION_MESSAGE =
+  "Invalid Location header; unable to follow redirect.";
+const __REDIRECT_ERROR_MESSAGE =
+  'Received a redirect response with redirect mode set to "error".';
+// What a redirect sends again: the request as it was made. `copy` takes the
+// bytes of the body, for a request that a target in this isolate may change
+// before it answers. A stream has no copy to send again, and says so as `null`.
+const __redirectState = (req, copy) => ({
+  method: req.method,
+  headers: req.headers.__celldHeaderList,
+  body: req.body === null ? undefined
+    : req._bodyBytes === null ? null
+      : copy ? req._bodyBytes.slice() : req._bodyBytes,
+  signal: req._signalForSubrequests,
+  cf: req.cf,
+  encodeResponseBody: req.encodeResponseBody,
+});
+// The one follower of redirects, for a request that went to the network and
+// for one that went to a service, an object or a loaded Worker: `dispatch` sends
+// each hop, and answers it without following it. `replay` is the request's
+// state, or a function that makes it when a redirect needs it, so a fetch that
+// is not redirected never copies its body. `chainDeadline` is the deadline
+// that the host set on the first hop, which every hop of the chain shares.
+const __followRedirects = async (
+  response, req, replay, dispatch, chainDeadline,
+) => {
+  if (!__REDIRECT_STATUSES.has(response.status) || req.redirect === "manual")
+    return response;
+  const discard = async (current) => {
+    // Nobody can consume a redirect response that is not returned. Cancelling
+    // it releases a body stream instead of waiting for its idle deadline.
+    if (current.body !== null) {
+      try { await current.body.cancel(); } catch { /* the redirect still wins */ }
+    }
+  };
+  if (req.redirect === "error") {
+    await discard(response);
+    throw new TypeError(__REDIRECT_ERROR_MESSAGE);
+  }
+  if (response.headers.get("location") === null) return response;
+  const state = typeof replay === "function" ? replay() : replay;
+  let { method, body } = state;
+  const headers = new Headers(state.headers);
+  let current = response;
+  let url = req.url;
+  const visited = [url];
+  for (;;) {
+    const nextLocation = current.headers.get("location");
+    if (nextLocation === null) return current;
+    let nextUrl;
+    try {
+      const parsed = new URL(nextLocation, url);
+      if (parsed.host === "" && parsed.protocol !== "file:")
+        throw new Error("redirect Location has no host");
+      nextUrl = parsed.href;
+    } catch {
+      await discard(current);
+      throw new TypeError(__INVALID_LOCATION_MESSAGE);
+    }
+    await discard(current);
+    if (visited.length > __MAX_REDIRECTS)
+      throw new TypeError("Too many redirects." + visited.join(", "));
+    // A body that can be read once is not sent again: only a 303, which drops
+    // it, can be followed.
+    if (body === null && current.status !== 303)
+      throw new TypeError(__ONE_TIME_BODY_MESSAGE);
+    if ((current.status === 301 || current.status === 302) && method === "POST" ||
+        current.status === 303 && method !== "GET" && method !== "HEAD") {
+      method = "GET";
+      body = undefined;
+    }
+    // Workerd strips only Authorization when a redirect changes origin; the
+    // other headers of the request travel to the Location unchanged.
+    if (new URL(url).origin !== new URL(nextUrl).origin)
+      headers.delete("authorization");
+    const init = { method, headers, redirect: "manual" };
+    if (body !== undefined) init.body = body;
+    if (state.signal !== null) init.signal = state.signal;
+    if (state.cf !== undefined) init.cf = state.cf;
+    if (state.encodeResponseBody !== undefined)
+      init.encodeResponseBody = state.encodeResponseBody;
+    visited.push(nextUrl);
+    current = await dispatch(nextUrl, init, chainDeadline);
+    current.redirected = true;
+    url = nextUrl;
+    if (!__REDIRECT_STATUSES.has(current.status)) return current;
+  }
+};
+// The `fetch` of a Fetcher (a service binding, an object's stub, a loaded Worker
+// or a facet): a redirect it answers is followed by sending the hop to the same
+// target, whatever host its `Location` names, as workerd does. `send` makes one
+// request and answers it without following it. The state the hops are made
+// from is taken before the first goes out: a target in this isolate can use up
+// or change the request before it answers.
+const __fetcherFetch = async (input, init, send) => {
+  const req = new Request(input, init);
+  const replay = req.redirect === "follow" ? __redirectState(req, true) : null;
+  return __followRedirects(
+    await send(req), req, replay,
+    (url, hop) => send(new Request(url, hop)), undefined);
+};
+const __fetchImpl = async (input, init, chainDeadline) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
     // The Request constructor is skipped here, so check the option itself.
@@ -1001,6 +1119,15 @@ globalThis.fetch = async (input, init) => {
   if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
     return await __fetchWebSocketUpgrade(req);
   }
+  // The credentials of a URL are not sent, neither as `Authorization` nor in
+  // the address, as in workerd.
+  let sendUrl = req.url;
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(sendUrl)) {
+    const bare = new URL(sendUrl);
+    bare.username = "";
+    bare.password = "";
+    sendUrl = bare.href;
+  }
   // The caller's signal, never the incoming request's own.
   const signal = req._signalForSubrequests;
   if (signal?.aborted) throw signal.reason;
@@ -1008,7 +1135,7 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId, expectedLength, oneTime, cancelUpload, upload } =
+  const { body, streamId, expectedLength, cancelUpload, upload } =
     await __subrequestBody(req, ["GET", "HEAD"].includes(req.method), true);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
@@ -1017,12 +1144,15 @@ globalThis.fetch = async (input, init) => {
   // which appends, so repeats survive.
   let raw;
   try {
+    // The host sends one hop and answers a redirect without following it:
+    // `__followRedirects` follows it, with the same checks for every path.
     const dispatch = __op_fetch(
-      req.method, req.url, body,
-      JSON.stringify(req.headers.__celldHeaderList), req.redirect,
+      req.method, sendUrl, body,
+      JSON.stringify(req.headers.__celldHeaderList),
       streamId, signal != null, req.encodeResponseBody === "manual",
       expectedLength,
       __containerHost(req),
+      chainDeadline,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -1047,15 +1177,17 @@ globalThis.fetch = async (input, init) => {
     // The body failed while it was sent: the fetch fails with what failed it,
     // not with the transport's account of a connection that was cut.
     if (upload?.failure !== undefined) throw upload.failure;
-    // The Fetch API represents a redirect refusal as a network error, which
-    // rejects with TypeError. Keep the host message for diagnostics.
-    if (req.redirect === "error") {
-      throw new TypeError(error?.message ?? String(error));
-    }
+    const refusal = String(error?.message ?? error);
     // An address the egress policy refuses (CELLD_EGRESS=public) is a
     // network error too.
-    if (String(error?.message).includes("egress refused:")) {
-      throw new TypeError(error.message);
+    if (refusal.includes("egress refused:")) throw new TypeError(refusal);
+    // A response head that is not HTTP, or a connection that could not be made
+    // (its name did not resolve, its TLS handshake failed): a TypeError with
+    // the compatibility flag, an Error without it.
+    if (refusal.startsWith(__TYPED_ERROR_MARKER)) {
+      const message = refusal.slice(__TYPED_ERROR_MARKER.length);
+      throw __cell.compat.fetchInvalidResponseTypeError
+        ? new TypeError(message) : new Error(message);
     }
     throw error;
   }
@@ -1076,17 +1208,23 @@ globalThis.fetch = async (input, init) => {
     { status: r.status, headers: r.headers },
   );
   response.url = req.url;
-  // The HTTP client sends a stream only once, so it hands back a redirect
-  // that needs the body again unfollowed. Following it would send an empty
-  // body in place of the one the Worker supplied: fetch treats it as an error.
-  if (oneTime === true && req.redirect === "follow" &&
-      __redirectResendsBody(r.status, req.method) &&
-      response.headers.has("location")) {
-    try { await response.body?.cancel(); } catch { /* the redirect still wins */ }
-    throw new TypeError(__ONE_TIME_BODY_MESSAGE);
-  }
-  return response;
+  const hostDeadline =
+    typeof r.fetchDeadlineMs === "number" ? r.fetchDeadlineMs : chainDeadline;
+  return await __followRedirects(
+    response, req, () => __redirectState(req, false),
+    (url, hopInit, deadline) => {
+      // A hop that stays at the container's address keeps the host the Worker
+      // gave; `__containerHost` sends it to no other address.
+      const containerHost = __weakGet(__containerHosts, req);
+      if (containerHost === undefined) return __fetchImpl(url, hopInit, deadline);
+      const next = new Request(url, hopInit);
+      __weakSet(__containerHosts, next, containerHost);
+      return __fetchImpl(next, undefined, deadline);
+    },
+    hostDeadline,
+  );
 };
+globalThis.fetch = async (input, init) => __fetchImpl(input, init);
 const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   async (req) => {
   const scope = __currentActorScope();
@@ -1096,7 +1234,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   socket._polled = !scope;
   socket.url = req.url;
   socket.readyState = WebSocket.READY_STATE_CONNECTING;
-  __sockets.set(id, socket);
+  __mapSet(__sockets, id, socket);
   let raw;
   try {
     raw = JSON.parse(await __ws_upgrade(
@@ -1114,7 +1252,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
       JSON.stringify(Array.from(req.headers)),
     ));
   } catch (error) {
-    __sockets.delete(id);
+    __mapDelete(__sockets, id);
     if (String(error?.message).includes("egress refused:")) {
       throw new TypeError(error.message);
     }
@@ -1123,7 +1261,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   if (!raw.upgraded) {
     // The server answered without upgrading. That is an ordinary response,
     // not a connection error, and it is returned unchanged.
-    __sockets.delete(id);
+    __mapDelete(__sockets, id);
     // A body the host did not keep is not an empty one: reading it fails.
     const body = raw.bodyError
       ? new ReadableStream({
@@ -2273,9 +2411,35 @@ globalThis.setInterval = (cb, ms, ...a) => {
 globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
 
+const __primFinalizerRegister = FinalizationRegistry.prototype.register;
+const __primFinalizerUnregister = FinalizationRegistry.prototype.unregister;
 const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
-  ? new FinalizationRegistry((cursorId) => __sql_cursor_close(cursorId))
+  ? new FinalizationRegistry(({ id, cell }) => {
+    // The collector can run in another cell's event, so the close says whose
+    // cursor it is, as a reset of a cell does for the cell's transaction.
+    try {
+      __cell_delegate(cell, true);
+    } catch {
+      return;
+    }
+    try {
+      __sql_cursor_close(id);
+    } finally {
+      __cell_delegate(cell, false);
+    }
+  })
   : null;
+// Closes the host's cursor `id` of `cell` once `cursor` is collected. Not done
+// by the constructor: a script reaches that through `cursor.constructor`, and
+// could name another cell and its cursor. The registry is called through
+// captured functions, so no script is handed it either.
+const __closeWhenCollected = (cursor, id, cell) => {
+  if (!cursor._cursorId || !__sqlCursorFinalizer) return cursor;
+  cursor._finalizerToken = {};
+  __primReflectApply(__primFinalizerRegister, __sqlCursorFinalizer,
+    [cursor, { id, cell }, cursor._finalizerToken]);
+  return cursor;
+};
 
 // A `SqlStorageCursor` over one exec's result (Cloudflare DO SQL API).
 class SqlCursor {
@@ -2291,17 +2455,12 @@ class SqlCursor {
     this._prefetched = res.row;
     this.rowsRead = this._prefetched === null ? 0 : 1;
     this._finalizerToken = null;
-    if (this._cursorId && __sqlCursorFinalizer) {
-      this._finalizerToken = {};
-      __sqlCursorFinalizer.register(
-        this, this._cursorId, this._finalizerToken,
-      );
-    }
   }
   _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
   _finishNative() {
     if (this._finalizerToken && __sqlCursorFinalizer)
-      __sqlCursorFinalizer.unregister(this._finalizerToken);
+      __primReflectApply(__primFinalizerUnregister, __sqlCursorFinalizer,
+        [this._finalizerToken]);
     this._finalizerToken = null;
     this._cursorId = 0;
   }
@@ -2424,9 +2583,11 @@ class SqlStorage {
       }
     }
     const json = JSON.stringify(jsonBinds);
-    return new SqlCursor(byteBinds.length === 0
-      ? __sql_cursor_start(this._scope, query, json)
-      : __sql_cursor_start(this._scope, query, json, byteBinds));
+    const cell = this._scope;
+    const started = byteBinds.length === 0
+      ? __sql_cursor_start(cell, query, json)
+      : __sql_cursor_start(cell, query, json, byteBinds);
+    return __closeWhenCollected(new SqlCursor(started), started.cursorId, cell);
   }
   ingest(input) {
     this._storage._assertTransactionActive("sql.ingest");
@@ -3185,7 +3346,7 @@ class DurableObjectFacets {
         "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
     if (typeof getStartupOptions !== "function")
       throw new TypeError("The facet startup callback must be a function.");
-    let record = this._running.get(name);
+    let record = __mapGet(this._running, name);
     if (record !== undefined) return record.stub;
     // Each run gets a distinct host scope. An aborted request can still have
     // a pending continuation, so reusing its scope would let that continuation
@@ -3197,7 +3358,7 @@ class DurableObjectFacets {
       started: null,
       stub: null,
     };
-    const barrier = this._barriers.get(name);
+    const barrier = __mapGet(this._barriers, name);
     const start = () => record.started ??= Promise.resolve(barrier)
       .then(getStartupOptions)
       .then(async (options) => {
@@ -3236,9 +3397,8 @@ class DurableObjectFacets {
     // Arrow closures retain the manager because `target.fetch`'s method
     // receiver is the target object, not the DurableObjectFacets instance.
     const manager = this;
-    target.fetch = async function(input, init) {
-      return invoke(async ([loader, className, id, propsSc]) => {
-        const req = new Request(input, init);
+    target.fetch = function(input, init) {
+      return __fetcherFetch(input, init, (req) => invoke(async ([loader, className, id, propsSc]) => {
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const { body, streamId } = await __subrequestBody(req);
         const response = JSON.parse(await __facet_fetch(
@@ -3256,26 +3416,26 @@ class DurableObjectFacets {
           headers: response.headers,
           __wsTarget: response.wsTarget,
         }), req.url);
-      });
+      }));
     };
     record.stub = new Proxy(target, {
       get(base, prop) {
         if (prop === "then") return undefined;
-        if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+        if (__primReflectHas(base, prop)) return __primReflectGet(base, prop);
         if (typeof prop !== "string") return undefined;
         return __makeNode(session, [prop], null);
       },
     });
-    this._running.set(name, record);
+    __mapSet(this._running, name, record);
     return record.stub;
   }
   _abort(name, reason) {
     name = this._validName(name);
-    const record = this._running.get(name);
+    const record = __mapGet(this._running, name);
     if (record === undefined) return Promise.resolve();
     record.aborted = true;
     record.error = reason;
-    this._running.delete(name);
+    __mapDelete(this._running, name);
     const barrier = record.started === null ? Promise.resolve() : record.started
       .then(([loader, className]) =>
         __facet_abort(
@@ -3283,7 +3443,7 @@ class DurableObjectFacets {
     // An operation already pending on the name, such as a clone reading it
     // as its source, stays in force: later operations wait for it as well as
     // for the abort, and a failure it ends with is kept.
-    const pending = this._barriers.get(name);
+    const pending = __mapGet(this._barriers, name);
     if (pending === undefined) this._hold(name, barrier, false);
     else this._hold(name, Promise.all([pending, barrier]).then(() => {}), true);
     return barrier;
@@ -3295,16 +3455,16 @@ class DurableObjectFacets {
   // when `keepFailed`: clearing it would let the next `get` reload the image
   // of a facet whose storage the failed operation left in an unknown state.
   _hold(name, barrier, keepFailed) {
-    this._barriers.set(name, barrier);
+    __mapSet(this._barriers, name, barrier);
     const clear = () => {
-      if (this._barriers.get(name) === barrier) this._barriers.delete(name);
+      if (__mapGet(this._barriers, name) === barrier) __mapDelete(this._barriers, name);
     };
     barrier.then(clear, keepFailed ? () => {} : clear);
   }
   // Stops `name`, waits for the operations pending on it (a failed one does
   // not block a retry), then runs `replace`, which replaces its storage.
   _replace(name, reason, replace, keepFailed) {
-    const pending = this._barriers.get(name);
+    const pending = __mapGet(this._barriers, name);
     // Set when an earlier operation on the name failed: its storage is
     // still in an unknown state, whatever `replace` does.
     let failed;
@@ -3332,7 +3492,7 @@ class DurableObjectFacets {
     target = this._validName(target);
     if (source === target)
       throw new TypeError("Cannot clone a facet onto itself.");
-    const sourceBarrier = this._barriers.get(source);
+    const sourceBarrier = __mapGet(this._barriers, source);
     // `copying` never rejects, so the source's barrier fails only when an
     // earlier operation on the source had failed.
     let copied;
@@ -3374,12 +3534,13 @@ class DurableObjectFacets {
     // leaves an undriven op whose promise retains the manager, its root,
     // and the loaded classes after the root has stopped.
     const reason = new Error("The parent Durable Object was released.");
-    for (const record of this._running.values()) {
-      record.aborted = true;
-      record.error = reason;
+    const records = __mapValues(this._running);
+    for (let i = 0; i < records.length; i++) {
+      records[i].aborted = true;
+      records[i].error = reason;
     }
-    this._running.clear();
-    this._barriers.clear();
+    __mapClear(this._running);
+    __mapClear(this._barriers);
   }
 }
 // The reason a failed critical section gives its waiters. It must not throw:
@@ -3659,12 +3820,14 @@ class ContainerPort {
 // of the ones since its last exec, not of every process it ever saw.
 const __abortWatches = new WeakMap();
 const __sweepAbortWatches = (signal) => {
-  const watches = __abortWatches.get(signal);
+  const watches = __weakGet(__abortWatches, signal);
   if (watches === undefined) return;
-  for (const watch of watches) {
+  const list = __setValues(watches);
+  for (let i = 0; i < list.length; i++) {
+    const watch = list[i];
     if (!__container_exec_ended(watch.id)) continue;
     signal.removeEventListener("abort", watch.onAbort);
-    watches.delete(watch);
+    __setDelete(watches, watch);
   }
 };
 class Container {
@@ -3831,12 +3994,12 @@ class Container {
       } else {
         const watch = { id, onAbort: () => __container_exec_kill(id, 9).catch(() => {}) };
         signal.addEventListener("abort", watch.onAbort, { once: true });
-        let watches = __abortWatches.get(signal);
-        if (watches === undefined) __abortWatches.set(signal, watches = new Set());
-        watches.add(watch);
+        let watches = __weakGet(__abortWatches, signal);
+        if (watches === undefined) __weakSet(__abortWatches, signal, watches = new Set());
+        __setAdd(watches, watch);
         const done = () => {
           signal.removeEventListener("abort", watch.onAbort);
-          watches.delete(watch);
+          __setDelete(watches, watch);
         };
         process.exitCode.then(done, done);
       }
@@ -3873,14 +4036,21 @@ const __stateCells = new WeakMap();
 // a record through the methods of the collections, and the storage refers to the
 // state, so a record that held it would hand out the object and keep it alive.
 const __stateStorage = new WeakMap();
+// The cell of a state the harness made. Never the state's own `_scope`: a
+// script can call the methods of the class on an object of its own, and the
+// name in it would be another object's.
+const __cellOfState = (state) => {
+  const cell = __weakGet(__stateCells, state)?.cell;
+  if (cell === undefined) throw new Error("this object has no storage to end");
+  return cell;
+};
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
 // op is called directly with plain values, because no application code may run
 // while that holds.
 const __rollBackCell = (state) => {
-  const cell = __weakGet(__stateCells, state)?.cell;
-  if (cell === undefined) throw new Error("this object has no storage to end");
+  const cell = __cellOfState(state);
   __cell_delegate(cell, true);
   try {
     __storage_transaction_control(cell, "rollback", false, "");
@@ -3916,6 +4086,18 @@ __celld.__transactionWaits = (scope) => {
   const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
+};
+// Drops the puts queued for the state's cell. Like `__rollBackCell`, it says
+// whose puts they are, because the event that drives a reset can be another
+// cell's.
+const __cancelPutsOfCell = (state) => {
+  const cell = __cellOfState(state);
+  __cell_delegate(cell, true);
+  try {
+    __storage_cancel_pending_puts(cell);
+  } finally {
+    __cell_delegate(cell, false);
+  }
 };
 class DurableObjectState {
   constructor(scope) {
@@ -4167,6 +4349,12 @@ class DurableObjectState {
           if (place.initial) throw new Error(RETIRED_INITIALISATION);
           return;
         }
+        // The object was reset, or its constructor threw, before the block had
+        // its turn: it does not start, and the gate opens for the next instance.
+        if (this._aborted) {
+          __gate_release(this._scope, event, owner, null);
+          throw new Error(RESET_BEFORE_START);
+        }
         block.holder = event;
         // A critical section that fails resets the actor, so whatever queued
         // behind its gate must be refused rather than handed to the reset
@@ -4237,7 +4425,7 @@ class DurableObjectState {
   // nothing has failed that an application could answer for.
   _discard() {
     if (__primReflectApply(__primWeakSetHas, __abortedStates, [this])) return;
-    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const cell = __cellOfState(this);
     __primReflectApply(__primEndStorage, this, []);
     __primReflectApply(__primRejectResetWaiters, this, []);
     const instance = __cell.instances[cell];
@@ -4305,15 +4493,15 @@ class DurableObjectState {
     return new Promise((resolve, reject) => {
       const waiters = this._resetWaiters ??= new Set();
       const fail = () => reject(new Error(RESET_BEFORE_START));
-      waiters.add(fail);
+      __setAdd(waiters, fail);
       slot.then(() => {
-        waiters.delete(fail);
+        __setDelete(waiters, fail);
         resolve();
       });
     });
   }
   _rejectResetWaiters() {
-    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const cell = __cellOfState(this);
     const waits = __mapGet(__cellWaits, cell);
     if (waits !== undefined) {
       const held = __setValues(waits);
@@ -4327,17 +4515,18 @@ class DurableObjectState {
   }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
-    this._endStorage(error);
-    this._rejectResetWaiters();
-    const instance = __cell.instances[this._scope];
+    const cell = __cellOfState(this);
+    __primReflectApply(__primEndStorage, this, [error]);
+    __primReflectApply(__primRejectResetWaiters, this, []);
+    const instance = __cell.instances[cell];
     if (instance && instance.__celldState === this)
-      delete __cell.instances[this._scope];
+      delete __cell.instances[cell];
     // Under a stub-mediated caller (this scope is not the current
     // event) the failure breaks the actor, as Workerd joins it
     // into the on-abort promise; a direct event keeps reset-only
     // semantics -- its caller sees the rejection itself.
-    if (__currentActorScope() !== this._scope)
-      __actorBreak(this._scope, error);
+    if (__currentActorScope() !== cell)
+      __actorBreak(cell, error);
   }
   // Ends what this object holds on the connection its replacement will use: it
   // is marked aborted, the puts queued under its scope are dropped, and the
@@ -4349,13 +4538,12 @@ class DurableObjectState {
   _endStorage(cause) {
     this._aborted = true;
     __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
-    const record = __weakGet(__stateCells, this);
-    const cell = record?.cell ?? this._scope;
+    const cell = __cellOfState(this);
     const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
     __primReflectApply(__primDropTimers, this, []);
-    __storage_cancel_pending_puts(cell);
+    __cancelPutsOfCell(this);
     __transaction_reset(cell,
       "the Durable Object was reset while this event waited for the " +
       "transaction of another event to end" +
@@ -4384,22 +4572,23 @@ class DurableObjectState {
   }
   abort(reason) {
     if (this._aborted) return;
-    this._endStorage(reason);
-    this._rejectResetWaiters();
-    const instance = __cell.instances[this._scope];
+    const cell = __cellOfState(this);
+    __primReflectApply(__primEndStorage, this, [reason]);
+    __primReflectApply(__primRejectResetWaiters, this, []);
+    const instance = __cell.instances[cell];
     if (instance && instance.__celldState === this)
-      delete __cell.instances[this._scope];
+      delete __cell.instances[cell];
     const message = reason instanceof Error
       ? reason.message
       : String(reason);
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
-    if (__currentActorScope() === this._scope) {
-      __actor_abort(this._scope, message);
+    if (__currentActorScope() === cell) {
+      __actor_abort(cell, message);
       return;
     }
-    __actorBreak(this._scope,
+    __actorBreak(cell,
       reason instanceof Error ? reason : new Error(message));
   }
   _ready() { return this._gate; }
@@ -4425,10 +4614,10 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
-    __sockets.set(ws._id, ws);
+    __mapSet(__sockets, ws._id, ws);
   }
   _socket(id) {
-    return __sockets.get(Number(id)) ||
+    return __mapGet(__sockets, Number(id)) ||
       this.getWebSockets().find((ws) => ws._id === id) ||
       __wsStub(id);
   }
@@ -4499,8 +4688,11 @@ function _instance(scope) {
     try {
       inst = __withOwner(record, () => new cls(state, __cell.env));
     } catch (error) {
-      // What the constructor armed before it threw belongs to no instance.
-      __dropCellTimers(scope, false);
+      // What the constructor started before it threw belongs to no instance: its
+      // timers, its queued puts, and the blocks and transactions it put in line,
+      // none of which has started yet.
+      __primReflectApply(__primEndStorage, state, [error]);
+      __primReflectApply(__primRejectResetWaiters, state, []);
       throw error;
     } finally {
       state._constructing = false;
@@ -4814,69 +5006,6 @@ const __wrapServiceResponse = (res, url) => {
   }
   return wrapped;
 };
-const __SERVICE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const __REQUEST_BODY_HEADERS = [
-  "content-encoding", "content-language", "content-length",
-  "content-location", "content-type", "transfer-encoding",
-];
-const __CROSS_ORIGIN_SENSITIVE_HEADERS = [
-  "authorization", "cookie", "proxy-authorization",
-];
-// A service target only produces the first response. Fetch redirect handling
-// belongs to the caller, because the Location leaves through the caller's
-// ambient outbound policy rather than gaining the target service's authority.
-// Capture the replayable request state before dispatch: a same-isolate target
-// receives the Request itself and can consume or mutate it before it redirects.
-const __serviceRedirectState = (req) => ({
-  method: req.method,
-  headers: req.headers.__celldHeaderList,
-  body: req.body === null ? undefined
-    : req._bodyBytes === null ? null : req._bodyBytes.slice(),
-  signal: req._signalForSubrequests,
-});
-const __finishServiceFetch = async (res, req, replay) => {
-  const response = __wrapServiceResponse(res, req.url);
-  if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
-  const location = response.headers.get("location");
-  if (location === null) return response;
-  if (req.redirect === "manual") return response;
-
-  // Nobody can consume the redirect response after this branch. Cancelling it
-  // releases a cross-isolate body stream instead of waiting for its idle TTL.
-  if (response.body !== null) {
-    try { await response.body.cancel(); } catch { /* the redirect still wins */ }
-  }
-  if (req.redirect === "error")
-    throw new TypeError("A redirect was returned for a request with redirect mode error.");
-
-  const url = new URL(location, req.url).href;
-  let method = replay.method;
-  let body = replay.body;
-  const headers = new Headers(replay.headers);
-  if ((response.status === 301 || response.status === 302) && method === "POST" ||
-      response.status === 303 && method !== "GET" && method !== "HEAD") {
-    method = "GET";
-    body = undefined;
-    for (const name of __REQUEST_BODY_HEADERS) headers.delete(name);
-  } else if (body === null) {
-    // A transferred or live JavaScript stream has no replay copy. Fetch treats
-    // the redirect as a network error instead of sending an empty replacement.
-    throw new TypeError("Cannot follow a redirect with a non-replayable request body.");
-  }
-  // The ambient fetch starts a new native request, so its HTTP client cannot
-  // know that these credentials came from another origin and remove them. Do
-  // that at the service-to-network boundary before they can leak to Location.
-  if (new URL(req.url).origin !== new URL(url).origin) {
-    for (const name of __CROSS_ORIGIN_SENSITIVE_HEADERS) headers.delete(name);
-  }
-  const init = { method, headers, redirect: "follow" };
-  if (body !== undefined) init.body = body;
-  if (replay.signal !== null) init.signal = replay.signal;
-  const followed = await globalThis.fetch(url, init);
-  followed.redirected = true;
-  if (followed.url === "") followed.url = url;
-  return followed;
-};
 // `[[services]]` binding: a Fetcher pointed at another Worker in this
 // process. No identity to resolve, so it goes straight to __svc_call.
 // Worker Loader (Code Mode): spawn a fresh isolate from supplied code and
@@ -4930,9 +5059,9 @@ __celld.__makeLoader = () => {
   };
   const makeEntrypoint = (loadPromise, entrypoint, propsSc, limitsJson) => {
     const target = {
-      async fetch(input, init) {
+      fetch(input, init) {
+        return __fetcherFetch(input, init, async (req) => {
         const { id, tails } = await loadPromise;
-        const req = new Request(input, init);
         // The caller's signal, never the incoming request's own, as for a
         // service binding.
         const signal = req._signalForSubrequests;
@@ -4977,6 +5106,7 @@ __celld.__makeLoader = () => {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
           }),
           req.url);
+        });
       },
     };
     // Both the default and named entrypoints expose RPC: property access is a
@@ -5001,7 +5131,7 @@ __celld.__makeLoader = () => {
     return new Proxy(target, {
       get: (base, prop) => {
         if (prop === "then") return undefined;
-        if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+        if (__primReflectHas(base, prop)) return __primReflectGet(base, prop);
         if (typeof prop !== "string") return undefined;
         return __makeNode(session, [prop], null);
       },
@@ -5062,12 +5192,12 @@ __celld.__makeLoader = () => {
     const project = (v) => {
       if (v === null ||
           (typeof v !== "object" && typeof v !== "function")) return v;
-      const cached = seen.get(v);
+      const cached = __mapGet(seen, v);
       if (cached !== undefined) return cached;
       const route = __weakGet(__outboundMeta, v);
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
-        seen.set(v, marker);
+        __mapSet(seen, v, marker);
         __append(envRoutes, [
           route.script,
           route.entrypoint,
@@ -5088,13 +5218,13 @@ __celld.__makeLoader = () => {
           "DataCloneError");
       if (v instanceof Map) {
         const out = new Map();
-        seen.set(v, out);
+        __mapSet(seen, v, out);
         for (const [key, item] of v) out.set(project(key), project(item));
         return out;
       }
       if (v instanceof Set) {
         const out = new Set();
-        seen.set(v, out);
+        __mapSet(seen, v, out);
         for (const item of v) out.add(project(item));
         return out;
       }
@@ -5102,7 +5232,7 @@ __celld.__makeLoader = () => {
       if (!Array.isArray(v) && proto !== Object.prototype && proto !== null)
         return v;
       const out = Array.isArray(v) ? [] : {};
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (const key of Object.keys(v)) out[key] = project(v[key]);
       return out;
     };
@@ -5243,8 +5373,8 @@ __celld.__makeHyperdrive = (info) => Object.freeze(new Hyperdrive(info));
 const __makeServiceBinding = __celld.__makeServiceBinding =
   (script, entrypoint = null, propsSc = undefined) => {
   const target = {
-  async fetch(input, init) {
-    const req = new Request(input, init);
+  fetch(input, init) {
+    return __fetcherFetch(input, init, async (req) => {
     const signal = req._signalForSubrequests;
     if (signal?.aborted) throw signal.reason;
     // A stream body advertises its length the way the HTTP layer
@@ -5257,7 +5387,6 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
         req.headers.set("transfer-encoding", "chunked");
       else req.headers.set("content-length", String(length));
     }
-    const redirectState = __serviceRedirectState(req);
     // Fast path: the target is this same script, so its handler lives in
     // this isolate. Skip the op + pool-thread hop and call it directly,
     // inside its own event so the target's waitUntil does not attach to
@@ -5283,7 +5412,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
         : await dispatch;
       __attachResponseRequestCancellation(
         response, requestController, true);
-      return __finishServiceFetch(response, req, redirectState);
+      return __wrapServiceResponse(response, req.url);
     }
     if (script === __cell.script && entrypoint === null &&
         typeof __cell.selfFetch === "function") {
@@ -5293,10 +5422,10 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       __cell.svcDepth = (__cell.svcDepth || 0) + 1;
       const ctx = __beginEvent();
       try {
-        return __finishServiceFetch(
+        return __wrapServiceResponse(
           await __ctxRun(undefined,
             () => __cell.selfFetch(req, __cell.env, ctx)),
-          req, redirectState);
+          req.url);
       } finally {
         __cell.svcDepth--;
         __endEvent();
@@ -5323,11 +5452,12 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       : r.body !== undefined
         ? r.body
         : Uint8Array.from(r.bodyBytes || []);
-    return __finishServiceFetch(
+    return __wrapServiceResponse(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
       }),
-      req, redirectState);
+      req.url);
+    });
   },
   // Workerd's test-visible Fetcher.scheduled(): invoke the target's
   // scheduled handler and report the outcome.
@@ -5374,7 +5504,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     getPrototypeOf: () => __cf.ServiceStub.prototype,
     get: (base, prop) => {
     if (prop === "then") return undefined; // a stub is not a thenable
-    if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+    if (__primReflectHas(base, prop)) return __primReflectGet(base, prop);
     if (typeof prop !== "string") return undefined;
     // Workerd's test hook: the named method as a callable handle,
     // resolved -- and refused -- on the receiver side.
@@ -5492,7 +5622,7 @@ const __rpcProject = (value) => {
   const project = (v) => {
     if (v === null || (typeof v !== "object" && typeof v !== "function"))
       return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
         __weakHas(__stubMeta, v) || __weakHas(__svcMeta, v) || __weakHas(__doStubMeta, v) ||
@@ -5509,7 +5639,7 @@ const __rpcProject = (value) => {
         __util_proxy_details(v) !== undefined) return v;
     if (v instanceof Map) {
       const out = new Map();
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (const [key, entry] of v) {
         out.set(project(key), project(entry));
       }
@@ -5517,13 +5647,13 @@ const __rpcProject = (value) => {
     }
     if (v instanceof Set) {
       const out = new Set();
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (const entry of v) out.add(project(entry));
       return out;
     }
     if (Array.isArray(v)) {
       const out = new Array(v.length);
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       __weakSet(originals, out, v);
       for (const key of Object.keys(v)) set(out, key, project(v[key]));
       return out;
@@ -5531,7 +5661,7 @@ const __rpcProject = (value) => {
     if (Object.getPrototypeOf(v) !== Object.prototype)
       throw __rpcUnsupportedType(v);
     const out = {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     __weakSet(originals, out, v);
     for (const key of Object.keys(v)) set(out, key, project(v[key]));
     return out;
@@ -5832,7 +5962,7 @@ const __rpcNoSuchMethod = (prop) => new TypeError(
 // as a remote property. Reading that property can turn a valid named RPC
 // method into a non-function. Keep this rule shared by every RPC binding site.
 const __rpcBindMethod = (value, receiver) =>
-  Reflect.apply(Function.prototype.bind, value, [receiver]);
+  __primReflectApply(__primFunctionBind, value, [receiver]);
 const __stubResolve = (target, prop) => {
   if (target instanceof __cf.RpcTarget) {
     if (Object.hasOwn(target, prop) || !(prop in target) ||
@@ -6525,8 +6655,8 @@ const __stubOp = (meta, path, args) => {
             decoded === null ? null : decoded.args, false);
         } finally {
           if (decoded !== null)
-            for (const handle of decoded.received)
-              __disposeStub(handle);
+            for (let i = 0; i < decoded.received.length; i++)
+              __disposeStub(decoded.received[i]);
         }
       }, true);
       if (cell === undefined) reply = await __ctxRun(entry.ctx, run);
@@ -6591,7 +6721,7 @@ const __walkLocal = (parent, path, args) => {
     }
     // [[Call]] directly: `.apply` on a stub proxy would be a
     // remote property access, not an invocation.
-    return Reflect.apply(member, parent, args);
+    return __primReflectApply(member, parent, args);
   }
   if (args === null) return parent;
   const meta = __weakGet(__stubMeta, parent);
@@ -7143,8 +7273,7 @@ class DurableObjectNamespace {
         throw new Error(brokenReason);
       }
     };
-    const doFetch = async (input, init) => {
-        const req = new Request(input, init);
+    const doFetch = (input, init) => __fetcherFetch(input, init, async (req) => {
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
         // A body already backed by a host stream forwards to the cell as its
@@ -7212,10 +7341,10 @@ class DurableObjectNamespace {
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
         });
-    };
+    });
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;
-      if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
+      if (__primReflectHas(_target, prop)) return __primReflectGet(_target, prop);
       if (prop === "fetch") return doFetch;
       if (typeof prop !== "string") return undefined;
       if (__cell.compat.fetcherGetPutDelete &&
@@ -7357,7 +7486,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
         socket._target = target;
         if (!socket._hibernatable)
           __ws_accept_regular(socket._id, scope);
-        __sockets.set(socket._id, socket);
+        __mapSet(__sockets, socket._id, socket);
         socket._flushPending();
       }
     }
@@ -7383,7 +7512,9 @@ const __rpcTargetMethod = async (scope, method) => {
   const fn = inst[method];
   if (typeof fn !== "function")
     throw new TypeError(method + " is not a function");
-  return [inst, fn];
+  // An object, not an array: destructuring one asks the array iterator, which
+  // a script can replace, and is handed the instance.
+  return { inst, fn };
 };
 // The byte path always lifts stub-able values into the reply: the
 // markers carry the isolate token, so they revive only back in this
@@ -7396,8 +7527,9 @@ __celld.__dispatchRpc = async (scope, method, args) => {
     // A string is the legacy JSON flavor; bytes are V8 structured clone.
     // Answer in kind.
     if (typeof args === "string") {
-      const [inst, fn] = await __rpcTargetMethod(scope, method);
-      const result = await fn.apply(inst, JSON.parse(args));
+      const target = await __rpcTargetMethod(scope, method);
+      const result = await __primReflectApply(
+        target.fn, target.inst, JSON.parse(args));
       return JSON.stringify(result) ?? "null";
     }
     return await __ctxRun(undefined, () => (async () => {
@@ -7410,11 +7542,11 @@ __celld.__dispatchRpc = async (scope, method, args) => {
             const broken = __mapGet(__brokenActors, scope);
             if (broken !== undefined) throw broken;
           }
-          const [inst, fn] = await __rpcTargetMethod(scope, method);
-          return fn.apply(inst, decoded.args);
+          const target = await __rpcTargetMethod(scope, method);
+          return __primReflectApply(target.fn, target.inst, decoded.args);
         }, true);
       } finally {
-        for (const handle of decoded.received) __disposeStub(handle);
+        for (let i = 0; i < decoded.received.length; i++) __disposeStub(decoded.received[i]);
       }
     })());
   } finally {
@@ -7800,7 +7932,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
     return reply;
   } finally {
     if (decoded !== null)
-      for (const handle of decoded.received) __disposeStub(handle);
+      for (let i = 0; i < decoded.received.length; i++) __disposeStub(decoded.received[i]);
   }
   })();
   return Promise.race([running, cancellation]).finally(() => {
@@ -13034,7 +13166,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           "WebSocket Constructor: The subprotocols must be unique.",
           "SyntaxError");
       }
-      __sockets.set(this._id, this);
+      __mapSet(__sockets, this._id, this);
       const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
       if (this._polled) this._startPump();
@@ -13061,7 +13193,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         // abnormal-close `error` it would otherwise add a second time.
         this._dialFailed = true;
         this.readyState = WebSocket.READY_STATE_CLOSED;
-        __sockets.delete(this._id);
+        __mapDelete(__sockets, this._id);
         this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
         this._dispatchClose(1006, "", false, true);
       });
@@ -13275,7 +13407,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (this.readyState === WebSocket.READY_STATE_CLOSED && !this._dialFailed) return;
     this._closeDispatched = true;
     this.readyState = WebSocket.READY_STATE_CLOSED;
-    __sockets.delete(this._id);
+    __mapDelete(__sockets, this._id);
     // An abnormal closure fires `error` before `close`. Code written against
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
@@ -13299,10 +13431,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
 };
 const __makeSocket = __celld.__makeSocket = (id) => new WebSocket(id);
 const __socketFromRow = __celld.__socketFromRow = (row) => {
-  let ws = __sockets.get(Number(row.id));
+  let ws = __mapGet(__sockets, Number(row.id));
   if (!ws) {
     ws = __makeSocket(row.id);
-    __sockets.set(Number(row.id), ws);
+    __mapSet(__sockets, Number(row.id), ws);
   }
   ws._tags = row.tags || [];
   ws._hibernatable = true;
@@ -14322,7 +14454,7 @@ __celld.__readResponse = (r) => {
       __ws_prepare_worker_handoff(workerSocketId);
       server._target = { id: workerSocketId, scope: "" };
       server._polled = true;
-      __sockets.set(workerSocketId, server);
+      __mapSet(__sockets, workerSocketId, server);
       server._startPump();
       server._flushPending();
     }
@@ -14337,12 +14469,12 @@ __celld.__readResponse = (r) => {
   if (r.status === 101 && upstream && wsTarget === null && workerSocketId === 0 &&
       !upstream._peer && upstream._outbound && upstream._polled &&
       upstream._boundTarget === null && !upstream._transferred &&
-      __sockets.get(upstream._id) === upstream) {
+      __mapGet(__sockets, upstream._id) === upstream) {
     if (!upstream._accepted &&
         upstream.readyState === WebSocket.READY_STATE_CONNECTING &&
         __ws_prepare_upstream_handoff(upstream._id)) {
       upstreamSocketId = upstream._id;
-      __sockets.delete(upstreamSocketId);
+      __mapDelete(__sockets, upstreamSocketId);
       // The client is the socket's only user from here: the Worker's own
       // accept(), send() and close() would mix frames into the client's.
       upstream._transferred = true;

@@ -276,7 +276,8 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             || (on("nodejs_compat_v2") && !flags.contains(&"no_nodejs_compat")))
             && on("nodejs_compat_populate_process_env"),
         cache_option: on("cache_option_enabled"),
-        sql_boolean_text: on("sql_boolean_text"),
+        fetch_redirect_error: on("fetch_redirect_error"),
+        fetch_invalid_response_type_error: on("fetch_invalid_response_type_error"),
     }
 }
 

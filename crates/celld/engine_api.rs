@@ -334,10 +334,13 @@ pub struct Compat {
     /// celld has no outbound HTTP cache, so it is a no-op; any other mode
     /// throws.
     pub cache_option: bool,
-    /// `sql_boolean_text` (a celld flag, off by default, off with
-    /// `no_sql_boolean_text`): a boolean bound in Durable Object SQL is the
-    /// text `'true'` or `'false'`, as in workerd, and not the integer 1 or 0.
-    pub sql_boolean_text: bool,
+    /// `fetch_redirect_error` (default on for dates >= 2026-12-22, off with
+    /// `no_fetch_redirect_error`): a `Request` accepts `redirect: "error"`, and
+    /// a fetch that is redirected under it rejects with a `TypeError`.
+    pub fetch_redirect_error: bool,
+    /// `fetch_invalid_response_type_error`: a response head that is not HTTP
+    /// rejects a `fetch()` with a `TypeError`, not an `Error`.
+    pub fetch_invalid_response_type_error: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

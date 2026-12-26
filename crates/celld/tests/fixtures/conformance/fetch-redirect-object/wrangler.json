@@ -1,0 +1,9 @@
+{
+  "name": "fetch-redirect-object",
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "durable_objects": { "bindings": [{ "name": "MOVER", "class_name": "Mover" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mover"] }]
+}
