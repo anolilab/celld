@@ -27,6 +27,58 @@ fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BoxedUint>
     Ok(rsa::BoxedUint::from_be_slice_vartime(&bytes))
 }
 
+/// Workerd's RSA import validation: modulus bit length is reported per full
+/// byte (`RSA_size() * 8`), must be 256..=16k, and the strict-crypto
+/// exponent allowlist applies to imported keys. The even-modulus and p == q
+/// refusals below stay stricter than workerd.
+fn validate_rsa_jwk_params(n: &rsa::BoxedUint, e: &rsa::BoxedUint) -> Result<()> {
+    let modulus_length = (n.bit_width_vartime() as usize).div_ceil(8) * 8;
+    if !modulus_length.is_multiple_of(8) || !(256..=16384).contains(&modulus_length) {
+        return Err(anyhow!(
+            "The modulus length must be a multiple of 8 and between 256 and \
+             16k, but {modulus_length} was requested."
+        ));
+    }
+    if e.bit_width_vartime() > 32 {
+        return Err(anyhow!(
+            "The \"publicExponent\" must be either 3 or 65537, but got a \
+             number larger than 2^32."
+        ));
+    }
+    let mut exponent: u32 = 0;
+    for &byte in e.to_be_bytes_trimmed_vartime().iter() {
+        exponent = (exponent << 8) | u32::from(byte);
+    }
+    if !matches!(exponent, 3 | 17 | 37 | 65537) {
+        return Err(anyhow!(
+            "Imported RSA key has invalid publicExponent {exponent}."
+        ));
+    }
+    Ok(())
+}
+
+const RSA_MAX_MODULUS_BITS: usize = 16384;
+
+/// An RSA public key from its SPKI, whatever the size of the modulus: Web Crypto
+/// takes a key of 256 bits and up, where the `rsa` crate's own parser asks for
+/// 1024 (the size a caller of `node:crypto` is held to).
+fn rsa_public_key_from_spki(der: &[u8]) -> Result<rsa::PublicKey> {
+    use rsa::pkcs8::der::Decode;
+    let spki = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(der)?;
+    spki.algorithm
+        .assert_algorithm_oid(rsa::pkcs8::ObjectIdentifier::new_unwrap(
+            "1.2.840.113549.1.1.1",
+        ))?;
+    let body = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| anyhow!("invalid RSA public key"))?;
+    let key = rsa::pkcs1::RsaPublicKeyRef::try_from(body)?;
+    let n = rsa::BoxedUint::from_be_slice_vartime(key.modulus.as_bytes());
+    let e = rsa::BoxedUint::from_be_slice_vartime(key.public_exponent.as_bytes());
+    rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS).map_err(Into::into)
+}
+
 fn rsa_jwk_encode(value: &rsa::BoxedUint) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_be_bytes_trimmed_vartime())
@@ -344,9 +396,8 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
                 (key.n().bit_width(), rsa_exponent(key.e()))
             } else {
-                use rsa::pkcs8::DecodePublicKey;
-                let key = rsa::PublicKey::from_public_key_der(der)
-                    .map_err(|_| anyhow!("invalid RSA public key"))?;
+                let key =
+                    rsa_public_key_from_spki(der).map_err(|_| anyhow!("invalid RSA public key"))?;
                 (key.n().bit_width(), rsa_exponent(key.e()))
             };
             Ok(ParsedKey {
@@ -553,7 +604,7 @@ fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) 
 
 /// A JWK becomes the same normalized DER, so JWK input costs nothing extra
 /// downstream.
-fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> {
+fn key_from_jwk(jwk: &serde_json::Value, want_private: bool, webcrypto: bool) -> Result<Vec<u8>> {
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::pkcs8::EncodePublicKey;
     let kty = jwk
@@ -570,29 +621,101 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         ("RSA", _) => {
             let n = rsa_jwk_uint(jwk, "n")?;
             let e = rsa_jwk_uint(jwk, "e")?;
+            if webcrypto {
+                validate_rsa_jwk_params(&n, &e)?;
+            }
             if want_private {
-                // The CRT primes are required: RSA private operations need
-                // them, and a JWK carrying only `d` cannot be completed here.
+                use rsa::traits::PrivateKeyParts;
+                // The CRT parameters are all-or-none, as in workerd, and
+                // must match the values the key computes. The d-only form
+                // stays refused because cello's RSA implementation needs the
+                // factors.
                 let d = rsa_jwk_uint(jwk, "d")?;
+                let crt_fields = ["p", "q", "dp", "dq", "qi"];
+                let present = crt_fields
+                    .iter()
+                    .filter(|field| jwk.get(**field).is_some())
+                    .count();
+                if present == 0 {
+                    return Err(anyhow!("RSA JWK missing p parameter"));
+                }
+                if present != 5 {
+                    return Err(anyhow!(
+                        "Invalid RSA private key in JSON Web Key; if one \
+                         Prime Factor or CRT Exponent/Coefficient parameter \
+                         is present, then they must all be present (\"p\", \
+                         \"q\", \"dp\", \"dq\", \"qi\")."
+                    ));
+                }
                 let p = rsa_jwk_uint(jwk, "p")?;
                 let q = rsa_jwk_uint(jwk, "q")?;
-                let mut key = rsa::PrivateKey::from_components(n, e, d, vec![p, q])?;
+                let dp = rsa_jwk_uint(jwk, "dp")?;
+                let dq = rsa_jwk_uint(jwk, "dq")?;
+                let qi = rsa_jwk_uint(jwk, "qi")?;
+                let mut key =
+                    rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![p, q])?;
                 key.precompute()?;
+                let missing_crt = || anyhow!("RSA key has no CRT parameters");
+                if key.dp().ok_or_else(missing_crt)? != &dp {
+                    return Err(anyhow!("RSA JWK dp does not match key"));
+                }
+                if key.dq().ok_or_else(missing_crt)? != &dq {
+                    return Err(anyhow!("RSA JWK dq does not match key"));
+                }
+                if key.crt_coefficient().ok_or_else(missing_crt)? != qi {
+                    return Err(anyhow!("RSA JWK qi does not match key"));
+                }
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let key = rsa::PublicKey::new(n, e)?;
+                let key = rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS)?;
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
             }
         }
         ("EC", Some(crv)) => {
             // x and y are checked even for a private key, and before d,
-            // because that is the order Node reports missing parameters in.
-            let x = jwk_bytes(jwk, "EC", "x")?;
-            let y = jwk_bytes(jwk, "EC", "y")?;
+            // because that is the order Web Crypto reports an invalid JWK in:
+            // the point is validated before the private scalar so a JWK with
+            // both broken reports the coordinates (workerd #8770).
+            let field_len = match crv {
+                "P-256" => 32,
+                "P-384" => 48,
+                "P-521" => 66,
+                _ => return Err(anyhow!("unsupported EC curve {crv}")),
+            };
+            let pad_coordinate = |bytes: Vec<u8>, error: String| -> Result<Vec<u8>> {
+                let start = bytes
+                    .iter()
+                    .position(|byte| *byte != 0)
+                    .unwrap_or(bytes.len());
+                let trimmed = &bytes[start..];
+                if trimmed.len() > field_len {
+                    return Err(anyhow!("{error}"));
+                }
+                let mut padded = vec![0u8; field_len];
+                padded[field_len - trimmed.len()..].copy_from_slice(trimmed);
+                Ok(padded)
+            };
+            let x = pad_coordinate(
+                jwk_bytes(jwk, "EC", "x")?,
+                format!("invalid {crv} JWK public point"),
+            )?;
+            let y = pad_coordinate(
+                jwk_bytes(jwk, "EC", "y")?,
+                format!("invalid {crv} JWK public point"),
+            )?;
             macro_rules! import {
                 ($c:ident) => {{
+                    let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
+                    sec1.push(0x04); // uncompressed point
+                    sec1.extend_from_slice(&x);
+                    sec1.extend_from_slice(&y);
+                    let public = $c::PublicKey::from_sec1_bytes(&sec1)
+                        .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
                     if want_private {
-                        let d = jwk_bytes(jwk, "EC", "d")?;
+                        let d = pad_coordinate(
+                            jwk_bytes(jwk, "EC", "d")?,
+                            format!("invalid {crv} JWK private scalar"),
+                        )?;
                         let key = $c::SecretKey::from_slice(&d)
                             .map_err(|_| anyhow!("invalid {} JWK private scalar", crv))?;
                         // x and y are not decoration: a JWK whose public
@@ -614,13 +737,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                             .as_bytes()
                             .to_vec()
                     } else {
-                        let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
-                        sec1.push(0x04); // uncompressed point
-                        sec1.extend_from_slice(&x);
-                        sec1.extend_from_slice(&y);
-                        let key = $c::PublicKey::from_sec1_bytes(&sec1)
-                            .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
-                        $c::pkcs8::EncodePublicKey::to_public_key_der(&key)?
+                        $c::pkcs8::EncodePublicKey::to_public_key_der(&public)?
                             .as_bytes()
                             .to_vec()
                     }
@@ -633,7 +750,11 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
             // by hand. Both structures are fixed-shape for this algorithm:
             // PKCS#8 carries the scalar in an OCTET STRING inside an OCTET
             // STRING, SPKI the public point as a BIT STRING.
-            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            let x = jwk_bytes(jwk, "OKP", "x")?;
+            let point: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
@@ -642,16 +763,15 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                     .map_err(|_| anyhow!("X25519 JWK private key must be 32 bytes"))?;
                 Ok(x25519_pkcs8(&seed))
             } else {
-                let x = jwk_bytes(jwk, "OKP", "x")?;
-                let point: [u8; 32] = x
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
                 Ok(x25519_spki(&point))
             }
         }
         ("OKP", Some("Ed25519")) => {
-            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            let x = jwk_bytes(jwk, "OKP", "x")?;
+            let point: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
@@ -662,11 +782,6 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 use ed25519_dalek::pkcs8::EncodePrivateKey;
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let x = jwk_bytes(jwk, "OKP", "x")?;
-                let point: [u8; 32] = x
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
                 let key = ed25519_dalek::VerifyingKey::from_bytes(&point)
                     .map_err(|_| anyhow!("invalid Ed25519 JWK public key"))?;
                 use ed25519_dalek::pkcs8::EncodePublicKey;
@@ -879,7 +994,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-pkcs1-verify" => {
-            use rsa::pkcs8::DecodePublicKey;
             use rsa::signature::Verifier;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
@@ -889,8 +1003,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256")
                 .to_string();
-            let key = rsa::PublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {
                 ($hash:ty) => {{
                     let key = rsa::pkcs1v15::VerifyingKey::<$hash>::new(key);
@@ -954,7 +1068,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "bytes": bytes }))
         }
         "rsa-pss-verify" => {
-            use rsa::pkcs8::DecodePublicKey;
             use rsa::signature::Verifier;
             use rsa::traits::PublicKeyParts;
             let key = crypto_bytes(args, "key")?;
@@ -966,8 +1079,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .unwrap_or("SHA-256")
                 .to_string();
             let salt_len = args.get("saltLength").and_then(serde_json::Value::as_u64);
-            let key = rsa::PublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             // No signature carries a salt longer than the modulus allows, and
             // a modulus too small for the hash holds no signature at all.
             // Only an unsupported hash is an error.
@@ -1005,7 +1118,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-oaep-encrypt" => {
-            use rsa::pkcs8::DecodePublicKey;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
             let label = crypto_bytes(args, "label")?;
@@ -1013,8 +1125,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
-            let key = rsa::PublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA public key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA public key"))?;
             let bytes = with_oaep!(hash, label, |padding| key.encrypt(
                 &mut os_rng(),
                 padding,
@@ -1056,10 +1168,16 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("visibility")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|visibility| visibility == "private");
+            // Web Crypto's import has its own rules for the size and exponent of
+            // an RSA key; the `node:crypto` importer keeps its own.
+            let webcrypto = args
+                .get("webcrypto")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
 
             let (der, is_private) = if format == "jwk" {
                 let jwk = args.get("key").ok_or_else(|| anyhow!("missing JWK"))?;
-                (key_from_jwk(jwk, want_private)?, want_private)
+                (key_from_jwk(jwk, want_private, webcrypto)?, want_private)
             } else if format == "raw" {
                 // Web Crypto's `raw` format for the Secure Curves: a public
                 // key is its 32-byte point, with no structure around it. The
@@ -1182,6 +1300,23 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 ));
             }
             let parsed = describe_key(&der, is_private)?;
+            if webcrypto && format != "jwk" && parsed.kind == "rsa" {
+                use rsa::pkcs8::DecodePrivateKey;
+                use rsa::traits::PublicKeyParts;
+                let (n, e) = if is_private {
+                    let key = rsa::PrivateKey::from_pkcs8_der(&der)?;
+                    (key.n().as_ref().clone(), key.e().clone())
+                } else {
+                    let key = rsa_public_key_from_spki(&der)?;
+                    (key.n().as_ref().clone(), key.e().clone())
+                };
+                // BoringSSL reads no RSA document whose modulus is under 512 bits, so
+                // workerd calls such a key malformed before it asks about its size.
+                if n.bit_width_vartime() < 512 {
+                    return Err(anyhow!("Failed to parse the RSA key"));
+                }
+                validate_rsa_jwk_params(&n, &e)?;
+            }
             Ok(serde_json::json!({
                 "keyType": parsed.kind,
                 "der": parsed.der,
@@ -1377,8 +1512,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     ("RSA PRIVATE KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 ("pkcs1", "rsa") => {
-                    use rsa::pkcs8::DecodePublicKey;
-                    let key = rsa::PublicKey::from_public_key_der(&der)?;
+                    let key = rsa_public_key_from_spki(&der)?;
                     ("RSA PUBLIC KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 // With the curve named in `parameters`, as OpenSSL writes it:
@@ -1468,9 +1602,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let parsed = describe_key(&der, private)?;
             let jwk = match (parsed.kind, private) {
                 ("rsa", false) => {
-                    use rsa::pkcs8::DecodePublicKey;
                     use rsa::traits::PublicKeyParts;
-                    let key = rsa::PublicKey::from_public_key_der(&der)?;
+                    let key = rsa_public_key_from_spki(&der)?;
                     serde_json::json!({
                         "kty": "RSA",
                         "n": rsa_jwk_encode(key.n()),
