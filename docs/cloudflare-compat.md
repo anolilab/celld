@@ -441,6 +441,46 @@ ignoring one would answer another question than the one asked.
 - celld does not block the destination ports that Cloudflare blocks. The fleet
   network controls the egress policy.
 
+### Durable Object transactions
+
+The code of a `storage.transaction()` is its callback and what the callback
+starts. Everything else of the object waits until the transaction ends, also the
+other work of the same event, as in workerd. So a transaction cannot await
+something that was still running when it started: a timer, a `fetch()`, a call, a
+`storage.sync()`, a body that is already piped through a transform, or an
+`RpcStub` of the object itself that the event made before. It fails after 30
+seconds, and the object resets.
+
+```js
+// Fails: the fetch waits for the transaction, and the transaction for the fetch.
+const pending = fetch(url);
+await ctx.storage.transaction(async (txn) => {
+  await txn.put("status", (await pending).status);
+});
+
+// Await it before the transaction, which also keeps the transaction short.
+const { status } = await fetch(url);
+await ctx.storage.transaction(async (txn) => {
+  await txn.put("status", status);
+});
+
+// Or start it inside.
+await ctx.storage.transaction(async (txn) => {
+  await txn.put("status", (await fetch(url)).status);
+});
+```
+
+A write beside a transaction is no part of it, so it stays when the transaction
+rolls back. Make it inside the callback if it is to end with the transaction:
+
+```js
+// The put waits for the transaction and stays after a rollback.
+await Promise.all([ctx.storage.transaction(change), later().then(() => ctx.storage.put("k", 1))]);
+```
+
+One difference remains: a [write that a shared promise resumes](limitations.md#durable-object-events)
+inside the transaction is refused.
+
 ### BroadcastChannel
 
 The class exists so that a bundle can load, but its constructor throws.

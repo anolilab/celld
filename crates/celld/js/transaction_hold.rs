@@ -1,13 +1,13 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! The transactions that are open on cells, and the finished operations of
-//! other events that wait for them to end.
+//! The transactions that are open on cells, and the finished operations that wait
+//! for them to end.
 //!
 //! An event that is inside a cell resumes when one of its operations finishes.
-//! The events of a cell share its one database connection, so while another
-//! event holds a transaction open the finished operation waits, and its event
-//! resumes after it. [`celld_logic::gate::TransactionHold`] decides; this is
-//! the map from cells to it, and the wakes.
+//! The code of a cell shares its one database connection, so while a transaction
+//! is open that the resuming code is no part of, the finished operation waits,
+//! and the code resumes after it. [`celld_logic::gate::TransactionHold`]
+//! decides; this is the map from cells to it, and the wakes.
 //!
 //! An object that is reset inside a transaction fails what waits for it: the
 //! operation resumes its event with the reason, since the object it would go on
@@ -17,7 +17,7 @@
 //! up and wakes the next, so an event that is ended while it waits does not
 //! hold back those behind it.
 
-use celld_logic::gate::{Caller, Place, Resume, TransactionHold};
+use celld_logic::gate::{Place, Resume, TransactionHold, TransactionId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -74,25 +74,36 @@ pub(super) fn any() -> bool {
     HELD_CELLS.load(Ordering::Relaxed) != 0
 }
 
-/// `holder` opened a transaction on `cell`.
-pub(super) fn opened(cell: &str, holder: Caller) {
+/// `transaction` started on `cell`.
+pub(super) fn opened(cell: &str, transaction: TransactionId) {
     let mut holds = holds().lock().unwrap();
     let hold = holds.entry(cell.to_string()).or_insert_with(|| {
         HELD_CELLS.fetch_add(1, Ordering::Relaxed);
         Hold::default()
     });
-    for place in hold.core.open(holder) {
+    for place in hold.core.open(transaction) {
         hold.wake(Some(place));
     }
 }
 
-/// Whether a transaction is open on `cell` that `caller` is no part of.
-pub(super) fn excludes(cell: &str, caller: Caller) -> bool {
+/// Whether a transaction is open on `cell` that code of the transaction `of`, or
+/// of none, is no part of.
+pub(super) fn excludes(cell: &str, of: Option<TransactionId>) -> bool {
     holds()
         .lock()
         .unwrap()
         .get(cell)
-        .is_some_and(|hold| hold.core.excludes(&caller))
+        .is_some_and(|hold| hold.core.excludes(of))
+}
+
+/// Whether `transaction` is the one that is open on `cell`.
+pub(super) fn is_open(cell: &str, transaction: TransactionId) -> bool {
+    any()
+        && holds()
+            .lock()
+            .unwrap()
+            .get(cell)
+            .is_some_and(|hold| hold.core.is_open() && !hold.core.excludes(Some(transaction)))
 }
 
 /// The transaction on `cell` ended, if one was open.
@@ -142,13 +153,17 @@ impl Drop for HeldPlace {
     }
 }
 
-/// Whether an operation of `caller` in `cell` may resume its event now. When
-/// it may not, `held` keeps its place, and the answer resolves when it is to
-/// ask again.
-pub(super) fn resume(cell: &str, caller: Caller, held: &mut Option<HeldPlace>) -> Resumes {
+/// Whether an operation may resume its code in `cell` now, which is part of the
+/// transaction `of` or of none. When it may not, `held` keeps its place, and the
+/// answer resolves when it is to ask again.
+pub(super) fn resume(
+    cell: &str,
+    of: Option<TransactionId>,
+    held: &mut Option<HeldPlace>,
+) -> Resumes {
     with_hold(cell, |hold| {
         let place = held.as_ref().map(|held| held.place);
-        match hold.core.resume(caller, place) {
+        match hold.core.resume(of, place) {
             Resume::Now => match place.and_then(|place| hold.resets.remove(&place)) {
                 Some(reason) => Resumes::Failed(reason),
                 None => Resumes::Now,
@@ -173,14 +188,10 @@ pub(super) fn resume(cell: &str, caller: Caller, held: &mut Option<HeldPlace>) -
 mod tests {
     use super::*;
 
-    const fn event(event: u64) -> Caller {
-        Caller { event, block: None }
-    }
-
-    fn later(cell: &str, caller: u64, place: &mut Option<HeldPlace>) -> oneshot::Receiver<()> {
-        match resume(cell, event(caller), place) {
+    fn later(cell: &str, place: &mut Option<HeldPlace>) -> oneshot::Receiver<()> {
+        match resume(cell, None, place) {
             Resumes::Later(woken) => woken,
-            Resumes::Now | Resumes::Failed(_) => panic!("event {caller} did not wait"),
+            Resumes::Now | Resumes::Failed(_) => panic!("the operation did not wait"),
         }
     }
 
@@ -195,16 +206,16 @@ mod tests {
     #[test]
     fn an_event_that_is_gone_gives_its_place_to_the_next() {
         let cell = "transaction_hold::gone";
-        opened(cell, event(1));
+        opened(cell, 1);
         let (mut first, mut second) = (None, None);
-        let mut first_woken = later(cell, 2, &mut first);
-        let mut second_woken = later(cell, 3, &mut second);
+        let mut first_woken = later(cell, &mut first);
+        let mut second_woken = later(cell, &mut second);
         ended(cell);
         assert!(first_woken.try_recv().is_ok());
         assert!(second_woken.try_recv().is_err());
         drop(first);
         assert!(second_woken.try_recv().is_ok());
-        assert!(matches!(resume(cell, event(3), &mut second), Resumes::Now));
+        assert!(matches!(resume(cell, None, &mut second), Resumes::Now));
         drop(second);
         assert_eq!(waits_for(cell), None, "an idle cell is forgotten");
     }
@@ -212,16 +223,16 @@ mod tests {
     #[test]
     fn a_reset_fails_what_waited_and_not_what_comes_after() {
         let cell = "transaction_hold::reset";
-        opened(cell, event(1));
+        opened(cell, 1);
         let mut place = None;
-        let _woken = later(cell, 2, &mut place);
+        let _woken = later(cell, &mut place);
         reset(cell, "the reason");
         ended(cell);
         assert!(matches!(
-            resume(cell, event(2), &mut place),
+            resume(cell, None, &mut place),
             Resumes::Failed(reason) if reason == "the reason"
         ));
         drop(place);
-        assert!(matches!(resume(cell, event(2), &mut None), Resumes::Now));
+        assert!(matches!(resume(cell, None, &mut None), Resumes::Now));
     }
 }

@@ -20,12 +20,11 @@ const FACET_CODE = `
         return new Response("own " + await stub.bump());
       }
       if (path.endsWith("/abort-tx")) {
-        this.ctx.storage.transaction(async (t) => {
+        await this.ctx.storage.transaction(async (t) => {
           await t.put("left", 1);
-          await new Promise(() => {});
-        }).catch(() => {});
-        await scheduler.wait(50);
-        this.ctx.abort("enough");
+          await scheduler.wait(50);
+          this.ctx.abort("enough");
+        });
         return new Response("unreached");
       }
       if (path.endsWith("/put")) { await this.ctx.storage.put("v", "kept"); return new Response("put"); }
@@ -55,12 +54,11 @@ export class Inner extends DurableObject {
       return new Response("own " + await stub.bump());
     }
     if (path.endsWith("/abort-tx")) {
-      this.ctx.storage.transaction(async (t) => {
+      await this.ctx.storage.transaction(async (t) => {
         await t.put("left", 1);
-        await new Promise(() => {});
-      }).catch(() => {});
-      await scheduler.wait(50);
-      this.ctx.abort("enough");
+        await scheduler.wait(50);
+        this.ctx.abort("enough");
+      });
       return new Response("unreached");
     }
     if (path.endsWith("/put")) { await this.ctx.storage.put("v", "kept"); return new Response("put"); }

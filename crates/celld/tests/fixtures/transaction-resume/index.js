@@ -34,7 +34,15 @@ class Desk extends RpcTarget {
   }
 }
 
+// Shared by the objects of an isolate.
+let settleElsewhere;
+
 export class Far extends DurableObject {
+  async settle(ms) {
+    await pause(ms);
+    settleElsewhere("settled");
+  }
+
   desk() {
     return new Desk();
   }
@@ -311,19 +319,16 @@ export class Cell extends DurableObject {
       }
       // Everything a transaction may wait for: it all belongs to it.
       case "/own": {
-        const before = pause(100);
         const steps = [];
-        const callback = new Promise((resolve) => {
-          setTimeout(() => {
-            this.insert("timer");
-            resolve();
-          }, 150);
-        });
         await storage.transaction(async (t) => {
           await pause(20);
-          await before;
           steps.push("operation");
-          await callback;
+          await new Promise((resolve) => {
+            setTimeout(() => {
+              this.insert("timer");
+              resolve();
+            }, 50);
+          });
           steps.push("timer");
           await t.transaction(async () => {
             await pause(20);
@@ -350,22 +355,27 @@ export class Cell extends DurableObject {
       // Holds a transaction open in a facet, which has a database of its own.
       case "/part":
         return new Response(await (await this.part().fetch(`http://part/?ms=${wait(1500)}`)).text());
-      // Inside a plain block, two transactions are queued. The second waits for
-      // an operation that its event started before, and that finishes while the
-      // first is open.
-      case "/behind": {
-        const operation = pause(900);
-        await pause(200);
-        this.parked++;
-        const value = await storage.transaction(async () => {
-          await operation;
-          return "went on";
-        });
-        return new Response(value);
+      // Settles in its transaction a promise that other work of its own awaits.
+      case "/settles-own": {
+        let settle;
+        const settled = new Promise((resolve) => { settle = resolve; });
+        const other = settled.then(() => this.insert("other")).catch((error) => error.message);
+        const said = await storage.transaction(async () => {
+          settle();
+          await pause(100);
+          throw new Error("rolled back");
+        }).catch((error) => error.message);
+        return Response.json([said, await other]);
       }
-      case "/first": {
-        await this.ctx.blockConcurrencyWhile(() => pause(500));
-        return new Response("first");
+      // Waits in a transaction for a promise that another object settles, while
+      // other work of its own is held back.
+      case "/settled-elsewhere": {
+        const settled = new Promise((resolve) => { settleElsewhere = resolve; });
+        const other = pause(100);
+        const call = this.far().settle(1000);
+        const said = await storage.transaction(() => settled);
+        await Promise.all([other, call]);
+        return new Response(said);
       }
       // Waits in a transaction for what only `/provider` gives.
       case "/awaits-provider":

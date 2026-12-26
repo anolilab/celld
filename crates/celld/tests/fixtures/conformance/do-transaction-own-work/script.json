@@ -1,0 +1,7 @@
+{
+  "description": "Work that the event of a Durable Object has beside its own transaction waits for the end of it and keeps what it writes, and a transaction that awaits work from before it ends at the limit of 30 seconds.",
+  "requests": [
+    { "name": "stubs", "method": "GET", "path": "/stubs" },
+    { "name": "table", "method": "GET", "path": "/table" }
+  ]
+}

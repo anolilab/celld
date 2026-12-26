@@ -2713,7 +2713,7 @@ class DurableObjectStorage {
     if (!transactionRoot) {
       this._transactionSerial = 0;
       this._heldTail = undefined;
-      this._transactionOwner = "";
+      this._outermostTransaction = null;
       this._activeTransaction = null;
       this._activeSyncTransaction = null;
       this._syncKvListGeneration = 0;
@@ -2926,19 +2926,17 @@ class DurableObjectStorage {
       // because it is the innermost open layer whenever both are open.
       if (root._activeSyncTransaction !== null)
         return root._activeSyncTransaction.transactionSync(f);
-      const owner = String(__io_context_id());
-      if (owner !== "" && root._transactionOwner === owner &&
-          root._activeTransaction !== null)
+      if (root._activeTransaction !== null && __in_transaction(root._scope))
         return root._activeTransaction.transactionSync(f);
     }
     const savepoint = this._transactionStart();
     const control = this._newTransactionControl(savepoint);
     const view = this._transactionView(control);
-    // No owner check guards this slot, unlike `_activeTransaction`, which an
-    // asynchronous transaction publishes across awaits and must therefore keep
-    // with the event that opened it. The callback below runs to its end before
-    // any other event starts, so only that event can read the slot, and the
-    // restore below runs at exactly the point the savepoint ends.
+    // Nothing guards this slot, unlike `_activeTransaction`, which an
+    // asynchronous transaction publishes across awaits and which only its own
+    // code may take. The callback below runs to its end before any other code
+    // does, so only that code can read the slot, and the restore below runs at
+    // exactly the point the savepoint ends.
     const previousSync = root._activeSyncTransaction;
     root._activeSyncTransaction = view;
     try {
@@ -2986,8 +2984,7 @@ class DurableObjectStorage {
   async _runTransactionWith(f, savepoint, control) {
     const view = this._transactionView(control);
     const root = this._transactionRoot;
-    const owner = String(__io_context_id());
-    const installsActive = owner !== "" && root._transactionOwner === owner;
+    const installsActive = __in_transaction(root._scope);
     const previousActive = root._activeTransaction;
     if (installsActive) root._activeTransaction = view;
     try {
@@ -3066,12 +3063,11 @@ class DurableObjectStorage {
       return nested;
     }
     const root = this._transactionRoot;
-    const owner = String(__io_context_id());
-    // The open transaction takes a call of its own event, and one a stub the
-    // transaction minted makes: either is part of it.
-    if (root._activeTransaction !== null &&
-        ((owner !== "" && root._transactionOwner === owner) ||
-          __carriesSection(root._scope)))
+    // A callback can compose a helper which reaches the root `ctx.storage`
+    // handle instead of the transaction view. The open transaction takes a call
+    // of its own code, or of a stub that this code minted. Any other call waits
+    // in line, also one of the same event.
+    if (root._activeTransaction !== null && __in_transaction(root._scope))
       return root._activeTransaction.transaction(f);
     // Workerd runs the callback under blockConcurrencyWhile: the input gate
     // shuts, so no other event starts in the object while the transaction is
@@ -3105,7 +3101,6 @@ class DurableObjectStorage {
     let abandoned = null;
     const guarded = async () => {
       started = true;
-      let ownsTransaction = false;
       try {
         if (previous) await previous;
         // The block ended while this waited for the gate, or the object was
@@ -3116,42 +3111,32 @@ class DurableObjectStorage {
         if (root._state._aborted) {
           return { error: new Error(RESET_BEFORE_START) };
         }
-        // A callback can compose a helper which reaches the root
-        // `ctx.storage` handle instead of the transaction view. The input
-        // gate excludes other events, but an event which entered before the
-        // gate closed can still be waiting for its place. Keep the owner with
-        // the open transaction so only the callback's event takes the
-        // savepoint path; another event still waits in line.
         // The start is a host op that can fail like any other statement, and
         // a failure there is the transaction's to report, not the block's:
         // a throw that escaped here would reset the object. A start that fails
-        // has opened nothing and leaves the open transaction's owner alone.
+        // has opened nothing and leaves the open transaction alone.
         try {
           const savepoint = this._transactionStart();
-          root._transactionOwner = owner;
-          ownsTransaction = true;
-          // No other event of the object resumes until it ends.
-          const block = __mapGet(__cellBlocks, this._scope);
-          const holder = __holderRecord(block);
-          if (holder !== undefined)
-            __transaction_hold(this._scope, block.holder, holder.reaction);
+          // No other code of the object resumes until it ends.
+          __transaction_hold(this._scope);
           control = this._newTransactionControl(savepoint);
+          root._outermostTransaction = control;
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
           return { error };
         }
       } finally {
-        if (ownsTransaction && root._transactionOwner === owner) {
-          root._activeTransaction = null;
-          root._transactionOwner = "";
-        }
+        // Not when another one has opened since: the event of this one can end
+        // before its callback does.
+        if (control !== null && root._outermostTransaction === control)
+          root._activeTransaction = root._outermostTransaction = null;
         release();
       }
     };
     let outcome;
     try {
       outcome = await __with_input_gate_context(
-        () => state._blockConcurrencyWhile(guarded, nests));
+        () => state._blockConcurrencyWhile(guarded, nests), true);
     } catch (error) {
       // The block itself failed: its limit ended the callback while it still
       // ran, or the block ahead of it failed and this one never started. A
@@ -4458,8 +4443,9 @@ class DurableObjectState {
           "too long. The call was canceled and the Durable Object was reset." +
           (held === 0 ? "" :
             " Its transaction held back " + held + " finished operation(s) of " +
-            "other events of the object; a transaction that waits for one of " +
-            "those events cannot end."),
+            "work that is no part of it. If it waits for work that started " +
+            "before it, start the work inside the transaction, or await it " +
+            "before."),
         );
       }
     });
@@ -5846,12 +5832,14 @@ const __newEntry = (target) => {
   // and abort the contexts hosting its exported stubs, and an op on
   // the stub can queue on that cell's input gate. `section` is the
   // critical section running at lift time, if any -- an op on this
-  // stub re-enters it rather than queueing behind it.
+  // stub re-enters it rather than queueing behind it. `transaction` is the
+  // one whose code lifts the stub: an op on the stub is part of it.
   const scope = __currentActorScope() || undefined;
   const entry = {
     __proto__: null,
     id: __nextStubId++, target, refs: 1, ctx: __ctxNow(),
     section: __belongsToBlock(scope) ? __mapGet(__cellBlocks, scope).holder : null,
+    transaction: __mapSize(__cellBlocks) === 0 ? undefined : __transaction_id(),
   };
   // The cell that minted the entry is fixed for its life: the host is told to
   // let calls on the stub act as that cell, so nothing may change it.
@@ -6634,6 +6622,12 @@ const __stubOp = (meta, path, args) => {
           entry.section !== block.holder))
         await __gate_wait(cell);
       else if (block !== undefined) section = entry.section;
+      // The stub of a block waits for a transaction in it, like the other code
+      // of the block.
+      if (section !== null) {
+        const turn = __transaction_turn(cell, entry.transaction);
+        if (turn !== undefined) await turn;
+      }
     }
     // The target runs inside the caller's event, and its code acts on the
     // cell that minted it. The host is told so for the length of the call:
@@ -6656,7 +6650,8 @@ const __stubOp = (meta, path, args) => {
       if (cell === undefined) reply = await __ctxRun(entry.ctx, run);
       else {
         const outside =
-          __stub_call_enter(cell, section, __ctxFrame(entry.ctx));
+          __stub_call_enter(cell, section, __ctxFrame(entry.ctx),
+            entry.transaction);
         delegated = true;
         let running;
         try {
@@ -6670,7 +6665,7 @@ const __stubOp = (meta, path, args) => {
       if (delegated) __cell_delegate(cell, false);
     }
     // The call ended in a turn of the stub's cell. The caller goes on in a turn
-    // of its own cell, which waits for a transaction another event has open.
+    // of its own cell, which waits for a transaction that it is no part of.
     if (__mapSize(__cellBlocks) !== 0) {
       const turn = __transaction_turn();
       if (turn !== undefined) await turn;

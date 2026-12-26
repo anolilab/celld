@@ -53,9 +53,11 @@
 //!
 //! `is_open` is asked for an event that begins. An event that is already
 //! inside the cell and resumes, from a timer, a call or a stream, asks
-//! [`TransactionHold::resume`], which holds it back while another event's
-//! transaction is open. The events of a cell share one database connection, so
-//! what it wrote would belong to that transaction and end with its rollback.
+//! [`TransactionHold::resume`], which holds it back while a transaction is open
+//! that the resuming code is no part of. The code of a cell shares one database
+//! connection, so what it wrote would belong to that transaction and end with
+//! its rollback. That goes for the other work of the event that opened the
+//! transaction too: it is the code that belongs to it, and not the event.
 //! A block that opened no transaction does not hold back an event that
 //! resumes, which workerd's gate does.
 
@@ -156,24 +158,12 @@ impl InputGate {
     }
 }
 
-/// Who runs a piece of a cell's code.
+/// An outermost transaction, named by the shell and never reused.
 ///
-/// Code belongs to a block when it runs for the event whose caller opened the
-/// block, or in a call of a stub that the block minted, whichever event makes
-/// that call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Caller {
-    /// The event whose code it is.
-    pub event: u64,
-    /// The block that the call's stub belongs to, or the block itself.
-    pub block: Option<EventId>,
-}
-
-impl Caller {
-    fn belongs_to(&self, holder: &Caller) -> bool {
-        self.event == holder.event || (self.block.is_some() && self.block == holder.block)
-    }
-}
+/// Code is part of it when it continues the transaction's callback, or runs in a
+/// call of a stub that such code minted, whichever event makes that call. A
+/// nested transaction is part of the one around it.
+pub type TransactionId = u64;
 
 /// The place of a finished operation that waits for a transaction to end.
 pub type Place = u64;
@@ -186,28 +176,28 @@ pub enum Resume {
     Wait(Place),
 }
 
-/// The transaction that is open on a cell, and the finished operations of
-/// other events behind it, in the order in which they finished.
+/// The transaction that is open on a cell, and the finished operations behind it
+/// of code that is no part of it, in the order in which they finished.
 ///
 /// One operation resumes at a time: the shell delivers it, gives its place up
 /// with [`leave`](Self::leave) and wakes the next. An operation that finishes
 /// while places are still taken goes behind them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransactionHold {
-    holder: Option<Caller>,
-    waiting: VecDeque<(Place, Caller)>,
+    open: Option<TransactionId>,
+    waiting: VecDeque<(Place, Option<TransactionId>)>,
     next: Place,
 }
 
 impl TransactionHold {
-    /// `holder` opened a transaction. Answers the places that belong to it and
-    /// are to be woken: the transaction can wait for them.
+    /// `transaction` started. Answers the places that belong to it and are to be
+    /// woken: the transaction can wait for them.
     #[must_use]
-    pub fn open(&mut self, holder: Caller) -> Vec<Place> {
-        self.holder = Some(holder);
+    pub fn open(&mut self, transaction: TransactionId) -> Vec<Place> {
+        self.open = Some(transaction);
         self.waiting
             .iter()
-            .filter(|(_, caller)| caller.belongs_to(&holder))
+            .filter(|(_, of)| *of == Some(transaction))
             .map(|(place, _)| *place)
             .collect()
     }
@@ -215,15 +205,16 @@ impl TransactionHold {
     /// The transaction ended. Answers the place to wake.
     #[must_use]
     pub fn end(&mut self) -> Option<Place> {
-        self.holder = None;
+        self.open = None;
         self.first()
     }
 
-    /// An operation of `caller` finished, or the one at `place` was woken.
+    /// An operation finished, or the one at `place` was woken. `of` is the
+    /// transaction that the code it resumes is part of.
     #[must_use]
-    pub fn resume(&mut self, caller: Caller, place: Option<Place>) -> Resume {
-        let free = match &self.holder {
-            Some(holder) => caller.belongs_to(holder),
+    pub fn resume(&mut self, of: Option<TransactionId>, place: Option<Place>) -> Resume {
+        let free = match self.open {
+            Some(_) => !self.excludes(of),
             None => self.waiting.is_empty() || (place.is_some() && self.first() == place),
         };
         if free {
@@ -232,7 +223,7 @@ impl TransactionHold {
         Resume::Wait(place.unwrap_or_else(|| {
             let place = self.next;
             self.next += 1;
-            self.waiting.push_back((place, caller));
+            self.waiting.push_back((place, of));
             place
         }))
     }
@@ -243,7 +234,7 @@ impl TransactionHold {
     pub fn leave(&mut self, place: Place) -> Option<Place> {
         let first = self.first() == Some(place);
         self.waiting.retain(|(waiting, _)| *waiting != place);
-        (first && self.holder.is_none())
+        (first && self.open.is_none())
             .then(|| self.first())
             .flatten()
     }
@@ -257,40 +248,38 @@ impl TransactionHold {
         self.waiting.iter().map(|(place, _)| *place)
     }
 
-    /// Whether a transaction is open that `caller` is no part of.
-    pub fn excludes(&self, caller: &Caller) -> bool {
-        self.holder
-            .is_some_and(|holder| !caller.belongs_to(&holder))
+    /// Whether a transaction is open that code of the transaction `of`, or of
+    /// none, is no part of.
+    pub fn excludes(&self, of: Option<TransactionId>) -> bool {
+        self.open.is_some() && self.open != of
     }
 
     /// Whether a transaction is open.
     pub fn is_open(&self) -> bool {
-        self.holder.is_some()
+        self.open.is_some()
     }
 
     /// Nothing is open and nothing waits, so the shell can forget this.
     pub fn is_idle(&self) -> bool {
-        self.holder.is_none() && self.waiting.is_empty()
+        self.open.is_none() && self.waiting.is_empty()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, InputGate, Resume, TransactionHold};
+    use super::{InputGate, Resume, TransactionHold};
 
     #[test]
-    fn a_call_of_a_stub_the_block_minted_belongs_to_its_transaction() {
-        let block = |event, block| Caller { event, block };
+    fn only_the_code_of_the_transaction_is_part_of_it() {
         let mut hold = TransactionHold::default();
-        assert!(hold.open(block(1, Some(7))).is_empty());
-        assert_eq!(hold.resume(block(2, Some(7)), None), Resume::Now);
-        assert_eq!(hold.resume(block(1, None), None), Resume::Now);
-        assert_eq!(hold.resume(block(2, Some(6)), None), Resume::Wait(0));
-        assert_eq!(hold.resume(block(3, None), None), Resume::Wait(1));
-        assert!(!hold.excludes(&block(2, Some(7))));
-        assert!(hold.excludes(&block(2, Some(6))));
+        assert!(hold.open(7).is_empty());
+        assert_eq!(hold.resume(Some(7), None), Resume::Now);
+        assert_eq!(hold.resume(Some(6), None), Resume::Wait(0));
+        assert_eq!(hold.resume(None, None), Resume::Wait(1));
+        assert!(!hold.excludes(Some(7)));
+        assert!(hold.excludes(Some(6)));
         assert_eq!(hold.end(), Some(0));
-        assert!(!hold.excludes(&block(3, None)));
+        assert!(!hold.excludes(None));
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! Every interleaving of two events that resume while a third opens and ends
-//! transactions, over the decision core the shell runs.
+//! Every interleaving of the code of three events that resumes while two of them
+//! open and end transactions, over the decision core the shell runs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::explorer::{explore, Limits, Model, Step, Violation};
-use crate::gate::{Caller, Place, Resume, TransactionHold};
+use crate::gate::{Place, Resume, TransactionHold, TransactionId};
 
 type Op = u8;
 
@@ -14,6 +14,8 @@ enum Mutant {
     None,
     /// A resumed event is delivered without asking.
     ResumesThrough,
+    /// The other work of the event that opened the transaction writes into it.
+    OwnWorkJoins,
     /// The end of a transaction wakes nobody.
     EndWakesNobody,
     /// The end of a transaction wakes every place, and each is delivered.
@@ -27,9 +29,9 @@ enum Mutant {
 #[derive(Clone, Debug, Default)]
 struct World {
     hold: TransactionHold,
-    /// The event whose transaction is open, as the shell knows it.
-    open: Option<u8>,
-    opened: u8,
+    /// The transaction that is open, as the shell knows it.
+    open: Option<TransactionId>,
+    opened: BTreeSet<TransactionId>,
     cancelled: u8,
     /// Operations that still run.
     running: BTreeSet<Op>,
@@ -44,7 +46,7 @@ struct World {
 
 #[derive(Clone, Debug)]
 enum Action {
-    Open(u8),
+    Open(TransactionId),
     End,
     Finish(Op),
     /// A driver whose operation was woken takes its turn.
@@ -55,26 +57,26 @@ enum Action {
 
 struct Resumes(Mutant);
 
-/// Two operations of event 1, and one each of events 2 and 3.
-const OPS: [(Op, u8); 4] = [(0, 1), (1, 1), (2, 2), (3, 3)];
+/// The operations of three events, and the transaction that each resumes the code
+/// of. Events 1 and 3 open one, which has the number of its event, and event 1
+/// has other work beside it.
+const OPS: [(Op, u64, Option<TransactionId>); 4] =
+    [(0, 1, Some(1)), (1, 1, None), (2, 2, None), (3, 3, Some(3))];
 
-fn event(op: Op) -> u8 {
+fn event(op: Op) -> u64 {
     OPS[op as usize].1
 }
 
-fn caller(event: u8) -> Caller {
-    Caller {
-        event: event.into(),
-        block: None,
-    }
+fn transaction(op: Op) -> Option<TransactionId> {
+    OPS[op as usize].2
 }
 
 impl Resumes {
     fn take(&self, world: &mut World, op: Op, place: Option<Place>) {
-        let resume = if self.0 == Mutant::ResumesThrough {
-            Resume::Now
-        } else {
-            world.hold.resume(caller(event(op)), place)
+        let resume = match self.0 {
+            Mutant::ResumesThrough => Resume::Now,
+            Mutant::OwnWorkJoins if world.open == Some(event(op)) => Resume::Now,
+            _ => world.hold.resume(transaction(op), place),
         };
         match resume {
             Resume::Wait(at) => {
@@ -86,14 +88,14 @@ impl Resumes {
     }
 
     fn deliver(&self, world: &mut World, op: Op, place: Option<Place>) {
-        if world.open.is_some_and(|holder| holder != event(op)) {
+        if world.open.is_some() && world.open != transaction(op) {
             world.broken.push("resumed_inside_a_transaction");
         }
         if world.delivered.contains(&op) {
             world.broken.push("delivered_twice");
         }
         // What belongs to the open transaction goes ahead of what waits.
-        if world.open != Some(event(op)) {
+        if world.open.is_none() {
             let ahead = world.finished.iter().take_while(|other| **other != op);
             if ahead.clone().any(|other| !world.delivered.contains(other)) {
                 world.broken.push("resumed_out_of_order");
@@ -115,7 +117,7 @@ impl Model for Resumes {
 
     fn init(&self) -> World {
         World {
-            running: OPS.iter().map(|(op, _)| *op).collect(),
+            running: OPS.iter().map(|(op, ..)| *op).collect(),
             ..World::default()
         }
     }
@@ -123,12 +125,13 @@ impl Model for Resumes {
     fn actions(&self, world: &World) -> Vec<Action> {
         let mut actions = Vec::new();
         if world.open.is_some() {
-            // Event 1 waits for its own operations before it ends.
+            // The first waits for its own operation before it ends.
             if world.open != Some(1) || (world.delivered.contains(&0)) {
                 actions.push(Action::End);
             }
-        } else if world.opened < 2 {
-            actions.extend([Action::Open(1), Action::Open(3)]);
+        } else {
+            let left = [1, 3].into_iter().filter(|id| !world.opened.contains(id));
+            actions.extend(left.map(Action::Open));
         }
         actions.extend(world.running.iter().map(|op| Action::Finish(*op)));
         actions.extend(world.woken.iter().map(|place| Action::Turn(*place)));
@@ -142,10 +145,10 @@ impl Model for Resumes {
         let mut world = world.clone();
         let mut labels = Vec::new();
         match action {
-            Action::Open(holder) => {
-                world.open = Some(*holder);
-                world.opened += 1;
-                let woken = world.hold.open(caller(*holder));
+            Action::Open(id) => {
+                world.open = Some(*id);
+                world.opened.insert(*id);
+                let woken = world.hold.open(*id);
                 if !woken.is_empty() {
                     labels.push("woken_by_its_own_transaction");
                 }
@@ -205,11 +208,10 @@ impl Model for Resumes {
             .collect();
         // Someone who may resume is awake, or it waits for ever.
         let stalled = world.parked.iter().any(|(place, op)| {
-            let may = world
-                .open
-                .map_or(world.parked.keys().next() == Some(place), |holder| {
-                    holder == event(*op)
-                });
+            let may = match world.open {
+                Some(_) => world.open == transaction(*op),
+                None => world.parked.keys().next() == Some(place),
+            };
             may && !world.woken.contains(place)
         });
         if stalled {
@@ -254,6 +256,7 @@ fn a_resumed_event_waits_in_order_and_is_delivered_once() {
 fn each_mutant_breaks_an_invariant() {
     for (mutant, invariant) in [
         (Mutant::ResumesThrough, "resumed_inside_a_transaction"),
+        (Mutant::OwnWorkJoins, "resumed_inside_a_transaction"),
         (Mutant::EndWakesNobody, "asleep_though_free"),
         (Mutant::EndAdmitsAll, "resumed_out_of_order"),
         (Mutant::CancelKeepsPlace, "asleep_though_free"),

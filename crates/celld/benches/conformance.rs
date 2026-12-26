@@ -257,7 +257,8 @@ async fn replay(
 ) -> Vec<Result<Observed, String>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
+        // Longer than the 30 seconds that a critical section may take.
+        .timeout(Duration::from_secs(60))
         .build()
         .expect("build http client");
     let base = base.trim_end_matches('/');
