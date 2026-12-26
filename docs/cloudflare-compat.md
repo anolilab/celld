@@ -156,6 +156,38 @@ unavailable.
   is less. Past it the call throws a `RangeError` and a stream ends. A
   `DecompressionStream` that outputs more in total, over many pushes, is not
   limited.
+- Where the WHATWG text and workerd differ, celld follows workerd:
+  - `writer.close()` on an errored stream, including a `TransformStream` whose
+    readable was cancelled, rejects with the stored error. A closed stream
+    refuses `close()` and `write()` with `This WritableStream has been closed.`,
+    a second `close()` with `Cannot close a writer that is already being
+    closed`, and a `write()` on a stream that is closing with `This
+    ReadableStream is closed.`
+  - `writer.abort()` on a closed or errored stream resolves. Every `abort()`
+    call returns its own promise, and all of them settle alike.
+  - `writer.closed` of a `TransformStream` rejects before its `abort()` settles;
+    on a plain `WritableStream` the abort settles first.
+  - A write issued in the same turn as a cancel of the readable of a
+    `TransformStream` without a `cancel` transformer resolves, and so does the
+    pending `ready`; `closed` rejects with the reason, and a `close()` after the
+    cancel rejects with it. A write held back by a `start()` that then fails
+    rejects with that failure.
+  - `tee()` cancels its source with the reason of the last branch to cancel, not
+    with an array of both.
+  - `cancel()` on a stream that has ended leaves the source alone: it resolves
+    for a closed stream and rejects with the stored error for an errored one,
+    and the source's cancel function runs once. The stream counts as disturbed.
+  - On `CompressionStream`, `DecompressionStream`, `IdentityTransformStream` and
+    `FixedLengthStream`, a string is written as its UTF-8 bytes, and a chunk that
+    is neither a string, an `ArrayBuffer` nor a view rejects only its own write
+    and leaves both sides usable. A `pipeTo()` into one of them ends with
+    `This WritableStream only supports writing byte types.` on such a chunk, and
+    cancels the source. After `abort()` the `IdentityTransformStream` and
+    `FixedLengthStream` writable ends closed: writes report a closed stream and
+    `ready` resolves, and `cancel()` of the readable resolves too, as it does for
+    a `CompressionStream` that was aborted.
+  - `AbortSignal.abort()`, `AbortController.abort()` and `node:events` give an
+    aborted operation the reason `The operation was aborted`.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
