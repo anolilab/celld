@@ -656,9 +656,10 @@ function byteGetReader(options) {
 
 function byteCancel(reason) {
   const c = this._byteCtl;
+  // Disturbed first: a cancel marks even an ended stream as used.
+  this._disturbed = true;
   if (this._closed) return Promise.resolve();
   if (this._errored) return Promise.reject(this._error);
-  this._disturbed = true;
   c._queue = [];
   c._queueTotalSize = 0;
   const pending = c._pendingPullIntos;

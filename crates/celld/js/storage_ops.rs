@@ -483,7 +483,8 @@ pub(super) fn op_sql_cursor_start(
             binds[index] = rusqlite::types::Value::Blob(bytes);
         }
     }
-    let result = storage::sql_cursor_start_values(&cell, &query, &binds);
+    let refuse_writes = in_foreign_transaction(scope, &cell).then_some(FOREIGN_TRANSACTION);
+    let result = storage::sql_cursor_start_values(&cell, &query, &binds, refuse_writes);
     if let Some(timing_started) = timing_started {
         let statement = query
             .split_ascii_whitespace()
@@ -768,6 +769,9 @@ pub(super) fn op_storage_transaction_control(
     let action = args.get(1).to_rust_string_lossy(scope);
     let nested = args.get(2).boolean_value(scope);
     let savepoint = args.get(3).to_rust_string_lossy(scope);
+    if action == "start" && in_foreign_transaction(scope, &cell) {
+        return loader_throw(scope, FOREIGN_TRANSACTION);
+    }
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
         && cell
             .split_once(':')
@@ -780,6 +784,9 @@ pub(super) fn op_storage_transaction_control(
     // flushing after rollback would commit the canceled writes outside it.
     let result = flush_pending_puts(scope, &cell)
         .and_then(|()| storage::transaction_control(&cell, &action, nested, &savepoint));
+    if !nested && action != "start" && !storage::transaction_open(&cell) {
+        transaction_hold::ended(&cell);
+    }
     if let Some(timing_started) = timing_started {
         tracing::debug!(
             target: "queue_timing",

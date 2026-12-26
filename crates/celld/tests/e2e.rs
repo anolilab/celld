@@ -19,6 +19,8 @@ mod e2e {
     pub mod container_images;
     pub mod container_runs;
     pub mod continuation_resume;
+    pub mod cron_fleet;
+    pub mod cron_schedule;
     pub mod crypto_key_slots;
     pub mod d1_batch;
     pub mod d1_export;
@@ -86,13 +88,16 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod spilled_rollback;
     pub mod sql_booleans;
     pub mod static_dir_index;
     pub mod stream_ownership;
+    pub mod stream_states;
     pub mod stub_tables;
     pub mod telemetry_http;
     pub mod timer_lifecycle;
     pub mod transaction_overlap;
+    pub mod transaction_resume;
     pub mod transform_backpressure;
     pub mod version;
     pub mod version_metadata;

@@ -120,8 +120,9 @@ const checks = {
     await second.cancel("b");
     equal(cancelled, true, "cancelled after both branches");
   },
-  // The source is cancelled with both reasons, as the spec's joined array.
-  async the_source_is_cancelled_with_both_reasons() {
+  // The source is cancelled with the reason of the last branch to cancel, as
+  // workerd does; the spec's joined array is not used.
+  async the_source_is_cancelled_with_the_last_reason() {
     let seen;
     const stream = new ReadableStream({
       cancel(reason) {
@@ -131,7 +132,7 @@ const checks = {
     const [first, second] = stream.tee();
     await first.cancel("a");
     await second.cancel("b");
-    equal(JSON.stringify(seen), '["a","b"]', "the source's cancel reason");
+    equal(JSON.stringify(seen), '"b"', "the source's cancel reason");
   },
   // Worker code may replace Number.isFinite; a tee must not depend on it.
   async a_replaced_number_is_finite_does_not_break_a_tee() {

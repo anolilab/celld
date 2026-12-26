@@ -1,0 +1,138 @@
+{
+  "compression": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "decompression": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "fixed": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "fixedWrite": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "write-rejected",
+      "closed-rejected"
+    ],
+    "write": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    }
+  },
+  "identity": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "identityWrite": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "write-rejected",
+      "closed-rejected"
+    ],
+    "write": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    }
+  },
+  "textDecoder": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "write": "none"
+  },
+  "textDecoderWrite": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "write-rejected",
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  },
+  "textEncoder": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "write": "none"
+  },
+  "textEncoderWrite": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "write-rejected",
+      "closed-rejected",
+      "abort-ok"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  }
+}

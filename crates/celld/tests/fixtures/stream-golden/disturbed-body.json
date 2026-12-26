@@ -1,0 +1,19 @@
+{
+  "bytes": {
+    "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+    "name": "TypeError"
+  },
+  "closed": {
+    "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+    "name": "TypeError"
+  },
+  "errored": {
+    "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+    "name": "TypeError"
+  },
+  "fresh": "sent",
+  "identity": {
+    "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+    "name": "TypeError"
+  }
+}

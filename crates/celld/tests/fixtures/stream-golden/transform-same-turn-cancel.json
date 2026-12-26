@@ -1,0 +1,18 @@
+{
+  "closed": {
+    "message": "same-turn",
+    "name": "same-turn"
+  },
+  "desiredSize": "null",
+  "order": [
+    "closed-rejected",
+    "ready-ok",
+    "write-ok"
+  ],
+  "ready": "ready-ok",
+  "write": "done",
+  "writeAfter": {
+    "message": "same-turn",
+    "name": "same-turn"
+  }
+}
