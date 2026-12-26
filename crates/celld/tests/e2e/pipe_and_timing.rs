@@ -209,3 +209,22 @@ async fn marks_past_the_bound_neither_fail_a_request_nor_reset_the_isolate() {
     assert_eq!(state["newest"], "m9", "{state}");
     assert_ne!(state["oldest"], "m0", "the oldest go first: {state}");
 }
+
+/// Before `pipe_to_backward_propagation` a pipe into a destination that never had
+/// room, or that was closing when it began and whose close fails, is not a
+/// success with nothing delivered, whatever the source.
+#[tokio::test]
+async fn a_pipe_into_a_destination_that_never_had_room_does_not_report_success() {
+    let server = Server::start("pipe-never-room", &[]).await;
+    let outcomes: serde_json::Map<String, Value> = server.get_json("/never-room").await;
+    assert_eq!(outcomes.len(), 20, "{outcomes:#?}");
+    let lost: Vec<_> = outcomes
+        .iter()
+        .filter(|(_, outcome)| {
+            outcome
+                .as_str()
+                .is_some_and(|text| text.starts_with("ok got=0"))
+        })
+        .collect();
+    assert!(lost.is_empty(), "{lost:#?}");
+}
