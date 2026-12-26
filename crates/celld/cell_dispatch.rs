@@ -477,6 +477,9 @@ async fn dispatch_local_fetch(
     }
 }
 
+/// What the reader of a body is told when its object stopped before the body ended.
+const BODY_CUT_OFF: &str = "the Durable Object stopped before its response body ended";
+
 // The body owns the activity until EOF, cancellation, or drop. A forwarded
 // body also owns its peer-abort guard: disarm it at EOF, but retain it on a
 // dropped body so the owner cancels work for the disconnected peer.
@@ -487,25 +490,33 @@ pub fn local_response_stream(
 ) -> crate::js::HttpChunkStream {
     let cancellation = activity.cancellation();
     Box::pin(futures_util::stream::unfold(
-        (stream, activity, on_finish, cancellation),
-        |(mut stream, activity, on_finish, mut cancellation)| async move {
+        Some((stream, activity, on_finish, cancellation)),
+        |live| async move {
+            let (mut stream, activity, on_finish, mut cancellation) = live?;
             let chunk = if *cancellation.borrow() {
-                None
+                Err(())
             } else {
                 crate::asyncrt::select! {
-                    chunk = stream.next() => chunk,
+                    chunk = stream.next() => Ok(chunk),
                     changed = cancellation.changed() => {
                         let _ = changed;
-                        None
+                        Err(())
                     }
                 }
             };
             match chunk {
-                Some(chunk) => Some((chunk, (stream, activity, on_finish, cancellation))),
-                None => {
+                Ok(Some(chunk)) => Some((chunk, Some((stream, activity, on_finish, cancellation)))),
+                Ok(None) => {
                     on_finish();
                     drop(activity);
                     None
+                }
+                // The object went away under the body. The reader has a part,
+                // and an end here would pass it off as the whole.
+                Err(()) => {
+                    on_finish();
+                    drop(activity);
+                    Some((Err(BODY_CUT_OFF.to_string()), None))
                 }
             }
         },
