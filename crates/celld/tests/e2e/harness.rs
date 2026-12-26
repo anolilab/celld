@@ -458,9 +458,13 @@ impl Server {
     /// state to disk, and kills the group when it does not exit in time.
     /// Returns only after the supervisor has exited.
     pub fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
+        let _ = self.stop_status();
+    }
+
+    /// [`Self::stop`], returning how the supervisor ended.
+    #[allow(dead_code)]
+    pub fn stop_status(&mut self) -> Option<std::process::ExitStatus> {
+        let mut child = self.child.take()?;
         // `celld dev` starts its node in a process group of its own, and only
         // Linux kills that node when the supervisor dies. Note the node now,
         // while the supervisor is alive to name it.
@@ -475,7 +479,7 @@ impl Server {
         // Kills a straggler too, such as a node that outlived its supervisor;
         // an empty group fails the signal harmlessly.
         kill_groups(child.id(), &nodes);
-        let _ = child.wait();
+        child.wait().ok()
     }
 }
 

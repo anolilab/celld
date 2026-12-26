@@ -1,0 +1,17 @@
+{
+  "afterDisconnect": [],
+  "afterSecondBatch": [],
+  "afterTurns": [],
+  "construct": "object",
+  "constructBadCallback": {},
+  "constructNoCallback": {
+    "threw": {
+      "message": "Failed to construct 'PerformanceObserver': constructor parameter 1 is not of type 'Value'.",
+      "name": "TypeError"
+    }
+  },
+  "log": [],
+  "syncLog": [],
+  "takeAfter": [],
+  "takeBefore": []
+}

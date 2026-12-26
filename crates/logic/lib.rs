@@ -6271,7 +6271,12 @@ impl State {
                     cause: StopCause::Evict { .. },
                     ..
                 } => continue,
-                Phase::Starting { .. } | Phase::Publishing { .. } if cell.stop_failed => continue,
+                // The report is about the instance that is starting: its
+                // isolate was reset between the adoption and the publication.
+                // Dropped here, the cell would be published into an isolate
+                // that runs no script again. One about an earlier instance was
+                // dropped while that instance stopped.
+                Phase::Starting { .. } | Phase::Publishing { .. } => continue,
                 Phase::Resident { .. } => {}
                 _ => {
                     self.recycle_pending.remove(&id);

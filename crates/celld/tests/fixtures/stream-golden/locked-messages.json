@@ -1,0 +1,11 @@
+{
+  "abortLocked": "TypeError: This WritableStream is currently locked to a writer.",
+  "cancelLocked": "TypeError: This ReadableStream is currently locked to a reader.",
+  "closeLocked": "TypeError: This WritableStream is currently locked to a writer.",
+  "getReaderTwice": "TypeError: This ReadableStream is currently locked to a reader.",
+  "getWriterTwice": "TypeError: This WritableStream is currently locked to a writer.",
+  "pipeFromLocked": "TypeError: This ReadableStream is currently locked to a reader.",
+  "pipeThroughLockedReadable": "TypeError: This ReadableStream is currently locked to a reader.",
+  "pipeThroughLockedWritable": "TypeError: This WritableStream is currently locked to a writer.",
+  "pipeToLocked": "TypeError: This WritableStream is currently locked to a writer"
+}

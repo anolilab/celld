@@ -123,6 +123,10 @@ struct State {
     resize_error: Option<String>,
     /// Fail every exec inspect with this message.
     exec_inspect_error: Option<String>,
+    /// An image is absent until one has been loaded.
+    require_load: bool,
+    /// The size of every `POST /images/load` body, in order.
+    loads: Vec<usize>,
     resizes: Vec<(String, u64, u64)>,
     /// The ports, as `8080/tcp`, that an image inspect reports the image exposes.
     exposed_ports: Vec<String>,
@@ -216,16 +220,24 @@ case "$1" in
     esac ;;
   tag) echo "$2 $3" >> '{log}' ;;
   pull) ;;
-  save) printf tar ;;
+  save)
+    if [ -f '{size}' ]; then head -c "$(cat '{size}')" /dev/zero; else printf tar; fi ;;
 esac
 "#,
-            log = log.display()
+            log = log.display(),
+            size = self.dir.path().join("save-bytes").display()
         );
         let path = self.dir.path().join("docker");
         std::fs::write(&path, script).expect("write the fake docker CLI");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make the fake docker CLI executable");
+    }
+
+    /// Make `docker save` answer `bytes` bytes instead of a few.
+    pub fn save_bytes(&self, bytes: usize) {
+        std::fs::write(self.dir.path().join("save-bytes"), bytes.to_string())
+            .expect("write the size of a saved image");
     }
 
     /// The reference the deploy tagged an image with, by the file name of
@@ -437,6 +449,16 @@ esac
         self.state.lock().unwrap().resize_error = Some(message.to_string());
     }
 
+    /// Make the engine report no image until an image has been loaded into it.
+    pub fn require_image_load(&self) {
+        self.state.lock().unwrap().require_load = true;
+    }
+
+    /// The size of each image tar the engine was handed to load, in order.
+    pub fn image_loads(&self) -> Vec<usize> {
+        self.state.lock().unwrap().loads.clone()
+    }
+
     /// Make every exec inspect fail with `message`.
     pub fn fail_exec_inspect(&self, message: &str) {
         self.state.lock().unwrap().exec_inspect_error = Some(message.to_string());
@@ -457,6 +479,8 @@ struct Request {
     path: String,
     query: String,
     body: Value,
+    /// How many bytes the body had, whether or not they are JSON.
+    body_len: usize,
 }
 
 async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Option<Request> {
@@ -487,6 +511,7 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Option<Request> 
         path: path.to_string(),
         query: query.to_string(),
         body: serde_json::from_slice(&raw).unwrap_or(Value::Null),
+        body_len: raw.len(),
     })
 }
 
@@ -647,6 +672,13 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
     let gone = |what: &str| Action::Reply(404, message(what));
     let mut guard = state.lock().unwrap();
     match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["images", ..]) if guard.require_load && guard.loads.is_empty() => {
+            gone("no such image")
+        }
+        ("POST", ["images", "load"]) => {
+            guard.loads.push(request.body_len);
+            Action::Reply(200, json!({ "stream": "Loaded image" }))
+        }
         ("GET", ["images", ..]) => {
             let image = request
                 .path

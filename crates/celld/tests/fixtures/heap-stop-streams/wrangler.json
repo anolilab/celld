@@ -1,0 +1,14 @@
+{
+  "name": "heap-stop-streams",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "FAR", "class_name": "Far" },
+      { "name": "HOLDER", "class_name": "Holder" },
+      { "name": "GROWER", "class_name": "Grower" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Far", "Holder", "Grower"] }]
+}

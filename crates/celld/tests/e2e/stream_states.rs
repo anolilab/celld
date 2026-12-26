@@ -174,6 +174,25 @@ async fn a_pipe_into_a_byte_stream_fails_on_an_object_and_takes_a_string() {
     .await;
 }
 
+/// A label without the id of the chunk the worker adds to it (`write<c4>`), so a
+/// recording made with or without the ids reads the same.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("<c") {
+        out.push_str(&rest[..at]);
+        match rest[at..].find('>') {
+            Some(end) => rest = &rest[at + end + 1..],
+            None => {
+                rest = &rest[at..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// How each operation of a sequence settled, by operation, with the ones still
 /// pending marked as such.
 fn outcomes(result: &Value) -> std::collections::BTreeMap<String, String> {
@@ -187,12 +206,12 @@ fn outcomes(result: &Value) -> std::collections::BTreeMap<String, String> {
             .split_once(':')
             .is_some_and(|(number, _)| number.parse::<u32>().is_ok());
         if numbered {
-            map.insert(key.to_string(), rest.to_string());
+            map.insert(plain(key), plain(rest));
         }
     }
     for key in result["pending"].as_array().into_iter().flatten() {
         map.insert(
-            key.as_str().unwrap_or_default().to_string(),
+            plain(key.as_str().unwrap_or_default()),
             "PENDING".to_string(),
         );
     }
@@ -202,12 +221,18 @@ fn outcomes(result: &Value) -> std::collections::BTreeMap<String, String> {
 /// Random sequences of operations, a fixed list of seeds, each with the
 /// operations whose outcome the pinned workerd gave and an earlier runtime did
 /// not: a write, a cancel and a close in one turn, a cancel after an abort, a
-/// write that a failing start held back.
+/// write that a failing start held back, and the sequences on a compression
+/// stream that a write meets before anyone reads.
 #[tokio::test]
 async fn sequences_of_operations_settle_as_they_do_on_workerd() {
-    let golden = std::fs::read_to_string(fixture_dir("stream-golden").join("sequences.json"))
-        .expect("read the recorded sequences");
-    let golden: Vec<Value> = serde_json::from_str(&golden).expect("parse the recorded sequences");
+    let mut golden: Vec<Value> = Vec::new();
+    for file in ["sequences.json", "sequences-compression.json"] {
+        let text = std::fs::read_to_string(fixture_dir("stream-golden").join(file))
+            .expect("read the recorded sequences");
+        golden.extend(
+            serde_json::from_str::<Vec<Value>>(&text).expect("parse the recorded sequences"),
+        );
+    }
     let server = Server::start("stream-sequences", &[]).await;
     let client = super::harness::client();
     let mut wrong = Vec::new();
@@ -225,13 +250,14 @@ async fn sequences_of_operations_settle_as_they_do_on_workerd() {
         for (result, entry) in results.iter().zip(entries) {
             let got = outcomes(result);
             for (key, want) in entry["keys"].as_object().unwrap() {
-                let want = want.as_str().unwrap();
-                if got.get(key).map(String::as_str) != Some(want) {
+                let (key, want) = (plain(key), plain(want.as_str().unwrap()));
+                let want = want.as_str();
+                if got.get(&key).map(String::as_str) != Some(want) {
                     wrong.push(format!(
                         "seed {} {}: {key} expected `{want}`, got `{}`",
                         entry["seed"],
                         entry["case"]["ops"],
-                        got.get(key).map_or("nothing", String::as_str)
+                        got.get(&key).map_or("nothing", String::as_str)
                     ));
                 }
             }
@@ -262,4 +288,29 @@ async fn an_answer_fed_by_a_pipe_that_meets_a_refused_chunk_ends_in_an_error() {
         };
         assert!(ended, "the {kind} answer did not end in an error");
     }
+}
+
+/// `pipeline()` of `node:stream` takes a web `WritableStream`, a `TransformStream`
+/// and a `ReadableStream`, and reports the failure of any of them.
+#[tokio::test]
+async fn pipeline_takes_web_streams_as_node_does() {
+    agrees(
+        "node-stream-pipeline",
+        &[
+            "pipeline-to-web-writable",
+            "pipeline-through-transform",
+            "pipeline-into-transform-writable",
+            "pipeline-web-to-web",
+            "pipeline-function-and-locked",
+            "pipeline-abort-idle-source",
+            "pipeline-arguments",
+        ],
+    )
+    .await;
+}
+
+/// A locked stream says to each way of using it what workerd says.
+#[tokio::test]
+async fn a_locked_stream_says_what_workerd_says() {
+    agrees("stream-states", &["locked-messages"]).await;
 }

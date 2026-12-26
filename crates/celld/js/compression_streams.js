@@ -42,8 +42,12 @@ function make(format, decompress) {
   let id;
   // The TransformStream's readable and writable sides both close over this
   // object, so it is collectable exactly when neither side is reachable.
+  // Set by cancel: a write that was accepted before it, and runs after, fails
+  // with the reason instead of pushing into a stream that was released.
+  let cancelled;
   const transformer = {
     transform(chunk, controller) {
+      if (cancelled !== undefined) throw cancelled.reason;
       try {
         const out = __zlib_stream_push(id, bytes(chunk));
         if (out.byteLength) controller.enqueue(out);
@@ -56,9 +60,15 @@ function make(format, decompress) {
       const out = __zlib_stream_end(id);
       if (out.byteLength) controller.enqueue(out);
     },
-    cancel() { __zlib_stream_drop(id); },
+    cancel(reason) {
+      cancelled = { reason };
+      __zlib_stream_drop(id);
+    },
   };
-  const ts = new TransformStream(transformer);
+  // The readable side holds one chunk, so a write is transformed before
+  // anyone reads: a pipe into the stream meets a refused chunk or a corrupt
+  // member without a reader, as it does on workerd.
+  const ts = new TransformStream(transformer, undefined, { highWaterMark: 1 });
   // Workerd's compression streams are internal streams: a
   // pending read() rejects with the cancel reason instead
   // of resolving {done: true}.

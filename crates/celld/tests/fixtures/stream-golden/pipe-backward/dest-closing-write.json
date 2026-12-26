@@ -1,0 +1,11 @@
+{
+  "log": [
+    "sink-close",
+    "cancel:This ReadableStream is closed."
+  ],
+  "outcome": {
+    "message": "This ReadableStream is closed.",
+    "name": "TypeError"
+  },
+  "sourceLocked": false
+}

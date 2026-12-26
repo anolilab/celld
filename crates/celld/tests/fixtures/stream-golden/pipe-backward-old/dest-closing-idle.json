@@ -1,0 +1,8 @@
+{
+  "log": [
+    "sink-close",
+    "cancel:This destination writable stream is closed."
+  ],
+  "outcome": "done",
+  "sourceLocked": false
+}

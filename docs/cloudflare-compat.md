@@ -114,6 +114,10 @@ A secret is a string binding like a `vars` entry; `celld dev` reads it from
 
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
+- `ctx.abort()` and `process.exit()` end the event that called them with an
+  error the script can catch, but the event is over whatever it does next; only
+  that object is reset, where workerd also resets the other objects of the
+  isolate. See [Limitations](limitations.md).
 - A script that runs past its CPU limit gets "Worker exceeded CPU limit of N ms",
   and, as in workerd, its isolate is reset: every Durable Object that shared it
   restarts with what it had committed, and the events running in it end with an
@@ -190,8 +194,31 @@ unavailable.
     `FixedLengthStream` writable ends closed: writes report a closed stream and
     `ready` resolves, and `cancel()` of the readable resolves too, as it does for
     a `CompressionStream` that was aborted.
+  - `pipeline()` of `node:stream` takes a web `WritableStream` or `TransformStream`
+    as the destination or in the middle, and a web `ReadableStream` as the
+    source, and a function stage may follow a `TransformStream`. A failure of the
+    source aborts the destination, a failing write ends the pipeline with its
+    error, a locked destination refuses it (and a web source is cancelled), and
+    a signal that aborts ends it even when the source has nothing to say, cancelling a
+    web source with the abort.
+  - A locked stream refuses `getReader()`, `getWriter()`, `cancel()`, `close()`,
+    `abort()` and a pipe with `This ReadableStream is currently locked to a
+    reader.` or `This WritableStream is currently locked to a writer.`
+  - A `CompressionStream` holds one chunk of output before anyone reads, so a pipe
+    into it meets a refused chunk without a reader, as on workerd.
   - `AbortSignal.abort()`, `AbortController.abort()` and `node:events` give an
     aborted operation the reason `The operation was aborted`.
+  - A write, a queued write and `ready` of a `TransformStream` whose readable is
+    cancelled fail with `TypeError: The readable side of this TransformStream is
+    no longer readable.`; `closed` and later writes keep the cancel reason (or
+    the failure of the transformer's `cancel`).
+  - With `pipe_to_backward_propagation` (on from compatibility date 2026-11-17),
+    a destination that fails, or that was closed or closing under the pipe, is
+    passed back to the source: the source is cancelled with the failure and the
+    pipe rejects with it, or with the failure of that cancel. Before the date
+    the source is still cancelled but the pipe resolves. A write that the
+    destination refuses, and a destination that had failed before the pipe
+    began, reject the pipe on both sides of the date.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
@@ -301,13 +328,40 @@ unavailable.
   `deriveBits()` and `deriveKey()` throw `InvalidAccessError` otherwise, before
   they do any work. `deriveKey()` needs `deriveKey` and `deriveBits()` needs
   `deriveBits`.
-- Importing an asymmetric key as a `jwk` checks the fields that say what the key
-  is for: `ext: false` with `extractable` true, a `use` that is not the
-  algorithm's (`enc` for RSA-OAEP, ECDH and X25519, `sig` for the others), and
-  `key_ops` that lack a usage asked for are each a `DataError`. A key that is not
+- Importing an asymmetric key as a `jwk` follows workerd's checks in its order,
+  with its messages: `ext: false` with `extractable` true; the curve or the hash
+  asked for; the usages; a key of many primes (`NotSupportedError`); `use` (`enc`
+  for RSA-OAEP, ECDH and X25519, `sig` for the others), then `key_ops` (no value
+  twice, consistent with `use`, every usage asked for present); then `kty`, the
+  curve and `alg`; then the numbers of the key. The numbers are read as workerd
+  reads them (the standard alphabet, white space and padding are taken). An EC
+  key takes the curve of the algorithm and not the `crv` of the key, as workerd
+  does. An exported key has workerd's fields in its order (`kty`, `key_ops`,
+  `alg`, `ext`, then the key's own), `alg` names the hash of an RSA key (`RS256`,
+  `PS256`, `RSA-OAEP-256`) and Ed25519 (`EdDSA`), the numbers of an RSA key are
+  in the fewest bytes, and `key_ops` is the key's usages. A key that is not
   extractable gives no extractable copy through `KeyObject.toCryptoKey()` (an
   `InvalidAccessError`), and `wrapKey()` checks the wrapping key before it
   exports the key it wraps.
+- An RSA key that is imported (`jwk`, `spki` or `pkcs8`) is held to workerd's
+  policy: a modulus of 256 to 16384 bits in whole bytes (a `spki` or `pkcs8`
+  document of under 512 bits is `Invalid SPKI input.`/`Invalid PKCS8 input.`), and
+  an exponent of 3, 17, 37 or 65537 (an `OperationError`; before the compatibility
+  date 2023-08-01, any of up to 32 bits). `modulusLength` is
+  reported in whole bytes. A key document over 32 KiB (a PEM text over 64 KiB),
+  and a number of an RSA JWK over 4 KiB, is refused with an error. A `spki` or `pkcs8` key of another kind than the
+  algorithm's is a `DataError` (`Input was not an RSA key.`), and so is an EC key
+  on another curve. celld is stricter than workerd in four cases: an RSA private
+  key whose numbers do not make a key (or that has no factors and an exponent
+  under 2^16, from which celld cannot find them), a public key with an even modulus, a key
+  of another kind imported as Ed25519 or X25519, and an RSA key of under 1024
+  bits made by `generateKey()` are refused, where workerd takes them and fails
+  at the first use.
+- `generateKey()` of an RSA key refuses a `modulusLength` that is not a multiple
+  of 64 (128 from 1024 bits) as workerd does, in its words. ECDH and X25519 derive
+  a key or bits of a length that is not a whole number of bytes: the secret is cut
+  to the bytes that hold it, the bits past the length are cleared, and a length
+  past the secret's is an `OperationError`.
 - The bytes of a key that cannot be exported are read and written by functions
   that a script cannot replace: a script that replaces `Array.from`,
   `JSON.stringify`, `slice` or an iterator does not see them while a key is
@@ -329,6 +383,24 @@ unavailable.
 `performance.timeOrigin` is `0`, and `performance.now()` matches `Date.now()`.
 Both clocks advance at an I/O boundary and stay fixed during JavaScript
 execution.
+
+User Timing follows workerd (the newer behaviour, from workerd 1.20261211.1):
+
+- `performance.mark()` and `measure()` record `PerformanceMark` and
+  `PerformanceMeasure` entries, listed by `getEntries()`, `getEntriesByName()`
+  and `getEntriesByType()`. A `detail` is stored as a structured clone and reads
+  back as `null` when absent; a value that cannot be cloned throws a
+  `DataCloneError` before anything is recorded. A negative time, a mark that does
+  not exist, a `PerformanceTiming` name such as `navigationStart`, and options
+  that name start, end and duration together throw as workerd's errors do.
+  `measure()` starts at the first mark of a name, not the latest.
+- An isolate keeps at most 10,000 entries; see [Limitations](limitations.md#isolate-memory).
+- `clearMarks(name)` and `clearMeasures(name)` remove the entries with that name
+  of either type; without a name they remove only marks, or only measures.
+- A `PerformanceObserver` never runs its callback inside a request and buffers
+  nothing: `observe()` and `disconnect()` do nothing and `takeRecords()` returns
+  an empty array. `PerformanceObserver.supportedEntryTypes` is `["mark",
+  "measure"]`, a fresh array on every read.
 
 ### [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)
 
@@ -570,9 +642,13 @@ that a Worker may test.
 | `disable_nodejs_vm_module` | **Not applicable** |  | Turns off `enable_nodejs_vm_module`; the stubs stay. |
 | `fetch_redirect_error` | **Honoured** | 2026-12-22 | A request accepts `redirect: "error"`, and a `fetch()` under it rejects with a `TypeError` when the answer is a redirect, with or without a `Location`. Without the flag the mode is refused. |
 | `no_fetch_redirect_error` | **Honoured** |  | Turns off `fetch_redirect_error`. |
+| `strict_crypto_checks` | **Honoured** | 2023-08-01 | An imported RSA key must have an exponent of 3, 17, 37 or 65537. Without the flag any exponent up to 32 bits is taken. |
+| `no_strict_crypto_checks` | **Honoured** |  | Turns off `strict_crypto_checks`. |
 | `fetch_invalid_response_type_error` | **Honoured** |  | A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`. A connection that could not be made (the name did not resolve, the TLS handshake failed) rejects with `Network connection failed: <reason>` in the same way. |
 | `cache_option_enabled` | **Honoured** | 2024-11-11 | A request accepts `cache: "no-store"`, a no-op because celld has no outbound HTTP cache. Any other mode throws. |
 | `cache_option_disabled` | **Honoured** |  | Turns off `cache_option_enabled`. |
+| `pipe_to_backward_propagation` | **Honoured** | 2026-11-17 | A `pipeTo()` or `pipeThrough()` whose destination fails passes the failure back to the source, then rejects with it. Before, the pipe still cancels the source but resolves. |
+| `no_pipe_to_backward_propagation` | **Honoured** |  | Turns off `pipe_to_backward_propagation`. |
 | `no_nodejs_compat_v2` | **Unsupported** |  | celld has no polyfill-based `nodejs_compat` to fall back to. |
 | `streaming_tail_worker` | **Unsupported** |  | The `tailStream` handler is unavailable. The `tail` handler works. |
 | `python_workers_314` | **Unsupported** | 2026-09-08, with `python_workers` | celld runs Pyodide 0.28 (Python 3.13). |
@@ -581,7 +657,7 @@ that a Worker may test.
 | `no_python_workers_20260610` | **Honoured** |  | Turns off `python_workers_20260610`, which celld does not run. |
 | `python_workers_development` | **Unsupported** |  | celld runs Pyodide 0.28 (Python 3.13). |
 
-263 more workerd flags are not classified yet; each warns like an unknown flag.
+259 more workerd flags are not classified yet; each warns like an unknown flag.
 <!-- compat-flags:end -->
 
 ## Wrangler configuration

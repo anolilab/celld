@@ -770,6 +770,51 @@ pub async fn current_cron_cell(bucket: &Bucket) -> anyhow::Result<Option<String>
         .then(|| celld_logic::cron::reserved_cell(&manifest.script_name)))
 }
 
+/// The reserved cron cells that are not `own` and still have an alarm, with the
+/// number of LIST calls that took.
+///
+/// The cells that the bucket holds come first, in one call for any fleet that
+/// has few of them. A fleet in which no script but the node's own ever had a
+/// schedule has nothing to sweep and reads no wake entry. Only when another cell
+/// is listed are the wake entries walked, since the entries are keyed by the
+/// minute and not by the cell: a cell that names no entry has no alarm.
+pub async fn cron_cells_to_sweep(
+    bucket: &Bucket,
+    own: &str,
+) -> anyhow::Result<(Vec<String>, usize)> {
+    const PAGE_SIZE: usize = 256;
+    let prefix = format!("cells/{}:", celld_logic::cron::RESERVED_CLASS);
+    let mut others = Vec::new();
+    let mut token = None;
+    let mut lists = 0;
+    loop {
+        let page = bucket
+            .common_prefixes_page(&prefix, None, token, PAGE_SIZE)
+            .await
+            .context("list the reserved cron cells")?;
+        lists += 1;
+        others.extend(
+            crate::cell_cli::cell_scopes_from_prefixes(
+                page.prefixes,
+                Some(celld_logic::cron::RESERVED_CLASS),
+                None,
+            )
+            .filter(|cell| cell != own),
+        );
+        match page.page_token {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    if others.is_empty() {
+        return Ok((others, lists));
+    }
+    let (armed, walked) =
+        crate::wake::cells_with_entries(bucket, celld_logic::cron::RESERVED_CLASS).await?;
+    others.retain(|cell| armed.contains(cell));
+    Ok((others, lists + walked))
+}
+
 /// Load a service-binding target. The fleet pointer's component map names
 /// its deployment when it lists the script; otherwise the script's own
 /// pointer does, which is how every deployment resolved before the map.

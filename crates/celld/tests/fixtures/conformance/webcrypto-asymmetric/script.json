@@ -1,0 +1,40 @@
+{
+  "description": "Web Crypto asymmetric keys: the fields of an exported JSON Web Key, the order of the checks of an import, the policy for the modulus and exponent of an RSA key, and ECDH and X25519 into an HMAC key.",
+  "requests": [
+    {
+      "name": "jwk-export",
+      "method": "GET",
+      "path": "/jwk-export"
+    },
+    {
+      "name": "jwk-faults",
+      "method": "GET",
+      "path": "/jwk-faults"
+    },
+    {
+      "name": "jwk-stricter",
+      "method": "GET",
+      "path": "/jwk-stricter"
+    },
+    {
+      "name": "jwk-order",
+      "method": "GET",
+      "path": "/jwk-order"
+    },
+    {
+      "name": "rsa-policy",
+      "method": "GET",
+      "path": "/rsa-policy"
+    },
+    {
+      "name": "derive-hmac",
+      "method": "GET",
+      "path": "/derive-hmac"
+    },
+    {
+      "name": "stricter-keys",
+      "method": "GET",
+      "path": "/stricter-keys"
+    }
+  ]
+}

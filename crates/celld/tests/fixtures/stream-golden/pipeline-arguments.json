@@ -1,0 +1,10 @@
+{
+  "none": {
+    "err": "TypeError[ERR_MISSING_ARGS]: The \"streams\" argument must be specified",
+    "log": []
+  },
+  "single": {
+    "err": "TypeError[ERR_MISSING_ARGS]: The \"streams\" argument must be specified",
+    "log": []
+  }
+}

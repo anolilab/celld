@@ -1089,7 +1089,112 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
-    bucket.put(&key, output.stdout).await
+    UploadInterrupts::begin();
+    let uploaded = bucket
+        .put_multipart_bytes(&key, &output.stdout, UploadInterrupts::received())
+        .await;
+    // A signal that came while the store completed the upload stops the deploy
+    // here: nothing of the version is selected yet. The phase ends before the
+    // look, so a signal is either seen here or ends the command itself.
+    UploadInterrupts::enter(Phase::Idle);
+    if uploaded.is_ok() && *INTERRUPTED.0.borrow() {
+        bail!("the deploy was interrupted");
+    }
+    uploaded
+}
+
+/// Where a deploy is when a signal comes, and whether one came during an upload.
+static INTERRUPTED: std::sync::LazyLock<(
+    tokio::sync::watch::Sender<bool>,
+    std::sync::atomic::AtomicU8,
+)> = std::sync::LazyLock::new(|| (tokio::sync::watch::channel(false).0, Phase::Idle.into()));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Phase {
+    /// Nothing is selected and no upload is going: a signal ends the command.
+    Idle,
+    /// An image goes up: the first signal aborts the upload.
+    Uploading,
+    /// The pointers are being written: a signal ends the command in the middle.
+    Publishing,
+    /// The pointers name the version.
+    Published,
+}
+
+impl From<Phase> for std::sync::atomic::AtomicU8 {
+    fn from(phase: Phase) -> Self {
+        Self::new(phase as u8)
+    }
+}
+
+/// What Ctrl-C, and the TERM that a process manager sends, do from the first
+/// image upload on. A process that exits in the middle of a multipart upload
+/// leaves its parts in the bucket, where nothing lists or deletes them, so the
+/// first signal during an upload aborts it. Once the process listens for a
+/// signal, the signal no longer ends it by itself, so every other one, the
+/// second during an upload included, ends the process here, with a status that
+/// is not 0 and a line that says what state the fleet is in.
+struct UploadInterrupts;
+
+impl UploadInterrupts {
+    /// The only phase that starts to listen: a command that uploads no image
+    /// keeps the default action of a signal, and `celld dev`, which writes its
+    /// deployments through the same code, keeps its own shutdown.
+    fn begin() {
+        use std::sync::atomic::Ordering;
+        use tokio::signal::unix::{signal, SignalKind};
+        static LISTENER: std::sync::Once = std::sync::Once::new();
+        LISTENER.call_once(|| {
+            for (kind, code) in [
+                (SignalKind::interrupt(), 130),
+                (SignalKind::terminate(), 143),
+            ] {
+                let Ok(mut signals) = signal(kind) else {
+                    continue;
+                };
+                crate::asyncrt::spawn(async move {
+                    while signals.recv().await.is_some() {
+                        let first = !INTERRUPTED.0.send_replace(true);
+                        let now = INTERRUPTED.1.load(Ordering::SeqCst);
+                        if first && now == Phase::Uploading as u8 {
+                            continue;
+                        }
+                        eprintln!("{}", interruption_note(now));
+                        std::process::exit(code);
+                    }
+                })
+                .detach();
+            }
+        });
+        Self::enter(Phase::Uploading);
+    }
+
+    fn enter(phase: Phase) {
+        INTERRUPTED
+            .1
+            .store(phase as u8, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn received() {
+        let mut interrupted = INTERRUPTED.0.subscribe();
+        if interrupted.wait_for(|received| *received).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// What a deploy tells of the fleet when a signal ends it in `phase`.
+fn interruption_note(phase: u8) -> &'static str {
+    if phase == Phase::Publishing as u8 {
+        "interrupted while the deployment was being published: the fleet pointer may or may \
+         not name the new version; deploy again to settle it"
+    } else if phase == Phase::Published as u8 {
+        "interrupted after the deployment was published: the fleet pointer names the new version"
+    } else {
+        "interrupted before the deployment was published: nothing is selected and the fleet \
+         keeps serving what it served"
+    }
 }
 
 /// What a deploy selects once the version is uploaded.
@@ -1287,6 +1392,7 @@ pub async fn write(
     // the prefix is complete, so a node can never resolve a consumer to a
     // half-uploaded deployment. The named and fleet pointers can move later
     // without tearing this queue-to-consumer relationship.
+    UploadInterrupts::enter(Phase::Publishing);
     publish_queue_attachments(bucket, &built.manifest, &built.prefix, queue_attachments).await?;
 
     // The named pointer resolves service-binding components; the fleet-wide
@@ -1302,6 +1408,7 @@ pub async fn write(
     )
     .await?;
     write_fleet_pointer(bucket, current.map(|(_, token)| token), &pointer).await?;
+    UploadInterrupts::enter(Phase::Published);
     Ok(manifest)
 }
 
@@ -2259,7 +2366,12 @@ fn read_project(
     // any `d1_databases`: the harness registers its own `__D1Database` class
     // in every isolate, so a durable_objects binding naming it would silently
     // resolve to the D1 database cell instead of the user's class.
-    if let Some(class) = do_classes.iter().find(|class| is_reserved_class(class)) {
+    // The class of the cron cells is not in that predicate, but a class can be
+    // exported under any string, and its objects would be taken for schedules.
+    if let Some(class) = do_classes
+        .iter()
+        .find(|class| is_reserved_class(class) || *class == celld_logic::cron::RESERVED_CLASS)
+    {
         bail!("`{class}` is a runtime class; rename the Durable Object class");
     }
     for database in d1_databases {
@@ -4221,6 +4333,23 @@ fn strip_jsonc(source: &str) -> String {
 }
 
 #[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_says_what_state_the_fleet_is_in_by_the_phase_it_came_in() {
+        let before = interruption_note(Phase::Idle as u8);
+        assert_eq!(before, interruption_note(Phase::Uploading as u8));
+        assert!(before.contains("nothing is selected"), "{before}");
+        let during = interruption_note(Phase::Publishing as u8);
+        assert!(during.contains("may or may not"), "{during}");
+        let after = interruption_note(Phase::Published as u8);
+        assert!(after.contains("names the new version"), "{after}");
+        assert!(!after.contains("nothing is selected"), "{after}");
+    }
+}
+
+#[cfg(test)]
 mod image_tag_tests {
     use super::*;
     use std::cell::RefCell;
@@ -4959,6 +5088,19 @@ mod durable_object_binding_tests {
             error.contains("OBJ") && error.contains("\"other\"") && error.contains("script_name"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_class_named_like_the_cron_cells_is_refused() {
+        let config = base(
+            r#""durable_objects": { "bindings": [{ "name": "OBJ", "class_name": ".cron" }] },
+               "migrations": [{ "tag": "v1", "new_sqlite_classes": [".cron"] }]"#,
+        );
+        let error = read(&config)
+            .err()
+            .expect("the class of the cron cells is refused")
+            .to_string();
+        assert!(error.contains("`.cron` is a runtime class"), "{error}");
     }
 
     #[test]

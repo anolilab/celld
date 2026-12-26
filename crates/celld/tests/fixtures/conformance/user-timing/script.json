@@ -1,0 +1,45 @@
+{
+  "description": "performance.mark, measure and the entry list, and what a PerformanceObserver does.",
+  "requests": [
+    {
+      "name": "surface",
+      "method": "GET",
+      "path": "/surface"
+    },
+    {
+      "name": "entries",
+      "method": "GET",
+      "path": "/entries"
+    },
+    {
+      "name": "clear",
+      "method": "GET",
+      "path": "/clear"
+    },
+    {
+      "name": "observer",
+      "method": "GET",
+      "path": "/observer"
+    },
+    {
+      "name": "observer-order",
+      "method": "GET",
+      "path": "/observer-order"
+    },
+    {
+      "name": "mark",
+      "method": "GET",
+      "path": "/mark"
+    },
+    {
+      "name": "measure",
+      "method": "GET",
+      "path": "/measure"
+    },
+    {
+      "name": "supported-entry-types",
+      "method": "GET",
+      "path": "/supported-entry-types"
+    }
+  ]
+}
