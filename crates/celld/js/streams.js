@@ -174,7 +174,9 @@ class ReadableStreamDefaultController {
       this.#stream._resolveRead();
   }
   error(e) {
-    if (this.#errored) return;
+    // A stream that already closed, or was cancelled, is not errored after
+    // the fact.
+    if (this.#errored || this.#stream._closed) return;
     this.#errored = true;
     this.#stream._error = e;
     this.#stream._errored = true;

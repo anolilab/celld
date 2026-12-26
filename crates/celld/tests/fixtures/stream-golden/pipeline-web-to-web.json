@@ -1,0 +1,23 @@
+{
+  "readableThroughToWritable": {
+    "log": [
+      "w:q",
+      "close"
+    ],
+    "ok": "undef"
+  },
+  "readableToNode": {
+    "log": [
+      "nw:bytes(1)",
+      "nfinal"
+    ],
+    "ok": "undef"
+  },
+  "readableToWritable": {
+    "log": [
+      "w:q",
+      "close"
+    ],
+    "ok": "undef"
+  }
+}

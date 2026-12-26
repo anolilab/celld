@@ -1,0 +1,50 @@
+{
+  "bytes": {
+    "log": [
+      "w:bytes(2)",
+      "close"
+    ],
+    "ok": "undef"
+  },
+  "cb": {
+    "log": [
+      "w:a",
+      "w:b",
+      "close"
+    ],
+    "ok": "undef"
+  },
+  "empty": {
+    "log": [
+      "close"
+    ],
+    "ok": "undef"
+  },
+  "objectMode": {
+    "log": [
+      "w:{\"a\":1}",
+      "close"
+    ],
+    "ok": "undef"
+  },
+  "promise": {
+    "log": [
+      "w:a",
+      "w:b",
+      "close"
+    ],
+    "ok": "undef"
+  },
+  "sinkThrows": {
+    "err": "Error: sink-threw",
+    "log": [
+      "w:a"
+    ]
+  },
+  "sourceFails": {
+    "err": "Error: src-broke",
+    "log": [
+      "abort:Error: src-broke"
+    ]
+  }
+}

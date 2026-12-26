@@ -1,0 +1,10 @@
+{
+  "description": "node:stream pipeline() takes a web WritableStream, a TransformStream and a ReadableStream, and reports a failure of any of them.",
+  "requests": [
+    { "name": "pipeline-to-web-writable", "method": "GET", "path": "/to-web-writable" },
+    { "name": "pipeline-through-transform", "method": "GET", "path": "/through-transform" },
+    { "name": "pipeline-into-transform-writable", "method": "GET", "path": "/transform-writable-only" },
+    { "name": "pipeline-web-to-web", "method": "GET", "path": "/web-to-web" },
+    { "name": "pipeline-arguments", "method": "GET", "path": "/arguments" }
+  ]
+}

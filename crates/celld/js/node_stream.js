@@ -642,6 +642,23 @@ var require_utils = __commonJS({
           typeof obj.write === "function" && typeof obj.on === "function" ||
           typeof obj.pipe === "function" && typeof obj.on === "function");
     }
+    function isReadableStream(obj) {
+      return !!(obj && typeof obj.pipeThrough === "function" &&
+        typeof obj.getReader === "function" &&
+        typeof obj.cancel === "function");
+    }
+    function isWritableStream(obj) {
+      return !!(obj && typeof obj.getWriter === "function" &&
+        typeof obj.abort === "function");
+    }
+    function isTransformStream(obj) {
+      return !!(obj && typeof obj.readable === "object" &&
+        typeof obj.writable === "object");
+    }
+    function isWebStream(obj) {
+      return isReadableStream(obj) || isWritableStream(obj) ||
+        isTransformStream(obj);
+    }
     function isIterable(obj, isAsync) {
       if (obj == null) {
         return false;
@@ -956,6 +973,10 @@ var require_utils = __commonJS({
       isDuplexNodeStream,
       isFinished,
       isIterable,
+      isReadableStream,
+      isTransformStream,
+      isWebStream,
+      isWritableStream,
       isReadableNodeStream,
       isReadableEnded,
       isReadableFinished,
@@ -4798,8 +4819,15 @@ var require_pipeline = __commonJS({
     var destroyImpl = require_destroy();
     var Duplex = require_duplex();
     var { validateFunction, validateAbortSignal } = require_validators();
-    var { isIterable, isReadable, isReadableNodeStream, isNodeStream } =
-      require_utils();
+    var {
+      isIterable,
+      isReadable,
+      isReadableNodeStream,
+      isNodeStream,
+      isReadableStream,
+      isTransformStream,
+      isWebStream,
+    } = require_utils();
     var PassThrough;
     var Readable;
     function destroyer(stream, reading, writing) {
@@ -4912,6 +4940,32 @@ var require_pipeline = __commonJS({
         writable.off("drain", resume);
       }
     }
+    async function pumpToWeb(readable, writable, finish, { end }) {
+      if (isTransformStream(writable)) {
+        writable = writable.writable;
+      }
+      // A write waits for the writer to be ready, as the Streams standard
+      // advises, so the source is not read faster than the destination takes.
+      const writer = writable.getWriter();
+      try {
+        for await (const chunk of readable) {
+          await writer.ready;
+          writer.write(chunk).catch(() => {});
+        }
+        await writer.ready;
+        if (end) {
+          await writer.close();
+        }
+        finish();
+      } catch (err) {
+        try {
+          await writer.abort(err);
+          finish(err);
+        } catch (err2) {
+          finish(err2);
+        }
+      }
+    }
     function pipeline(...streams) {
       return pipelineImpl(streams, once(popCallback(streams)));
     }
@@ -5007,7 +5061,10 @@ var require_pipeline = __commonJS({
                 ret,
               );
             }
-          } else if (isIterable(stream) || isReadableNodeStream(stream)) {
+          } else if (
+            isIterable(stream) || isReadableNodeStream(stream) ||
+            isTransformStream(stream)
+          ) {
             ret = stream;
           } else {
             ret = Duplex.from(stream);
@@ -5083,6 +5140,12 @@ var require_pipeline = __commonJS({
             if (isReadable(stream) && isLastStream) {
               lastStreamCleanup.push(cleanup);
             }
+          } else if (isTransformStream(ret) || isReadableStream(ret)) {
+            const toRead = isTransformStream(ret) ? ret.readable : ret;
+            finishCount++;
+            pump(toRead, stream, finish, {
+              end,
+            });
           } else if (isIterable(ret)) {
             finishCount++;
             pump(ret, stream, finish, {
@@ -5093,6 +5156,34 @@ var require_pipeline = __commonJS({
               "Readable",
               "Iterable",
               "AsyncIterable",
+              "ReadableStream",
+              "TransformStream",
+            ], ret);
+          }
+          ret = stream;
+        } else if (isWebStream(stream)) {
+          if (isReadableNodeStream(ret)) {
+            finishCount++;
+            pumpToWeb(makeAsyncIterable(ret), stream, finish, {
+              end,
+            });
+          } else if (isReadableStream(ret) || isIterable(ret)) {
+            finishCount++;
+            pumpToWeb(ret, stream, finish, {
+              end,
+            });
+          } else if (isTransformStream(ret)) {
+            finishCount++;
+            pumpToWeb(ret.readable, stream, finish, {
+              end,
+            });
+          } else {
+            throw new ERR_INVALID_ARG_TYPE("val", [
+              "Readable",
+              "Iterable",
+              "AsyncIterable",
+              "ReadableStream",
+              "TransformStream",
             ], ret);
           }
           ret = stream;
@@ -5306,7 +5397,7 @@ var require_promises = __commonJS({
   "lib/stream/promises.js"(exports, module) {
     "use strict";
     var { ArrayPrototypePop, Promise: Promise2 } = require_primordials();
-    var { isIterable, isNodeStream } = require_utils();
+    var { isIterable, isNodeStream, isWebStream } = require_utils();
     var { pipelineImpl: pl } = require_pipeline();
     var { finished } = require_end_of_stream();
     function pipeline(...streams) {
@@ -5316,7 +5407,7 @@ var require_promises = __commonJS({
         const lastArg = streams[streams.length - 1];
         if (
           lastArg && typeof lastArg === "object" && !isNodeStream(lastArg) &&
-          !isIterable(lastArg)
+          !isIterable(lastArg) && !isWebStream(lastArg)
         ) {
           const options = ArrayPrototypePop(streams);
           signal = options.signal;
