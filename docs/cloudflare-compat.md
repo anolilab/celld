@@ -190,6 +190,18 @@ unavailable.
     `FixedLengthStream` writable ends closed: writes report a closed stream and
     `ready` resolves, and `cancel()` of the readable resolves too, as it does for
     a `CompressionStream` that was aborted.
+  - `pipeline()` of `node:stream` takes a web `WritableStream` or `TransformStream`
+    as the destination or in the middle, and a web `ReadableStream` as the
+    source, and a function stage may follow a `TransformStream`. A failure of the
+    source aborts the destination, a failing write ends the pipeline with its
+    error, a locked destination refuses it (and a web source is cancelled), and
+    a signal that aborts ends it even when the source has nothing to say, cancelling a
+    web source with the abort.
+  - A locked stream refuses `getReader()`, `getWriter()`, `cancel()`, `close()`,
+    `abort()` and a pipe with `This ReadableStream is currently locked to a
+    reader.` or `This WritableStream is currently locked to a writer.`
+  - A `CompressionStream` holds one chunk of output before anyone reads, so a pipe
+    into it meets a refused chunk without a reader, as on workerd.
   - `AbortSignal.abort()`, `AbortController.abort()` and `node:events` give an
     aborted operation the reason `The operation was aborted`.
   - A write, a queued write and `ready` of a `TransformStream` whose readable is

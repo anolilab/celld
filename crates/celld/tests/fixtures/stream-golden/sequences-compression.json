@@ -1,0 +1,436 @@
+[
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "tick",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 3
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "size",
+    "macro",
+    "write",
+    "abort",
+    "cancel",
+    "flip",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c3>": "ok"
+  },
+  "seed": 514
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "gate",
+    "bad",
+    "tick",
+    "size",
+    "write",
+    "bad"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c5>": "ok"
+  },
+  "seed": 633
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "flip",
+    "write",
+    "abort",
+    "cancel",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 685
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "closedp",
+    "ready",
+    "read",
+    "macro",
+    "cancel",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "8:write<c7>": "rej Error: C6"
+  },
+  "seed": 691
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "bad",
+    "gate"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c1>": "ok"
+  },
+  "seed": 764
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "macro",
+    "write",
+    "gate",
+    "read",
+    "abort",
+    "read",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 796
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "ready",
+    "write",
+    "macro",
+    "macro",
+    "cancel",
+    "flip",
+    "read"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c2>": "ok"
+  },
+  "seed": 883
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "size",
+    "write",
+    "flip",
+    "abort",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 887
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "bad",
+    "write",
+    "bad"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c2>": "ok"
+  },
+  "seed": 1030
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "closedp",
+    "bad",
+    "macro"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c1>": "ok"
+  },
+  "seed": 1071
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "macro",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 1075
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "flip"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c1>": "ok"
+  },
+  "seed": 1127
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "bad",
+    "write",
+    "gate",
+    "closedp",
+    "closedp"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c2>": "ok"
+  },
+  "seed": 1135
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "flip",
+    "write",
+    "read",
+    "cancel",
+    "read",
+    "flip",
+    "bad"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 1238
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "ready",
+    "ready",
+    "macro",
+    "write",
+    "flip"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:write<c4>": "ok"
+  },
+  "seed": 1249
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "bad",
+    "size",
+    "write",
+    "write",
+    "ready"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c3>": "ok",
+   "5:write<c4>": "ok",
+   "6:ready": "ok"
+  },
+  "seed": 1259
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c1>": "ok",
+   "4:write<c2>": "ok"
+  },
+  "seed": 1290
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "read",
+    "flip",
+    "cancel",
+    "read",
+    "write",
+    "read"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "6:write<c5>": "rej Error: C3",
+   "7:read": "ok done undef"
+  },
+  "seed": 1504
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "flip",
+    "write",
+    "size",
+    "write",
+    "tick"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c1>": "ok",
+   "4:write<c3>": "ok",
+   "5:write<c5>": "ok"
+  },
+  "seed": 1576
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "size",
+    "tick",
+    "bad",
+    "bad",
+    "bad",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "6:write<c6>": "ok"
+  },
+  "seed": 1577
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "write",
+    "close",
+    "macro",
+    "cancel",
+    "bad",
+    "flip"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "0:closed": "ok",
+   "3:write<c1>": "ok",
+   "4:close": "ok",
+   "6:bad": "rej TypeError: This WritableStream has been closed."
+  },
+  "seed": 1661
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "flip",
+    "ready",
+    "write",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c3>": "ok"
+  },
+  "seed": 1682
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "bad",
+    "write",
+    "flip",
+    "write",
+    "abort",
+    "flip",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:write<c2>": "ok",
+   "5:write<c4>": "ok"
+  },
+  "seed": 1746
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "tick",
+    "write",
+    "tick",
+    "macro",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "3:write<c2>": "ok"
+  },
+  "seed": 1753
+ }
+]

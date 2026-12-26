@@ -24,6 +24,7 @@ const make = async (kind) => {
 
 const build = async (kind) => {
   if (kind === "gzip") return { stream: new CompressionStream("gzip") };
+  if (kind === "gunzip") return { stream: new DecompressionStream("gzip") };
   if (kind === "identity") return { stream: new IdentityTransformStream() };
   return { stream: new FixedLengthStream(Number(kind.slice("fixed".length)) || 4) };
 };
@@ -88,20 +89,21 @@ const routes = {
     const { readable, writable } = (await build(kind)).stream;
     const out = [];
     let read = "pending";
-    (async () => {
+    // Nobody reads the readable when `reader=none`: the pipe still ends.
+    if (url.searchParams.get("reader") !== "none") (async () => {
       const reader = readable.getReader();
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) { read = "done"; return; }
-          out.push(kind === "gzip" ? "chunk" : value.byteLength);
+          out.push(kind === "gzip" || kind === "gunzip" ? "chunk" : value.byteLength);
         }
       } catch (error) { read = info(error); }
     })();
     const result = await source.pipeTo(writable).then(() => "ok", info);
     await new Promise((resolve) => setTimeout(resolve, 5));
     await new Promise((resolve) => setTimeout(resolve, 5));
-    return report({ result, read, out: kind === "gzip" ? out.length > 0 : out, log });
+    return report({ result, read, out: kind === "gzip" || kind === "gunzip" ? out.length > 0 : out, log });
   },
 
   // A write and a cancel of the readable in the same turn, on a plain

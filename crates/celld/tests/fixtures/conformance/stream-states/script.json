@@ -9,6 +9,7 @@
     { "name": "readable-cancel-states", "method": "GET", "path": "/readable-cancel-states" },
     { "name": "cancel-then-close", "method": "GET", "path": "/cancel-then-close" },
     { "name": "cancel-errored-kinds", "method": "GET", "path": "/cancel-errored-kinds" },
+    { "name": "locked-messages", "method": "GET", "path": "/locked-messages" },
     { "name": "default-abort-text", "method": "GET", "path": "/default-abort-text" },
     { "name": "abort-order-builtin", "method": "GET", "path": "/abort-order-builtin" },
     { "name": "disturbed-body", "method": "GET", "path": "/disturbed-body" },
