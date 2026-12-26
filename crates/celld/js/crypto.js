@@ -242,6 +242,17 @@
     return value;
   }
 
+  // A key is never written out: a copy would be a second handle to the same
+  // material, and storage would keep an empty object in its place. The mark is
+  // on the key itself, not on its prototype, so a key whose prototype was taken
+  // away is still refused and an object that only has a key's prototype is
+  // plain data. `structuredClone` refuses a key in the same words.
+  const _KEY_NOT_CLONED =
+    'Could not serialize object of type "CryptoKey". This type does not support serialization.';
+  const _refuseKeyClone = function () {
+    throw new DOMException(_KEY_NOT_CLONED, "DataCloneError");
+  };
+
   // A function, not a class: `CryptoKey.call()` is an "Illegal constructor"
   // here as on workerd, where a class would say it cannot be invoked without
   // `new`, and the constructor takes no arguments a script can see.
@@ -258,6 +269,8 @@
       material,
     };
     _APPLY(_KEY_SLOTS_SET, _KEY_SLOTS, [this, slots]);
+    __host_type(this, _KEY_NOT_CLONED, true);
+    __clone_host(this, _refuseKeyClone);
     Object.defineProperties(this, {
       type: { value: slots.type, enumerable: true },
       algorithm: { value: _copyKeyAlgorithm(slots.algorithm), enumerable: true },
