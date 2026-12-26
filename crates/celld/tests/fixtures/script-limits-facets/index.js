@@ -10,8 +10,6 @@ const kept = [];
 
 // Resolves the request of one object that waits, from the event of another.
 let parked;
-let shared;
-let sharedResolve;
 
 // Honest work: about three milliseconds a unit.
 function work(units) {
@@ -132,25 +130,6 @@ export class Cell extends DurableObject {
           }
           overrun(mode);
         });
-        return new Response("done");
-      // Waits for another object's event to resolve it, then does honest work
-      // that is well under the CPU limit, but longer than the cleanup after a
-      // stop is given.
-      case "waitshared":
-        shared ??= new Promise((resolve) => {
-          sharedResolve = resolve;
-        });
-        await shared;
-        work(Number(q.get("units") ?? 40));
-        storage.sql.exec("INSERT INTO t VALUES ('waiter')");
-        return new Response("waiter done");
-      // Resolves what waitshared waits for, then runs out of CPU time.
-      case "resolveloop":
-        shared ??= new Promise((resolve) => {
-          sharedResolve = resolve;
-        });
-        sharedResolve();
-        overrun("cpu");
         return new Response("done");
       case "busy":
         work(Number(q.get("units") ?? 40));

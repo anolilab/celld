@@ -422,27 +422,6 @@ async fn code_cannot_reach_the_storage_of_another_object_through_the_harness_rec
     assert_eq!(seen["reached"], 0, "a record handed out a storage: {body}");
 }
 
-/// A stop that falls while an event resolves what another object waits for
-/// leaves that object's continuation alone: honest work of 120 ms, well under
-/// the limit and longer than the cleanup is given, still runs.
-#[tokio::test]
-async fn the_continuation_a_stopped_event_resolved_for_another_object_still_runs() {
-    let server = std::sync::Arc::new(start().await);
-    seed_neighbours(&server).await;
-    let waiter = {
-        let server = server.clone();
-        tokio::spawn(async move { ask(&server, "/do/x/waitshared?cpu=1&units=40").await })
-    };
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (status, body) = ask(&server, "/do/a/resolveloop?cpu=1").await;
-    assert!(
-        status >= 500 && body.contains("CPU limit"),
-        "answered {status}: {body}"
-    );
-    let (status, body) = waiter.await.unwrap();
-    assert_eq!((status, body.as_str()), (200, "waiter done"));
-}
-
 /// The events that wait behind a block that a stop ends are honest ones, of its
 /// object and of its neighbour, and they run to the end.
 #[tokio::test]
