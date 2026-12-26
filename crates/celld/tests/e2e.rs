@@ -62,6 +62,7 @@ mod e2e {
     pub mod operator_token;
     pub mod ownership;
     pub mod queue_entries;
+    pub mod r2_upload_ids;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod reserved_keys;

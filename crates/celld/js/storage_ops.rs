@@ -518,13 +518,14 @@ pub(super) fn op_sql_cursor_start(
             };
             let cursor_id = v8::Number::new(scope, cursor as f64).into();
             set(scope, "cursorId", cursor_id);
-            let names = v8::Array::new(scope, columns.len() as i32);
-            for (index, name) in columns.iter().enumerate() {
+            let mut column_names = Vec::with_capacity(columns.len());
+            for name in columns.iter() {
                 let Some(name) = string_or_throw(scope, name) else {
                     return;
                 };
-                names.set_index(scope, index as u32, name.into());
+                column_names.push(name.into());
             }
+            let names = v8::Array::new_with_elements(scope, &column_names);
             set(scope, "columns", names.into());
             set(scope, "row", first);
             let written = v8::Number::new(scope, rows_written as f64).into();
@@ -614,19 +615,19 @@ impl std::fmt::Display for RowRefusal {
 /// One SQL result row as a `v8::Array` of column values.
 ///
 /// A column whose bytes the isolate's budget refuses stops the conversion at
-/// that column: no further `set_index` runs, because a refused store is not a
-/// scheduled exception and the rest of the row is simply not built. The caller
+/// that column: the rest of the row is simply not built. The caller
 /// gets the refusal and must not present a partial row.
 fn sql_row_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     row: Vec<storage::SqlValue>,
 ) -> Result<v8::Local<'s, v8::Array>, RowRefusal> {
-    let array = v8::Array::new(scope, row.len() as i32);
-    for (index, value) in row.into_iter().enumerate() {
-        let value = sql_value_to_v8(scope, value)?;
-        array.set_index(scope, index as u32, value);
+    let mut values = Vec::with_capacity(row.len());
+    for value in row {
+        values.push(sql_value_to_v8(scope, value)?);
     }
-    Ok(array)
+    // With its elements, not filled by index: an index store would run a
+    // setter that a script put on `Array.prototype` and hand it the value.
+    Ok(v8::Array::new_with_elements(scope, &values))
 }
 
 /// One SQL column value as a V8 value, matching what `JSON.parse` plus the
@@ -707,6 +708,9 @@ pub(super) fn op_sql_cursor_close(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !scoping::own_cursor(scope, storage::sql_cursor_scope(cursor)) {
+        return;
+    }
     storage::sql_cursor_close(cursor);
 }
 pub(super) fn op_sql_database_size(
@@ -921,12 +925,10 @@ pub(super) fn op_storage_sync_list_next(
                 );
                 return;
             };
-            let pair = v8::Array::new(scope, 2);
             let Some(key) = string_or_throw(scope, &key) else {
                 return;
             };
-            pair.set_index(scope, 0, key.into());
-            pair.set_index(scope, 1, decoded);
+            let pair = v8::Array::new_with_elements(scope, &[key.into(), decoded]);
             rv.set(pair.into());
         }
         Ok(None) => rv.set(v8::null(scope).into()),

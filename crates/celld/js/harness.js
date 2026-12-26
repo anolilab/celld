@@ -31,6 +31,7 @@ const __primSetHas = Set.prototype.has;
 const __primSetDelete = Set.prototype.delete;
 const __primSetForEach = Set.prototype.forEach;
 const __primSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const __primMapClear = Map.prototype.clear;
 const __primWeakSetAdd = WeakSet.prototype.add;
 const __primWeakSetHas = WeakSet.prototype.has;
 // Appending to an array with `array[array.length] = value` or `push` looks the
@@ -53,6 +54,7 @@ const __mapSet = (map, key, value) => {
 const __mapHas = (map, key) => __primReflectApply(__primMapHas, map, [key]);
 const __mapDelete = (map, key) => __primReflectApply(__primMapDelete, map, [key]);
 const __mapSize = (map) => __primReflectApply(__primMapSize, map, []);
+const __mapClear = (map) => __primReflectApply(__primMapClear, map, []);
 const __mapEntries = (map) => {
   const out = [];
   __primReflectApply(__primMapForEach, map, [(value, key) => {
@@ -2195,7 +2197,20 @@ globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
 
 const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
-  ? new FinalizationRegistry((cursorId) => __sql_cursor_close(cursorId))
+  ? new FinalizationRegistry(({ id, cell }) => {
+    // The collector can run in another cell's event, so the close says whose
+    // cursor it is, as a reset of a cell does for the cell's transaction.
+    try {
+      __cell_delegate(cell, true);
+    } catch {
+      return;
+    }
+    try {
+      __sql_cursor_close(id);
+    } finally {
+      __cell_delegate(cell, false);
+    }
+  })
   : null;
 
 // A `SqlStorageCursor` over one exec's result (Cloudflare DO SQL API).
@@ -2203,7 +2218,7 @@ class SqlCursor {
   // `res` is what `__sql_cursor_start` returns: V8 values throughout, with the
   // first row already stepped. A failing query throws out of the op, so there
   // is no in-band error field to test here.
-  constructor(res) {
+  constructor(res, cell) {
     this.columns = res.columns;
     this.rowsWritten = Number(res.rowsWritten || 0);
     this.reusedCachedQueryForTest = Boolean(res.reusedCachedQuery);
@@ -2215,7 +2230,7 @@ class SqlCursor {
     if (this._cursorId && __sqlCursorFinalizer) {
       this._finalizerToken = {};
       __sqlCursorFinalizer.register(
-        this, this._cursorId, this._finalizerToken,
+        this, { id: this._cursorId, cell }, this._finalizerToken,
       );
     }
   }
@@ -2346,7 +2361,7 @@ class SqlStorage {
     const json = JSON.stringify(jsonBinds);
     return new SqlCursor(byteBinds.length === 0
       ? __sql_cursor_start(this._scope, query, json)
-      : __sql_cursor_start(this._scope, query, json, byteBinds));
+      : __sql_cursor_start(this._scope, query, json, byteBinds), this._scope);
   }
   ingest(input) {
     this._storage._assertTransactionActive("sql.ingest");
@@ -3289,12 +3304,13 @@ class DurableObjectFacets {
     // leaves an undriven op whose promise retains the manager, its root,
     // and the loaded classes after the root has stopped.
     const reason = new Error("The parent Durable Object was released.");
-    for (const record of this._running.values()) {
-      record.aborted = true;
-      record.error = reason;
+    const records = __mapValues(this._running);
+    for (let i = 0; i < records.length; i++) {
+      records[i].aborted = true;
+      records[i].error = reason;
     }
-    this._running.clear();
-    this._barriers.clear();
+    __mapClear(this._running);
+    __mapClear(this._barriers);
   }
 }
 // The reason a failed critical section gives its waiters. It must not throw:
@@ -3574,12 +3590,14 @@ class ContainerPort {
 // of the ones since its last exec, not of every process it ever saw.
 const __abortWatches = new WeakMap();
 const __sweepAbortWatches = (signal) => {
-  const watches = __abortWatches.get(signal);
+  const watches = __weakGet(__abortWatches, signal);
   if (watches === undefined) return;
-  for (const watch of watches) {
+  const list = __setValues(watches);
+  for (let i = 0; i < list.length; i++) {
+    const watch = list[i];
     if (!__container_exec_ended(watch.id)) continue;
     signal.removeEventListener("abort", watch.onAbort);
-    watches.delete(watch);
+    __setDelete(watches, watch);
   }
 };
 class Container {
@@ -3746,12 +3764,12 @@ class Container {
       } else {
         const watch = { id, onAbort: () => __container_exec_kill(id, 9).catch(() => {}) };
         signal.addEventListener("abort", watch.onAbort, { once: true });
-        let watches = __abortWatches.get(signal);
-        if (watches === undefined) __abortWatches.set(signal, watches = new Set());
-        watches.add(watch);
+        let watches = __weakGet(__abortWatches, signal);
+        if (watches === undefined) __weakSet(__abortWatches, signal, watches = new Set());
+        __setAdd(watches, watch);
         const done = () => {
           signal.removeEventListener("abort", watch.onAbort);
-          watches.delete(watch);
+          __setDelete(watches, watch);
         };
         process.exitCode.then(done, done);
       }
@@ -3831,6 +3849,19 @@ __celld.__transactionWaits = (scope) => {
   const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
+};
+// Drops the puts queued for the state's cell. Like `__rollBackCell`, it says
+// whose puts they are, because the event that drives a reset can be another
+// cell's.
+const __cancelPutsOfCell = (state) => {
+  const cell = __weakGet(__stateCells, state)?.cell;
+  if (cell === undefined) throw new Error("this object has no storage to end");
+  __cell_delegate(cell, true);
+  try {
+    __storage_cancel_pending_puts(cell);
+  } finally {
+    __cell_delegate(cell, false);
+  }
 };
 class DurableObjectState {
   constructor(scope) {
@@ -4265,7 +4296,7 @@ class DurableObjectState {
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
     __primReflectApply(__primDropTimers, this, []);
-    __storage_cancel_pending_puts(cell);
+    __cancelPutsOfCell(this);
     try {
       const root = storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
@@ -4966,12 +4997,12 @@ __celld.__makeLoader = () => {
     const project = (v) => {
       if (v === null ||
           (typeof v !== "object" && typeof v !== "function")) return v;
-      const cached = seen.get(v);
+      const cached = __mapGet(seen, v);
       if (cached !== undefined) return cached;
       const route = __weakGet(__outboundMeta, v);
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
-        seen.set(v, marker);
+        __mapSet(seen, v, marker);
         __append(envRoutes, [
           route.script,
           route.entrypoint,
@@ -4992,13 +5023,13 @@ __celld.__makeLoader = () => {
           "DataCloneError");
       if (v instanceof Map) {
         const out = new Map();
-        seen.set(v, out);
+        __mapSet(seen, v, out);
         for (const [key, item] of v) out.set(project(key), project(item));
         return out;
       }
       if (v instanceof Set) {
         const out = new Set();
-        seen.set(v, out);
+        __mapSet(seen, v, out);
         for (const item of v) out.add(project(item));
         return out;
       }
@@ -5006,7 +5037,7 @@ __celld.__makeLoader = () => {
       if (!Array.isArray(v) && proto !== Object.prototype && proto !== null)
         return v;
       const out = Array.isArray(v) ? [] : {};
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (const key of Object.keys(v)) out[key] = project(v[key]);
       return out;
     };
@@ -5939,7 +5970,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     const meta = __weakGet(__stubMeta, v);
     if (meta) {
@@ -5954,7 +5985,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       __ctxUnregister(meta);
       const marker = { "__celld$stub": meta.entry.id,
                        t: __stubIsolate, c: meta.callable };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -5968,7 +5999,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       lifted = true;
       caps = true;
       const marker = { "__celld$svc": svc.name, t: __stubIsolate };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
@@ -5987,7 +6018,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$stub": __newEntry(v).id,
                        t: __stubIsolate,
                        c: typeof v === "function" };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -5998,7 +6029,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       caps = true;
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6041,7 +6072,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     }
     if (marker !== undefined) {
       lifted = true;
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6059,7 +6090,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       return v; // host/other: leave to the clone
     }
     const out = Array.isArray(v) ? [] : {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     for (const key of Object.keys(v)) out[key] = lift(v[key]);
     const disposerSource = originals?.get(v) ?? v;
     const disposer = disposerSource[Symbol.dispose];
@@ -6253,8 +6284,8 @@ const __stubRevive = (pair, foreign) => {
       const sigId = v["__celld$sig"];
       if (sigId !== undefined) return __reviveSignal(v, sigId);
     }
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
       return v;
@@ -6647,7 +6678,7 @@ const __storedLift = (value) => {
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     // Ordering mirrors __stubLift: identify proxies by their
     // side tables and brands before touching any property -- a
@@ -6664,7 +6695,7 @@ const __storedLift = (value) => {
     if (svc !== undefined) {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
@@ -6682,7 +6713,7 @@ const __storedLift = (value) => {
       lifted = true;
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6710,13 +6741,13 @@ const __storedLift = (value) => {
     }
     if (host !== undefined) {
       lifted = true;
-      seen.set(v, host);
+      __mapSet(seen, v, host);
       __append(marks, host);
       return host;
     }
     if (Array.isArray(v)) {
       const out = [];
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (let i = 0; i < v.length; i++) out[i] = lift(v[i]);
       return out;
     }
@@ -6724,7 +6755,7 @@ const __storedLift = (value) => {
     if (proto !== Object.prototype && proto !== null)
       return v; // host/other: leave to the clone
     const out = {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     for (const key of Object.keys(v)) out[key] = lift(v[key]);
     return out;
   };
@@ -6762,8 +6793,8 @@ const __storedRevive = (value, trailer) => {
         return __reviveRequest(v, v["__celld$req"], revive);
       if (v["__celld$res"] !== undefined) return __reviveResponse(v, revive);
     }
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
       return v;

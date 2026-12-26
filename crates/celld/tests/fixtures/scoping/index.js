@@ -122,6 +122,17 @@ export class Thief extends DurableObject {
       return { error: String(error) };
     }
   }
+  // Flushes the puts another cell has queued, by naming that cell as the one
+  // whose storage this object writes.
+  flushOf(scope) {
+    try {
+      this.ctx.storage._scope = scope;
+      this.ctx.storage._flushPendingPuts();
+      return { ok: true };
+    } catch (error) {
+      return { error: String(error) };
+    }
+  }
   readLeakedList() {
     try {
       return { entries: Array.from(globalThis.__leakedList) };
@@ -253,6 +264,9 @@ export default {
     }
     if (url.pathname === "/thief/read-leaked-list") {
       return Response.json(await env.THIEF.getByName("t").readLeakedList());
+    }
+    if (url.pathname === "/thief/flush-foreign") {
+      return Response.json(await env.THIEF.getByName("t").flushOf(arg));
     }
     if (url.pathname === "/thief/read-kv") {
       return Response.json(await env.THIEF.getByName("t").readKv(arg));

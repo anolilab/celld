@@ -277,6 +277,8 @@ pub(super) const fn cell_scope_arg(op: &str) -> Option<usize> {
         | b"__storage_transaction_control"
         | b"__sql_ingest"
         | b"__sql_cursor_start"
+        | b"__storage_flush_pending_puts"
+        | b"__storage_cancel_pending_puts"
         | b"__sql_database_size"
         | b"__d1_run"
         | b"__d1_export"
@@ -428,9 +430,7 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__sql_cursor_close",
     "__log",
     "__mark_span_error",
-    "__storage_flush_pending_puts",
     "__storage_sync",
-    "__storage_cancel_pending_puts",
     "__cron_plan",
     "__kv_blob",
     "__process_exit",

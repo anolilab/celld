@@ -1,4 +1,10 @@
-import { DurableObject, RpcStub, RpcTarget } from "cloudflare:workers";
+import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
+
+export class Loop extends WorkerEntrypoint {
+  echo(value) {
+    return value;
+  }
+}
 
 class Thing extends RpcTarget {
   hello() {
@@ -9,6 +15,15 @@ class Thing extends RpcTarget {
 export class Box extends DurableObject {
   ping() {
     return "pong";
+  }
+
+  echo(value) {
+    return value;
+  }
+
+  // A value that holds a stub of a Durable Object, which storage rewrites.
+  async keep(name) {
+    await this.ctx.storage.put("kept", { stub: this.env.BOX.getByName(name) });
   }
 }
 
@@ -107,7 +122,7 @@ function observe(seen, names) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const seen = [];
@@ -123,6 +138,23 @@ export default {
     } finally {
       stop();
     }
+    // What the runtime writes into a value that it rewrites on its way (a
+    // marker for a function, a stub, a stored stub) must not be handed to the
+    // methods of the collection prototypes either.
+    const markerSeen = [];
+    const stopMarkers = observe(markerSeen, []);
+    try {
+      await objectStub.echo({ run() {}, nested: [{ inner() {} }] });
+      await objectStub.keep("b");
+      await ctx.exports.Loop.echo({ f() {} });
+    } finally {
+      stopMarkers();
+    }
+    const isMarker = (value) =>
+      value !== null && typeof value === "object" &&
+      Object.getOwnPropertyNames(value).some((name) => name.startsWith("__celld$"));
+    const holdsMarker = (value) =>
+      isMarker(value) || (Array.isArray(value) && value.some(isMarker));
     // The same calls again with the names a property descriptor reads. The
     // runtime may refuse a call it can no longer describe; what it must not do
     // is hand a stub or a record to the getter.
@@ -161,6 +193,7 @@ export default {
       rpcStubLeaked: seen.some((table) => holdsStub(table, rpcStub)),
       entriesLeaked: seen.some(holdsThing),
       valuesLeaked: seen.some(seenValues),
+      markersLeaked: markerSeen.some(holdsMarker),
       hello: await rpcStub.hello(),
     });
   },

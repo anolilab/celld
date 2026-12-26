@@ -78,6 +78,18 @@ async fn a_cell_cannot_read_the_key_value_storage_of_another_cell() {
 }
 
 #[tokio::test]
+async fn a_cell_cannot_flush_the_queued_puts_of_another_cell() {
+    let (server, scope) = vault().await;
+    let out: Value = server
+        .get_json(&format!("/thief/flush-foreign?v={scope}"))
+        .await;
+    assert!(
+        out["error"].is_string(),
+        "flushed another cell's queued puts: {out}"
+    );
+}
+
+#[tokio::test]
 async fn a_cell_cannot_query_the_sql_storage_of_another_cell() {
     let (server, scope) = vault().await;
     let out: Value = server.get_json(&format!("/thief/read-sql?v={scope}")).await;
