@@ -1,0 +1,4 @@
+{
+  "name": "private-names", "main": "index.js", "no_bundle": true, "compatibility_date": "2026-01-01",
+  "worker_loaders": [{ "binding": "LOADER" }]
+}

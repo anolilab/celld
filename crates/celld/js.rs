@@ -78,6 +78,7 @@ pub use crate::engine_api::{
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
 pub use crate::host_channels::set_broken_tx;
+pub use crate::host_channels::set_capture_refused_tx;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
 pub use crate::host_channels::set_kv_blob_store;
@@ -6896,6 +6897,75 @@ fn queue_batch_value<'s>(
     Ok(value.into())
 }
 
+/// Why a Queue dispatch never reached the consumer's handler. Either way no
+/// line of the consumer ran, so a delivery attempt is not the consumer's to
+/// spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueRefusal {
+    /// The consumer isolate's backing-store budget refused the batch. With
+    /// `unfittable` the bodies cannot fit an empty isolate either, so waiting
+    /// never makes the batch deliverable.
+    Budget { unfittable: bool },
+    /// The node had no stateless slot to admit the event into, or was
+    /// shedding.
+    Pressure,
+}
+
+/// Classify a Queue dispatch error, or `None` when the consumer ran and failed
+/// or the failure was something else. A handler that throws, `retry()`,
+/// `retryAll()` and a lease that expires unsettled reach the broker as
+/// settlements or expiries, never as this error, so they keep spending
+/// attempts.
+pub fn queue_refusal(error: &anyhow::Error) -> Option<QueueRefusal> {
+    if let Some(refusal) = error.downcast_ref::<array_buffer_budget::HostStoreRefusal>() {
+        return Some(QueueRefusal::Budget {
+            unfittable: refusal.requested > refusal.cap,
+        });
+    }
+    match error.downcast_ref::<crate::engine_api::AdmitError>() {
+        Some(crate::engine_api::AdmitError::Refused(_)) => Some(QueueRefusal::Pressure),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod queue_refusal_tests {
+    use super::*;
+    use crate::engine_api::AdmitError;
+    use celld_logic::isolate::Refusal;
+
+    #[test]
+    fn a_budget_refusal_is_unfittable_only_past_the_whole_cap() {
+        let fits_when_empty = anyhow::Error::from(array_buffer_budget::HostStoreRefusal {
+            cap: 1000,
+            requested: 1000,
+        });
+        assert_eq!(
+            queue_refusal(&fits_when_empty),
+            Some(QueueRefusal::Budget { unfittable: false })
+        );
+        let never_fits = anyhow::Error::from(array_buffer_budget::HostStoreRefusal {
+            cap: 1000,
+            requested: 1001,
+        });
+        assert_eq!(
+            queue_refusal(&never_fits),
+            Some(QueueRefusal::Budget { unfittable: true })
+        );
+    }
+
+    #[test]
+    fn a_node_that_admits_nothing_is_pressure_and_any_other_failure_is_not_a_refusal() {
+        for refusal in [Refusal::NodeFull, Refusal::NodePressured] {
+            assert_eq!(
+                queue_refusal(&AdmitError::Refused(refusal).into()),
+                Some(QueueRefusal::Pressure)
+            );
+        }
+        assert_eq!(queue_refusal(&anyhow!("the handler threw")), None);
+    }
+}
+
 /// Start a queue consumer's first turn. The batch body bytes move directly
 /// into V8, and only the small settlement record crosses back out.
 fn begin_queue(
@@ -6903,6 +6973,24 @@ fn begin_queue(
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
+    // A batch that cannot fit an empty isolate must not be released without an
+    // attempt for ever: refuse it with the refusal a mid-batch failure would
+    // give, `requested` past `cap`, which makes the host charge the attempt.
+    if let Some(budget) = backing_store_budget(tc) {
+        let bytes = batch
+            .messages
+            .iter()
+            .map(|message| message.body.len())
+            .sum();
+        if bytes > budget.cap() {
+            let _ = reply.send(Err(array_buffer_budget::HostStoreRefusal {
+                cap: budget.cap(),
+                requested: bytes,
+            }
+            .into()));
+            return Begun::Nothing;
+        }
+    }
     let runtime_state = actor_runtime_state(tc);
     let tail_sink = runtime_state.tail_sink.clone();
     let context = IoContext::with_options(runtime_state.resource_limits, tail_sink.is_some());
@@ -8801,7 +8889,11 @@ impl<'s> InternalArguments<'s> {
 /// Build the ops, hold them on the internals object, and return them as the
 /// arguments of the bootstrap scripts. Nothing here touches the global.
 fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
-    let internals = v8::Object::new(scope);
+    // No prototype: a lazy module is looked up on this object, and written to it,
+    // after the application's code has run. An accessor of that name on
+    // `Object.prototype` would be called with this object as `this`.
+    let null = v8::null(scope).into();
+    let internals = v8::Object::with_prototype_and_properties(scope, null, &[], &[]);
     let mut functions = Vec::new();
     install_op_functions(scope, &mut functions);
     let mut functions = functions.into_iter();
@@ -8897,7 +8989,7 @@ pub(super) fn run_internal_snippet<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &str,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let code = v8::String::new(scope, source)?;
+    let code = v8::String::new(scope, &format!("\"use strict\";{source}"))?;
     let arguments = InternalArguments {
         names: vec![v8_strings::key(scope, &v8_strings::INTERNALS)],
         values: vec![internals(scope).into()],
