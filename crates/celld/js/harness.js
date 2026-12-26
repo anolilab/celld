@@ -3547,6 +3547,10 @@ class Container {
 // `_scope` is a property that application code can write, so it cannot say for
 // which cell a reset may act.
 const __stateCells = new WeakMap();
+// The storage the harness made for each state. Not in the record: code can reach
+// a record through the methods of the collections, and the storage refers to the
+// state, so a record that held it would hand out the object and keep it alive.
+const __stateStorage = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
@@ -3587,7 +3591,7 @@ __celld.__discardAfterStop = (scope) => {
 // bounds the call.
 __celld.__transactionWaits = (scope) => {
   const state = __stateOf(scope);
-  const storage = state === undefined ? undefined : __weakGet(__stateCells, state)?.storage;
+  const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
 };
@@ -4020,7 +4024,7 @@ class DurableObjectState {
     __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
     const record = __weakGet(__stateCells, this);
     const cell = record?.cell ?? this._scope;
-    const storage = record?.storage ?? this.storage;
+    const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
     __primReflectApply(__primDropTimers, this, []);
@@ -4156,7 +4160,8 @@ function _instance(scope) {
     const state = new DurableObjectState(scope);
     // Frozen: the record rides on async frames that code can reach through the
     // methods of the collections, and a reset acts on the cell it names.
-    const record = __primFreeze({ cell: scope, storage: state.storage });
+    const record = __primFreeze({ cell: scope });
+    __weakSet(__stateStorage, state, state.storage);
     __weakSet(__stateCells, state, record);
     state._constructing = true;
     __mapSet(__constructing, scope, record);
@@ -4313,14 +4318,15 @@ __celld.__retireInputGateContext = (context) => {
     // The open transaction is rolled back before the gate is released, so the
     // next event, which the release lets in, does not see it.
     const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._endStorage();
+    const ending = instance?.__celldState;
+    if (ending !== undefined) __primReflectApply(__primEndStorage, ending, []);
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
+    if (ending !== undefined) __primReflectApply(__primRejectResetWaiters, ending, []);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     const all = __mapValues(block.events);
@@ -5391,16 +5397,20 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
   __dropCellTimers(scope, true);
-  __cell.instances[scope]?.ctx?.facets?._release();
+  // The object leaves the table before a field of it is read: a script can make
+  // any of them a loop, the host then cuts this call off, and the next residency
+  // must not find the object here.
+  const leaving = __cell.instances[scope];
+  delete __cell.instances[scope];
+  leaving?.ctx?.facets?._release();
   // Calls that wait for their place on this residency's object are refused:
   // nothing will run them.
-  const released = __cell.instances[scope]?.__celldState;
+  const released = leaving?.__celldState;
   if (released !== undefined) {
-    released._endStorage();
-    released._rejectResetWaiters();
+    __primReflectApply(__primEndStorage, released, []);
+    __primReflectApply(__primRejectResetWaiters, released, []);
   }
   __mapDelete(__cellWaits, scope);
-  delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __mapDelete(__brokenActors, scope);

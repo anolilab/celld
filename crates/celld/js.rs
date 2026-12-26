@@ -3301,7 +3301,36 @@ fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Op
 }
 
 fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) {
-    finish_retired_input_gate_context(scope, context);
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    retire_input_gate_js_context_within_budget(scope, context, None);
+}
+
+/// Retire the gates of an ended event in the harness, with no watch of an event
+/// around the call. The call can reach fields of the object, and the promises it
+/// settles run code of the object at the checkpoint that follows it, so it is
+/// bounded like the rest of the cleanup. Cut off, it can have left the object
+/// half ended, and the host ends the object.
+fn retire_input_gate_js_context_within_budget(
+    scope: &mut v8::PinScope,
+    context: &IoContext,
+    note: Option<&str>,
+) {
+    let context_id = context.continuation_id().unwrap_or_default();
+    let retired = within_cleanup_budget(scope, |scope| {
+        call_input_gate_js_context(scope, "__retireInputGateContext", context_id)
+    });
+    if retired.is_none() {
+        if let Some((root, instance)) = context
+            .event_cell()
+            .and_then(|cell| storage::reset_cell(&cell))
+        {
+            if let Some(note) = note {
+                restart_notes().insert(root.clone(), note.to_string());
+            }
+            crate::host_channels::report_runtime_broken(root, instance, true);
+        }
+    }
 }
 
 fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoContext) {
@@ -3312,22 +3341,20 @@ fn finish_retired_input_gate_context(scope: &mut v8::PinScope, context: &IoConte
 }
 
 fn retire_input_gate_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
+    let _ = call_input_gate_js_context(scope, "__retireInputGateContext", context_id);
 }
 
 /// Refuse the calls of an event that wait for their place and have not
 /// started. The event goes on, and so does anything it holds.
 fn end_place_waits_js_context(scope: &mut v8::PinScope, context_id: u64) {
-    call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
+    let _ = call_input_gate_js_context(scope, "__endPlaceWaits", context_id);
 }
 
-fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) {
-    let Ok(function) = internal_function(scope, name) else {
-        return;
-    };
+fn call_input_gate_js_context(scope: &mut v8::PinScope, name: &str, context_id: u64) -> Option<()> {
+    let function = internal_function(scope, name).ok()?;
     let context_id = v8::String::new(scope, &context_id.to_string()).unwrap();
     let recv = v8::undefined(scope).into();
-    let _ = function.call(scope, recv, &[context_id.into()]);
+    function.call(scope, recv, &[context_id.into()]).map(|_| ())
 }
 
 /// The fetch handler of a loaded Worker that exports none: workerd's text,
@@ -3560,7 +3587,9 @@ fn end_cell_after_cpu_stop(
             restart(root, instance);
         }
     }
-    finish_terminated_actor_event(scope, context);
+    context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(context);
+    retire_input_gate_js_context_within_budget(scope, context, Some(limit_error));
 }
 
 /// Reset an isolate whose script was stopped for the heap limit, or whose heap
@@ -5719,8 +5748,7 @@ impl Worker {
         let realm = inner.realm(hs);
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
-        let context_id = entry.context.continuation_id().unwrap_or_default();
-        retire_input_gate_js_context(cs, context_id);
+        retire_input_gate_js_context_within_budget(cs, &entry.context, None);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
