@@ -65,6 +65,16 @@ export class Cell extends DurableObject {
         }
         row();
         return new Response("ok");
+      // A transaction that spills into the log and rolls back, with no write
+      // after it: the log ends in frames that no commit follows.
+      case "/spill":
+        try {
+          storage.transactionSync(() => {
+            bulk();
+            throw new Error("rolled back");
+          });
+        } catch {}
+        return new Response("ok");
       case "/rollback":
         try {
           storage.transactionSync(() => {

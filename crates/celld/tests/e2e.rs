@@ -82,6 +82,7 @@ mod e2e {
     pub mod secrets_store;
     pub mod send_email;
     pub mod sockets;
+    pub mod spilled_rollback;
     pub mod static_dir_index;
     pub mod stream_ownership;
     pub mod stub_tables;
