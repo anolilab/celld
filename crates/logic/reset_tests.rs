@@ -624,3 +624,42 @@ fn a_cell_that_restarts_for_another_cells_sake_waits_for_no_back_off() {
         "the report that does not count waited for the back-off"
     );
 }
+
+/// The isolate of a cell is reset between the adoption and the publication: the
+/// start goes on, and the cell is restarted once it is running, not published
+/// into an isolate that runs no script again.
+#[test]
+fn a_cell_whose_isolate_is_reset_while_it_starts_is_restarted_once_it_runs() {
+    let mut shell = Shell::new(config());
+    shell.held_starts.insert("a".into());
+    let request = shell.request("a");
+    let start = shell.expect("the runtime start", |effect| match effect {
+        Effect::StartRuntime { op, cell, .. } if cell == "a" => Some(*op),
+        _ => None,
+    });
+
+    broken(&mut shell, "a");
+    shell.held_starts.clear();
+    let now_mono_ms = shell.now;
+    shell.send(Event::RuntimeStarted {
+        now_mono_ms,
+        op: start,
+        isolate: None,
+        generation: 0,
+        result: Ok(()),
+    });
+    shell.settle();
+    shell.finish(request);
+    shell.settle();
+
+    assert!(
+        shell
+            .take(|effect| match effect {
+                Effect::StopRuntime { cell, .. } if cell == "a" => Some(()),
+                _ => None,
+            })
+            .is_some(),
+        "the report was dropped, and the cell stays in the isolate that was reset: {:?}",
+        shell.inbox
+    );
+}

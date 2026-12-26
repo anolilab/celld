@@ -52,6 +52,7 @@ mod e2e {
     pub mod forged_markers;
     pub mod harness;
     pub mod header_bytes;
+    pub mod heap_stop_streams;
     pub mod host_tee;
     pub mod host_values;
     pub mod hyperdrive;
