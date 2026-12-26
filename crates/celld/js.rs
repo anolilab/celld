@@ -12166,7 +12166,17 @@ fn op_fetch(
             }
             Err(e) => {
                 let error = fetch_request_error(&e);
-                finish(false, None, Some(error.clone()));
+                // The marker is for the harness; a span says what failed.
+                finish(
+                    false,
+                    None,
+                    Some(
+                        error
+                            .strip_prefix(FETCH_TYPED_ERROR_MARKER)
+                            .unwrap_or(&error)
+                            .to_string(),
+                    ),
+                );
                 Err(error)
             }
         }

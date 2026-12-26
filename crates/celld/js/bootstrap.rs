@@ -616,6 +616,12 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     );
     set_flag(scope, "cache_option_enabled", compat.cache_option);
     set_flag(scope, "fetch_redirect_error", compat.fetch_redirect_error);
+    set_flag(scope, "fetch_standard_url", compat.fetch_standard_url);
+    set_flag(
+        scope,
+        "enhanced_error_serialization",
+        compat.enhanced_error_serialization,
+    );
     set_flag(
         scope,
         "fetch_invalid_response_type_error",
@@ -1200,6 +1206,8 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.queueJsonMessages = {};\n\
          c.compat.cacheOption = {};\n\
          c.compat.fetchRedirectError = {};\n\
+         c.compat.fetchStandardUrl = {};\n\
+         c.compat.enhancedErrorSerialization = {};\n\
          c.compat.fetchInvalidResponseTypeError = {};\n\
          c.handlerBudgetMs = {};",
         compat.delete_all_deletes_alarm,
@@ -1209,6 +1217,8 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.queue_json_messages,
         compat.cache_option,
         compat.fetch_redirect_error,
+        compat.fetch_standard_url,
+        compat.enhanced_error_serialization,
         compat.fetch_invalid_response_type_error,
         super::handler_budget().as_millis(),
     );

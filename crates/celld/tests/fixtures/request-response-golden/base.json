@@ -1,0 +1,1062 @@
+{
+ "answers": {
+  "abort-after-clone": [
+   200,
+   [
+    {
+     "message": "clone",
+     "threw": true,
+     "type": "Error"
+    },
+    {
+     "message": "clone",
+     "threw": true,
+     "type": "Error"
+    }
+   ]
+  ],
+  "abort-after-tee": [
+   200,
+   [
+    {
+     "message": "tee",
+     "threw": true,
+     "type": "Error"
+    },
+    {
+     "message": "tee",
+     "threw": true,
+     "type": "Error"
+    }
+   ]
+  ],
+  "abort-after-the-body-ended": [
+   200,
+   {
+    "again": {
+     "message": "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.",
+     "threw": true,
+     "type": "TypeError"
+    },
+    "text": "whole"
+   }
+  ],
+  "abort-before-the-first-read": [
+   200,
+   {
+    "outcome": {
+     "message": "early",
+     "threw": true,
+     "type": "Error"
+    },
+    "quick": true
+   }
+  ],
+  "abort-between-reads": [
+   200,
+   {
+    "outcome": {
+     "message": "between",
+     "threw": true,
+     "type": "Error"
+    },
+    "quick": true
+   }
+  ],
+  "abort-during-body-read": [
+   200,
+   {
+    "first": 5,
+    "outcome": {
+     "message": "stop",
+     "threw": true,
+     "type": "Error"
+    },
+    "quick": true
+   }
+  ],
+  "abort-during-body-text": [
+   200,
+   {
+    "outcome": {
+     "message": "late",
+     "threw": true,
+     "type": "Error"
+    },
+    "quick": true
+   }
+  ],
+  "abort-during-the-body-of-a-redirected-answer": [
+   200,
+   {
+    "outcome": {
+     "message": "hop",
+     "threw": true,
+     "type": "Error"
+    },
+    "redirected": true
+   }
+  ],
+  "abort-reasons": [
+   200,
+   {
+    "boolean-read": {
+     "message": "false",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "boolean-text": {
+     "message": "false",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "custom-read": {
+     "message": "Custom: a custom error",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "custom-text": {
+     "message": "Custom: a custom error",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "dom-abort-read": {
+     "message": "stopped",
+     "name": "AbortError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "dom-abort-text": {
+     "message": "stopped",
+     "name": "AbortError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "dom-read": {
+     "message": "a dom exception",
+     "name": "DataCloneError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "dom-text": {
+     "message": "a dom exception",
+     "name": "DataCloneError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "dom-timeout-read": {
+     "message": "too slow",
+     "name": "TimeoutError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "dom-timeout-text": {
+     "message": "too slow",
+     "name": "TimeoutError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "empty-read": {
+     "message": "",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "empty-text": {
+     "message": "",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "error-read": {
+     "message": "an error",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "error-text": {
+     "message": "an error",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "error-with-cause-read": {
+     "message": "outer",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "error-with-cause-text": {
+     "message": "outer",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "named-read": {
+     "message": "Named: a named error",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "named-text": {
+     "message": "Named: a named error",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "null-read": {
+     "message": "null",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "null-text": {
+     "message": "null",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "number-read": {
+     "message": "7",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "number-text": {
+     "message": "7",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "object-read": {
+     "message": "#<Object>",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "object-text": {
+     "message": "#<Object>",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "range-read": {
+     "message": "a range error",
+     "name": "RangeError",
+     "same": false,
+     "type": "RangeError"
+    },
+    "range-text": {
+     "message": "a range error",
+     "name": "RangeError",
+     "same": false,
+     "type": "RangeError"
+    },
+    "reference-read": {
+     "message": "a reference error",
+     "name": "ReferenceError",
+     "same": false,
+     "type": "ReferenceError"
+    },
+    "reference-text": {
+     "message": "a reference error",
+     "name": "ReferenceError",
+     "same": false,
+     "type": "ReferenceError"
+    },
+    "string-read": {
+     "message": "a string",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "string-text": {
+     "message": "a string",
+     "name": "Error",
+     "same": false,
+     "type": "Error"
+    },
+    "syntax-read": {
+     "message": "a syntax error",
+     "name": "SyntaxError",
+     "same": false,
+     "type": "SyntaxError"
+    },
+    "syntax-text": {
+     "message": "a syntax error",
+     "name": "SyntaxError",
+     "same": false,
+     "type": "SyntaxError"
+    },
+    "type-error-read": {
+     "message": "a type error",
+     "name": "TypeError",
+     "same": false,
+     "type": "TypeError"
+    },
+    "type-error-text": {
+     "message": "a type error",
+     "name": "TypeError",
+     "same": false,
+     "type": "TypeError"
+    },
+    "undefined-read": {
+     "message": "The operation was aborted",
+     "name": "AbortError",
+     "same": false,
+     "type": "DOMException"
+    },
+    "undefined-text": {
+     "message": "The operation was aborted",
+     "name": "AbortError",
+     "same": false,
+     "type": "DOMException"
+    }
+   }
+  ],
+  "abort-with-no-reason": [
+   200,
+   {
+    "name": "AbortError",
+    "type": "DOMException"
+   }
+  ],
+  "array-buffer-after-text": [
+   200,
+   {
+    "message": "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "body-stream-cancelled-after-the-end": [
+   200,
+   {
+    "bytes": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     }
+    },
+    "closed": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     }
+    },
+    "errored": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     }
+    },
+    "identity": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     }
+    }
+   }
+  ],
+  "body-stream-states": [
+   200,
+   {
+    "cancelled": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "sent": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body."
+    },
+    "cancelled-then-released": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "sent": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body."
+    },
+    "drained": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "sent": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body."
+    },
+    "errored": {
+     "request": {
+      "message": "boom",
+      "threw": true,
+      "type": "Error"
+     },
+     "response": {
+      "message": "boom",
+      "threw": true,
+      "type": "Error"
+     },
+     "sent": "Network connection lost."
+    },
+    "fresh": {
+     "request": {
+      "value": "x"
+     },
+     "response": {
+      "value": "x"
+     },
+     "sent": "Network connection lost."
+    },
+    "locked": {
+     "request": {
+      "message": "This ReadableStream is locked to a reader, and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is locked to a reader, and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "sent": "This ReadableStream is locked to a reader, and cannot be used as a body."
+    },
+    "locked-and-read": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "sent": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body."
+    },
+    "read": {
+     "request": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "sent": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body."
+    },
+    "released": {
+     "request": {
+      "value": "x"
+     },
+     "response": {
+      "value": "x"
+     },
+     "sent": "Network connection lost."
+    }
+   }
+  ],
+  "bytes": [
+   200,
+   {
+    "value": [
+     97,
+     98
+    ]
+   }
+  ],
+  "bytes-twice": [
+   200,
+   {
+    "message": "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "clone-of-a-locked-response": [
+   200,
+   {
+    "message": "This ReadableStream is currently locked to a reader,",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "clone-of-a-used-response": [
+   200,
+   {
+    "message": "This ReadableStream is currently locked to a reader,",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "content-type-blob": [
+   200,
+   {
+    "value": "text/x-b"
+   }
+  ],
+  "content-type-buffer": [
+   200,
+   {
+    "value": null
+   }
+  ],
+  "content-type-form": [
+   200,
+   {
+    "value": "multipart/form-data; boundary=<b>"
+   }
+  ],
+  "content-type-given": [
+   200,
+   {
+    "value": "text/x-y"
+   }
+  ],
+  "content-type-null": [
+   200,
+   {
+    "value": null
+   }
+  ],
+  "content-type-search": [
+   200,
+   {
+    "value": "application/x-www-form-urlencoded;charset=UTF-8"
+   }
+  ],
+  "content-type-stream": [
+   200,
+   {
+    "value": null
+   }
+  ],
+  "content-type-string": [
+   200,
+   {
+    "value": "text/plain;charset=UTF-8"
+   }
+  ],
+  "error-response": [
+   200,
+   {
+    "value": [
+     0,
+     "error",
+     false
+    ]
+   }
+  ],
+  "fetch-bad-scheme": [
+   200,
+   {
+    "message": "Fetch API cannot load: ftp://example.test/",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "fetch-bad-url": [
+   200,
+   {
+    "message": "Invalid URL: http://",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "fetch-refused": [
+   200,
+   {
+    "message": "Network connection lost.",
+    "threw": true,
+    "type": "Error"
+   }
+  ],
+  "fetch-relative": [
+   200,
+   {
+    "message": "Invalid URL: /relative",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "fetch-request-keeps-body-when-init-has-one": [
+   200,
+   {
+    "used": false
+   }
+  ],
+  "fetch-twice-the-same-request": [
+   200,
+   {
+    "message": "Cannot reconstruct a Request with a used body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "fetch-unresolvable": [
+   200,
+   {
+    "message": "Network connection failed: failed to lookup address information: Name or service not known",
+    "threw": true,
+    "type": "Error"
+   }
+  ],
+  "fetch-used-request": [
+   200,
+   {
+    "message": "Cannot reconstruct a Request with a used body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "fetched-204": [
+   200,
+   {
+    "value": [
+     204,
+     true,
+     ""
+    ]
+   }
+  ],
+  "fetched-304": [
+   200,
+   {
+    "value": [
+     304,
+     true
+    ]
+   }
+  ],
+  "fetched-deflate": [
+   200,
+   {
+    "value": [
+     "deflate",
+     "x\ufffd+H\ufffd\ufffd\ufffdOLQ(@\ufffd\u0001l\ufffd\b\ufffd"
+    ]
+   }
+  ],
+  "fetched-deflate-manual": [
+   200,
+   {
+    "value": [
+     "deflate",
+     true
+    ]
+   }
+  ],
+  "get-with-body": [
+   200,
+   {
+    "message": "Request with a GET or HEAD method cannot have a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "head-with-body": [
+   200,
+   {
+    "message": "Request with a GET or HEAD method cannot have a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "json-static": [
+   200,
+   {
+    "value": [
+     201,
+     "application/json",
+     "{\"a\":1}"
+    ]
+   }
+  ],
+  "json-twice": [
+   200,
+   {
+    "message": "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "ok": [
+   200,
+   {
+    "value": [
+     true,
+     false
+    ]
+   }
+  ],
+  "redirect-ok": [
+   200,
+   {
+    "value": [
+     307,
+     "http://a/b"
+    ]
+   }
+  ],
+  "redirect-status": [
+   200,
+   {
+    "message": "200 is not a redirect status code. It must be one of: 301, 302, 303, 307, or 308.",
+    "threw": true,
+    "type": "RangeError"
+   }
+  ],
+  "request-as-init": [
+   200,
+   {
+    "body": "payload",
+    "header": "1",
+    "method": "POST",
+    "sourceUsed": true
+   }
+  ],
+  "request-as-init-used": [
+   200,
+   {
+    "message": "This ReadableStream is disturbed (has already been read from), and cannot be used as a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-bad-url": [
+   200,
+   {
+    "message": "Invalid URL: http://",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-bytes": [
+   200,
+   {
+    "value": [
+     97,
+     98
+    ]
+   }
+  ],
+  "request-clone-of-a-used-request": [
+   200,
+   {
+    "message": "This ReadableStream is currently locked to a reader,",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-content-type-get": [
+   200,
+   {
+    "value": null
+   }
+  ],
+  "request-content-type-search": [
+   200,
+   {
+    "value": "application/x-www-form-urlencoded;charset=UTF-8"
+   }
+  ],
+  "request-content-type-string": [
+   200,
+   {
+    "value": "text/plain;charset=UTF-8"
+   }
+  ],
+  "request-copy-of-a-bodyless-request": [
+   200,
+   {
+    "body": null,
+    "copyUsed": false,
+    "sourceUsed": false
+   }
+  ],
+  "request-copy-of-a-locked-request": [
+   200,
+   {
+    "message": "The ReadableStream has been locked to a reader.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-copy-of-a-streamed-request-twice": [
+   200,
+   {
+    "message": "Cannot reconstruct a Request with a used body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-copy-of-a-used-request": [
+   200,
+   {
+    "message": "Cannot reconstruct a Request with a used body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-copy-of-a-used-request-with-body-init": [
+   200,
+   {
+    "value": "new"
+   }
+  ],
+  "request-copy-refused-init-leaves-the-input": [
+   200,
+   {
+    "refused": {
+     "message": "Request with a GET or HEAD method cannot have a body.",
+     "threw": true,
+     "type": "TypeError"
+    },
+    "text": "payload",
+    "used": false
+   }
+  ],
+  "request-copy-takes-the-body": [
+   200,
+   {
+    "copy": "payload",
+    "sourceUsed": true
+   }
+  ],
+  "request-init-with-internal-keys": [
+   200,
+   {
+    "copy": "payload",
+    "sourceUsed": true
+   }
+  ],
+  "request-relative-url": [
+   200,
+   {
+    "message": "Invalid URL: /relative",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "request-signal-pre-aborted": [
+   200,
+   {
+    "aborted": true,
+    "name": "AbortError"
+   }
+  ],
+  "request-signal-reason": [
+   200,
+   {
+    "aborted": true,
+    "reason": "why"
+   }
+  ],
+  "request-url-normalised": [
+   200,
+   {
+    "value": "http://a.test/x%20y?q=1#f"
+   }
+  ],
+  "request-url-of-a-copy": [
+   200,
+   {
+    "value": "http://a.test/x%20y"
+   }
+  ],
+  "response-init-with-internal-keys": [
+   200,
+   {
+    "message": "Response with null body status (101, 204, 205, or 304) cannot have a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "response-null-body-status": [
+   200,
+   {
+    "value": null
+   }
+  ],
+  "response-rebuilt-from-another": [
+   200,
+   {
+    "value": [
+     404,
+     "1",
+     "payload"
+    ]
+   }
+  ],
+  "status-0": [
+   200,
+   {
+    "message": "Responses may only be constructed with status codes in the range 200 to 599, inclusive.",
+    "threw": true,
+    "type": "RangeError"
+   }
+  ],
+  "status-101": [
+   200,
+   {
+    "message": "Responses may only be constructed with status codes in the range 200 to 599, inclusive.",
+    "threw": true,
+    "type": "RangeError"
+   }
+  ],
+  "status-199": [
+   200,
+   {
+    "message": "Responses may only be constructed with status codes in the range 200 to 599, inclusive.",
+    "threw": true,
+    "type": "RangeError"
+   }
+  ],
+  "status-204-null-body": [
+   200,
+   {
+    "value": 204
+   }
+  ],
+  "status-204-with-body": [
+   200,
+   {
+    "message": "Response with null body status (101, 204, 205, or 304) cannot have a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "status-205-with-body": [
+   200,
+   {
+    "message": "Response with null body status (101, 204, 205, or 304) cannot have a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "status-304-with-body": [
+   200,
+   {
+    "message": "Response with null body status (101, 204, 205, or 304) cannot have a body.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "status-600": [
+   200,
+   {
+    "message": "Responses may only be constructed with status codes in the range 200 to 599, inclusive.",
+    "threw": true,
+    "type": "RangeError"
+   }
+  ],
+  "status-99": [
+   200,
+   {
+    "message": "Responses may only be constructed with status codes in the range 200 to 599, inclusive.",
+    "threw": true,
+    "type": "RangeError"
+   }
+  ],
+  "status-fraction": [
+   200,
+   {
+    "value": 200
+   }
+  ],
+  "status-string": [
+   200,
+   {
+    "value": 201
+   }
+  ],
+  "status-text-default": [
+   200,
+   {
+    "value": ""
+   }
+  ],
+  "status-text-given": [
+   200,
+   {
+    "value": "Nope"
+   }
+  ],
+  "status-text-newline": [
+   200,
+   {
+    "message": "Invalid statusText",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ],
+  "status-text-non-latin": [
+   200,
+   {
+    "value": "\u00e9\u20ac"
+   }
+  ],
+  "status-text-of-known": [
+   200,
+   {
+    "value": ""
+   }
+  ],
+  "text-twice": [
+   200,
+   {
+    "message": "Body has already been used. It can only be used once. Use tee() first if you need to read it twice.",
+    "threw": true,
+    "type": "TypeError"
+   }
+  ]
+ },
+ "date": "2026-01-01",
+ "fixture": "conformance/request-response",
+ "flags": [],
+ "workerd": "1.20261211.1"
+}

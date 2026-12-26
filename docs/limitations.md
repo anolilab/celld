@@ -247,6 +247,17 @@ and its value.
   is a buffer or none. A `POST` or a `PATCH` of which some was sent fails with
   `Network connection lost.`, since the peer may have acted on it; the Worker
   decides what to do. A streamed body is never sent again.
+- A `Request` and a `Response` check what workerd checks: a status outside 200
+  to 599 (a 101 only with a `webSocket`), a body for a 204, 205 or 304, a
+  `statusText` with a control character, a body for a `GET` or a `HEAD`, and a
+  body stream that is held by a reader, was read from or was cancelled. A body
+  is read once, and `new Request(prior)` takes the body of `prior`. A string
+  body gives `content-type: text/plain;charset=UTF-8`. A URL that is not
+  absolute is refused by a `Request` from 2024-06-03 (`fetch_standard_url`). A
+  `fetch()` aborted while its body is read fails the reads with an error made
+  from the reason, not the reason itself, and closes the connection. Before 2024-06-03 an
+  address that does not parse is answered by workerd with an internal error that
+  carries a reference of its own; celld says `Invalid URL`.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of

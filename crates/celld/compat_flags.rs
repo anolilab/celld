@@ -445,6 +445,23 @@ pub static FLAGS: &[Flag] = &[
     )
     .since("2026-12-22")
     .opt_out("no_fetch_redirect_error"),
+    // lib.rs `worker_compat` -> `Compat::fetch_standard_url`, read by js/harness.js
+    // `Request` and `fetch`.
+    row(
+        "fetch_standard_url",
+        Honoured,
+        "A `Request` and a `fetch()` refuse a URL that is not absolute with `Invalid URL: <url>`. Without the flag a `Request` keeps the text it was given, and `fetch()` refuses a relative URL with `Fetch API cannot load: <url>`; where workerd answers an unparseable one with an internal error, celld says `Invalid URL` in both.",
+    )
+    .since("2024-06-03")
+    .opt_out("fetch_legacy_url"),
+    // lib.rs `worker_compat` -> `Compat::enhanced_error_serialization`, read by
+    // js/harness.js `__bodyAbortError`.
+    row(
+        "enhanced_error_serialization",
+        Honoured,
+        "The error that the body of an aborted `fetch()` fails with keeps the name and the cause of the reason, and an object reason is copied. It changes no other place that carries an error.",
+    )
+    .since("2026-04-21"),
     // lib.rs `worker_compat` -> `Compat::fetch_invalid_response_type_error`, read by
     // js/harness.js `fetch`.
     row(

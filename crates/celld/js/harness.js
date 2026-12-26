@@ -306,30 +306,105 @@ class CelldBodyStream extends ReadableStream {
 const __hostStreamIds = new WeakMap();
 const __hostStreamId = (stream) => __weakGet(__hostStreamIds, stream);
 __celld.__hostStreamId = __hostStreamId;
+// What a read of a body stream fails with when its signal aborts: not the
+// reason itself but an error made from it, as workerd carries it out of the
+// connection. A DOMException and the standard error types keep their kind,
+// anything else is an `Error` that says what it was. With
+// `enhanced_error_serialization` a name and a cause survive too, and an object
+// is copied.
+const __bodyAbortError = (reason) => {
+  const enhanced = __cell.compat.enhancedErrorSerialization;
+  if (reason instanceof DOMException)
+    return new DOMException(reason.message, reason.name);
+  if (reason instanceof Error) {
+    const Kind = reason instanceof TypeError ? TypeError
+      : reason instanceof RangeError ? RangeError
+      : reason instanceof SyntaxError ? SyntaxError
+      : reason instanceof ReferenceError ? ReferenceError
+      : reason instanceof EvalError ? EvalError
+      : reason instanceof URIError ? URIError : undefined;
+    const named = reason.name !== undefined && reason.name !== "Error" && Kind === undefined;
+    const error = new (Kind ?? Error)(
+      named && !enhanced ? `${reason.name}: ${reason.message}` : reason.message);
+    if (enhanced) {
+      if (named) Object.defineProperty(error, "name", {
+        value: reason.name, writable: true, configurable: true,
+      });
+      if (reason.cause !== undefined)
+        Object.defineProperty(error, "cause", {
+          value: __bodyAbortError(reason.cause), writable: true, configurable: true,
+        });
+    }
+    return error;
+  }
+  if (reason !== null && typeof reason === "object") {
+    if (enhanced) {
+      try { return structuredClone(reason); } catch { /* not cloneable */ }
+    }
+    return new Error(`#<${reason.constructor?.name ?? "Object"}>`);
+  }
+  return new Error(String(reason));
+};
+// The signal that ends a body stream of a fetch: what is read from it after
+// the signal aborts fails with the reason.
+const __bodySignals = new WeakMap();
 class CelldHttpBodyStream extends ReadableStream {
-  constructor(streamId) {
+  constructor(streamId, signal) {
     const id = Number(streamId);
+    let onAbort;
+    // The stream has ended, failed or been cancelled: the signal no longer
+    // matters to it, and does not hold it.
+    const detach = () => {
+      if (onAbort === undefined) return;
+      signal.removeEventListener("abort", onAbort);
+      onAbort = undefined;
+    };
     super({
+      start(controller) {
+        if (signal === undefined) return;
+        onAbort = () => {
+          onAbort = undefined;
+          __http_stream_cancel(id);
+          controller.error(__bodyAbortError(signal.reason));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      },
       async pull(controller) {
         // A chunk arrives as a Uint8Array. The host moves it in without
         // a copy. The end of the stream arrives as a string.
-        const chunk = await __http_stream_read(id);
-        if (typeof chunk === "string") controller.close();
-        else controller.enqueue(chunk);
+        let chunk;
+        try {
+          chunk = await __http_stream_read(id);
+        } catch (error) {
+          // The signal aborted while this read waited: its reason has failed
+          // the stream, and the host's answer to the cancel is not news.
+          if (controller.desiredSize === null) return;
+          throw error;
+        }
+        if (controller.desiredSize === null) return;
+        if (typeof chunk === "string") {
+          detach();
+          controller.close();
+        } else controller.enqueue(chunk);
       },
-      cancel() { __http_stream_cancel(id); },
+      cancel() {
+        detach();
+        __http_stream_cancel(id);
+      },
     }, { highWaterMark: 0 });
     __weakSet(__hostStreamIds, this, id);
+    if (signal !== undefined) __weakSet(__bodySignals, this, signal);
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
     this._locked = true;
     this._disturbed = true;
+    const signal = __weakGet(__bodySignals, this);
     const [left, right] = JSON.parse(
       __http_stream_tee(__hostStreamId(this)),
     );
     return [left, right].map((id) => {
-      const branch = new CelldHttpBodyStream(id);
+      const branch = new CelldHttpBodyStream(id, signal);
       branch._expectedLength = this._expectedLength;
       return branch;
     });
@@ -337,8 +412,8 @@ class CelldHttpBodyStream extends ReadableStream {
 }
 // The body stream of a message that states its length, so that a body passed on
 // is framed by that length. `headers` is a name/value list or its JSON.
-const __statedLengthStream = (streamId, headers) => {
-  const stream = new CelldHttpBodyStream(streamId);
+const __statedLengthStream = (streamId, headers, signal) => {
+  const stream = new CelldHttpBodyStream(streamId, signal);
   const list = typeof headers === "string" ? JSON.parse(headers) : headers;
   const stated = (list ?? []).find(
     ([name]) => name.toLowerCase() === "content-length");
@@ -359,12 +434,39 @@ for (const bodyStream of [CelldBodyStream, CelldHttpBodyStream]) {
 function __bodyIsUsed(owner) {
   return owner._bodyUsed || (owner.body !== null && owner.body._disturbed === true);
 }
+// Keys that only the harness can put on the init of a Response or a Request:
+// an init that a script builds cannot name them. A trusted init is built from
+// a message that already exists, so its status is not checked again; a lent
+// one leaves the body of the message it copies where it was.
+const __TRUSTED = Symbol("trusted");
+const __LEND = Symbol("lend");
+const __DISTURBED_BODY_MESSAGE =
+  "This ReadableStream is disturbed (has already been read from), and " +
+  "cannot be used as a body.";
+const __LOCKED_BODY_MESSAGE =
+  "This ReadableStream is locked to a reader, and cannot be used as a body.";
+// A stream that is held by a reader, or was read from in part or cancelled, is
+// not one to send or to answer with.
+function __checkBodyStream(stream) {
+  if (stream._disturbed === true) throw new TypeError(__DISTURBED_BODY_MESSAGE);
+  if (stream.locked) throw new TypeError(__LOCKED_BODY_MESSAGE);
+}
+const __BODY_USED_MESSAGE =
+  "Body has already been used. It can only be used once. " +
+  "Use tee() first if you need to read it twice.";
+// A body is read once: the first of text(), json(), arrayBuffer(), bytes(),
+// blob() and formData() takes it. A message with no body has none to take.
+function __takeBody(owner) {
+  if (owner.body === null) return;
+  if (__bodyIsUsed(owner)) throw new TypeError(__BODY_USED_MESSAGE);
+  owner.bodyUsed = true;
+}
 // What clone() hands the copy. A buffered body is shared; a streaming body is
 // teed, the original keeping one branch. Refuses a body that was read or is
-// held by a reader, as the standard does.
+// held by a reader, with the message of workerd's.
 function __cloneBody(owner) {
   if (__bodyIsUsed(owner) || (owner.body !== null && owner.body.locked))
-    throw new TypeError("Body has already been consumed");
+    throw new TypeError("This ReadableStream is currently locked to a reader,");
   if (owner.body === null) return null;
   if (owner._bodyBytes !== null) return owner._bodyBytes;
   const [kept, copy] = owner.body.tee();
@@ -378,6 +480,26 @@ const __bodyUsedAccessor = {
   set(value) { Reflect.set(this, "_bodyUsed", Boolean(value)); },
   configurable: true,
   enumerable: true,
+};
+// The content type that a string body gives its message.
+const __TEXT_CONTENT_TYPE = "text/plain;charset=UTF-8";
+const __INVALID_STATUS_TEXT = /[\u0000-\u0008\u000a-\u001f\u007f]/;
+// The status of a Response as the `unsigned short` of its dictionary: the
+// integer part, modulo 65536.
+const __statusCode = (value) => {
+  const number = Math.trunc(Number(value));
+  return Number.isFinite(number) ? ((number % 65536) + 65536) % 65536 : 0;
+};
+const __checkResponseStatus = (status, hasBody, hasSocket) => {
+  if (status === 101 && hasSocket) return;
+  if (status < 200 || status > 599)
+    throw new RangeError(
+      "Responses may only be constructed with status codes in the range 200 " +
+      "to 599, inclusive.");
+  if (hasBody && (status === 204 || status === 205 || status === 304))
+    throw new TypeError(
+      "Response with null body status (101, 204, 205, or 304) cannot have a " +
+      "body.");
 };
 globalThis.Response = class Response {
   constructor(body, init = {}) {
@@ -394,6 +516,7 @@ globalThis.Response = class Response {
         else if (iterable !== null) body = iterable;
       }
     }
+    if (stream !== null && init[__TRUSTED] !== true) __checkBodyStream(stream);
     this._bodyBytes = stream !== null
       ? null
       : typed ? typed.bytes : __bodyBytes(body);
@@ -415,11 +538,18 @@ globalThis.Response = class Response {
       : stream !== null
         ? stream
         : new CelldBodyStream(this);
-    this.status = init.status === undefined ? 200 : Number(init.status);
+    this.status = init.status === undefined ? 200 : __statusCode(init.status);
+    if (init[__TRUSTED] !== true) {
+      __checkResponseStatus(this.status, body != null, init.webSocket != null);
+    }
     this.statusText = init.statusText === undefined ? "" : String(init.statusText);
+    if (__INVALID_STATUS_TEXT.test(this.statusText))
+      throw new TypeError("Invalid statusText");
     this.headers = new Headers(init.headers);
     if (typed && typed.type && !this.headers.has("content-type"))
       this.headers.set("content-type", typed.type);
+    else if (typeof body === "string" && !this.headers.has("content-type"))
+      this.headers.set("content-type", __TEXT_CONTENT_TYPE);
     this.webSocket = init.webSocket ?? null;
     this._wsTarget = init.__wsTarget || init._wsTarget || null;
     this.ok = this.status >= 200 && this.status <= 299;
@@ -471,7 +601,7 @@ globalThis.Response = class Response {
     return __drainBody(this);
   }
   async text() {
-    this.bodyUsed = true;
+    __takeBody(this);
     return new TextDecoder().decode(await this._consume());
   }
   async json() { return JSON.parse(await this.text()); }
@@ -479,14 +609,15 @@ globalThis.Response = class Response {
     // The undecoded bytes, not `text()`: a UTF-8 decode replaces each invalid
     // sequence in a binary file part with one U+FFFD, so both the bytes and
     // the length change.
-    this.bodyUsed = true;
+    __takeBody(this);
     return __celld.__parseFormData(
       await this._consume(), this.headers.get('content-type'));
   }
   async arrayBuffer() {
-    this.bodyUsed = true;
+    __takeBody(this);
     return (await this._consume()).slice().buffer;
   }
+  async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
@@ -498,6 +629,7 @@ globalThis.Response = class Response {
       {
         status: this.status, statusText: this.statusText, headers: this.headers,
         webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
+        [__TRUSTED]: true,
       },
     );
     response.type = this.type;
@@ -541,6 +673,16 @@ globalThis.Request = class Request {
       this.cache = prior.cache;
     }
     this.url = prior ? prior.url : String(input);
+    // A URL that is not absolute is refused here, unless the host builds the
+    // request of an incoming message, whose URL it made.
+    if (prior === null && init.__headersJson === undefined &&
+        __cell.compat.fetchStandardUrl) {
+      try {
+        this.url = new URL(this.url).href;
+      } catch {
+        throw new TypeError(`Invalid URL: ${this.url}`);
+      }
+    }
     {
       // Workers upper-cases every method (the
       // upper_case_all_http_methods flag) but rejects anything outside
@@ -555,6 +697,17 @@ globalThis.Request = class Request {
     const hasBody =
       Object.prototype.hasOwnProperty.call(init, "body");
     let body = hasBody ? init.body : null;
+    // A request copied from another takes its body, so the other has none to
+    // give again; one that was read or is held by a reader cannot be copied.
+    // `[__LEND]` is the host's own copy, which leaves the other as it was.
+    const takes = !hasBody && prior !== null && prior.body !== null &&
+      init[__LEND] !== true;
+    if (takes) {
+      if (__bodyIsUsed(prior))
+        throw new TypeError("Cannot reconstruct a Request with a used body.");
+      if (prior.body.locked)
+        throw new TypeError("The ReadableStream has been locked to a reader.");
+    }
     let stream = null;
     let typed = null;
     if (hasBody && body !== null && typeof body === "object") {
@@ -566,11 +719,20 @@ globalThis.Request = class Request {
         else if (iterable !== null) body = iterable;
       }
     }
+    // A body that is held by a reader, was read in part or was cancelled is
+    // not one to send.
+    if (stream !== null) __checkBodyStream(stream);
+    if (hasBody && init instanceof Request && init.body !== null &&
+        __bodyIsUsed(init))
+      throw new TypeError(__DISTURBED_BODY_MESSAGE);
+    // The prior request is marked as used at the end, when nothing else can
+    // refuse the new one.
+    let markPrior = false;
     if (!hasBody && prior && prior._bodyBytes === null) {
       // Adopt the prior request's stream; per spec the prior body
       // is disturbed by the new request.
       stream = prior.body;
-      prior.bodyUsed = true;
+      markPrior = init[__LEND] !== true;
     }
     this._bodyBytes = stream !== null
       ? null
@@ -580,6 +742,7 @@ globalThis.Request = class Request {
     // Body text is decoded on the first text()/json(), not here: a request
     // whose body is never read never pays the decode.
     this._body = undefined;
+    if (takes && prior._bodyBytes !== null) markPrior = true;
     // Headers are stored raw and built on the first `.headers` access. The
     // hot paths -- a hello world, a Worker that only forwards to a cell --
     // read none, so `new Headers` and the JSON.parse behind it never run.
@@ -605,6 +768,9 @@ globalThis.Request = class Request {
     // typed bodies reach this, never the incoming request path.
     if (typed && typed.type && !this.headers.has("content-type")) {
       this.headers.set("content-type", typed.type);
+    } else if (hasBody && typeof body === "string" &&
+               !this.headers.has("content-type")) {
+      this.headers.set("content-type", __TEXT_CONTENT_TYPE);
     }
     this._bodyUsed = false;
     // The body stream and the signal stay eager, own properties: the RPC and
@@ -613,6 +779,14 @@ globalThis.Request = class Request {
     // body stream (or AbortSignal) is what triggers that. Making them lazy
     // getters let `__sc_encode` clone the Request into a broken plain object
     // and skip the lift -- the serializeHttpTypes conformance failure.
+    // A request that says it has a body has one of its method's kind: the
+    // host's own incoming request carries bytes whatever its method.
+    if (init.__headersJson === undefined &&
+        ["GET", "HEAD"].includes(this.method) &&
+        (hasBody ? body !== null && body !== undefined
+          : prior !== null && prior.body !== null))
+      throw new TypeError(
+        "Request with a GET or HEAD method cannot have a body.");
     this.body = stream !== null
       ? stream
       : ["GET", "HEAD"].includes(this.method)
@@ -644,6 +818,7 @@ globalThis.Request = class Request {
         : (prior ? prior._signalForSubrequests : null);
     const containerHost = prior ? __weakGet(__containerHosts, prior) : undefined;
     if (containerHost !== undefined) __weakSet(__containerHosts, this, containerHost);
+    if (markPrior) prior.bodyUsed = true;
   }
   get headers() {
     if (this._headers === null) {
@@ -666,7 +841,7 @@ globalThis.Request = class Request {
     return __drainBody(this);
   }
   async text() {
-    this.bodyUsed = true;
+    __takeBody(this);
     const bytes = await this._consume();
     return this._body ??= new TextDecoder().decode(bytes);
   }
@@ -675,21 +850,24 @@ globalThis.Request = class Request {
     // The undecoded bytes, not `text()`: a UTF-8 decode replaces each invalid
     // sequence in a binary file part with one U+FFFD, so both the bytes and
     // the length change.
-    this.bodyUsed = true;
+    __takeBody(this);
     return __celld.__parseFormData(
       await this._consume(), this.headers.get('content-type'));
   }
   async arrayBuffer() {
-    this.bodyUsed = true;
+    __takeBody(this);
     return (await this._consume()).slice().buffer;
   }
+  async bytes() { return new Uint8Array(await this.arrayBuffer()); }
   async blob() {
     return new Blob([await this.arrayBuffer()],
       { type: this.headers.get("content-type") || "" });
   }
   clone() {
     const body = __cloneBody(this);
-    return body === this._bodyBytes ? new Request(this) : new Request(this, { body });
+    return body === this._bodyBytes
+      ? new Request(this, { [__LEND]: true })
+      : new Request(this, { body, [__LEND]: true });
   }
 };
 Object.defineProperty(Request.prototype, "bodyUsed", __bodyUsedAccessor);
@@ -759,10 +937,7 @@ const __subrequestBody = async (req, absent = false, upload = false) => {
     return { body: req._bodyBytes, streamId: undefined };
   // A body that was read in part is not the body that was meant: workerd
   // refuses it, and the length its message stated no longer holds.
-  if (req.body._disturbed)
-    throw new TypeError(
-      "This ReadableStream is disturbed (has already been read from), and " +
-      "cannot be used as a body.");
+  if (req.body._disturbed) throw new TypeError(__DISTURBED_BODY_MESSAGE);
   const streamId = __hostStreamId(req.body);
   if (streamId !== undefined) {
     // Adopt the host source first: the op transfers only streams this request
@@ -1119,14 +1294,26 @@ const __fetchImpl = async (input, init, chainDeadline) => {
   if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
     return await __fetchWebSocketUpgrade(req);
   }
+  // A request that cannot name a place to go to is refused before anything is
+  // sent, with the reason in its message.
+  let target;
+  try {
+    target = new URL(req.url);
+  } catch {
+    // Before `fetch_standard_url` a relative URL was not one to load.
+    if (!__cell.compat.fetchStandardUrl && !/^[a-z][a-z0-9+.-]*:/i.test(req.url))
+      throw new TypeError(`Fetch API cannot load: ${req.url}`);
+    throw new TypeError(`Invalid URL: ${rawUrl}`);
+  }
+  if (target.protocol !== "http:" && target.protocol !== "https:")
+    throw new TypeError(`Fetch API cannot load: ${req.url}`);
   // The credentials of a URL are not sent, neither as `Authorization` nor in
   // the address, as in workerd.
   let sendUrl = req.url;
-  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(sendUrl)) {
-    const bare = new URL(sendUrl);
-    bare.username = "";
-    bare.password = "";
-    sendUrl = bare.href;
+  if (target.username !== "" || target.password !== "") {
+    target.username = "";
+    target.password = "";
+    sendUrl = target.href;
   }
   // The caller's signal, never the incoming request's own.
   const signal = req._signalForSubrequests;
@@ -1198,14 +1385,19 @@ const __fetchImpl = async (input, init, chainDeadline) => {
   // Direct network responses always carry a stream id. A transferred
   // globalOutbound Fetcher can answer with an inline body, as service
   // bindings do, so preserve both response representations.
-  const responseBody = r.streamId !== undefined
-    ? req.method === "HEAD"
-      ? new CelldHttpBodyStream(r.streamId)
-      : __statedLengthStream(r.streamId, r.headers)
-    : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+  // The answer to a request that cannot have a body has none, as in workerd.
+  const hasNoBody = r.status === 204 || r.status === 205 || r.status === 304;
+  if (hasNoBody && r.streamId !== undefined) __http_stream_cancel(r.streamId);
+  const responseBody = hasNoBody
+    ? null
+    : r.streamId !== undefined
+      ? req.method === "HEAD"
+        ? new CelldHttpBodyStream(r.streamId, signal ?? undefined)
+        : __statedLengthStream(r.streamId, r.headers, signal ?? undefined)
+      : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
   const response = new Response(
     responseBody,
-    { status: r.status, headers: r.headers },
+    { status: r.status, headers: r.headers, [__TRUSTED]: true },
   );
   response.url = req.url;
   const hostDeadline =
@@ -1271,12 +1463,13 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     const response = new Response(body, {
       status: raw.status,
       headers: raw.headers,
+      [__TRUSTED]: true,
     });
     response.url = req.url;
     return response;
   }
   socket.protocol = raw.protocol ?? "";
-  const response = new Response(null, { status: 101 });
+  const response = new Response(null, { status: 101, [__TRUSTED]: true });
   response.webSocket = socket;
   response.url = req.url;
   return response;
@@ -1295,7 +1488,7 @@ __celld.__makeAssetsBinding = (script) => ({
       : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
     const response = new Response(
       responseBody,
-      { status: r.status, headers: r.headers },
+      { status: r.status, headers: r.headers, [__TRUSTED]: true },
     );
     response.url = req.url;
     return response;
@@ -3337,6 +3530,7 @@ class DurableObjectFacets {
           status: response.status,
           headers: response.headers,
           __wsTarget: response.wsTarget,
+          [__TRUSTED]: true,
         }), req.url);
       }));
     };
@@ -4892,6 +5086,7 @@ const __wrapServiceResponse = (res, url) => {
       headers: res.headers,
       webSocket: res.webSocket || bound,
       __wsTarget: res._wsTarget,
+      [__TRUSTED]: true,
     },
   );
   // The constructor copies headers, so mark the copy.
@@ -5026,6 +5221,7 @@ __celld.__makeLoader = () => {
         return __wrapServiceResponse(
           new Response(responseBody, {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+            [__TRUSTED]: true,
           }),
           req.url);
         });
@@ -5377,6 +5573,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     return __wrapServiceResponse(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+        [__TRUSTED]: true,
       }),
       req.url);
     });
@@ -6275,7 +6472,7 @@ const __reviveResponse = (marker, revive) => {
   const res = new Response(
     marker.b === null ? null : bytes ? "" : revive(marker.b), {
       status: marker["__celld$res"], statusText: marker.t,
-      headers: marker.h, cf: marker.c });
+      headers: marker.h, cf: marker.c, [__TRUSTED]: true });
   if (bytes) __adoptBody(res, marker.b);
   if (marker.e) res.type = "error";
   return res;
@@ -7259,6 +7456,7 @@ class DurableObjectNamespace {
           status: r.status,
           headers: r.headers,
           __wsTarget: r.wsTarget,
+          [__TRUSTED]: true,
           webSocket: r.status === 101 && r.wsTarget
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
@@ -8212,7 +8410,7 @@ const __cell = __celld.__cell = {
   handlerBudgetMs: 300000,
   compat: {
     jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false,
-    cacheOption: false,
+    cacheOption: false, fetchStandardUrl: false, enhancedErrorSerialization: false,
   },
   makeNamespace,
   release: __cellRelease,

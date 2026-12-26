@@ -1,0 +1,435 @@
+{
+  "description": "Requests and Responses built in the ways that have a rule of their own: a Request as the init of another, a body that is consumed once, the status and status text of a Response, the content type that a body gives, and the reasons that a fetch fails.",
+  "requests": [
+    {
+      "name": "request-as-init",
+      "method": "GET",
+      "path": "/request-as-init"
+    },
+    {
+      "name": "request-copy-takes-the-body",
+      "method": "GET",
+      "path": "/request-copy-takes-the-body"
+    },
+    {
+      "name": "request-copy-of-a-used-request",
+      "method": "GET",
+      "path": "/request-copy-of-a-used-request"
+    },
+    {
+      "name": "request-copy-of-a-used-request-with-body-init",
+      "method": "GET",
+      "path": "/request-copy-of-a-used-request-with-body-init"
+    },
+    {
+      "name": "request-copy-of-a-streamed-request-twice",
+      "method": "GET",
+      "path": "/request-copy-of-a-streamed-request-twice"
+    },
+    {
+      "name": "request-clone-of-a-used-request",
+      "method": "GET",
+      "path": "/request-clone-of-a-used-request"
+    },
+    {
+      "name": "text-twice",
+      "method": "GET",
+      "path": "/text-twice"
+    },
+    {
+      "name": "json-twice",
+      "method": "GET",
+      "path": "/json-twice"
+    },
+    {
+      "name": "array-buffer-after-text",
+      "method": "GET",
+      "path": "/array-buffer-after-text"
+    },
+    {
+      "name": "bytes",
+      "method": "GET",
+      "path": "/bytes"
+    },
+    {
+      "name": "bytes-twice",
+      "method": "GET",
+      "path": "/bytes-twice"
+    },
+    {
+      "name": "request-bytes",
+      "method": "GET",
+      "path": "/request-bytes"
+    },
+    {
+      "name": "clone-of-a-used-response",
+      "method": "GET",
+      "path": "/clone-of-a-used-response"
+    },
+    {
+      "name": "clone-of-a-locked-response",
+      "method": "GET",
+      "path": "/clone-of-a-locked-response"
+    },
+    {
+      "name": "status-204-with-body",
+      "method": "GET",
+      "path": "/status-204-with-body"
+    },
+    {
+      "name": "status-204-null-body",
+      "method": "GET",
+      "path": "/status-204-null-body"
+    },
+    {
+      "name": "status-205-with-body",
+      "method": "GET",
+      "path": "/status-205-with-body"
+    },
+    {
+      "name": "status-304-with-body",
+      "method": "GET",
+      "path": "/status-304-with-body"
+    },
+    {
+      "name": "status-101",
+      "method": "GET",
+      "path": "/status-101"
+    },
+    {
+      "name": "status-199",
+      "method": "GET",
+      "path": "/status-199"
+    },
+    {
+      "name": "status-600",
+      "method": "GET",
+      "path": "/status-600"
+    },
+    {
+      "name": "status-99",
+      "method": "GET",
+      "path": "/status-99"
+    },
+    {
+      "name": "status-0",
+      "method": "GET",
+      "path": "/status-0"
+    },
+    {
+      "name": "status-fraction",
+      "method": "GET",
+      "path": "/status-fraction"
+    },
+    {
+      "name": "status-string",
+      "method": "GET",
+      "path": "/status-string"
+    },
+    {
+      "name": "status-text-newline",
+      "method": "GET",
+      "path": "/status-text-newline"
+    },
+    {
+      "name": "status-text-non-latin",
+      "method": "GET",
+      "path": "/status-text-non-latin"
+    },
+    {
+      "name": "status-text-default",
+      "method": "GET",
+      "path": "/status-text-default"
+    },
+    {
+      "name": "status-text-of-known",
+      "method": "GET",
+      "path": "/status-text-of-known"
+    },
+    {
+      "name": "status-text-given",
+      "method": "GET",
+      "path": "/status-text-given"
+    },
+    {
+      "name": "ok",
+      "method": "GET",
+      "path": "/ok"
+    },
+    {
+      "name": "redirect-status",
+      "method": "GET",
+      "path": "/redirect-status"
+    },
+    {
+      "name": "redirect-ok",
+      "method": "GET",
+      "path": "/redirect-ok"
+    },
+    {
+      "name": "error-response",
+      "method": "GET",
+      "path": "/error-response"
+    },
+    {
+      "name": "json-static",
+      "method": "GET",
+      "path": "/json-static"
+    },
+    {
+      "name": "content-type-string",
+      "method": "GET",
+      "path": "/content-type-string"
+    },
+    {
+      "name": "content-type-given",
+      "method": "GET",
+      "path": "/content-type-given"
+    },
+    {
+      "name": "content-type-buffer",
+      "method": "GET",
+      "path": "/content-type-buffer"
+    },
+    {
+      "name": "content-type-blob",
+      "method": "GET",
+      "path": "/content-type-blob"
+    },
+    {
+      "name": "content-type-form",
+      "method": "GET",
+      "path": "/content-type-form"
+    },
+    {
+      "name": "content-type-search",
+      "method": "GET",
+      "path": "/content-type-search"
+    },
+    {
+      "name": "content-type-stream",
+      "method": "GET",
+      "path": "/content-type-stream"
+    },
+    {
+      "name": "content-type-null",
+      "method": "GET",
+      "path": "/content-type-null"
+    },
+    {
+      "name": "request-content-type-string",
+      "method": "GET",
+      "path": "/request-content-type-string"
+    },
+    {
+      "name": "request-content-type-search",
+      "method": "GET",
+      "path": "/request-content-type-search"
+    },
+    {
+      "name": "request-content-type-get",
+      "method": "GET",
+      "path": "/request-content-type-get"
+    },
+    {
+      "name": "get-with-body",
+      "method": "GET",
+      "path": "/get-with-body"
+    },
+    {
+      "name": "head-with-body",
+      "method": "GET",
+      "path": "/head-with-body"
+    },
+    {
+      "name": "request-as-init-used",
+      "method": "GET",
+      "path": "/request-as-init-used"
+    },
+    {
+      "name": "request-copy-of-a-locked-request",
+      "method": "GET",
+      "path": "/request-copy-of-a-locked-request"
+    },
+    {
+      "name": "response-null-body-status",
+      "method": "GET",
+      "path": "/response-null-body-status"
+    },
+    {
+      "name": "response-rebuilt-from-another",
+      "method": "GET",
+      "path": "/response-rebuilt-from-another"
+    },
+    {
+      "name": "fetched-204",
+      "method": "GET",
+      "path": "/fetched-204"
+    },
+    {
+      "name": "fetched-304",
+      "method": "GET",
+      "path": "/fetched-304"
+    },
+    {
+      "name": "fetched-deflate",
+      "method": "GET",
+      "path": "/fetched-deflate"
+    },
+    {
+      "name": "fetched-deflate-manual",
+      "method": "GET",
+      "path": "/fetched-deflate-manual"
+    },
+    {
+      "name": "fetch-refused",
+      "method": "GET",
+      "path": "/fetch-refused"
+    },
+    {
+      "name": "fetch-unresolvable",
+      "method": "GET",
+      "path": "/fetch-unresolvable"
+    },
+    {
+      "name": "fetch-bad-scheme",
+      "method": "GET",
+      "path": "/fetch-bad-scheme"
+    },
+    {
+      "name": "fetch-relative",
+      "method": "GET",
+      "path": "/fetch-relative"
+    },
+    {
+      "name": "fetch-bad-url",
+      "method": "GET",
+      "path": "/fetch-bad-url"
+    },
+    {
+      "name": "fetch-used-request",
+      "method": "GET",
+      "path": "/fetch-used-request"
+    },
+    {
+      "name": "fetch-twice-the-same-request",
+      "method": "GET",
+      "path": "/fetch-twice-the-same-request"
+    },
+    {
+      "name": "fetch-request-keeps-body-when-init-has-one",
+      "method": "GET",
+      "path": "/fetch-request-keeps-body-when-init-has-one"
+    },
+    {
+      "name": "request-copy-refused-init-leaves-the-input",
+      "method": "GET",
+      "path": "/request-copy-refused-init-leaves-the-input"
+    },
+    {
+      "name": "request-copy-of-a-bodyless-request",
+      "method": "GET",
+      "path": "/request-copy-of-a-bodyless-request"
+    },
+    {
+      "name": "request-signal-pre-aborted",
+      "method": "GET",
+      "path": "/request-signal-pre-aborted"
+    },
+    {
+      "name": "request-signal-reason",
+      "method": "GET",
+      "path": "/request-signal-reason"
+    },
+    {
+      "name": "request-relative-url",
+      "method": "GET",
+      "path": "/request-relative-url"
+    },
+    {
+      "name": "request-bad-url",
+      "method": "GET",
+      "path": "/request-bad-url"
+    },
+    {
+      "name": "body-stream-states",
+      "method": "GET",
+      "path": "/body-stream-states"
+    },
+    {
+      "name": "abort-during-body-read",
+      "method": "GET",
+      "path": "/abort-during-body-read"
+    },
+    {
+      "name": "abort-during-body-text",
+      "method": "GET",
+      "path": "/abort-during-body-text"
+    },
+    {
+      "name": "abort-between-reads",
+      "method": "GET",
+      "path": "/abort-between-reads"
+    },
+    {
+      "name": "abort-after-the-body-ended",
+      "method": "GET",
+      "path": "/abort-after-the-body-ended"
+    },
+    {
+      "name": "abort-before-the-first-read",
+      "method": "GET",
+      "path": "/abort-before-the-first-read"
+    },
+    {
+      "name": "body-stream-cancelled-after-the-end",
+      "method": "GET",
+      "path": "/body-stream-cancelled-after-the-end"
+    },
+    {
+      "name": "request-url-normalised",
+      "method": "GET",
+      "path": "/request-url-normalised"
+    },
+    {
+      "name": "abort-reasons",
+      "method": "GET",
+      "path": "/abort-reasons"
+    },
+    {
+      "name": "abort-with-no-reason",
+      "method": "GET",
+      "path": "/abort-with-no-reason"
+    },
+    {
+      "name": "abort-after-tee",
+      "method": "GET",
+      "path": "/abort-after-tee"
+    },
+    {
+      "name": "abort-after-clone",
+      "method": "GET",
+      "path": "/abort-after-clone"
+    },
+    {
+      "name": "abort-during-the-body-of-a-redirected-answer",
+      "method": "GET",
+      "path": "/abort-during-the-body-of-a-redirected-answer"
+    },
+    {
+      "name": "request-url-of-a-copy",
+      "method": "GET",
+      "path": "/request-url-of-a-copy"
+    },
+    {
+      "name": "response-init-with-internal-keys",
+      "method": "GET",
+      "path": "/response-init-with-internal-keys"
+    },
+    {
+      "name": "request-init-with-internal-keys",
+      "method": "GET",
+      "path": "/request-init-with-internal-keys"
+    }
+  ]
+}
