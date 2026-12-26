@@ -82,6 +82,9 @@ impl Origin {
                 all.len() - 1
             };
             let path = parts.uri.path().to_string();
+            if path == "/never" {
+                std::future::pending::<()>().await;
+            }
             if path == "/stream-echo" {
                 return Response::new(Body::from_stream(body.into_data_stream()));
             }
@@ -631,4 +634,52 @@ async fn an_upload_of_an_object_ends_with_its_event() {
         async move { (state.lock().unwrap().0 <= 0).then_some(()) }
     })
     .await;
+}
+
+/// A body that is sent while its answer is read goes on for as long as it
+/// keeps arriving, past the deadline of the request.
+#[tokio::test]
+async fn a_two_way_stream_outlives_the_deadline_of_its_request() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-stream-body", &[("CELLD_FETCH_TIMEOUT_S", "2")]).await;
+    let pieces: Vec<Result<Vec<u8>, std::io::Error>> =
+        (0..8).map(|index| Ok(vec![b'a' + index; 4])).collect();
+    let body = reqwest::Body::wrap_stream(futures_util::StreamExt::then(
+        futures_util::stream::iter(pieces),
+        |piece| async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            piece
+        },
+    ));
+    let answer = reqwest::Client::new()
+        .post(server.url(&format!(
+            "/duplex?{}",
+            query(&[("origin", &origin.url("/stream-echo"))])
+        )))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(
+        answer.text().await.unwrap(),
+        "aaaabbbbccccddddeeeeffffgggghhhh"
+    );
+}
+
+/// A peer that never answers ends a request whose body is a stream too, at the
+/// deadline of the request, whatever the producer does.
+#[tokio::test]
+async fn a_peer_that_never_answers_ends_a_streamed_request() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-stream-body", &[("CELLD_FETCH_TIMEOUT_S", "2")]).await;
+    let result: Value = server
+        .get_json(&format!(
+            "/never-answered?{}",
+            query(&[("origin", &origin.url("/never"))])
+        ))
+        .await;
+    assert_eq!(result["ok"], false, "{result}");
+    let ms = result["ms"].as_u64().unwrap();
+    assert!((1_500..9_000).contains(&ms), "{result}");
 }

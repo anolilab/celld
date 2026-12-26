@@ -207,11 +207,18 @@ and its value.
   that a Worker makes with no body states a length of zero, unless it is a `GET`
   or a `HEAD`. A client's request with a chunked body that a Worker forwards goes
   out chunked, as on workerd.
-- A `fetch()` whose request body is a stream sends the body as the Worker's
-  stream produces it, and the 120 s limit of `CELLD_FETCH_TIMEOUT_S` runs from
-  the start of the request, so a producer that is slow past it fails the fetch.
-  Before, the body was read to its end first and the limit ran only from the
-  send.
+- A redirect that a `fetch()` follows (the network's or a service's) goes through
+  one follower: up to 20 hops, a relative `Location`, and the `Authorization`
+  header removed on a change of origin and no other header, as on workerd. A body
+  that can be read once (a stream) is not sent again: a 303 drops it, any other
+  redirect that needs it is a `TypeError`. `redirect: "error"` needs the
+  `fetch_redirect_error` flag (on from 2026-12-22).
+- `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
+  head of the response has arrived, which includes sending a request body that
+  is a stream: a producer that is slow past it fails the fetch. A chain of
+  redirects shares that one budget. The body of the response is bounded by
+  `CELLD_FETCH_BODY_IDLE_S` (60 s without a chunk) and by nothing else, so a
+  long stream is not cut at a fixed time.
   An upload that is still sending when the handler returns goes on as
   `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S` (`CELLD_HANDLER_BUDGET_S`
   for an object); when that ends, the body fails instead of ending, so the peer

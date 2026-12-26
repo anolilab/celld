@@ -2475,6 +2475,24 @@ fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     }
 }
 
+/// `source` as a stream that fails when it sends nothing for `idle`. Every chunk
+/// starts the wait again, so a body that keeps sending is never cut.
+pub(crate) fn idle_bounded(
+    source: HttpStreamSource,
+    idle: std::time::Duration,
+) -> HttpStreamSource {
+    HttpStreamSource::Stream(Box::pin(
+        tokio_stream::StreamExt::timeout(http_chunk_stream(source), idle).map(move |chunk| {
+            chunk.unwrap_or_else(|_| {
+                Err(format!(
+                    "response stream: no data for {} seconds",
+                    idle.as_secs()
+                ))
+            })
+        }),
+    ))
+}
+
 /// Host-native tee for a request body stream. Both branches are represented
 /// by stream IDs, so one can cross a subrequest seam while JS reads the other.
 ///

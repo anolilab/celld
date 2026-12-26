@@ -436,6 +436,22 @@ pub static FLAGS: &[Flag] = &[
         "`node:vm` loads, and its first call throws.",
     )
     .opt_out("disable_nodejs_vm_module"),
+    // lib.rs `worker_compat` -> `Compat::fetch_redirect_error`, read by js/harness.js
+    // `Request` and its redirect follower.
+    row(
+        "fetch_redirect_error",
+        Honoured,
+        "A request accepts `redirect: \"error\"`, and a `fetch()` under it rejects with a `TypeError` when the answer is a redirect, with or without a `Location`. Without the flag the mode is refused.",
+    )
+    .since("2026-12-22")
+    .opt_out("no_fetch_redirect_error"),
+    // lib.rs `worker_compat` -> `Compat::fetch_invalid_response_type_error`, read by
+    // js/harness.js `fetch`.
+    row(
+        "fetch_invalid_response_type_error",
+        Honoured,
+        "A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`.",
+    ),
     // lib.rs `worker_compat` -> `Compat::cache_option`, read by js/harness.js `Request`.
     row(
         "cache_option_enabled",

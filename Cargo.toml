@@ -166,7 +166,7 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 tikv-jemallocator = { version = "0.6", features = ["background_threads", "stats"] }
 tokio = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["time"] }
 tokio-util = { version = "0.7", features = ["io", "time"] }
 tracing = "0.1"
 tracing-appender = "0.2"

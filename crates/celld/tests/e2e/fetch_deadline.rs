@@ -1,0 +1,225 @@
+//! The deadline of `fetch()` covers the connect, the request body and the wait
+//! for the head of the response, and one chain of redirects shares it. A
+//! response body that keeps arriving is not cut by it; one that stops ends at
+//! its own idle deadline. A failed connection and a head that is not HTTP fail
+//! as workerd's do.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::harness::{run_expecting_exit, Server};
+
+/// An origin whose answers are slow, endless or not HTTP, by path.
+struct Origin {
+    port: u16,
+}
+
+impl Origin {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer(stream));
+            }
+        });
+        Self { port }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+}
+
+async fn answer(mut stream: TcpStream) {
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => head.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let number = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let hold = || tokio::time::sleep(Duration::from_secs(3600));
+    match path {
+        // The request is read and never answered.
+        "/stall-head" => hold().await,
+        // A body of `chunks` pieces, one every `gap` milliseconds.
+        "/stream" => {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            for _ in 0..number("chunks") {
+                tokio::time::sleep(Duration::from_millis(number("gap"))).await;
+                if stream.write_all(b"4\r\nabcd\r\n").await.is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        }
+        // One piece, and then nothing.
+        "/stall-body" => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n4\r\nabcd\r\n")
+                .await;
+            hold().await;
+        }
+        // Each hop takes 1.5 s and sends the caller on, three times.
+        "/slow-hop" => {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let hop = number("n");
+            let reply = if hop < 3 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nlocation: /slow-hop?n={}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    hop + 1
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\ndone".to_string()
+            };
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+        // Not HTTP.
+        "/garbage" => {
+            let _ = stream.write_all(b"this is not http\r\n\r\n").await;
+        }
+        _ => {}
+    }
+}
+
+fn through(origin: &Origin, route: &str, path: &str) -> String {
+    format!(
+        "/{route}?url={}",
+        url::form_urlencoded::byte_serialize(origin.url(path).as_bytes()).collect::<String>()
+    )
+}
+
+#[tokio::test]
+async fn a_head_that_never_arrives_ends_at_the_deadline() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-deadline", &[("CELLD_FETCH_TIMEOUT_S", "2")]).await;
+    let result: Value = server
+        .get_json(&through(&origin, "text", "/stall-head"))
+        .await;
+    assert_eq!(result["ok"], false, "{result}");
+    let ms = result["ms"].as_u64().unwrap();
+    assert!((1_500..9_000).contains(&ms), "{result}");
+}
+
+#[tokio::test]
+async fn a_body_that_keeps_arriving_outlives_the_deadline() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-deadline", &[("CELLD_FETCH_TIMEOUT_S", "2")]).await;
+    // Four seconds of pieces, twice the deadline.
+    let result: Value = server
+        .get_json(&through(&origin, "chunks", "/stream?chunks=8&gap=500"))
+        .await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["chunks"], 8, "{result}");
+}
+
+#[tokio::test]
+async fn a_body_that_stops_ends_at_its_idle_deadline() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-deadline", &[("CELLD_FETCH_BODY_IDLE_S", "2")]).await;
+    let result: Value = server
+        .get_json(&through(&origin, "chunks", "/stall-body"))
+        .await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["chunks"], 1, "{result}");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("no data for 2 seconds"),
+        "{result}"
+    );
+    let ms = result["ms"].as_u64().unwrap();
+    assert!((1_500..9_000).contains(&ms), "{result}");
+}
+
+#[tokio::test]
+async fn one_chain_of_redirects_shares_one_deadline() {
+    let origin = Origin::start().await;
+    // Four hops of 1.5 s each, none of them longer than the deadline, and all of
+    // them together twice as long.
+    let short = Server::start("fetch-deadline", &[("CELLD_FETCH_TIMEOUT_S", "3")]).await;
+    let result: Value = short
+        .get_json(&through(&origin, "text", "/slow-hop?n=0"))
+        .await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["ms"].as_u64().unwrap() < 5_000, "{result}");
+
+    let long = Server::start("fetch-deadline", &[("CELLD_FETCH_TIMEOUT_S", "20")]).await;
+    let result: Value = long
+        .get_json(&through(&origin, "text", "/slow-hop?n=0"))
+        .await;
+    assert_eq!(result["text"], "done", "{result}");
+}
+
+#[tokio::test]
+async fn a_failed_connection_is_a_lost_one_and_a_head_that_is_not_http_says_so() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-deadline", &[]).await;
+    let result: Value = server
+        .get_json("/text?url=http%3A%2F%2F127.0.0.1%3A1%2F")
+        .await;
+    assert_eq!(result["type"], false, "{result}");
+    assert_eq!(result["message"], "Network connection lost.", "{result}");
+
+    let result: Value = server.get_json(&through(&origin, "text", "/garbage")).await;
+    assert_eq!(result["type"], false, "{result}");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Server returned invalid HTTP response"),
+        "{result}"
+    );
+
+    // With the compatibility flag, a TypeError.
+    let flagged = Server::start_with_files("fetch-deadline", &[], |project| {
+        let path = project.join("wrangler.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["compatibility_flags"] = serde_json::json!(["fetch_invalid_response_type_error"]);
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    })
+    .await;
+    let result: Value = flagged
+        .get_json(&through(&origin, "text", "/garbage"))
+        .await;
+    assert_eq!(result["type"], true, "{result}");
+}
+
+#[test]
+fn a_timeout_of_zero_or_over_a_day_is_refused() {
+    for (name, value) in [
+        ("CELLD_FETCH_BODY_IDLE_S", "0"),
+        ("CELLD_FETCH_BODY_IDLE_S", "86401"),
+        ("CELLD_FETCH_TIMEOUT_S", "86401"),
+    ] {
+        let exited = run_expecting_exit("fetch-deadline", &[(name, value)]);
+        assert!(!exited.success, "{name}={value}: {}", exited.output);
+        assert!(
+            exited.output.contains(name),
+            "{name}={value}: {}",
+            exited.output
+        );
+    }
+}

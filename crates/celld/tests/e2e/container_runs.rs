@@ -220,7 +220,7 @@ async fn the_container_host_goes_to_no_other_address() {
     engine.expose_ports(&[&format!("{container}/tcp")]);
     let server = server(&engine).await;
     let mut wrong = Vec::new();
-    for how in ["copy", "url", "url-copy"] {
+    for how in ["copy", "url", "url-copy", "redirect"] {
         let out: Value = server
             .get_json(&format!(
                 "/port-fetch-moved?port={container}&how={how}&other=http%3A%2F%2F127.0.0.1%3A{other}%2F"

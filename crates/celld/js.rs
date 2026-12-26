@@ -743,51 +743,35 @@ impl CellJob {
 thread_local! {
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
-    static HTTP: reqwest::Client = match crate::egress_filter::active() {
-        None => crate::egress_filter::worker_egress_builder(None)
-            .build()
-            .unwrap(),
-        Some(filter) => crate::egress_filter::worker_egress_builder(Some(&filter))
-            .redirect(crate::egress_filter::redirect_policy(
-                filter,
-                crate::egress_filter::default_redirect_limit,
-            ))
-            .build()
-            .unwrap(),
-    };
-    static HTTP_MANUAL: reqwest::Client = crate::egress_filter::worker_egress_builder(crate::egress_filter::active().as_ref())
+    // The harness follows redirects itself, one op for each hop, so the
+    // client never does: a hop is charged, checked against the egress policy
+    // and bound by the chain's deadline like the first request.
+    static HTTP: reqwest::Client = crate::egress_filter::worker_egress_builder(crate::egress_filter::active().as_ref())
     .redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    // A separate policy stops an `error` request before reqwest can replay it
-    // at the destination. Inspecting the final response would be too late:
-    // the method, body, and credentials could already have left the process.
-    static HTTP_ERROR: reqwest::Client = crate::egress_filter::worker_egress_builder(crate::egress_filter::active().as_ref())
-    .redirect(reqwest::redirect::Policy::custom(|attempt| {
-        attempt.error("fetch redirect mode is error")
-    })).build().unwrap();
 }
 
-#[derive(Debug)]
-struct RedirectSubrequestLimit(String);
+/// Starts the text of a response head that is not HTTP, so the harness can type
+/// the error by the compatibility flags of the Worker.
+const FETCH_INVALID_RESPONSE_MARKER: &str = "CELLD_FETCH_INVALID_RESPONSE:";
 
-impl std::fmt::Display for RedirectSubrequestLimit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RedirectSubrequestLimit {}
-
+/// What a failed outbound request says, as workerd says it: a refusal by the
+/// egress policy keeps its own text, a response head that is not HTTP is
+/// reported as that, and any other failure is a lost connection.
 fn fetch_request_error(error: &reqwest::Error) -> String {
     let mut source: &(dyn std::error::Error + 'static) = error;
     loop {
-        if let Some(limit) = source.downcast_ref::<RedirectSubrequestLimit>() {
-            return limit.0.clone();
-        }
         if let Some(refused) = source.downcast_ref::<crate::egress_filter::Refused>() {
             return format!("fetch: {refused}");
         }
+        if let Some(parse) = source.downcast_ref::<hyper::Error>() {
+            if parse.is_parse() {
+                return format!(
+                    "{FETCH_INVALID_RESPONSE_MARKER}Server returned invalid HTTP response: {parse}"
+                );
+            }
+        }
         let Some(next) = source.source() else {
-            return format!("fetch: {error}");
+            return "Network connection lost.".to_string();
         };
         source = next;
     }
@@ -11075,12 +11059,33 @@ fn op_rpc_call(
     rv.set(p);
 }
 
-/// How long an outbound request may take, for `fetch` and the AI binding.
+/// How long an outbound request may take, for `fetch` and the AI binding. For
+/// `fetch` it covers the connect, the request body and the wait for the head of
+/// the response, and a chain of redirects shares it.
 fn fetch_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(
-        crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
+        crate::env_vars::timeout_seconds("CELLD_FETCH_TIMEOUT_S", 120)
             .expect("validated CELLD_FETCH_TIMEOUT_S"),
     )
+}
+
+/// How long the body of a fetched response may send nothing before it ends.
+fn fetch_body_idle() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        crate::env_vars::timeout_seconds("CELLD_FETCH_BODY_IDLE_S", 60)
+            .expect("validated CELLD_FETCH_BODY_IDLE_S"),
+    )
+}
+
+/// Milliseconds since the first outbound request of the process. The deadline
+/// of a chain of redirects is on this clock, so a Worker that replaces
+/// `Date.now` neither fails a request nor stretches a chain.
+fn fetch_clock_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 /// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
@@ -11111,7 +11116,7 @@ fn op_fetch(
     // `__loader_fetch`. `None` and an empty body are different requests — one
     // carries no `Content-Length` — so the absent case stays distinct.
     let body_arg = args.get(2);
-    let stream_arg = args.get(5);
+    let stream_arg = args.get(4);
     let body: Option<RequestBody> = if body_arg.is_undefined() || body_arg.is_null() {
         None
     } else if stream_arg.is_number() {
@@ -11139,28 +11144,27 @@ fn op_fetch(
             )
         }
     };
-    let redirect = args.get(4).to_rust_string_lossy(scope);
     // The harness passes `true` only when the caller supplied an AbortSignal.
     // An absent argument is `false`, so a direct caller gets the uncancellable
     // request it asked for.
-    let cancellable = args.get(6).boolean_value(scope);
+    let cancellable = args.get(5).boolean_value(scope);
     // `encodeResponseBody: "manual"`: the Worker gets the encoded bytes.
-    let manual_encoding = args.get(7).boolean_value(scope);
+    let manual_encoding = args.get(6).boolean_value(scope);
     // The length the body stream advertises, when it carries one: a
     // FixedLengthStream's readable, a `new ReadableStream` with the
     // `expectedLength` source extension, or a forwarded body that recorded
     // one. The host frames the request itself, as workerd does: a known length
     // goes out as Content-Length, an unknown one chunked.
-    let expected_length = args.get(8).number_value(scope).and_then(|length| {
+    let expected_length = args.get(7).number_value(scope).and_then(|length| {
         ((0.0..=9_007_199_254_740_991.0).contains(&length) && length.fract() == 0.0)
             .then_some(length as u64)
     });
     // Only the harness passes this, for a request to a container port: the
     // authority of the URL the Worker gave, which is not the address dialled.
     let container_host = args
-        .get(9)
+        .get(8)
         .is_string()
-        .then(|| args.get(9).to_rust_string_lossy(scope));
+        .then(|| args.get(8).to_rust_string_lossy(scope));
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
@@ -11168,13 +11172,17 @@ fn op_fetch(
         },
         None => RequestBodyGuard(None),
     };
-    // Request validates this value in the harness, but the native op is a
-    // separate trust boundary. Keep this match exhaustive so a future direct
-    // caller cannot turn an unknown mode into redirect-following behavior.
-    match redirect.as_str() {
-        "follow" | "manual" | "error" => {}
-        other => return loader_throw(scope, &format!("fetch: unknown redirect mode {other}")),
-    }
+    // The deadline of the chain this request belongs to, as a first hop of it
+    // returned it. It can only shorten the budget: a value past a fresh one
+    // is clamped to it, so a Worker cannot lengthen a chain it holds the
+    // deadline of.
+    let deadline_ms = {
+        let fresh = fetch_clock_ms().saturating_add(fetch_timeout().as_millis() as u64);
+        args.get(9)
+            .number_value(scope)
+            .filter(|echoed| echoed.is_finite() && *echoed >= 0.0)
+            .map_or(fresh, |echoed| (echoed as u64).min(fresh))
+    };
     if let EgressPolicy::Broker(broker) = egress {
         let (request_id, cancel, cancel_guard) = if cancellable {
             let request_id = next_do_request_id();
@@ -11228,9 +11236,8 @@ fn op_fetch(
         rv.set(promise);
         return;
     }
-    // The first destination, checked before the request is built. An IP
-    // literal never reaches the guarded resolver, and each redirect hop is
-    // checked by its client's policy.
+    // The destination, checked before the request is built. An IP literal
+    // never reaches the guarded resolver.
     if let Some(filter) = crate::egress_filter::active() {
         match url::Url::parse(&url) {
             Ok(parsed) => {
@@ -11243,13 +11250,7 @@ fn op_fetch(
     }
     // Select the client only for direct egress: a broker must not initialize
     // an unused network client and its TLS stack.
-    let client = match redirect.as_str() {
-        "follow" if context.subrequest_limit.is_some() => context.redirect_counting_client(),
-        "follow" => HTTP.with(|client| client.clone()),
-        "manual" => HTTP_MANUAL.with(|client| client.clone()),
-        "error" => HTTP_ERROR.with(|client| client.clone()),
-        _ => unreachable!("the redirect mode was validated above"),
-    };
+    let client = HTTP.with(|client| client.clone());
     // The creating context, read here while JS is still running: the op
     // future resolves on whatever worker polls it, far from any CPED.
     let trace = current_trace_context(scope);
@@ -11320,9 +11321,7 @@ fn op_fetch(
             finish(false, None, Some(error.clone()));
         })?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        // a timeout bounds a black-hole host: the future settles (Err) instead
-        // of parking run_loop forever — the hang the Drop guard can't catch.
-        let mut rb = client.request(m.clone(), &url).timeout(fetch_timeout());
+        let mut rb = client.request(m.clone(), &url);
         // The length of a request with no body, or an empty one, is zero unless
         // the method says it has no body at all. reqwest leaves it out for an
         // empty Vec and for some methods, which would collapse the wire
@@ -11374,17 +11373,27 @@ fn op_fetch(
         // connection, which is what tells the upstream to stop producing. After
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
+        // The deadline of the chain covers the connect, the body of the request
+        // and the wait for the head of the response, not the body that follows.
+        let remaining =
+            std::time::Duration::from_millis(deadline_ms.saturating_sub(fetch_clock_ms()));
+        let send = tokio::time::timeout(remaining, rb.send());
         let sent = match cancel {
             Some(cancel) => crate::asyncrt::select_biased! {
                 "a cancel that is ready wins a tie, so an aborted request never \
                  hands back a response and never leaves a body stream nobody reads";
                 _ = cancel => None,
-                result = rb.send() => Some(result),
+                result = send => Some(result),
             },
-            None => Some(rb.send().await),
+            None => Some(send.await),
         };
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
+            finish(false, None, Some(error.clone()));
+            return Err(error);
+        };
+        let Ok(sent) = sent else {
+            let error = "fetch: no response arrived before the fetch deadline".to_string();
             finish(false, None, Some(error.clone()));
             return Err(error);
         };
@@ -11425,6 +11434,9 @@ fn op_fetch(
                     Some(encoding) => HttpStreamSource::Stream(encoding.decode(resp)),
                     None => HttpStreamSource::Response(resp),
                 };
+                // A body that stops sending ends at the idle deadline; one that
+                // keeps sending is not cut by the deadline of the request.
+                let source = crate::http_streams::idle_bounded(source, fetch_body_idle());
                 let Some(stream_id) = stream_service.register_source(source) else {
                     let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
                     finish(false, Some(status), Some(error.clone()));
@@ -11433,6 +11445,7 @@ fn op_fetch(
                 finish(true, Some(status), None);
                 Ok(serde_json::json!({
                     "status": status, "streamId": stream_id, "headers": headers,
+                    "fetchDeadlineMs": deadline_ms,
                 })
                 .to_string())
             }
@@ -13597,10 +13610,6 @@ pub struct IoContext {
     /// spend one another's allowance.
     subrequest_limit: Option<u32>,
     subrequests: AtomicUsize,
-    /// A request-scoped client counts redirects against this request. A weak
-    /// capture avoids a client/context cycle, and one client retains the
-    /// connection pool across all fetches in the invocation.
-    redirect_client: OnceLock<reqwest::Client>,
     cpu_limit_nanos: Option<u64>,
     cpu_used_nanos: AtomicU64,
     cpu_turn: Mutex<Option<CpuTurnStart>>,
@@ -13696,35 +13705,6 @@ impl IoContext {
     fn cpu_limit_ms(&self) -> Option<u32> {
         self.cpu_limit_nanos
             .and_then(|limit| u32::try_from(limit / 1_000_000).ok())
-    }
-
-    fn redirect_counting_client(self: &Arc<Self>) -> reqwest::Client {
-        self.redirect_client
-            .get_or_init(|| {
-                let context = Arc::downgrade(self);
-                let filter = crate::egress_filter::active();
-                crate::egress_filter::worker_egress_builder(filter.as_ref())
-                    .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                        // Each hop is checked before it is counted or followed.
-                        if let Some(filter) = &filter {
-                            if let Err(refused) = filter.check_url(attempt.url()) {
-                                return attempt.error(refused);
-                            }
-                        }
-                        if attempt.previous().len() >= 10 {
-                            return attempt.error("too many redirects");
-                        }
-                        if let Some(context) = context.upgrade() {
-                            if let Err(error) = context.charge_subrequest() {
-                                return attempt.error(RedirectSubrequestLimit(error));
-                            }
-                        }
-                        attempt.follow()
-                    }))
-                    .build()
-                    .expect("build the redirect-counting HTTP client")
-            })
-            .clone()
     }
 
     /// Spend one subrequest from this invocation before the operation leaves
@@ -13841,7 +13821,6 @@ impl IoContext {
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
             cpu_limit_nanos: limits
                 .and_then(|limits| limits.cpu_ms)
                 .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
@@ -13889,7 +13868,6 @@ impl IoContext {
                 .resource_limits
                 .and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
             cpu_limit_nanos: runtime_state
                 .resource_limits
                 .and_then(|limits| limits.cpu_ms)
