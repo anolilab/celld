@@ -16,7 +16,7 @@
       "fixture": "webcrypto-asymmetric",
       "request": "jwk-stricter",
       "field": "body",
-      "reason": "A private RSA key whose numbers do not make a key (a prime that is not a factor of the modulus, a CRT exponent or coefficient that is not the one the factors give, a key with no factors) and a public key whose modulus is even are refused by celld at import, as a DataError. workerd stores whatever numbers it is given, fails at the first use, and answers an internal error for a key that has no factors. Signing with such a key would give a signature that nobody can verify, so celld does not copy it."
+      "reason": "A private RSA key whose numbers do not make a key (a prime that is not a factor of the modulus, a number that is empty, zero or longer than the modulus allows, a CRT exponent or coefficient that is not the one the factors give) and a public key whose modulus is even are refused by celld at import, as a DataError. workerd stores whatever numbers it is given and fails at the first use with an internal error. A key of `n`, `e` and `d` alone is taken as workerd takes it."
     },
     {
       "fixture": "webcrypto-asymmetric",

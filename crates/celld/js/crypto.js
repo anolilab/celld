@@ -1309,7 +1309,7 @@
         type: jwk ? null : format,
         visibility,
         passphrase: null,
-        webcrypto: true,
+        webcrypto: { strict: __celld.__cell.compat.strictCrypto },
       });
     } catch (error) {
       throw _asymmetricFailure(error, format, name, data, ecCurve);

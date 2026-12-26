@@ -445,6 +445,14 @@ pub static FLAGS: &[Flag] = &[
     )
     .since("2026-12-22")
     .opt_out("no_fetch_redirect_error"),
+    // lib.rs `worker_compat` -> `Compat::strict_crypto`, read by js/crypto.js.
+    row(
+        "strict_crypto_checks",
+        Honoured,
+        "An imported RSA key must have an exponent of 3, 17, 37 or 65537. Without the flag any exponent up to 32 bits is taken.",
+    )
+    .since("2023-08-01")
+    .opt_out("no_strict_crypto_checks"),
     // lib.rs `worker_compat` -> `Compat::fetch_invalid_response_type_error`, read by
     // js/harness.js `fetch`.
     row(
@@ -889,6 +897,13 @@ mod tests {
             compat("2020-01-01", &["websocket_standard_binary_type"])
                 .websocket_standard_binary_type
         );
+
+        let date = since("strict_crypto_checks");
+        assert_eq!(date, "2023-08-01");
+        assert!(compat(date, &[]).strict_crypto);
+        assert!(!compat(&day_before(date), &[]).strict_crypto);
+        assert!(!compat(date, &["no_strict_crypto_checks"]).strict_crypto);
+        assert!(compat("2020-01-01", &["strict_crypto_checks"]).strict_crypto);
 
         let date = since("nodejs_compat_populate_process_env");
         let node = ["nodejs_compat"];

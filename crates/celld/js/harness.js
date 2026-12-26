@@ -8284,7 +8284,7 @@ const __cell = __celld.__cell = {
   handlerBudgetMs: 300000,
   compat: {
     jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false,
-    cacheOption: false,
+    cacheOption: false, strictCrypto: true,
   },
   makeNamespace,
   release: __cellRelease,
