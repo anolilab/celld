@@ -927,13 +927,14 @@ class ReadableStream {
               // A byte stream the runtime builds refuses an invalid chunk and
               // stays writable, so writer.closed never reports it: as workerd
               // does, the pipe aborts the destination and cancels the source
-              // with its own error.
+              // with its own error. preventAbort does not hold here: the
+              // stream failed itself, and its reader would wait for ever.
               if (destination._validateChunk !== null &&
                   destination._state === 'writable')
                 shutdownWith(
                   new TypeError(
                     "This WritableStream only supports writing byte types."),
-                  !preventAbort, !preventCancel, false);
+                  true, !preventCancel, false);
               else
                 shutdownWith(e, false, !preventCancel, false);
             });
