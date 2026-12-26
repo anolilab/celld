@@ -1,3 +1,4 @@
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 // The Workers Cache API with always-miss semantics.
 //
 // celld has no shared edge cache, and Cloudflare's Cache API is a view of
@@ -25,6 +26,16 @@
         "Invalid URL. Cache API keys must be fully-qualified, valid URLs.");
     }
     return request instanceof Request ? request : new Request(url);
+  };
+
+  // The `CacheQueryOptions` fields that workerd does not implement. Ignoring one
+  // would answer a different question than the caller asked.
+  const refuseUnimplemented = (options, name) => {
+    if (options === null || options === undefined) return;
+    if (Object(options)[name] !== undefined) {
+      throw new Error(
+        `The '${name}' field on 'CacheQueryOptions' is not implemented.`);
+    }
   };
 
   class Cache {
@@ -63,6 +74,8 @@
     }
 
     async match(request, options = undefined) {
+      refuseUnimplemented(options, "ignoreSearch");
+      refuseUnimplemented(options, "ignoreVary");
       const key = asKey(request);
       // A non-GET key cannot match without ignoreMethod; celld misses
       // either way, and the option is accepted for compatibility.
@@ -72,6 +85,8 @@
     }
 
     async delete(request, options = undefined) {
+      refuseUnimplemented(options, "ignoreSearch");
+      refuseUnimplemented(options, "ignoreVary");
       asKey(request);
       void options;
       return false;

@@ -8444,6 +8444,9 @@ impl Worker {
         );
         let params = v8::CreateParams::default()
             .heap_limits(0, heap_limit)
+            // A blocking `Atomics.wait` would hold the isolate and spend no CPU,
+            // so the CPU limit would not end it. workerd refuses it too.
+            .allow_atomics_wait(false)
             .array_buffer_allocator(array_buffer_budget::allocator(&backing_stores).make_shared());
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.

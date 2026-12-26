@@ -419,7 +419,7 @@ pub(super) fn op_sql_cursor_start(
             }
         };
     let mut binds: Vec<rusqlite::types::Value> =
-        json_binds.iter().map(storage::json_to_sql).collect();
+        json_binds.iter().map(storage::object_sql_bind).collect();
     if !args.get(3).is_undefined() {
         let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(3)) else {
             return loader_throw(scope, "sql: byte bindings must be an array");
@@ -585,7 +585,14 @@ pub(super) fn op_sql_cursor_next(
 /// `SqlCursor` built in JS from the in-band `{"error": ...}` field that both
 /// ops used to answer with, and a Worker already matches on it.
 fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
-    let message = message_string(scope, &format!("SQL error: {error}"));
+    let error = error.to_string();
+    // An input that holds no statement is reported bare, as workerd does.
+    let text = if error == storage::EMPTY_STATEMENT_ERROR {
+        error
+    } else {
+        format!("SQL error: {error}")
+    };
+    let message = message_string(scope, &text);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }

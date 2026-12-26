@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The persistent object store for `celld dev`.
 //!
@@ -288,7 +289,12 @@ impl ObjectStore for LocalStore {
         options.check_preconditions(&meta)?;
         let full = 0..object.body.len() as u64;
         let range = match options.range {
-            Some(range) => range.as_range(full.end).map_err(db_error)?,
+            // A range outside the object is a type of its own, so the R2 layer
+            // can answer R2's `(10039)` and not a path of this node's.
+            Some(range) => range.as_range(full.end).map_err(|_| Error::Generic {
+                store: STORE,
+                source: Box::new(crate::bucket::RangeNotSatisfiable),
+            })?,
             None => full,
         };
         let body = Bytes::from(object.body).slice(range.start as usize..range.end as usize);
