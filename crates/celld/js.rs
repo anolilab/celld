@@ -1854,6 +1854,11 @@ impl Engine {
             // would fault; the binary calls this before it creates any thread.
             #[cfg(test)]
             let platform = v8::new_unprotected_default_platform(0, false).make_shared();
+            // The code that Turboshaft makes of a loop it unrolls does not check
+            // for an interrupt in every pass, so a loop that allocates arrays
+            // runs on after the CPU limit or the heap limit asked it to stop.
+            // Without the unrolling, an optimised loop is ended like any other.
+            v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
         });
