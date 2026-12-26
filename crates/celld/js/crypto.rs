@@ -82,9 +82,11 @@ const RSA_MAX_MODULUS_BITS: usize = 16384;
 const MAX_KEY_DER_BYTES: usize = 32 * 1024;
 
 /// The most work a key's password-based encryption may ask of a decryption:
-/// PBKDF2 rounds, and the memory of scrypt.
+/// PBKDF2 rounds, the memory scrypt holds, and the bytes it goes through, which
+/// its parallelization multiplies.
 const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
-const MAX_SCRYPT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SCRYPT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SCRYPT_WORK: u64 = 1024 * 1024 * 1024;
 
 /// Decrypt an encrypted PKCS#8 document, once the cost its key derivation
 /// states is known to be one a key import may spend.
@@ -96,10 +98,11 @@ fn decrypt_pkcs8(der: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
         let affordable = match &parameters.kdf {
             Kdf::Pbkdf2(pbkdf2) => pbkdf2.iteration_count <= MAX_PBKDF2_ITERATIONS,
             Kdf::Scrypt(scrypt) => {
-                128_u64
-                    .saturating_mul(scrypt.cost_parameter)
-                    .saturating_mul(u64::from(scrypt.block_size))
-                    <= MAX_SCRYPT_BYTES
+                let block = 128 * u64::from(scrypt.block_size);
+                let lanes = u64::from(scrypt.parallelization);
+                let lane = block.saturating_mul(scrypt.cost_parameter);
+                lane.saturating_add(block * lanes) <= MAX_SCRYPT_BYTES
+                    && lane.saturating_mul(lanes) <= MAX_SCRYPT_WORK
             }
             _ => true,
         };
@@ -467,6 +470,10 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
                 use rsa::pkcs8::DecodePrivateKey;
                 let key = rsa::PrivateKey::from_pkcs8_der(der)
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
+                anyhow::ensure!(
+                    key.n().bit_width_vartime() as usize <= RSA_MAX_MODULUS_BITS,
+                    "modulus too large"
+                );
                 (key.n().bit_width_vartime(), rsa_exponent(key.e()))
             } else {
                 let key =
@@ -3387,6 +3394,52 @@ mod key_size_tests {
                 assert_eq!(verdict, serde_json::json!({ "ok": false }), "{operation}");
             }
         });
+    }
+
+    /// The document of a key sealed with scrypt at this cost, and nothing in it.
+    fn sealed_with_scrypt(cost: &[u8], block: &[u8], lanes: &[u8]) -> Vec<u8> {
+        let kdf = [
+            der(0x06, &[0x2b, 6, 1, 4, 1, 0xda, 0x47, 4, 11]),
+            der(
+                0x30,
+                &[
+                    der(0x04, &[1; 16]),
+                    der(0x02, cost),
+                    der(0x02, block),
+                    der(0x02, lanes),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat();
+        let cipher = [
+            der(0x06, &[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 1, 0x2a]),
+            der(0x04, &[0; 16]),
+        ]
+        .concat();
+        let scheme = [
+            der(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 13]),
+            der(0x30, &[der(0x30, &kdf), der(0x30, &cipher)].concat()),
+        ]
+        .concat();
+        der(0x30, &[der(0x30, &scheme), der(0x04, &[7; 64])].concat())
+    }
+
+    #[test]
+    fn the_lanes_of_scrypt_count_in_the_cost_of_a_key() {
+        for (cost, block, lanes) in [
+            // 2^17, 8, 60000: hours. 2, 16384, 6000: 12 GB.
+            (&[2, 0, 0][..], &[8][..], &[0, 0xea, 0x60][..]),
+            (&[2], &[0x40, 0], &[0x17, 0x70]),
+        ] {
+            refused(
+                serde_json::json!({
+                    "format": "der", "type": "pkcs8", "visibility": "private",
+                    "passphrase": [112], "key": sealed_with_scrypt(cost, block, lanes),
+                }),
+                "costs too much",
+            );
+        }
     }
 
     #[test]
