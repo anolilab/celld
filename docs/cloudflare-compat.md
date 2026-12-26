@@ -115,8 +115,9 @@ A secret is a string binding like a `vars` entry; `celld dev` reads it from
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
 - `ctx.abort()` and `process.exit()` end the event that called them with an
-  error the script can catch, and reset that object only; workerd also resets
-  the other objects of the isolate. See [Limitations](limitations.md).
+  error the script can catch, but the event is over whatever it does next; only
+  that object is reset, where workerd also resets the other objects of the
+  isolate. See [Limitations](limitations.md).
 - A script that runs past its CPU limit gets "Worker exceeded CPU limit of N ms",
   and, as in workerd, its isolate is reset: every Durable Object that shared it
   restarts with what it had committed, and the events running in it end with an

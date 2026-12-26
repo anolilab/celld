@@ -4585,7 +4585,7 @@ class DurableObjectState {
       // What the event holds ends with it: a block or a transaction that its
       // callback will never finish would otherwise hold the object shut.
       __celld.__retireInputGateContext(String(__io_context_id()));
-      const error = new Error("__CELLD_ACTOR_ABORT__:" + message);
+      const error = reason instanceof Error ? reason : new Error(message);
       // What the event still waits for ends with the abort, so that a handler
       // that waits while a timer aborts the object does not answer after it.
       __ctxAbort(__ctxNow(), new __ActorAbort(error));
@@ -13724,8 +13724,7 @@ globalThis.process.exit = (code = 0) => {
     // What the event holds ends with it, as for `ctx.abort()`.
     if (actorScope) __celld.__retireInputGateContext(String(__io_context_id()));
     throw new Error(
-      "__CELLD_PROCESS_EXIT__:The Node.js process.exit(" + exit +
-      ") API was called.");
+      "The Node.js process.exit(" + exit + ") API was called.");
   }
 };
 globalThis.process.getBuiltinModule =

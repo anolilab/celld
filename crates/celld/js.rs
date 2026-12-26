@@ -3037,6 +3037,13 @@ struct TimerWake {
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    /// Whether an event of this isolate was ever ended by its own code, so that
+    /// an isolate where none was pays one load for an op.
+    any_ended_by_script: AtomicBool,
+    /// Bounds what the code of an event runs after it ended the event, until the
+    /// turn is over: V8 goes on, and a loop that retries a refused call would
+    /// hold the isolate. Cut off, the isolate is reset, as after a cleanup.
+    watch_after_abort: std::sync::Mutex<Option<CpuWatchdog>>,
     /// Whether V8 has begun to run the promise jobs of the turn in progress: a
     /// termination before that, in synchronous code, leaves the queue as it
     /// was, and one after it can have dropped it. See [`arm_microtask_probe`].
@@ -3155,6 +3162,18 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
 }
 
 impl ActorRuntimeState {
+    /// The turn in which an event was ended by its own code is over.
+    fn end_watch_after_abort(&self) {
+        if self.any_ended_by_script.load(Ordering::Relaxed) {
+            let watch = self
+                .watch_after_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(watch);
+        }
+    }
+
     fn tmp_context(&self, id: u64) -> Option<Arc<IoContext>> {
         let mut contexts = self.tmp_contexts.lock().unwrap();
         let context = contexts.get(&id)?.upgrade();
@@ -3744,7 +3763,16 @@ fn take_execution_termination_in_context(
             anyhow!(termination.error)
         });
     }
-    is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
+    if is_terminating {
+        return Some(anyhow!("JavaScript execution was terminated"));
+    }
+    // An event whose code ended it (`ctx.abort()`, `process.exit()`) failed with
+    // that, whatever its code did afterwards.
+    let context = context.map_or_else(
+        || current_context().ended_by_script(),
+        |context| context.ended_by_script(),
+    );
+    context.map(|reason| anyhow!(reason))
 }
 
 /// Retire the input gates of every live event of this isolate and drop the
@@ -5891,6 +5919,7 @@ fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::V
     // thread's queue is handed to the events that started it, not to whichever
     // turn comes next on the thread.
     let state = actor_runtime_state(scope);
+    state.end_watch_after_abort();
     state
         .microtasks
         .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
@@ -5999,6 +6028,44 @@ const fn writes_storage(op: &str) -> bool {
             | b"__alarm_set"
             | b"__alarm_delete"
     )
+}
+
+/// Whether an op, beside those of the storage, does something that an event
+/// which its own code ended may not do any more. What it starts for later is
+/// dropped with the event; these act at once.
+const fn acts_at_once(op: &str) -> bool {
+    matches!(
+        op.as_bytes(),
+        b"__ws_send"
+            | b"__ws_send_binary"
+            | b"__ws_close"
+            | b"__ws_accept"
+            | b"__ws_accept_regular"
+            | b"__ws_attachment_set"
+            | b"__ws_auto_response_set"
+            | b"__gate_acquire"
+    )
+}
+
+/// Refuse an op called by an event that its own code ended: the object is gone,
+/// or its process exited, and V8 goes on only for the other events.
+fn event_ended_by_script_refuses(
+    op: &str,
+    args: &v8::FunctionCallbackArguments,
+    scope: &mut v8::PinScope,
+) -> bool {
+    let state = actor_runtime_state(scope);
+    if !state.any_ended_by_script.load(Ordering::Relaxed)
+        || is_cleanup_op(op, || args.get(1).to_rust_string_lossy(scope))
+    {
+        return false;
+    }
+    let ended = current_reaction_or_untracked_io_context(scope)
+        .is_some_and(|context| context.ended_by_script().is_some());
+    if ended {
+        loader_throw(scope, "the event that calls this was ended by its own code");
+    }
+    ended
 }
 
 const FOREIGN_TRANSACTION: &str =
@@ -6324,6 +6391,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        inner.runtime_state.end_watch_after_abort();
         hand_over_left_ops(tc, &inner.runtime_state);
         inner
             .runtime_state
@@ -6590,6 +6658,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
         tc.perform_microtask_checkpoint();
     }
+    entry.runtime_state.end_watch_after_abort();
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
@@ -6605,15 +6674,6 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     // The blocking loop broke out of its loop here; an entry fails here.
     if let Some(error) = take_execution_termination_in_context(tc, Some(&entry.context)) {
         entry.fail_in_turn(error);
-        entry.background = None;
-        entry.abandon();
-        ws_capture_flush_touched(tc, &entry.runtime_state);
-        return Vec::new();
-    }
-    // The script ended the event itself: a handler that goes on after its object
-    // aborted does not get to answer.
-    if let Some(reason) = entry.context.ended_by_script.get() {
-        entry.fail_in_turn(anyhow!(reason.clone()));
         entry.background = None;
         entry.abandon();
         ws_capture_flush_touched(tc, &entry.runtime_state);
@@ -6684,6 +6744,19 @@ fn hand_over_left_ops(scope: &mut v8::PinScope, runtime_state: &Arc<ActorRuntime
             }
             Some(())
         });
+        // What catches a refusal can start an operation again, and code that
+        // retries does so each time. It is not refused again: an operation of an
+        // event that has ended is forgotten, and the code that waits for it with
+        // it. One of a live event goes to that event.
+        for (id, future, lifetime, owner) in asyncrt::drain_spawns() {
+            let delivered = owner
+                .and_then(|owner| runtime_state.io_context(owner))
+                .is_some_and(|context| context.hand_op(id, future, lifetime));
+            if !delivered {
+                runtime_state.hand_back_rehomed_timer_ops(std::iter::once(id));
+                runtime_state.promises.lock().unwrap().remove(&id);
+            }
+        }
     }
 }
 
@@ -8236,6 +8309,11 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
 /// Answer a request whose handler promise has settled, and retire its
 /// `waitUntil` work once that settles too.
 fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
+    // The script ended the event itself: a handler that goes on after its object
+    // aborted does not get to answer. `finish_turn` fails the event.
+    if entry.context.ended_by_script().is_some() {
+        return;
+    }
     if entry.reply.is_some() {
         let promise = v8::Local::new(tc, &entry.promise);
         match promise.state() {
@@ -9089,6 +9167,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        inner.runtime_state.end_watch_after_abort();
         hand_over_left_ops(tc, &inner.runtime_state);
         inner
             .runtime_state
@@ -9241,6 +9320,11 @@ macro_rules! ops {
                     }
                     if touches_storage($name)
                         && ended_event_refuses($name, &args, scope)
+                    {
+                        return;
+                    }
+                    if (touches_storage($name) || acts_at_once($name))
+                        && event_ended_by_script_refuses($name, &args, scope)
                     {
                         return;
                     }
@@ -13909,8 +13993,26 @@ fn op_actor_abort(
         .expect("pending puts lock poisoned")
         .remove(&cell);
     if let Some(context) = current_reaction_io_context(scope) {
-        let _ = context.ended_by_script.set(message);
+        end_event_by_script(scope, &context, message);
     }
+}
+
+/// End `context` with `reason` for its own code, and bound what the code still
+/// runs in this turn.
+fn end_event_by_script(scope: &mut v8::PinScope, context: &IoContext, reason: String) {
+    let _ = context.ended_by_script.set(reason);
+    let state = actor_runtime_state(scope);
+    state.any_ended_by_script.store(true, Ordering::Relaxed);
+    let watch = CpuWatchdog::start(
+        Some(STOP_CLEANUP_BUDGET),
+        Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
+        scope.thread_safe_handle(),
+        state.clone(),
+    );
+    *state
+        .watch_after_abort
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = watch;
 }
 
 /// `__process_exit(code, cell)`: answers whether the call ends the running
@@ -13935,9 +14037,11 @@ fn op_process_exit(
     }
     let cell = args.get(1).to_rust_string_lossy(scope);
     if let Some(context) = current_reaction_or_untracked_io_context(scope) {
-        let _ = context.ended_by_script.set(format!(
-            "__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."
-        ));
+        end_event_by_script(
+            scope,
+            &context,
+            format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
+        );
     }
     if !cell.is_empty() {
         actor_runtime_state(scope)
@@ -14734,6 +14838,11 @@ type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
 impl IoContext {
     /// The cell this event runs in, or the facet it runs in: the scope its first
     /// frame stores under. `None` for an event of no cell.
+    /// Why its own code ended this event, if it did.
+    fn ended_by_script(&self) -> Option<String> {
+        self.ended_by_script.get().cloned()
+    }
+
     fn event_cell(&self) -> Option<String> {
         self.egress
             .lock()

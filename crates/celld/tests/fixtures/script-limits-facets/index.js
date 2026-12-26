@@ -236,6 +236,54 @@ export class Cell extends DurableObject {
         sharedResolve();
         process.exit(3);
         return new Response("unreached");
+      // Code that catches the abort and goes on.
+      case "abortcatch":
+        sharedPromise();
+        sharedResolve();
+        try {
+          this.ctx.abort("by the object");
+        } catch (error) {
+          globalThis.caught = { message: error.message, stack: String(error.stack) };
+        }
+        return new Response("survived");
+      case "abortblock":
+        try {
+          this.ctx.abort("by the object");
+        } catch {}
+        await this.ctx.blockConcurrencyWhile(async () => {});
+        return new Response("survived");
+      case "abortspin":
+        try {
+          this.ctx.abort("by the object");
+        } catch {}
+        for (;;) {
+          try {
+            await storage.get("k");
+            break;
+          } catch {}
+        }
+        return new Response("survived");
+      case "abortunlock":
+        try {
+          this.ctx.abort("by the object");
+        } catch {}
+        this.ctx._aborted = false;
+        try {
+          storage.sql.exec("INSERT INTO t VALUES ('after-abort')");
+        } catch {}
+        return new Response("survived");
+      case "abortretry":
+        try {
+          this.ctx.abort("by the object");
+        } catch {}
+        for (let i = 0; i < 5; i++) {
+          try {
+            await fetch("http://127.0.0.1:9/");
+          } catch {}
+        }
+        return new Response("survived");
+      case "caught":
+        return Response.json(globalThis.caught ?? null);
       case "waiters":
         return new Response(String(waiters));
       // Settles it, and then runs out of CPU time, before its first await or

@@ -1043,3 +1043,77 @@ async fn an_abort_in_a_call_from_another_object_leaves_the_neighbours_as_they_ar
     // The root of `a` makes the call: the request goes to the root's own path.
     assert_stop_by_leaves_nobody_waiting(&["abort-by-call?cpu=1"], false, "by the object").await;
 }
+
+/// What code does after it caught the error of its own abort: nothing that
+/// counts. The event fails, the object refuses what the code asks of it, and no
+/// other event or object of the isolate is held or told.
+async fn assert_an_aborted_object_is_dead(op: &str, may_reset: bool) -> Server {
+    let server = start().await;
+    for object in ["n", "a"] {
+        let (status, _) = ask(&server, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+    assert_eq!(ask(&server, "/do/n/mem?cpu=1").await.1, "{\"mem\":1}");
+    let (status, body) = ask(&server, &format!("/do/a/{op}?cpu=1")).await;
+    // A loop that retries refused calls is cut off after its 100 ms, and told
+    // that; any other code is told the abort.
+    assert!(
+        status >= 500 && (may_reset || body.contains("by the object")),
+        "{op}: the aborted event answered {status}: {body}"
+    );
+    let stopped = Instant::now();
+    let expected = if may_reset {
+        "{\"mem\":1}"
+    } else {
+        "{\"mem\":2}"
+    };
+    let mem = wait_for_text(&server, "/do/n/mem?cpu=1").await;
+    assert!(
+        mem == expected || (may_reset && mem == "{\"mem\":2}"),
+        "{op}: the neighbour answered {mem}"
+    );
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "{op}: the neighbour waited {:?}",
+        stopped.elapsed()
+    );
+    assert_eq!(
+        wait_for_text(&server, "/do/a/rows?cpu=1").await,
+        "[\"base\"]",
+        "{op}"
+    );
+    server
+}
+
+#[tokio::test]
+async fn code_that_catches_an_abort_does_not_survive_it() {
+    let server = assert_an_aborted_object_is_dead("abortcatch", false).await;
+    // What the script caught is its error, with the reason and nothing internal.
+    let caught = wait_for_text(&server, "/do/n/caught?cpu=1").await;
+    let caught: serde_json::Value = serde_json::from_str(&caught).unwrap();
+    assert_eq!(caught["message"], "by the object", "{caught}");
+    assert!(
+        !caught["stack"].as_str().unwrap().contains("__CELLD"),
+        "{caught}"
+    );
+}
+
+#[tokio::test]
+async fn a_block_started_after_an_abort_does_not_hold_the_object() {
+    assert_an_aborted_object_is_dead("abortblock", false).await;
+}
+
+#[tokio::test]
+async fn a_loop_that_retries_refused_calls_after_an_abort_cannot_hold_the_isolate() {
+    assert_an_aborted_object_is_dead("abortspin", true).await;
+}
+
+#[tokio::test]
+async fn an_aborted_object_refuses_its_storage_though_the_script_clears_its_flag() {
+    assert_an_aborted_object_is_dead("abortunlock", false).await;
+}
+
+#[tokio::test]
+async fn a_retried_call_after_an_abort_leaves_nothing_for_the_next_turn() {
+    assert_an_aborted_object_is_dead("abortretry", false).await;
+}
