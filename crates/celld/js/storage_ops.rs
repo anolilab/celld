@@ -419,7 +419,7 @@ pub(super) fn op_sql_cursor_start(
             }
         };
     let mut binds: Vec<rusqlite::types::Value> =
-        json_binds.iter().map(storage::json_to_sql).collect();
+        json_binds.iter().map(storage::object_sql_bind).collect();
     if !args.get(3).is_undefined() {
         let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(3)) else {
             return loader_throw(scope, "sql: byte bindings must be an array");

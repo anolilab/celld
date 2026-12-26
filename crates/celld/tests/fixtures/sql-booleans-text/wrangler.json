@@ -1,9 +1,0 @@
-{
-  "name": "sql-booleans-text",
-  "main": "index.js",
-  "no_bundle": true,
-  "compatibility_date": "2026-01-01",
-  "compatibility_flags": ["sql_boolean_text"],
-  "durable_objects": { "bindings": [{ "name": "FLAGS", "class_name": "Flags" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Flags"] }]
-}

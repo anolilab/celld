@@ -477,8 +477,6 @@ that a Worker may test.
 | `websocket_standard_binary_type` | **Honoured** | 2026-03-17 | A WebSocket's `binaryType` defaults to `blob`. |
 | `no_websocket_standard_binary_type` | **Honoured** |  | Turns off `websocket_standard_binary_type`. |
 | `sqlite_vec` | **Honoured** |  | celld only: loads the sqlite-vec extension into Durable Object SQLite. |
-| `sql_boolean_text` | **Honoured** |  | celld only: a `true` or `false` bound in Durable Object SQL is stored as the text `'true'` or `'false'`, as workerd does. Without it the bind is the integer 1 or 0, as before; a column that holds both kinds matches each kind only on its own. |
-| `no_sql_boolean_text` | **Honoured** |  | Turns off `sql_boolean_text`. |
 | `queues_json_messages` | **Honoured** | 2024-03-18 | A queue message body defaults to JSON instead of V8 structured clone. |
 | `no_queues_json_messages` | **Honoured** |  | Turns off `queues_json_messages`. |
 | `nodejs_compat` | **Honoured** | 2026-08-04 | Lets `process.env` hold the Worker's vars and secrets. celld provides the `node:` modules without it. |

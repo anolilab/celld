@@ -43,6 +43,7 @@ export class Sql {
       out.whereOne = [...sql.exec("SELECT id FROM flags WHERE flag = 1")];
       out.whereBind = [...sql.exec("SELECT id FROM flags WHERE flag = ?", true)];
       out.whereBindFalse = [...sql.exec("SELECT id FROM flags WHERE flag = ?", false)];
+      out.whereBindOne = [...sql.exec("SELECT id FROM flags WHERE flag = ?", 1)];
       out.truthy = [...sql.exec("SELECT id FROM flags WHERE flag ORDER BY id")];
       out.inList = [...sql.exec("SELECT id FROM flags WHERE flag IN (?, ?) ORDER BY id", true, false)];
       out.selectBound = [...sql.exec("SELECT ? AS t, ? AS f, typeof(?) AS ty", true, false, true)];
@@ -54,6 +55,57 @@ export class Sql {
         sql.exec("INSERT INTO flags (id, flag) VALUES (3, 1), (4, 0)");
         return [...sql.exec("SELECT id, typeof(flag) AS type FROM flags WHERE id > 2 ORDER BY id")];
       });
+      // A rows written as integers are not found by a boolean, and are found by the integer.
+      out.integerRowsByBoolean = [...sql.exec("SELECT id FROM flags WHERE id > 2 AND flag = ?", true)];
+      out.integerRowsByNumber = [...sql.exec("SELECT id FROM flags WHERE id > 2 AND flag = ?", Number(true))];
+      return Response.json(out);
+    }
+    if (pathname === "/affinities") {
+      for (const [label, type] of [
+        ["integer", "INTEGER"], ["text", "TEXT"], ["numeric", "NUMERIC"], ["real", "REAL"],
+        ["none", ""], ["blob", "BLOB"],
+      ]) {
+        out[label] = attempt(() => {
+          sql.exec(`DROP TABLE IF EXISTS a_${label}`);
+          sql.exec(`CREATE TABLE a_${label} (id INTEGER PRIMARY KEY, flag ${type})`);
+          sql.exec(`INSERT INTO a_${label} (id, flag) VALUES (1, ?), (2, ?)`, true, false);
+          return {
+            rows: [...sql.exec(`SELECT id, typeof(flag) AS type, flag FROM a_${label} ORDER BY id`)],
+            whereTrue: [...sql.exec(`SELECT id FROM a_${label} WHERE flag = ?`, true)],
+            whereText: [...sql.exec(`SELECT id FROM a_${label} WHERE flag = 'true'`)],
+            whereOne: [...sql.exec(`SELECT id FROM a_${label} WHERE flag = 1`)],
+          };
+        });
+      }
+      for (const [label, type] of [["integer", "INTEGER"], ["text", "TEXT"], ["real", "REAL"], ["any", "ANY"]]) {
+        // The two runtimes word a failing statement around the same SQLite message, so
+        // what is compared of a refusal is that message.
+        const result = attempt(() => {
+          sql.exec(`DROP TABLE IF EXISTS s_${label}`);
+          sql.exec(`CREATE TABLE s_${label} (id INTEGER PRIMARY KEY, flag ${type}) STRICT`);
+          sql.exec(`INSERT INTO s_${label} (id, flag) VALUES (1, ?)`, true);
+          return [...sql.exec(`SELECT id, typeof(flag) AS type, flag FROM s_${label}`)];
+        });
+        out[`strict ${label}`] = result.ok
+          ? result
+          : { ok: false, refused: /cannot store \w+ value in \w+ column [\w.]+/.exec(result.message)?.[0] ?? result.message };
+      }
+      out.defaultValue = attempt(() => {
+        sql.exec("DROP TABLE IF EXISTS defaults");
+        sql.exec("CREATE TABLE defaults (id INTEGER PRIMARY KEY, flag DEFAULT 'true')");
+        sql.exec("INSERT INTO defaults (id) VALUES (1)");
+        sql.exec("INSERT INTO defaults (id, flag) VALUES (2, ?)", false);
+        return [...sql.exec("SELECT id, typeof(flag) AS type, flag FROM defaults ORDER BY id")];
+      });
+      out.insertSelect = attempt(() => {
+        sql.exec("DROP TABLE IF EXISTS copy");
+        sql.exec("CREATE TABLE copy (id INTEGER PRIMARY KEY, flag)");
+        sql.exec("INSERT INTO copy (id, flag) SELECT 1, ?", true);
+        return [...sql.exec("SELECT id, typeof(flag) AS type, flag FROM copy")];
+      });
+      out.casesAndFunctions = attempt(() => [
+        ...sql.exec("SELECT CASE WHEN ? THEN 'yes' ELSE 'no' END AS c, json(?) AS j, coalesce(?, 1) AS k, ? = 'true' AS eq", true, false, true, true),
+      ]);
       return Response.json(out);
     }
     return new Response("not found", { status: 404 });

@@ -1662,6 +1662,16 @@ fn with_batch_savepoint<T>(
     })
 }
 
+/// A bind of Durable Object SQL (`ctx.storage.sql.exec()`): as workerd binds
+/// it, a boolean is the text `'true'` or `'false'` and not the integer 1 or 0.
+/// D1 binds through its own function, which keeps the integer, as D1 does.
+pub(crate) fn object_sql_bind(v: &serde_json::Value) -> rusqlite::types::Value {
+    match v {
+        serde_json::Value::Bool(flag) => rusqlite::types::Value::Text(flag.to_string()),
+        other => json_to_sql(other),
+    }
+}
+
 pub(crate) fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
     use rusqlite::types::Value;
     match v {
@@ -1939,7 +1949,7 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
             let mut stmt = c.prepare(query).map_err(|e| e.to_string())?;
             let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
             let n = cols.len();
-            let params = rusqlite::params_from_iter(binds.iter().map(json_to_sql));
+            let params = rusqlite::params_from_iter(binds.iter().map(object_sql_bind));
             let mut rows = stmt.query(params).map_err(|e| e.to_string())?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -2432,7 +2442,7 @@ pub fn sql_cursor_start(
     query: &str,
     binds: &[serde_json::Value],
 ) -> Result<SqlCursorStart, String> {
-    let binds: Vec<rusqlite::types::Value> = binds.iter().map(json_to_sql).collect();
+    let binds: Vec<rusqlite::types::Value> = binds.iter().map(object_sql_bind).collect();
     sql_cursor_start_values(scope, query, &binds, None)
 }
 

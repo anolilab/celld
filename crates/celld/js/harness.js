@@ -2572,8 +2572,7 @@ class SqlStorage {
         );
       }
       if (bytes === undefined) {
-        jsonBinds.push(typeof value === "boolean" && __cell.compat.sqlBooleanText
-          ? (value ? "true" : "false") : value);
+        jsonBinds.push(value);
       } else {
         // Copy every buffer before JSON.stringify can call a later value's
         // toJSON(). That callback can resize, detach, or mutate this backing
@@ -8291,7 +8290,6 @@ const __cell = __celld.__cell = {
   compat: {
     jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false,
     cacheOption: false,
-    sqlBooleanText: false,
   },
   makeNamespace,
   release: __cellRelease,

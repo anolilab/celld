@@ -10,6 +10,11 @@
       "name": "booleans",
       "method": "GET",
       "path": "/booleans"
+    },
+    {
+      "name": "affinities",
+      "method": "GET",
+      "path": "/affinities"
     }
   ]
 }

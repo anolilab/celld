@@ -28,3 +28,18 @@ async fn changes_counts_what_the_statement_changed_and_timings_is_there() {
     assert_eq!(out["create"]["changed_db"], json!(true));
     assert_eq!(out["updateNone"]["changed_db"], json!(false));
 }
+
+/// D1 binds a boolean as D1 does, 1 and 0, whatever Durable Object SQL does.
+#[tokio::test]
+async fn a_boolean_bound_in_d1_is_an_integer() {
+    let server = Server::start("d1-meta", &[]).await;
+    let out: Value = server.get_json("/booleans").await;
+    assert_eq!(
+        out["results"],
+        json!([
+            { "id": 1, "type": "integer", "flag": 1 },
+            { "id": 2, "type": "integer", "flag": 0 },
+        ])
+    );
+    assert_eq!(out["byBoolean"], json!([{ "id": 1 }]));
+}

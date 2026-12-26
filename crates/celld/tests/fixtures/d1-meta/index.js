@@ -14,6 +14,13 @@ export default {
         duration: meta.duration,
       };
     };
+    if (url.pathname === "/booleans") {
+      await db.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, flag)");
+      await db.prepare("INSERT INTO b (id, flag) VALUES (1, ?), (2, ?)").bind(true, false).run();
+      const { results } = await db.prepare("SELECT id, typeof(flag) AS type, flag FROM b ORDER BY id").all();
+      const byBoolean = await db.prepare("SELECT id FROM b WHERE flag = ?").bind(true).all();
+      return Response.json({ results, byBoolean: byBoolean.results });
+    }
     return Response.json({
       create: await run("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"),
       insertTwo: await run("INSERT INTO t (v) VALUES ('a'), ('b')"),

@@ -28,11 +28,9 @@ separate counter. A name that the caller already has is the case for
 - `ctx.storage.sql.exec()` runs SQL on the database of the object. An input that
   holds no statement (empty, blank, or only semicolons and comments) fails with
   workerd's sentence, `SQL code did not contain a statement.`, with no
-  `SQL error:` before it. A `true` or `false` that is bound is the integer 1 or 0,
-  as it has been; the `sql_boolean_text` flag binds the text `'true'` or
-  `'false'` as workerd does, and `no_sql_boolean_text` turns it off. A column that
-  holds both kinds is matched by `= 1` for one and by `= 'true'` for the other,
-  so set the flag on a new database, or rewrite the column first.
+  `SQL error:` before it. A `true` or `false` that is bound is stored as the text
+  `'true'` or `'false'`, as in workerd (see
+  [Upgrading: booleans bound in SQL](#upgrading-booleans-bound-in-sql)).
 - `transaction()` and `transactionSync()` group several writes.
 - `storage.setAlarm()`, `getAlarm()`, and `deleteAlarm()` manage one alarm per
   object, and celld calls the `alarm(alarmInfo)` handler.
@@ -231,3 +229,42 @@ stopped.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page
 lists the runtime APIs and the unsupported services.
+
+## Upgrading: booleans bound in SQL
+
+**This is a breaking change.** `ctx.storage.sql.exec()` of a Durable Object, of
+a facet and of every other path to that API now binds `true` as the text `'true'`
+and `false` as the text `'false'`, on every compatibility date, as workerd does.
+Before, it bound the integers 1 and 0. D1 is not changed: there `true` is 1 and
+`false` is 0, as in Cloudflare's D1, and so are the tables that celld keeps for
+KV, Queues, Workflows and the rest of its own.
+
+What an existing application sees: the rows it wrote earlier hold 1 and 0, and a
+bound boolean does not find them. `WHERE done = ?` with `true` finds a row that
+holds `'true'` and misses one that holds `1`. A new row is found by `= 'true'`
+and no longer by `= 1`, and `typeof(done)` is `'text'` for it. A column with
+`INTEGER` or `REAL` affinity keeps the text a boolean binds (SQLite cannot turn
+`'true'` into a number), and a `STRICT` column of type `INTEGER` or `REAL` refuses
+it, as in workerd.
+
+How to go on, either way:
+
+- Bind the number: `sql.exec("... WHERE done = ?", Number(flag))` finds the old
+  rows and stores 1 and 0, as before.
+- Or rewrite the stored rows once, then bind booleans. For a table `todos` with a
+  column `done`, run this once, from a migration that is guarded by a version of
+  its own:
+
+  ```sql
+  UPDATE todos
+  SET done = CASE done WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE done END
+  WHERE typeof(done) = 'integer';
+  ```
+
+  Run it for every column that was ever bound as a boolean, and read the values
+  back as text afterwards (`row.done === "true"`): workerd returns them as text
+  too, so a Worker that runs on both sees the same.
+
+A column that holds both kinds at once is matched by `= 1` for one and by
+`= 'true'` for the other, and `'false'` is a true value to `WHERE done`, so do not
+leave one in that state.
