@@ -35,7 +35,7 @@ use celld::runtime::{Replication, RuntimeFetch, RuntimeManager, RuntimeOptions, 
 use celld_logic::{RequestError, Route, WebSocketKind};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use http_body_util::{BodyExt, Empty, Full, Limited, StreamBody};
 use hyper::body::{Body as _, Bytes, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -316,7 +316,8 @@ fn is_reserved_peer_control_header(name: &str) -> bool {
 }
 
 /// Decides whether a Worker-set response header reaches the caller. The
-/// `connection` and `transfer-encoding` headers describe the Worker-side hop,
+/// headers of the connection (`connection`, `transfer-encoding`, `keep-alive`,
+/// `te`, `trailer`, `upgrade`) describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
 /// stale framing it must not repeat — except on a HEAD response, where the
 /// body the host measures is empty and the Worker's value is the only
@@ -329,10 +330,7 @@ fn forwards_worker_header(
     status: StatusCode,
 ) -> bool {
     !is_reserved_peer_control_header(name)
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "connection" | "transfer-encoding"
-        )
+        && !(celld::js::is_connection_header(name) && !name.eq_ignore_ascii_case("content-length"))
         && (!name.eq_ignore_ascii_case("content-length")
             || (preserve_representation_length
                 && !status.is_informational()
@@ -353,7 +351,12 @@ fn runtime_response(
         }
         builder = builder.header(name, value);
     }
+    // A HEAD answer has no body, whatever the Worker put in the response: the
+    // length it states is the one of the representation.
     let body = match worker_response.stream {
+        _ if preserve_representation_length => {
+            Empty::new().map_err(|never| match never {}).boxed_unsync()
+        }
         Some(stream) => {
             let chunks = stream.map(|chunk| {
                 chunk
@@ -1353,8 +1356,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .iter()
                             .filter(|(header, _)| {
                                 let header = header.as_str();
-                                header != "upgrade"
-                                    && header != "connection"
+                                !celld::js::is_connection_header(header)
                                     && header != "sec-websocket-accept"
                             })
                             .filter_map(|(header, value)| {
@@ -1948,10 +1950,14 @@ fn ingress_payload_parts(
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // A method that carries no body does not stream. There is nothing to
-    // pull, and a stream costs the handler one operation to learn this.
-    let bodyless =
-        matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD) || declared == Some(0);
+    // A method that carries no body does not stream, nor does a request that
+    // says nothing of a body and has none (no length, no encoding). There is
+    // nothing to pull, and a stream costs the handler one operation to learn
+    // this. It would also make a Worker that passes the request on send it
+    // chunked, where one with no body sends a length of zero.
+    let bodyless = matches!(parts.method, hyper::Method::GET | hyper::Method::HEAD)
+        || declared == Some(0)
+        || (declared.is_none() && hyper::body::Body::is_end_stream(&body));
     if bodyless || declared.is_some_and(|length| length < INGRESS_STREAM_THRESHOLD) {
         return Ok((
             url,
@@ -1975,7 +1981,7 @@ fn ingress_payload_parts(
                 }
             })
         });
-    let stream_id = celld::js::register_body_stream(Box::pin(chunks))?;
+    let stream_id = celld::js::register_body_stream_of_length(Box::pin(chunks), declared)?;
     Ok((
         url,
         method,
@@ -4829,6 +4835,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             bucket_ownership.set_ensemble_probe(move || {
                 probe.upgrade().is_some_and(|manager| manager.proving())
             });
+            let members = Arc::downgrade(&manager);
+            bucket_ownership.set_ensemble_members(move || {
+                members
+                    .upgrade()
+                    .map(|manager| manager.installed_members())
+                    .unwrap_or_default()
+            });
             let gate = bucket_ownership.clone();
             celld::session::set_mark_gate(Box::new(move |members, min_format| {
                 gate.members_cached_at(members, min_format)
@@ -5619,6 +5632,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // cells outside the current batch must remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Tell the fleet through the lease, renewed at once, before the node
+    // exits: a node that recruits log members passes over a stopping peer.
+    if let Some(ownership) = &ready_ownership {
+        ownership
+            .live()
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.tx.send(Message::NudgeNodeLease);
+    }
     let stall_window = std::time::Duration::from_millis(drain_ms);
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before

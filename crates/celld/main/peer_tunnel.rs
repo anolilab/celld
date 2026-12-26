@@ -75,11 +75,8 @@ pub(crate) fn copy_worker_headers(
         if super::is_reserved_peer_control_header(name) {
             continue;
         }
-        let lowered = name.to_ascii_lowercase();
-        if lowered == "content-length"
-            || lowered == "upgrade"
-            || lowered == "connection"
-            || lowered == "sec-websocket-accept"
+        if celld::js::is_connection_header(name)
+            || name.eq_ignore_ascii_case("sec-websocket-accept")
         {
             continue;
         }
@@ -246,7 +243,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 None
             };
             let (parts, body) = inner.into_parts();
-            let headers = parts
+            let headers: Vec<(String, String)> = parts
                 .headers
                 .iter()
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
@@ -257,26 +254,34 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                         .map(|value| (name.as_str().to_string(), value.to_string()))
                 })
                 .collect();
-            // Streaming by construction: the inner body is handed to the
-            // isolate as a stream whatever its size, bounded the way the
-            // enveloped path bounded its frame.
-            let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
-            let chunks: HttpChunkStream = Box::pin(
-                http_body_util::BodyStream::new(limited)
-                    .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
-                    .map_ok(|data: Bytes| data.to_vec())
-                    .map_err(|error| error.to_string()),
-            );
-            let stream_id = match celld::js::register_body_stream(chunks) {
-                Ok(stream_id) => stream_id,
-                Err(error) => {
-                    return Ok(peer_response(response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("request body stream: {error}"),
-                    )));
+            // A call without a body has none to stream: the Worker that passes it
+            // on sends a length of zero, not a chunked body.
+            let body = if hyper::body::Body::is_end_stream(&body) {
+                celld::js::RequestBody::Bytes(Bytes::new())
+            } else {
+                // Streaming by construction: the inner body is handed to the
+                // isolate as a stream whatever its size, bounded the way the
+                // enveloped path bounded its frame.
+                let limited = http_body_util::Limited::new(body, MAX_PEER_FORWARD_BODY_BYTES);
+                let chunks: HttpChunkStream = Box::pin(
+                    http_body_util::BodyStream::new(limited)
+                        .try_filter_map(|frame| async move { Ok(frame.into_data().ok()) })
+                        .map_ok(|data: Bytes| data.to_vec())
+                        .map_err(|error| error.to_string()),
+                );
+                match celld::js::register_body_stream_of_length(
+                    chunks,
+                    celld::js::declared_length(&headers),
+                ) {
+                    Ok(stream_id) => celld::js::RequestBody::Stream(stream_id),
+                    Err(error) => {
+                        return Ok(peer_response(response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("request body stream: {error}"),
+                        )));
+                    }
                 }
             };
-            let body = celld::js::RequestBody::Stream(stream_id);
             let fetch = ForwardedFetch {
                 name: control.name,
                 url: parts.uri.to_string(),
@@ -430,17 +435,43 @@ fn inner_request(
     url: &str,
     method: &str,
     headers: &[(String, String)],
+    stated_length: Option<u64>,
     body: TunnelBody,
 ) -> anyhow::Result<Request<TunnelBody>> {
     let mut inner = Request::builder().method(method).uri(url);
+    // The host frames every request it writes to a tunnel. The tunnel is
+    // pooled, so a length the body does not have would make the peer read the
+    // next call as this one's body: a script's length and encoding never go, and
+    // a body of no known size goes with a length only where its message stated
+    // one, which hyper then enforces. A WebSocket handshake keeps its own
+    // `Connection` and `Upgrade`.
+    let size = body.size_hint().exact();
+    let handshake = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+    });
     for (name, value) in headers {
         if CONTROL_HEADERS
             .iter()
             .any(|reserved| reserved.eq_ignore_ascii_case(name))
+            || (celld::js::is_connection_header(name)
+                && !(handshake
+                    && (name.eq_ignore_ascii_case("upgrade")
+                        || name.eq_ignore_ascii_case("connection"))))
         {
             continue;
         }
         inner = inner.header(name.as_str(), value.as_str());
+    }
+    match size {
+        None => {
+            if let Some(length) = stated_length {
+                inner = inner.header(hyper::header::CONTENT_LENGTH, length);
+            }
+        }
+        Some(0) if celld::js::sends_zero_length(method) => {
+            inner = inner.header(hyper::header::CONTENT_LENGTH, 0);
+        }
+        Some(_) => {}
     }
     inner = inner.header(SCOPE_HEADER, control.scope.as_str());
     if let Some(name) = &control.name {
@@ -456,6 +487,38 @@ fn inner_request(
         inner = inner.header(OPERATOR_HEADER, "1");
     }
     Ok(inner.body(body)?)
+}
+
+/// The two kinds of body a unit test builds a tunnel request with.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) enum TunnelBodyForTest {
+    Bytes(Vec<u8>),
+    /// A body of no known size, as a forwarded stream is, with the length its
+    /// message stated, if it did.
+    Stream(Option<u64>),
+}
+
+#[cfg(test)]
+pub(super) fn inner_request_for_test(
+    method: &str,
+    headers: &[(String, String)],
+    body: TunnelBodyForTest,
+) -> Request<TunnelBody> {
+    let control = TunnelControl {
+        scope: "cell".to_string(),
+        name: None,
+        request_id: None,
+        capacity_handoff: false,
+        operator_ingress: false,
+    };
+    let (body, stated) = match body {
+        TunnelBodyForTest::Bytes(bytes) => (full_body(Bytes::from(bytes)), None),
+        TunnelBodyForTest::Stream(stated) => {
+            (stream_body(Box::pin(futures_util::stream::empty())), stated)
+        }
+    };
+    inner_request(&control, "http://peer/", method, headers, stated, body).unwrap()
 }
 
 /// Send one inner request, preferring a pooled tunnel. A pooled connection
@@ -563,10 +626,16 @@ pub(crate) async fn fetch(
     headers: Vec<(String, String)>,
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
+    // The length a forwarded body's own message stated, which a script's headers
+    // do not decide.
+    let stated = match &body {
+        celld::js::RequestBody::Stream(stream_id) => celld::js::stated_length_of(*stream_id),
+        celld::js::RequestBody::Bytes(_) => None,
+    };
     send_inner(
         peer,
         "do",
-        |body| inner_request(control, &url, &method, &headers, body),
+        |body| inner_request(control, &url, &method, &headers, stated, body),
         body,
     )
     .await
@@ -814,6 +883,7 @@ mod tests {
             "http://cell/",
             "POST",
             &forged,
+            None,
             full_body(Bytes::new()),
         )
         .unwrap();
@@ -827,6 +897,7 @@ mod tests {
             "http://cell/",
             "POST",
             &[],
+            None,
             full_body(Bytes::new()),
         )
         .unwrap();
@@ -836,6 +907,7 @@ mod tests {
             "http://cell/",
             "POST",
             &[],
+            None,
             full_body(Bytes::new()),
         )
         .unwrap();
