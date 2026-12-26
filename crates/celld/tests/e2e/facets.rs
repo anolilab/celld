@@ -164,7 +164,8 @@ async fn a_stub_from_before_a_clone_throws() {
 /// clone did not touch, still answers.
 #[tokio::test]
 async fn a_clone_of_an_oversized_facet_is_refused() {
-    let server = Server::start("facets", &[]).await;
+    // The limit of a busy store, as in the test below.
+    let server = Server::start("facets", &[("CELLD_LTX_DURABILITY_TIMEOUT_SECS", "120")]).await;
     fill(&server, 17).await;
     let answer = server.get_text("/clone-refused").await;
     let (message, after) = answer.split_once(" | ").unwrap();

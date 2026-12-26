@@ -50,8 +50,6 @@ const DEFAULT_CORPUS: &str = "conformance";
 const READY_PATH: &str = "/__ready";
 const READY_BODY: &str = "ready";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Where workerd keeps the storage of its Durable Objects.
-const DISK: &str = "do-storage";
 
 fn out(text: &str) {
     let mut stdout = std::io::stdout().lock();
@@ -344,7 +342,7 @@ impl WorkerdProcess {
                 .map_err(|e| format!("wrangler.json: {e}"))?,
         )
         .map_err(|e| format!("wrangler.json: {e}"))?;
-        fs::create_dir(dir.path().join(DISK)).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir.path().join("do-data")).map_err(|e| e.to_string())?;
         fs::write(
             dir.path().join("config.capnp"),
             capnp_config(&wrangler, port)?,
@@ -442,6 +440,7 @@ fn capnp_config(wrangler: &Value, port: u16) -> Result<String, String> {
         });
     }
     let mut classes = Vec::new();
+    let mut sqlite = false;
     for migration in wrangler["migrations"].as_array().into_iter().flatten() {
         for (key, sql) in [("new_sqlite_classes", true), ("new_classes", false)] {
             for class in migration[key]
@@ -450,6 +449,7 @@ fn capnp_config(wrangler: &Value, port: u16) -> Result<String, String> {
                 .flatten()
                 .filter_map(Value::as_str)
             {
+                sqlite |= sql;
                 classes.push(format!(
                     "(className = {0}, uniqueKey = {0}, enableSql = {sql})",
                     text(class)
@@ -474,11 +474,18 @@ fn capnp_config(wrangler: &Value, port: u16) -> Result<String, String> {
             text(class)
         ));
     }
+    // SQLite storage needs a directory: the in-memory kind has no SQL.
     let storage = if classes.is_empty() {
         String::new()
+    } else if sqlite {
+        "durableObjectStorage = (localDisk = \"do-disk\"),".into()
     } else {
-        // Storage in memory has no SQL API.
-        r#"durableObjectStorage = (localDisk = "disk"),"#.into()
+        "durableObjectStorage = (inMemory = void),".into()
+    };
+    let disk = if sqlite {
+        r#"(name = "do-disk", disk = (path = "do-data", writable = true)),"#
+    } else {
+        ""
     };
     Ok(format!(
         r#"using Workerd = import "/workerd/workerd.capnp";
@@ -487,7 +494,7 @@ const config :Workerd.Config = (
   services = [
     (name = "main", worker = .worker),
     (name = "net", network = (allow = ["public", "private", "local"])),
-    (name = "disk", disk = (path = "{DISK}", writable = true)),
+    {disk}
   ],
   sockets = [(name = "http", address = "127.0.0.1:{port}", http = (), service = "main")],
 );
@@ -507,5 +514,6 @@ const worker :Workerd.Worker = (
         flags = flags.join(", "),
         bindings = bindings.join(", "),
         classes = classes.join(", "),
+        disk = disk,
     ))
 }

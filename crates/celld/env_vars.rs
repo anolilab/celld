@@ -236,6 +236,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_CELL_DIRECTORY_SHADOW",
         "CELLD_CLOUD",
         "CELLD_REGISTRY_DEBUG_API",
+        "CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS",
         "CELLD_LTX_COMPACTION",
         "CELLD_LTX_PAGED",
         "CELLD_LTX_TRIM_SUPERSEDED",
