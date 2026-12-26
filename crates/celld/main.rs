@@ -6310,6 +6310,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             eprintln!("celld local durability shutdown exceeded the process deadline");
         }
     }
+    // A test holds the process here, after the replicator took its handles,
+    // so that the stops the deadline cut retry against a replicator that has
+    // none: the window that a real exit leaves open for a moment only.
+    if let Some(hold) = std::env::var("CELLD_TEST_HOLD_AFTER_SHUTDOWN_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+    {
+        eprintln!("celld test: holding after the replicator shut down");
+        tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+    }
     // Exit without unwinding. Returning from here drops the tokio runtime
     // and the V8 platform underneath tasks and isolates that are still
     // alive -- on a deadline-cut drain that teardown segfaults (status 139
