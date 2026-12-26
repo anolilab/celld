@@ -2996,7 +2996,21 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
     let result = match result {
         Ok(result) => result,
         Err(error) => {
-            tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
+            let Some(refusal) = celld::js::queue_refusal(&error) else {
+                tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
+                return;
+            };
+            let action =
+                release_refused_batch(app, &scope, &queue, &lease_id, &leases, refusal).await;
+            tracing::warn!(
+                %scope,
+                %queue,
+                %script,
+                %error,
+                ?refusal,
+                ?action,
+                "Queue batch refused for want of capacity; the action says whether its lease was released or its attempt charged"
+            );
             return;
         }
     };
@@ -3065,6 +3079,93 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
             %error,
             "Queue settlement dispatcher dropped; its lease will expire"
         ),
+    }
+}
+
+/// Report a refused batch to the queue cell, which decides whether the lease is
+/// released without spending an attempt or the attempt is charged.
+///
+/// The request carries the settlement's own fence, the lease id and every
+/// member's identity, sequence and generation, so a report that lost a race
+/// with a newer lease clears nothing. A report that fails is logged and the
+/// lease is left to expire, which costs the attempt this path exists to save;
+/// the message is never dropped.
+async fn release_refused_batch(
+    app: AppHandle,
+    scope: &str,
+    queue: &str,
+    lease_id: &str,
+    leases: &[celld::host_channels::QueueLeaseRef],
+    refusal: celld::js::QueueRefusal,
+) -> Option<String> {
+    let (kind, unfittable) = match refusal {
+        celld::js::QueueRefusal::Budget { unfittable } => ("budget", unfittable),
+        celld::js::QueueRefusal::Pressure => ("pressure", false),
+    };
+    let body = serde_json::json!({
+        "leaseId": lease_id,
+        "leases": leases,
+        "kind": kind,
+        "unfittable": unfittable,
+    });
+    let body = celld::js::RequestBody::Bytes(body.to_string().into_bytes().into());
+    let (reply, receive) = oneshot::channel();
+    dispatch_do_call(
+        app,
+        DoCallReq {
+            request_id: None,
+            cancel: None,
+            deliver_abort_to_handler: false,
+            scope: scope.to_string(),
+            name: None,
+            url: "https://queue.celld.internal/__qRefuse".to_string(),
+            method: "POST".to_string(),
+            body_guard: celld::js::RequestBodyGuard::of(&body),
+            body,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            reply,
+            order: None,
+            parent: None,
+            // The host's own call, like the settlement: the queue cell answers
+            // only calls the host marks.
+            operator_ingress: true,
+        },
+    )
+    .await;
+    match receive.await {
+        Ok(Ok(response)) if (200..300).contains(&response.status) => Some(
+            serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|body| body.get("action")?.as_str().map(str::to_string))
+                .unwrap_or_else(|| "release".to_string()),
+        ),
+        Ok(Ok(response)) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                status = response.status,
+                "Queue refusal report was refused; its lease will expire"
+            );
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                %error,
+                "Queue refusal report routing failed; its lease will expire"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                %error,
+                "Queue refusal report dispatcher dropped; its lease will expire"
+            );
+            None
+        }
     }
 }
 
@@ -4210,6 +4311,13 @@ const DEFAULT_REBALANCE_BATCH_CELLS: usize = 32;
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
+    // Before anything else is read or started: a process that serves holds
+    // credentials in its environment, which a process of the same user could
+    // otherwise open under /proc. An invocation that does not parse is reported
+    // by `async_main`.
+    if action_from_process().is_ok_and(|action| action.serves()) {
+        celld::hardening::harden_serving_process();
+    }
     celld::env_vars::validate()?;
     // Parse the telemetry group once, before any command or runtime work.
     // Its specialized values share the strict scalar parsers in env_vars.
@@ -5262,6 +5370,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     instance,
                     backoff,
                 });
+            }
+        });
+    }
+    let (refused_tx, mut refused_rx) = mpsc::unbounded_channel();
+    celld::js::set_capture_refused_tx(refused_tx);
+    {
+        let tx = app.tx.clone();
+        tokio::spawn(async move {
+            while let Some((cell, epoch)) = refused_rx.recv().await {
+                let _ = tx.send(Message::CaptureRefused { cell, epoch });
             }
         });
     }

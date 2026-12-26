@@ -24,6 +24,7 @@ const QUEUE_BODIES = {
   resume: { op: "resume" },
   redrive: { op: "redrive" },
   settle: { msgId: "x" },
+  refuse: { leaseId: "x", leases: [], kind: "budget" },
 };
 
 const attempt = async (stub, url, body) => {
@@ -68,7 +69,8 @@ export default {
       );
     }
     if (url.pathname === "/queue/stub-fetch") {
-      const path = url.searchParams.get("op") === "settle" ? "/__qSettle" : "/";
+      const op = url.searchParams.get("op");
+      const path = op === "settle" ? "/__qSettle" : op === "refuse" ? "/__qRefuse" : "/";
       return Response.json(
         await attempt(env.JOBS._stub, `http://queue${path}`, QUEUE_BODIES[url.searchParams.get("op")]),
       );

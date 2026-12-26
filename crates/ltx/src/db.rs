@@ -146,11 +146,6 @@ struct SyncInfo {
     snapshotting: bool,
     /// Reason for the snapshot, for logging and diagnostics.
     reason: String,
-    /// The log is shorter than the captured position and still has the salts
-    /// it was captured under. Its capture continues from the header, which is
-    /// right after a checkpoint of ours (the salts move) and wrong after a cut
-    /// (the frames that remain are older than what was captured).
-    cut_log: bool,
 }
 
 /// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
@@ -186,6 +181,21 @@ fn snapshot_reason_code(reason: &str) -> u8 {
         _ => 7,
     }
 }
+
+/// What a chain check saw of the log. It stands in for a later check only when
+/// nothing wrote the log since, which the length and the modification time
+/// show once the modification is older than the clock can tell apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChainStamp {
+    txid: TXID,
+    from: i64,
+    len: u64,
+    modified_unix_millis: i64,
+}
+
+/// Frames read per step when a log is checked, so a large log is never held
+/// whole in memory.
+const CHAIN_CHECK_FRAMES: usize = 256;
 
 #[derive(Clone, Debug)]
 struct LastL0Header {
@@ -311,6 +321,17 @@ pub struct Db {
     synced_since_checkpoint: bool,
     /// True if the last sync reached the exact WAL EOF (#927, db.go:88).
     synced_to_wal_end: bool,
+    /// A checkpoint of this instance has run since the last capture that
+    /// `sync` completed. A log restart that follows from it is a break celld
+    /// made itself, and the only one a salt change is accepted for.
+    checkpointed_since_capture: bool,
+    /// This database was reopened after a close that celld proved clean: the
+    /// log was checkpointed away, so the first capture finds it shorter than
+    /// the captured position and may restart from a snapshot of the database.
+    resumed_after_clean_close: bool,
+    /// The log as the last chain check found it, so the checks of one stop do
+    /// not each read it again.
+    chain_checked: Option<ChainStamp>,
     /// Logical end of WAL content after the last sync = `WALOffset + WALSize`
     /// from the last LTX (#997, db.go:96). Used for checkpoint thresholds
     /// instead of file size (stale post-checkpoint frames inflate file size).
@@ -500,6 +521,9 @@ impl Db {
             busy_timeout: Self::DEFAULT_BUSY_TIMEOUT,
             synced_since_checkpoint: false,
             synced_to_wal_end: false,
+            checkpointed_since_capture: false,
+            resumed_after_clean_close: false,
+            chain_checked: None,
             last_synced_wal_offset: 0,
             last_db_pages: 0,
             checkpointed_wal_offset: 0,
@@ -1106,6 +1130,146 @@ impl Db {
         self.sync_with_verify_hook(None, false, true)
     }
 
+    /// `sync_before_close` for the last capture of a database that is about to
+    /// be proven and closed: the log is first read through its checksum chain,
+    /// and a chain that ends below the captured position is a break
+    /// (`Error::ContinuityBreak`). The ordinary capture compares only the last
+    /// frame it consumed, so a frame damaged below it, with the frames after it
+    /// intact, goes unseen, and the close would fold the damaged log into the
+    /// database file.
+    pub fn sync_final(&mut self) -> Result<()> {
+        self.check_log_chain()?;
+        self.sync_with_verify_hook(None, false, false)
+    }
+
+    /// `check_log_chain` for a log that was already read: its chain ends at
+    /// `valid_end` under `salt`.
+    fn require_chain_to_captured_offset(
+        &mut self,
+        captured: TXID,
+        valid_end: i64,
+        salt: (u32, u32),
+    ) -> Result<()> {
+        if captured == TXID(0) {
+            return Ok(());
+        }
+        let (last, _) = self.last_l0_header(captured)?;
+        if salt == (last.wal_salt1, last.wal_salt2)
+            && valid_end.max(WAL_HEADER_SIZE as i64) < last.wal_offset + last.wal_size
+        {
+            let wal_size = self.wal_file_size()?;
+            return Err(self.continuity_break(
+                "the log is damaged below the captured offset",
+                captured,
+                &last,
+                wal_size,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The log must reach, through its checksum chain, the position that was
+    /// captured from it, or a restart of the database from that log would fold
+    /// frames into the database file that the capture never read as they are.
+    /// A log under other salts is a new log, which `verify` judges. The log is
+    /// read in bounded steps, so a large one is not held in memory, and a log
+    /// that has not been written since the last check is not read again.
+    pub fn check_log_chain(&mut self) -> Result<()> {
+        self.check_log_chain_from(WAL_HEADER_SIZE as i64)
+    }
+
+    /// `check_log_chain` for the frames from `from` on, which a caller checked
+    /// before (a checkpoint has folded the ones below it into the database).
+    fn check_log_chain_from(&mut self, from: i64) -> Result<()> {
+        let pos = self.pos()?;
+        if pos.txid == TXID(0) || self.wal_file_size()? < WAL_HEADER_SIZE as i64 {
+            return Ok(());
+        }
+        let stamp = self.chain_stamp(pos.txid, from);
+        if stamp.is_some() && stamp == self.chain_checked {
+            return Ok(());
+        }
+        let (last, _) = self.last_l0_header(pos.txid)?;
+        let captured_end = last.wal_offset + last.wal_size;
+        let Some((valid_end, salt)) = self.read_log_chain(captured_end, from)? else {
+            let wal_size = self.wal_file_size()?;
+            return Err(self.continuity_break(
+                "the header of the log cannot be read",
+                pos.txid,
+                &last,
+                wal_size,
+            ));
+        };
+        self.require_chain_to_captured_offset(pos.txid, valid_end, salt)?;
+        self.chain_checked = stamp;
+        Ok(())
+    }
+
+    /// What identifies the log for `check_log_chain`, or `None` while the log
+    /// was written too recently for the modification time to tell a later
+    /// write from this one.
+    fn chain_stamp(&mut self, txid: TXID, from: i64) -> Option<ChainStamp> {
+        let metadata = self.host.metadata(&self.wal_path()).ok()?;
+        let age = self
+            .host
+            .now_unix_millis()
+            .saturating_sub(metadata.modified_unix_millis);
+        (metadata.modified_unix_millis != 0 && age >= 1_000).then_some(ChainStamp {
+            txid,
+            from,
+            len: metadata.len,
+            modified_unix_millis: metadata.modified_unix_millis,
+        })
+    }
+
+    /// Where the checksum chain of the log ends, up to `limit`: the end of the
+    /// last committed frame that follows from the header, and the salts of the
+    /// header. `None` when the log has no readable header.
+    ///
+    /// The frames below `from` are taken as read: a caller that checked them
+    /// before, or that does not care for them, starts the chain there. When the
+    /// frame before `from` does not read, the chain is read from the header.
+    fn read_log_chain(&mut self, limit: i64, from: i64) -> Result<Option<(i64, (u32, u32))>> {
+        let frame_size = self.page_size as usize + WAL_FRAME_HEADER_SIZE;
+        Ok(self.with_wal_file(|file| {
+            let file_len = file.file_len()? as usize;
+            if file_len < WAL_HEADER_SIZE {
+                return Ok(None);
+            }
+            let header = file.read_exact_at(0, WAL_HEADER_SIZE)?;
+            let Ok(first) = WalReader::new(&header) else {
+                return Ok(None);
+            };
+            let salt = first.salt();
+            let complete_end =
+                WAL_HEADER_SIZE + ((file_len - WAL_HEADER_SIZE) / frame_size) * frame_size;
+            let end = complete_end.min(usize::try_from(limit).unwrap_or(0));
+            let from = usize::try_from(from).unwrap_or(0);
+            let seeded = from > WAL_HEADER_SIZE + frame_size
+                && from <= end
+                && (from - WAL_HEADER_SIZE).is_multiple_of(frame_size);
+            let from_seed = if seeded {
+                scan_log_chain(file, &header, salt, from, end, frame_size)?
+            } else {
+                None
+            };
+            let valid_end = match from_seed {
+                Some(valid_end) => valid_end,
+                None => scan_log_chain(file, &header, salt, WAL_HEADER_SIZE, end, frame_size)?
+                    .unwrap_or(WAL_HEADER_SIZE),
+            };
+            Ok(Some((valid_end as i64, salt)))
+        })?)
+    }
+
+    /// Say that this database was reopened after a close that celld proved
+    /// clean, so that the first capture may restart from a snapshot of the
+    /// database when the log it finds is shorter than the captured position.
+    /// Every other break of the log is refused (`Error::ContinuityBreak`).
+    pub fn allow_snapshot_after_clean_close(&mut self) {
+        self.resumed_after_clean_close = true;
+    }
+
     /// The error of a capture that cannot continue the captured position: the
     /// reason `verify` found, with the positions that show where the log and
     /// the captured chain part.
@@ -1150,6 +1314,23 @@ impl Db {
         Err(self.continuity_break("the log has no readable header", pos.txid, &last, wal_size))
     }
 
+    /// Whether a log that is not the one the last capture read follows from
+    /// something this instance did. After a checkpoint of this instance the
+    /// log restarts at the next write, and SQLite gives the restarted log new
+    /// salts: one more than the old `salt1` when the connection that writes the
+    /// first frame restarted it before, a random value when it did not. So the
+    /// salts differing says that the log restarted, and the header whose
+    /// checksum holds says that SQLite wrote it. After a close that was proven
+    /// clean the log was checkpointed away and is a new file with salts of its
+    /// own. The same salts under a log that no longer continues the capture are
+    /// damage: nothing of ours changes them.
+    fn break_is_ours(&self, captured: (u32, u32), salts: (u32, u32)) -> bool {
+        (self.checkpointed_since_capture || self.resumed_after_clean_close)
+            && salts != captured
+            && read_wal_header(&self.host, &self.wal_path())
+                .is_ok_and(|header| WalReader::new(&header).is_ok())
+    }
+
     /// `sync` for the capture that precedes a handoff: it skips the
     /// time-based checkpoint. That checkpoint only bounds the WAL of a
     /// database that keeps running, and its sealing write commits a txid
@@ -1191,6 +1372,15 @@ impl Db {
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
         let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook, continuing)?;
+        // A log restarts at the first write after a checkpoint, however late
+        // it comes, so the allowance stands until a capture has taken a frame.
+        // A snapshot of a log that holds no committed frame (a transaction
+        // that spilled into it and may still roll back) has taken none: the
+        // next first write salts that log anew.
+        if synced && self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
+            self.checkpointed_since_capture = false;
+            self.resumed_after_clean_close = false;
+        }
 
         // Track that data was synced for time-based checkpoint decisions.
         if synced {
@@ -1231,13 +1421,6 @@ impl Db {
         self.last_sync_timing.verify_us = crate::host::telemetry_us().saturating_sub(phase);
         // The first capture of a database has no reason: it is a snapshot by
         // nature. Every later restart from a snapshot names one.
-        if continuing && info.cut_log {
-            return Err(Error::ContinuityBreak(
-                "the log is shorter than the captured position under the salts it was \
-                 captured with"
-                    .to_string(),
-            ));
-        }
         if continuing && info.snapshotting && !info.reason.is_empty() {
             return Err(Error::ContinuityBreak(info.reason));
         }
@@ -1292,18 +1475,34 @@ impl Db {
             if self.synced_to_wal_end {
                 self.synced_to_wal_end = false;
 
-                let wal_hdr = self.wal_header_bytes()?;
-                info.cut_log = be_u32(&wal_hdr[16..]) == hdr.wal_salt1
-                    && be_u32(&wal_hdr[20..]) == hdr.wal_salt2;
-                info.offset = WAL_HEADER_SIZE as i64;
-                info.salt1 = be_u32(&wal_hdr[16..]);
-                info.salt2 = be_u32(&wal_hdr[20..]);
-                info.snapshotting = false;
-                info.reason = String::new();
-                return Ok(info);
+                // A truncation that follows from a checkpoint of this instance
+                // leaves a new log: the salt moved on. The same salts under a
+                // shorter log mean the log was cut, and the frames that remain
+                // are older than what was captured.
+                if wal_size >= WAL_HEADER_SIZE as i64 {
+                    let wal_hdr = self.wal_header_bytes()?;
+                    let (salt1, salt2) = (be_u32(&wal_hdr[16..]), be_u32(&wal_hdr[20..]));
+                    if self.break_is_ours((hdr.wal_salt1, hdr.wal_salt2), (salt1, salt2)) {
+                        info.offset = WAL_HEADER_SIZE as i64;
+                        info.salt1 = salt1;
+                        info.salt2 = salt2;
+                        info.snapshotting = false;
+                        info.reason = String::new();
+                        return Ok(info);
+                    }
+                }
             }
 
             info.reason = "wal truncated by another process".to_string();
+            let (salt1, salt2) = match self.wal_header_bytes() {
+                Ok(header) if wal_size >= WAL_HEADER_SIZE as i64 => {
+                    (be_u32(&header[16..]), be_u32(&header[20..]))
+                }
+                _ => (0, 0),
+            };
+            if !self.break_is_ours((hdr.wal_salt1, hdr.wal_salt2), (salt1, salt2)) {
+                return Err(self.continuity_break(&info.reason, pos.txid, &hdr, wal_size));
+            }
             return Ok(info);
         }
 
@@ -1322,6 +1521,9 @@ impl Db {
                 return Ok(info);
             }
             info.reason = "wal header salt reset, snapshotting".to_string();
+            if !self.break_is_ours((hdr.wal_salt1, hdr.wal_salt2), (salt1, salt2)) {
+                return Err(self.continuity_break(&info.reason, pos.txid, &hdr, wal_size));
+            }
             return Ok(info);
         }
 
@@ -1334,6 +1536,9 @@ impl Db {
                 return Ok(info);
             }
             info.reason = "wal header salt reset, snapshotting".to_string();
+            if !self.break_is_ours((hdr.wal_salt1, hdr.wal_salt2), (salt1, salt2)) {
+                return Err(self.continuity_break(&info.reason, pos.txid, &hdr, wal_size));
+            }
             return Ok(info);
         } else if prev_wal_offset < WAL_HEADER_SIZE as i64 {
             return Err(Error::Other(
@@ -1350,6 +1555,9 @@ impl Db {
             info.reason =
                 "last page does not exist in last ltx file, wal overwritten by another process"
                     .to_string();
+            if !self.break_is_ours((hdr.wal_salt1, hdr.wal_salt2), (salt1, salt2)) {
+                return Err(self.continuity_break(&info.reason, pos.txid, &hdr, wal_size));
+            }
             return Ok(info);
         }
 
@@ -1364,6 +1572,9 @@ impl Db {
                 self.detect_full_checkpoint(&[(salt1, salt2), (hdr.wal_salt1, hdr.wal_salt2)])?;
             if detected {
                 info.reason = "full or restart checkpoint detected, snapshotting".to_string();
+                if !self.break_is_ours((hdr.wal_salt1, hdr.wal_salt2), (salt1, salt2)) {
+                    return Err(self.continuity_break(&info.reason, pos.txid, &hdr, wal_size));
+                }
             } else {
                 info.snapshotting = false;
             }
@@ -1806,6 +2017,29 @@ impl Db {
                 wal.reader_at(info.offset, info.salt1, info.salt2),
                 Err(crate::wal::WalError::PrevFrameMismatch)
             );
+        if mismatch && !info.snapshotting {
+            // The frame the last capture ended on no longer reads. Under the
+            // salts it was captured with, nothing of ours changes a frame, so
+            // the log was damaged, and reading on from the header would find
+            // nothing new and report that nothing is left to capture. A log
+            // that restarted in the meantime is judged as any restart is.
+            let salts = match wal.bytes.get(16..24) {
+                Some(salt) => (be_u32(&salt[0..]), be_u32(&salt[4..])),
+                None => (0, 0),
+            };
+            if salts == (info.salt1, info.salt2)
+                || !self.break_is_ours((info.salt1, info.salt2), salts)
+            {
+                let (last, _) = self.last_l0_header(pos.txid)?;
+                let wal_size = self.wal_file_size()?;
+                return Err(self.continuity_break(
+                    "the last captured frame of the log no longer reads",
+                    pos.txid,
+                    &last,
+                    wal_size,
+                ));
+            }
+        }
         if mismatch {
             info.offset = WAL_HEADER_SIZE as i64;
             if self.last_sync_timing.wal_read_kind == 0 {
@@ -2151,6 +2385,7 @@ impl Db {
         passive_unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
         post_barrier_hook: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<()> {
+        self.checkpointed_since_capture = true;
         // Self-heal, as in `sync`: `checkpoint` writes to both control tables
         // and re-acquires the read lock through `_litestream_seq`, and the
         // invariant is that the tables exist before any control-table
@@ -2163,6 +2398,15 @@ impl Db {
         // Copy the end of the WAL before the checkpoint to capture as much as
         // possible (db.go:1823-1826).
         self.verify_and_sync(None, false)?;
+
+        // The checkpoint folds every frame of the log into the database file,
+        // and a restart of the log then erases them: a frame that was damaged
+        // in place would be in the database for good, and the boundary
+        // snapshot that follows would publish it. The log must still read as
+        // what was captured from it. The frames below the last backfill were
+        // folded in by an earlier checkpoint, after it checked them.
+        let backfilled = self.checkpointed_wal_offset;
+        self.check_log_chain_from(backfilled)?;
 
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let pre_checkpoint_frame_n = if self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
@@ -2409,6 +2653,7 @@ impl Db {
         let wal = WalImage::whole(self.host.read(&self.wal_path())?);
         let mut rd = WalReader::new(&wal.bytes).map_err(Error::from)?;
         let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
+        self.require_chain_to_captured_offset(pos.txid, max_offset, rd.salt())?;
         if wal_commit > 0 {
             commit = wal_commit;
         }
@@ -2462,6 +2707,64 @@ impl Db {
         // The connection is dropped here, closing it.
         Ok(())
     }
+}
+
+/// Reads the checksum chain of a log from the frame at `start` to `end`, in
+/// steps of `CHAIN_CHECK_FRAMES` frames, and answers the end of the last
+/// committed frame it reaches (`start` when it reaches none). A chain that
+/// starts after the header is seeded by the frame before `start`; when that
+/// frame does not read, the answer is `None`.
+fn scan_log_chain(
+    file: &mut crate::HostFile,
+    header: &[u8],
+    salt: (u32, u32),
+    start: usize,
+    end: usize,
+    frame_size: usize,
+) -> std::io::Result<Option<usize>> {
+    let mut valid_end = start;
+    let mut at = start;
+    let mut page = vec![0u8; frame_size - WAL_FRAME_HEADER_SIZE];
+    while at < end {
+        let chunk_end = (at + CHAIN_CHECK_FRAMES * frame_size).min(end);
+        // After the header, one frame earlier than the step: the reader takes
+        // the running checksum from the frame before its offset, which the
+        // step before has verified.
+        let from_header = at == WAL_HEADER_SIZE;
+        let read_from = if from_header { at } else { at - frame_size };
+        let mut bytes = header.to_vec();
+        bytes.extend(file.read_exact_at(read_from as u64, chunk_end - read_from)?);
+        let reader = if from_header {
+            WalReader::new(&bytes)
+        } else {
+            WalReader::new_with_offset_over_tail(
+                &bytes,
+                read_from as i64,
+                at as i64,
+                salt.0,
+                salt.1,
+            )
+        };
+        let Ok(mut reader) = reader else {
+            return Ok((at != start).then_some(valid_end));
+        };
+        let frames = (chunk_end - at) / frame_size;
+        let mut read = 0;
+        while read < frames {
+            let Ok((_, commit)) = reader.read_frame(&mut page) else {
+                break;
+            };
+            read += 1;
+            if commit != 0 {
+                valid_end = reader.offset() as usize + frame_size;
+            }
+        }
+        if read < frames {
+            break;
+        }
+        at = chunk_end;
+    }
+    Ok(Some(valid_end))
 }
 
 // ── free functions ─────────────────────────────────────────────────────────
@@ -2846,6 +3149,16 @@ pub mod internal {
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
         db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, None, Some(hook))
+    }
+
+    /// `checkpoint` in `mode`, with `hook` run after the checkpoint and before
+    /// the sealing write that follows it.
+    pub fn checkpoint_with_post_barrier_hook(
+        db: &mut Db,
+        mode: CheckpointMode,
+        hook: Box<dyn FnOnce() + Send>,
+    ) -> Result<()> {
+        db.checkpoint_with_passive_hooks(mode, None, None, Some(hook))
     }
 
     pub fn be_u32(bytes: &[u8]) -> u32 {

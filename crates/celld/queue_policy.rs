@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The Queue cell's two host seams, shared by both engines.
 //!
@@ -106,6 +107,21 @@ pub(crate) fn dispatch_request(
             },
         },
     })
+}
+
+fn refusal_kind(value: Option<&serde_json::Value>) -> Result<celld_logic::queue::RefusalKind> {
+    match value.and_then(serde_json::Value::as_str) {
+        Some("budget") => Ok(celld_logic::queue::RefusalKind::Budget),
+        Some("pressure") => Ok(celld_logic::queue::RefusalKind::Pressure),
+        other => Err(anyhow!("unknown Queue refusal kind {other:?}")),
+    }
+}
+
+fn refusal_kind_name(kind: celld_logic::queue::RefusalKind) -> &'static str {
+    match kind {
+        celld_logic::queue::RefusalKind::Budget => "budget",
+        celld_logic::queue::RefusalKind::Pressure => "pressure",
+    }
 }
 
 /// One policy request from the cell, by its `op`, answered from
@@ -221,6 +237,42 @@ pub(crate) fn run(request: &serde_json::Value) -> Result<serde_json::Value> {
                 }));
             }
             Ok(serde_json::Value::Array(results))
+        }
+        Some("refusal") => {
+            let now = integer(request, "now")?;
+            let kind = refusal_kind(request.get("kind"))?;
+            let unfittable = request
+                .get("unfittable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let prior = match (
+                optional_integer(request, "priorCount")?,
+                optional_integer(request, "priorStartedAt")?,
+                optional_integer(request, "priorAt")?,
+            ) {
+                (Some(count), Some(started_at), Some(at)) => {
+                    Some(celld_logic::queue::RefusalStreak {
+                        count: u16::try_from(count)
+                            .map_err(|_| anyhow!("Queue refusal streak is out of range"))?,
+                        kind: refusal_kind(request.get("priorKind"))?,
+                        started_at,
+                        at,
+                    })
+                }
+                _ => None,
+            };
+            let refusal = celld_logic::queue::refuse_batch(now, kind, unfittable, prior);
+            Ok(serde_json::json!({
+                "count": refusal.streak.count,
+                "kind": refusal_kind_name(refusal.streak.kind),
+                "startedAt": refusal.streak.started_at,
+                "at": refusal.streak.at,
+                "delayMs": refusal.delay_ms,
+                "action": match refusal.action {
+                    celld_logic::queue::RefusalAction::Release => "release",
+                    celld_logic::queue::RefusalAction::ChargeFailure => "charge",
+                },
+            }))
         }
         Some("batch") => {
             let now = integer(request, "now")?;

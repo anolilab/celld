@@ -564,6 +564,15 @@ struct Cell {
     /// so the instance that latched the error may still be the one serving.
     /// A queued recycle report stays until the cell is resident again.
     stop_failed: bool,
+    /// A capture of this cell was refused: the database it holds at this epoch
+    /// is in doubt. The cell is never served again at this epoch, whichever
+    /// phase it is in when the refusal arrives and whichever way it returns to
+    /// `Resident`; it is reset, and the flag ends when the database is gone.
+    capture_refused: bool,
+    /// The eviction stop in flight has a deadline, so the shell gives up at it
+    /// and reports `RuntimeStopFailed`; a stop without one gives up only when
+    /// its capture was refused.
+    stop_bounded: bool,
     /// When this cell was last nominated for a recycle.
     last_recycle_mono_ms: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -723,6 +732,8 @@ impl Default for Cell {
             swap_cancelled: false,
             recycle: false,
             stop_failed: false,
+            capture_refused: false,
+            stop_bounded: false,
             last_recycle_mono_ms: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -782,6 +793,9 @@ pub struct State {
     /// Cells whose runtime reported an unusable instance and wait for the
     /// pump to nominate them, within its room and the per-cell back-off.
     recycle_pending: BTreeSet<CellId>,
+    /// Cells whose capture was refused, until the sweep that resets them finds
+    /// them stopped.
+    refused_cells: BTreeSet<CellId>,
     /// The queued reports that do not take part in the back-off.
     recycle_free: BTreeSet<CellId>,
     /// Cells whose owner-record release is in flight. This index makes both
@@ -1018,6 +1032,7 @@ impl State {
             drain_handoff_ceiling: 0,
             quiescing_cells: BTreeSet::new(),
             recycle_pending: BTreeSet::new(),
+            refused_cells: BTreeSet::new(),
             recycle_free: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
@@ -6051,9 +6066,26 @@ impl State {
             self.cells.insert(id, cell);
             return;
         }
+        // A stop without a deadline gives up only when its capture was
+        // refused, since no later capture will find otherwise. The database
+        // the host kept open is the one that was refused: it is not served
+        // again, so the stop goes on as a reset.
+        let unbounded_evict = matches!(cause, StopCause::Evict { .. }) && !cell.stop_bounded;
+        if cell.capture_refused || unbounded_evict || matches!(cause, StopCause::Cleanup) {
+            if matches!(cause, StopCause::Evict { .. }) {
+                self.finish_eviction(op, Err(error), effects);
+            }
+            cell.isolate = None;
+            cell.evict_rebalance = false;
+            cell.handoff = false;
+            self.eviction_permits.remove(&id);
+            self.begin_stop(&id, &mut cell, epoch, StopCause::Reset, effects);
+            self.cells.insert(id, cell);
+            return;
+        }
         assert!(
             matches!(cause, StopCause::Evict { .. }),
-            "only an eviction stop or a failed swap restart is bounded"
+            "only an eviction stop, a cleanup or a failed swap restart gives up"
         );
         self.finish_eviction(op, Err(error), effects);
 
@@ -6095,6 +6127,43 @@ impl State {
         self.generation_changed_mono_ms = self.now_mono_ms;
         self.swap_max_age_ms = max_age_ms;
         self.swap_eager_classes = eager_classes.iter().cloned().collect();
+    }
+
+    /// A capture of the cell was refused: its log does not continue the
+    /// captured position, so the open database holds less than what was
+    /// captured. A resident cell is reset at once, as when a proof fails: the
+    /// next activation restores from the bucket. In any other phase that holds
+    /// the database at this epoch the refusal is remembered, so that the cell
+    /// is reset the moment it would serve again, however the stop it is in
+    /// ends (a proof that fails, a stop that gives up and restarts the runtime
+    /// on the open database, a swap).
+    fn capture_refused(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        if database_epoch(&cell.phase) != Some(epoch) {
+            return;
+        }
+        cell.capture_refused = true;
+        self.refused_cells.insert(id.to_string());
+        self.reset_refused(effects);
+    }
+
+    /// Reset every refused cell that is serving again.
+    fn reset_refused(&mut self, effects: &mut Vec<Effect>) {
+        let refused: Vec<CellId> = self.refused_cells.iter().cloned().collect();
+        for id in refused {
+            match self.cells.get(&id) {
+                Some(cell) if cell.capture_refused => {
+                    if let Phase::Resident { epoch } = cell.phase {
+                        self.reset_cell(&id, epoch, effects);
+                    }
+                }
+                _ => {
+                    self.refused_cells.remove(&id);
+                }
+            }
+        }
     }
 
     /// A cell's runtime reports that SQL latched a critical error: a full
@@ -6403,6 +6472,7 @@ impl State {
                 }
                 self.cell_ops.insert(stop, id.clone());
                 let rebalance = cell.evict_rebalance;
+                cell.stop_bounded = !self.draining;
                 set_phase(
                     &mut self.occupied,
                     cell,
@@ -8014,6 +8084,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
         Event::RuntimeBroken { cell, backoff, .. } => state.runtime_broken(&cell, backoff),
+        Event::CaptureRefused { cell, epoch } => state.capture_refused(&cell, epoch, &mut effects),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
@@ -8045,6 +8116,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::ReleaseAll => state.release_all(&mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
+    state.reset_refused(&mut effects);
     state.pump_activations(&mut effects);
     state.pump_release(&mut effects);
     state.pump_swap(&mut effects);
@@ -8136,6 +8208,11 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     // leaves. A wake, a fence, a reset or a lost record ends the promise.
     if !keeps_resume(&phase) {
         cell.resumable = false;
+    }
+    // A refusal is about the database the cell holds. When the cell holds
+    // none, it ends.
+    if database_epoch(&phase).is_none() {
+        cell.capture_refused = false;
     }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,
@@ -8237,6 +8314,15 @@ fn phase_owned_epoch(phase: &Phase) -> Option<Epoch> {
     }
 }
 
+/// The epoch of the database a cell holds open in this phase: a runtime's, or
+/// the open handle a restart in place starts on.
+fn database_epoch(phase: &Phase) -> Option<Epoch> {
+    match phase {
+        Phase::Starting { epoch, .. } => Some(*epoch),
+        other => runtime_epoch(other),
+    }
+}
+
 fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
     match phase {
         Phase::Publishing { epoch, .. }
@@ -8255,6 +8341,8 @@ mod alarm_coverage_model;
 mod alarm_tests;
 #[cfg(test)]
 mod birth_claim_model;
+#[cfg(test)]
+mod capture_refused_tests;
 #[cfg(test)]
 mod dead_owner_tests;
 #[cfg(test)]

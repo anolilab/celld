@@ -411,6 +411,12 @@ const FAMILIES: &[Family] = &[
         ],
     ),
     counter(
+        "celld_capture_refusals_total",
+        "Captures refused because the log no longer continued the captured position.",
+        "",
+        &[("", |r| n(r.store.captures_refused))],
+    ),
+    counter(
         "celld_mint_tracking_evictions_total",
         "Minted ids dropped from the bounded tracking set before their first claim.",
         "",
