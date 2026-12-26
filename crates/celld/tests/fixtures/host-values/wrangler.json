@@ -1,0 +1,10 @@
+{
+  "name": "host-values",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "BOX", "class_name": "Box" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Box"] }],
+  "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }] }
+}

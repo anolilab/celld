@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Isolate bootstrap: what a fresh context needs before user code runs.
 //!
@@ -261,6 +262,7 @@ pub(super) fn install_harness<'s>(
 /// Resolve the per-event harness hooks once and hold them for the isolate.
 /// See [`EventHooks`] for why all four resolve together.
 fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
+    set_stub_isolate(scope)?;
     let hooks = EventHooks {
         begin_event: internal_global(scope, "__beginEvent")?,
         end_event: internal_global(scope, "__endEvent")?,
@@ -271,6 +273,32 @@ fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
         .event_hooks
         .set(hooks)
         .map_err(|_| anyhow!("event hooks were already installed"))
+}
+
+/// The name an isolate's stubs carry in the markers they cross in: sixteen
+/// random bytes the process drew from the operating system once, then a count
+/// of the isolates it has started. A marker that names another isolate's stub
+/// is refused on that name, so a script must not be able to work it out.
+fn stub_isolate_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static PROCESS_PREFIX: OnceLock<String> = OnceLock::new();
+    static ISOLATES: AtomicU64 = AtomicU64::new(1);
+    let prefix = PROCESS_PREFIX.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("OS random source unavailable");
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    });
+    format!("{prefix}-i{}", ISOLATES.fetch_add(1, Ordering::Relaxed))
+}
+
+fn set_stub_isolate(scope: &mut v8::PinScope) -> Result<()> {
+    let set = internal_function(scope, "__setStubIsolate")?;
+    let id = v8::String::new(scope, &stub_isolate_id()).unwrap();
+    let receiver = v8::undefined(scope).into();
+    set.call(scope, receiver, &[id.into()])
+        .ok_or_else(|| anyhow!("__setStubIsolate threw"))?;
+    Ok(())
 }
 
 fn internal_global(scope: &mut v8::PinScope, name: &str) -> Result<v8::Global<v8::Function>> {
@@ -600,12 +628,28 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     Ok(())
 }
 
-/// Fill `process.env` with the Worker's text bindings, when the compatibility
+/// Fill `process.env` with the Worker's text bindings (a loaded Worker's, the
+/// text of the environment its loader gave it), when the compatibility
 /// settings ask for it. It runs before the main module evaluates, so module
 /// scope reads the values; it runs once per isolate load, so a request reads a
 /// plain property and no per-request work is added.
 pub(super) fn populate_process_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
-    if !config.compat.populate_process_env || config.vars.is_empty() {
+    if !config.compat.populate_process_env {
+        return Ok(());
+    }
+    if let Some(env) = &config.loader_env {
+        // A loaded Worker has no vars: its environment is what its loader gave
+        // it, and `process.env` holds the text of it.
+        let populate = internal_function(scope, "__populateLoaderProcessEnv")?;
+        let bytes = super::bytes_value(scope, env.bytes.clone())?;
+        let receiver = v8::undefined(scope).into();
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        populate
+            .call(tc, receiver, &[bytes])
+            .ok_or_else(|| anyhow!("loader process.env install: {}", exc!(tc)))?;
+    }
+    if config.vars.is_empty() {
         return Ok(());
     }
     let mut src = String::new();
@@ -1296,3 +1340,26 @@ pub(super) fn end_event_context<'s>(
 }
 
 // ---- module compilation + request/response marshalling ----
+
+#[cfg(test)]
+mod stub_isolate_tests {
+    use super::stub_isolate_id;
+
+    /// The name an isolate's stubs carry is random bytes from the operating
+    /// system and a count, not something a script can compute.
+    #[test]
+    fn the_name_is_random_bytes_of_the_process_and_a_count() {
+        let first = stub_isolate_id();
+        let second = stub_isolate_id();
+        let (prefix, count) = first.split_once("-i").expect("a prefix and a count");
+        assert_eq!(prefix.len(), 32, "{first}");
+        assert!(
+            prefix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{first}"
+        );
+        assert!(count.parse::<u64>().is_ok(), "{first}");
+        // One prefix for the process, one count per isolate.
+        assert_eq!(second.split_once("-i").unwrap().0, prefix);
+        assert_ne!(first, second);
+    }
+}

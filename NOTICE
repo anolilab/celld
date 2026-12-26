@@ -20,6 +20,10 @@ Apache License 2.0: the workload definitions, the key-family and billing-class
 rules, the accounting tests, and how each runtime is started in S3-backed
 cluster mode. The code is rewritten in Rust.
 
+Other files, in the JavaScript runtime of the Worker isolates and in the Rust
+that hosts it, contain code adapted from Cello under the same licence. Each of
+them says so in a header line that names the project.
+
 Parts of the Fetch implementation are adapted from Cello as well, under the same
 license: the pump that sends a request body stream while it is read, and the
 follower of redirects with the deadline of a fetch and its chain

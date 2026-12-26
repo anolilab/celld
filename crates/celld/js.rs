@@ -8767,6 +8767,8 @@ ops! { OP_NAMES, install_op_functions,
         "__sc_encode" => storage_ops::op_sc_encode,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
+        "__host_type" => storage_ops::op_host_type,
+        "__clone_host" => storage_ops::op_clone_host,
         "__op_fetch" => op_fetch,
         "__ai_run" => ai_ops::op_ai_run,
         "__ai_redact" => ai_ops::op_ai_redact,
@@ -11208,6 +11210,9 @@ fn op_rpc_call(
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
+    if !scoping::may_call_method(scope, &cell, &method) {
+        return;
+    }
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default().into());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);
