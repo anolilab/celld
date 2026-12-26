@@ -1,0 +1,28 @@
+{
+  "marksAll": [
+    "measure:x",
+    "measure:y"
+  ],
+  "marksByName": [
+    "mark:y",
+    "measure:y"
+  ],
+  "marksNull": [
+    "mark:x",
+    "mark:y",
+    "measure:x",
+    "measure:y"
+  ],
+  "marksUndefined": [
+    "measure:x",
+    "measure:y"
+  ],
+  "measuresAll": [
+    "mark:x",
+    "mark:y"
+  ],
+  "measuresByName": [
+    "mark:y",
+    "measure:y"
+  ]
+}

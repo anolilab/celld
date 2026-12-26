@@ -1,0 +1,40 @@
+{
+  "before, idle web source, node": {
+    "err": "AbortError[ABORT_ERR]: The operation was aborted",
+    "log": [
+      "src cancel undefined"
+    ]
+  },
+  "before, idle web source, transform then node": {
+    "err": "AbortError[ABORT_ERR]: The operation was aborted",
+    "log": [
+      "src cancel undefined"
+    ]
+  },
+  "before, idle web source, web": {
+    "err": "AbortError[ABORT_ERR]: The operation was aborted",
+    "log": [
+      "src cancel undefined",
+      "abort:AbortError[ABORT_ERR]: The operation was aborted"
+    ]
+  },
+  "later, idle web source, node": {
+    "err": "AbortError[ABORT_ERR]: The operation was aborted",
+    "log": [
+      "src cancel undefined"
+    ]
+  },
+  "later, idle web source, transform then node": {
+    "err": "AbortError[ABORT_ERR]: The operation was aborted",
+    "log": [
+      "src cancel undefined"
+    ]
+  },
+  "later, idle web source, web": {
+    "err": "AbortError[ABORT_ERR]: The operation was aborted",
+    "log": [
+      "src cancel undefined",
+      "abort:AbortError[ABORT_ERR]: The operation was aborted"
+    ]
+  }
+}

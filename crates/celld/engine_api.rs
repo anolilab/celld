@@ -348,9 +348,18 @@ pub struct Compat {
     /// error that an aborted fetch's body fails with keeps its name and cause,
     /// and an object reason is copied.
     pub enhanced_error_serialization: bool,
+    /// `strict_crypto_checks` (default on for dates >= 2023-08-01, off with
+    /// `no_strict_crypto_checks`): an imported RSA key must have an exponent of
+    /// 3, 17, 37 or 65537.
+    pub strict_crypto: bool,
     /// `fetch_invalid_response_type_error`: a response head that is not HTTP
     /// rejects a `fetch()` with a `TypeError`, not an `Error`.
     pub fetch_invalid_response_type_error: bool,
+    /// `pipe_to_backward_propagation` (default on for dates >= 2026-11-17, off
+    /// with `no_pipe_to_backward_propagation`): a `pipeTo()` whose destination
+    /// fails rejects with that failure, after cancelling the source. Before
+    /// it, the pipe cancels the source and resolves.
+    pub pipe_to_backward_propagation: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

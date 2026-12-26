@@ -297,6 +297,11 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- An isolate keeps at most 10,000 `performance.mark()` and `measure()` entries,
+  for as long as the isolate lives and nothing clears them. When the list is
+  full, the older half goes first, so `getEntries()` returns the newest. The
+  bound counts entries, not bytes: the `detail` of each is a structured clone of
+  what the Worker gave, and 10,000 large details are held in full.
 - A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
   with "Worker exceeded memory limit", and its isolate is reset: it runs no
   script again, and it is replaced (a Worker Loader's Worker is built again for

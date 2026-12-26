@@ -294,6 +294,37 @@ const routes = {
     });
   },
 
+  // A write waiting on a TransformStream whose readable is cancelled: with no
+  // transformer cancel, with one that succeeds, and with one that fails; in the
+  // turn of the write, and after the stream started.
+  async "/parked-write-cancel-shapes"() {
+    const out = {};
+    const shapes = {
+      plain: () => new TransformStream(),
+      cancelOk: () => new TransformStream({ cancel() {} }),
+      cancelFails: () => new TransformStream({ cancel() { throw new Error("cancel failed"); } }),
+    };
+    for (const [name, make] of Object.entries(shapes)) {
+      for (const late of [false, true]) {
+        const { readable, writable } = make();
+        const writer = writable.getWriter();
+        const write = writer.write("a");
+        const queued = writer.write("b");
+        if (late) await flip();
+        const cancel = settle(readable.cancel(new Error("reason")));
+        out[`${name}${late ? "Late" : "SameTurn"}`] = {
+          cancel: await cancel,
+          write: await settle(write),
+          queued: await settle(queued),
+          closed: await settle(writer.closed),
+          ready: await settle(writer.ready),
+          after: await settle(writer.write("z")),
+        };
+      }
+    }
+    return report(out);
+  },
+
   // An aborted signal handed to node:events rejects with the same default
   // text as AbortSignal.abort() does.
   async "/events-abort-text"() {
@@ -503,6 +534,32 @@ const routes = {
       await cancelled(name, readable);
     }
     return report(out);
+  },
+
+  // What a locked stream says to each way of using it.
+  async "/locked-messages"() {
+    const locked = new WritableStream();
+    locked.getWriter();
+    const reading = new ReadableStream({ start: (c) => c.enqueue("a") });
+    reading.getReader();
+    const call = async (fn) => {
+      try {
+        return "ok " + String(await fn());
+      } catch (error) {
+        return `${error.name}: ${error.message}`;
+      }
+    };
+    return report({
+      getWriterTwice: await call(() => locked.getWriter()),
+      pipeToLocked: await call(() => new ReadableStream({ start: (c) => c.close() }).pipeTo(locked)),
+      pipeThroughLockedWritable: await call(() => new ReadableStream().pipeThrough({ readable: new ReadableStream(), writable: locked })),
+      closeLocked: await call(() => locked.close()),
+      abortLocked: await call(() => locked.abort()),
+      getReaderTwice: await call(() => reading.getReader()),
+      cancelLocked: await call(() => reading.cancel()),
+      pipeFromLocked: await call(() => reading.pipeTo(new WritableStream())),
+      pipeThroughLockedReadable: await call(() => reading.pipeThrough(new TransformStream())),
+    });
   },
 
   // The reason a signal or a controller carries when none is given.

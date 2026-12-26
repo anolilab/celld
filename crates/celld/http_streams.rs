@@ -586,9 +586,12 @@ pub(crate) enum HttpStreamTerminationReason {
     /// A tee branch failed after a long stall while a read of it was in flight:
     /// that read ends with the budget message, not with a clean end.
     Skewed = 4,
+    /// The isolate that fed the stream was reset before the stream ended: what
+    /// its reader has is a part, and must not pass for the whole.
+    Reset = 5,
     /// The fetch that the body belongs to was aborted: a read ends with an
     /// error, not with a clean end that would pass a cut-off body for a whole one.
-    Aborted = 5,
+    Aborted = 6,
 }
 
 impl HttpStreamTerminationReason {
@@ -599,7 +602,8 @@ impl HttpStreamTerminationReason {
             2 => Self::Cancelled,
             3 => Self::Expired,
             4 => Self::Skewed,
-            5 => Self::Aborted,
+            5 => Self::Reset,
+            6 => Self::Aborted,
             _ => unreachable!("invalid HTTP stream termination reason {value}"),
         }
     }
@@ -964,6 +968,9 @@ impl HttpStreamService {
             HttpStreamTerminationReason::Expired => Err(Self::expired_error(stream_id)),
             HttpStreamTerminationReason::Skewed => Err(HTTP_TEE_SKEW_MESSAGE.to_string()),
             HttpStreamTerminationReason::Aborted => Err("the fetch was aborted".to_string()),
+            HttpStreamTerminationReason::Reset => Err(format!(
+                "HTTP stream {stream_id} was cut off: the isolate that produced it was reset"
+            )),
             HttpStreamTerminationReason::Live => Err(Self::unknown_error(stream_id)),
         }
     }
@@ -1574,6 +1581,51 @@ impl HttpStreamService {
                     &mut state,
                     stream_id,
                     HttpStreamTerminationReason::Expired,
+                    &mut drain,
+                );
+            }
+        }
+        self.sweeper_notify.notify_one();
+        drain.dispose_suppressing();
+    }
+
+    /// End the streams that need the isolate `isolate`, which was reset and runs
+    /// no script again. Nothing will read what it holds unread: left to the idle
+    /// timeout, such a body keeps the activity that made it, and with it the
+    /// restart of the object that answered, for the whole minute. Nothing will
+    /// feed what its script was writing either, and the reader of that body is
+    /// told it is a part. A body the host moves from its source to a reader
+    /// outside the isolate needs the isolate no more, and goes on.
+    pub(crate) fn release_isolate(&self, isolate: u64) {
+        let mut drain = HttpStreamDrain::default();
+        {
+            let mut state = self.state.lock().unwrap();
+            let mut owned = state
+                .owners
+                .iter()
+                .filter(|(_, held)| held.isolate == isolate)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            owned.sort_unstable();
+            for id in owned {
+                let handed_on = !state.response_writers.contains_key(&id)
+                    && state.sources.get(&id).is_some_and(|entry| {
+                        matches!(
+                            entry.source,
+                            HttpStreamSourceSlot::Leased {
+                                mode: HttpSourceLeaseMode::Transfer,
+                                ..
+                            }
+                        )
+                    });
+                if handed_on {
+                    state.owners.remove(&id);
+                    continue;
+                }
+                Self::remove_locked(
+                    &mut state,
+                    id,
+                    HttpStreamTerminationReason::Reset,
                     &mut drain,
                 );
             }

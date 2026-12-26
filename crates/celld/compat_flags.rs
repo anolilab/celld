@@ -462,6 +462,14 @@ pub static FLAGS: &[Flag] = &[
         "The error that the body of an aborted `fetch()` fails with keeps the name and the cause of the reason, and an object reason is copied. It changes no other place that carries an error.",
     )
     .since("2026-04-21"),
+    // lib.rs `worker_compat` -> `Compat::strict_crypto`, read by js/crypto.js.
+    row(
+        "strict_crypto_checks",
+        Honoured,
+        "An imported RSA key must have an exponent of 3, 17, 37 or 65537. Without the flag any exponent up to 32 bits is taken.",
+    )
+    .since("2023-08-01")
+    .opt_out("no_strict_crypto_checks"),
     // lib.rs `worker_compat` -> `Compat::fetch_invalid_response_type_error`, read by
     // js/harness.js `fetch`.
     row(
@@ -477,6 +485,14 @@ pub static FLAGS: &[Flag] = &[
     )
     .since("2024-11-11")
     .opt_out("cache_option_disabled"),
+    // lib.rs `worker_compat` -> `Compat::pipe_to_backward_propagation`, read by js/streams.js `pipeTo`.
+    row(
+        "pipe_to_backward_propagation",
+        Honoured,
+        "A `pipeTo()` or `pipeThrough()` whose destination fails passes the failure back to the source, then rejects with it. Before, the pipe still cancels the source but resolves.",
+    )
+    .since("2026-11-17")
+    .opt_out("no_pipe_to_backward_propagation"),
     row(
         "no_nodejs_compat_v2",
         Unsupported,
@@ -907,6 +923,13 @@ mod tests {
                 .websocket_standard_binary_type
         );
 
+        let date = since("strict_crypto_checks");
+        assert_eq!(date, "2023-08-01");
+        assert!(compat(date, &[]).strict_crypto);
+        assert!(!compat(&day_before(date), &[]).strict_crypto);
+        assert!(!compat(date, &["no_strict_crypto_checks"]).strict_crypto);
+        assert!(compat("2020-01-01", &["strict_crypto_checks"]).strict_crypto);
+
         let date = since("nodejs_compat_populate_process_env");
         let node = ["nodejs_compat"];
         assert!(compat(date, &node).populate_process_env);
@@ -1198,6 +1221,18 @@ mod tests {
         assert!(
             error.contains("did you mean `queues_json_messages`"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn pipe_to_backward_propagation_follows_its_date_and_opt_out() {
+        let date = since("pipe_to_backward_propagation");
+        assert_eq!(date, "2026-11-17");
+        assert!(compat(date, &[]).pipe_to_backward_propagation);
+        assert!(!compat(&day_before(date), &[]).pipe_to_backward_propagation);
+        assert!(!compat(date, &["no_pipe_to_backward_propagation"]).pipe_to_backward_propagation);
+        assert!(
+            compat("2020-01-01", &["pipe_to_backward_propagation"]).pipe_to_backward_propagation
         );
     }
 

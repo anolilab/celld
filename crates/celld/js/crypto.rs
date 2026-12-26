@@ -24,7 +24,132 @@ fn rsa_jwk_uint(value: &serde_json::Value, name: &str) -> Result<rsa::BoxedUint>
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| anyhow!("invalid RSA JWK {name}"))?;
-    Ok(rsa::BoxedUint::from_be_slice_vartime(&bytes))
+    // The number is as wide as its bytes, and the arithmetic on a modulus costs
+    // the square of its width, so the zeros in front of it are dropped.
+    let start = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    // A number far wider than the widest modulus is refused here, before
+    // anything computes with it. One a little wider reaches the checks that
+    // name the size.
+    anyhow::ensure!(
+        bytes.len() - start <= 2 * RSA_MAX_MODULUS_BITS / 8,
+        "invalid RSA JWK {name}"
+    );
+    Ok(rsa::BoxedUint::from_be_slice_vartime(&bytes[start..]))
+}
+
+/// Workerd's RSA import validation: modulus bit length is reported per full
+/// byte (`RSA_size() * 8`), must be 256..=16k, and the strict-crypto
+/// exponent allowlist applies to imported keys. The even-modulus and p == q
+/// refusals below stay stricter than workerd.
+///
+/// `strict` is `strict_crypto_checks`: without it workerd takes any exponent of
+/// up to 32 bits.
+fn validate_rsa_jwk_params(n: &rsa::BoxedUint, e: &rsa::BoxedUint, strict: bool) -> Result<()> {
+    let modulus_length = (n.bit_width_vartime() as usize).div_ceil(8) * 8;
+    if !modulus_length.is_multiple_of(8) || !(256..=16384).contains(&modulus_length) {
+        return Err(anyhow!(
+            "The modulus length must be a multiple of 8 and between 256 and \
+             16k, but {modulus_length} was requested."
+        ));
+    }
+    if e.bit_width_vartime() > 32 {
+        return Err(anyhow!(
+            "The \"publicExponent\" must be either 3 or 65537, but got a \
+             number larger than 2^32."
+        ));
+    }
+    let mut exponent: u32 = 0;
+    for &byte in e.to_be_bytes_trimmed_vartime().iter() {
+        exponent = (exponent << 8) | u32::from(byte);
+    }
+    if strict && !matches!(exponent, 3 | 17 | 37 | 65537) {
+        return Err(anyhow!(
+            "Imported RSA key has invalid publicExponent {exponent}."
+        ));
+    }
+    Ok(())
+}
+
+const RSA_MAX_MODULUS_BITS: usize = 16384;
+
+/// The longest DER document read as a key. The PKCS#8 of an RSA key of
+/// [`RSA_MAX_MODULUS_BITS`] is under 10 KiB. A parser that checks an RSA key
+/// computes with its numbers before anyone can look at their size, which takes
+/// minutes, and the stack of the thread, for numbers of a megabyte.
+const MAX_KEY_DER_BYTES: usize = 32 * 1024;
+
+/// The most work a key's password-based encryption may ask of a decryption:
+/// PBKDF2 rounds, and the memory of scrypt.
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+const MAX_SCRYPT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Decrypt an encrypted PKCS#8 document, once the cost its key derivation
+/// states is known to be one a key import may spend.
+fn decrypt_pkcs8(der: &[u8], passphrase: &[u8]) -> Result<Vec<u8>> {
+    use pkcs8::pkcs5::pbes2::Kdf;
+    let sealed = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der)
+        .map_err(|_| anyhow!("Failed to decrypt private key"))?;
+    if let Some(parameters) = sealed.encryption_algorithm.pbes2() {
+        let affordable = match &parameters.kdf {
+            Kdf::Pbkdf2(pbkdf2) => pbkdf2.iteration_count <= MAX_PBKDF2_ITERATIONS,
+            Kdf::Scrypt(scrypt) => {
+                128_u64
+                    .saturating_mul(scrypt.cost_parameter)
+                    .saturating_mul(u64::from(scrypt.block_size))
+                    <= MAX_SCRYPT_BYTES
+            }
+            _ => true,
+        };
+        anyhow::ensure!(
+            affordable,
+            "Failed to decrypt private key: its key derivation costs too much"
+        );
+    }
+    let document = sealed
+        .decrypt(passphrase)
+        .map_err(|_| anyhow!("Failed to decrypt private key"))?;
+    Ok(document.as_bytes().to_vec())
+}
+
+/// A PEM text is longer than the document it holds, by a third and its lines.
+fn check_key_length(length: usize, pem: bool) -> Result<()> {
+    let limit = if pem {
+        MAX_KEY_DER_BYTES * 2
+    } else {
+        MAX_KEY_DER_BYTES
+    };
+    anyhow::ensure!(
+        length <= limit,
+        "Failed to parse the key: {length} bytes are too many"
+    );
+    Ok(())
+}
+
+fn check_der_length(der: &[u8]) -> Result<()> {
+    check_key_length(der.len(), false)
+}
+
+/// An RSA public key from its SPKI, whatever the size of the modulus: Web Crypto
+/// takes a key of 256 bits and up, where the `rsa` crate's own parser asks for
+/// 1024 (the size a caller of `node:crypto` is held to).
+fn rsa_public_key_from_spki(der: &[u8]) -> Result<rsa::PublicKey> {
+    use rsa::pkcs8::der::Decode;
+    let spki = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(der)?;
+    spki.algorithm
+        .assert_algorithm_oid(rsa::pkcs8::ObjectIdentifier::new_unwrap(
+            "1.2.840.113549.1.1.1",
+        ))?;
+    let body = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| anyhow!("invalid RSA public key"))?;
+    let key = rsa::pkcs1::RsaPublicKeyRef::try_from(body)?;
+    let n = rsa::BoxedUint::from_be_slice_vartime(key.modulus.as_bytes());
+    let e = rsa::BoxedUint::from_be_slice_vartime(key.public_exponent.as_bytes());
+    rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS).map_err(Into::into)
 }
 
 fn rsa_jwk_encode(value: &rsa::BoxedUint) -> String {
@@ -342,12 +467,11 @@ fn describe_key(der: &[u8], private: bool) -> Result<ParsedKey> {
                 use rsa::pkcs8::DecodePrivateKey;
                 let key = rsa::PrivateKey::from_pkcs8_der(der)
                     .map_err(|_| anyhow!("invalid RSA private key"))?;
-                (key.n().bit_width(), rsa_exponent(key.e()))
+                (key.n().bit_width_vartime(), rsa_exponent(key.e()))
             } else {
-                use rsa::pkcs8::DecodePublicKey;
-                let key = rsa::PublicKey::from_public_key_der(der)
-                    .map_err(|_| anyhow!("invalid RSA public key"))?;
-                (key.n().bit_width(), rsa_exponent(key.e()))
+                let key =
+                    rsa_public_key_from_spki(der).map_err(|_| anyhow!("invalid RSA public key"))?;
+                (key.n().bit_width_vartime(), rsa_exponent(key.e()))
             };
             Ok(ParsedKey {
                 kind: "rsa",
@@ -440,6 +564,7 @@ fn pem_structure(label: &str) -> Result<&'static str> {
 /// Re-encode any accepted private structure as PKCS#8, and any public one as
 /// SPKI.
 fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
+    check_der_length(der)?;
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::pkcs8::EncodePublicKey;
     match structure {
@@ -520,6 +645,7 @@ fn normalize_key(der: &[u8], structure: &str) -> Result<(Vec<u8>, bool)> {
 /// variations should work, despite the type being different"), so the stated
 /// structure is only a hint about which decoder to try first.
 fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) -> Result<Vec<u8>> {
+    check_der_length(der)?;
     // `pkcs8` is exact; every other hint falls back. The suite pins both
     // halves: a PKCS#8 blob imports whether it is called pkcs1, pkcs8 or
     // sec1, but a PKCS#1 blob called `pkcs8` must fail -- "just like with
@@ -553,7 +679,13 @@ fn normalize_key_sniffing(der: &[u8], stated: Option<&str>, want_private: bool) 
 
 /// A JWK becomes the same normalized DER, so JWK input costs nothing extra
 /// downstream.
-fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> {
+/// `webcrypto` is `Some(strict)` for an import through Web Crypto, see
+/// [`validate_rsa_jwk_params`].
+fn key_from_jwk(
+    jwk: &serde_json::Value,
+    want_private: bool,
+    webcrypto: Option<bool>,
+) -> Result<Vec<u8>> {
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::pkcs8::EncodePublicKey;
     let kty = jwk
@@ -570,29 +702,119 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
         ("RSA", _) => {
             let n = rsa_jwk_uint(jwk, "n")?;
             let e = rsa_jwk_uint(jwk, "e")?;
+            if let Some(strict) = webcrypto {
+                validate_rsa_jwk_params(&n, &e, strict)?;
+            }
             if want_private {
-                // The CRT primes are required: RSA private operations need
-                // them, and a JWK carrying only `d` cannot be completed here.
-                let d = rsa_jwk_uint(jwk, "d")?;
-                let p = rsa_jwk_uint(jwk, "p")?;
-                let q = rsa_jwk_uint(jwk, "q")?;
-                let mut key = rsa::PrivateKey::from_components(n, e, d, vec![p, q])?;
+                use rsa::traits::PrivateKeyParts;
+                // The CRT parameters are all-or-none, as in workerd, and
+                // must match the values the key computes.
+                anyhow::ensure!(
+                    n.bit_width_vartime() as usize <= RSA_MAX_MODULUS_BITS,
+                    "modulus too large"
+                );
+                // No private number is longer than the modulus.
+                let private = |name: &str| {
+                    let value = rsa_jwk_uint(jwk, name)?;
+                    anyhow::ensure!(
+                        value.bit_width_vartime() <= n.bit_width_vartime(),
+                        "invalid RSA JWK {name}"
+                    );
+                    Ok(value)
+                };
+                let d = private("d")?;
+                let crt_fields = ["p", "q", "dp", "dq", "qi"];
+                let present = crt_fields
+                    .iter()
+                    .filter(|field| jwk.get(**field).is_some())
+                    .count();
+                if present == 0 {
+                    // Web Crypto takes a key of `n`, `e` and `d` alone. The
+                    // factors follow from them for an exponent over 2^16; Node
+                    // asks for them, and so does a smaller exponent.
+                    let missing = || anyhow!("RSA JWK missing p parameter");
+                    webcrypto.ok_or_else(missing)?;
+                    let key = rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![])
+                        .map_err(|_| missing())?;
+                    return Ok(key.to_pkcs8_der()?.as_bytes().to_vec());
+                }
+                if present != 5 {
+                    return Err(anyhow!(
+                        "Invalid RSA private key in JSON Web Key; if one \
+                         Prime Factor or CRT Exponent/Coefficient parameter \
+                         is present, then they must all be present (\"p\", \
+                         \"q\", \"dp\", \"dq\", \"qi\")."
+                    ));
+                }
+                let p = private("p")?;
+                let q = private("q")?;
+                let dp = private("dp")?;
+                let dq = private("dq")?;
+                let qi = private("qi")?;
+                let mut key =
+                    rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![p, q])?;
                 key.precompute()?;
+                let missing_crt = || anyhow!("RSA key has no CRT parameters");
+                if key.dp().ok_or_else(missing_crt)? != &dp {
+                    return Err(anyhow!("RSA JWK dp does not match key"));
+                }
+                if key.dq().ok_or_else(missing_crt)? != &dq {
+                    return Err(anyhow!("RSA JWK dq does not match key"));
+                }
+                if key.crt_coefficient().ok_or_else(missing_crt)? != qi {
+                    return Err(anyhow!("RSA JWK qi does not match key"));
+                }
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let key = rsa::PublicKey::new(n, e)?;
+                let key = rsa::PublicKey::new_with_size_limits(n, e, 0..=RSA_MAX_MODULUS_BITS)?;
                 Ok(key.to_public_key_der()?.as_bytes().to_vec())
             }
         }
         ("EC", Some(crv)) => {
             // x and y are checked even for a private key, and before d,
-            // because that is the order Node reports missing parameters in.
-            let x = jwk_bytes(jwk, "EC", "x")?;
-            let y = jwk_bytes(jwk, "EC", "y")?;
+            // because that is the order Web Crypto reports an invalid JWK in:
+            // the point is validated before the private scalar so a JWK with
+            // both broken reports the coordinates (workerd #8770).
+            let field_len = match crv {
+                "P-256" => 32,
+                "P-384" => 48,
+                "P-521" => 66,
+                _ => return Err(anyhow!("unsupported EC curve {crv}")),
+            };
+            let pad_coordinate = |bytes: Vec<u8>, error: String| -> Result<Vec<u8>> {
+                let start = bytes
+                    .iter()
+                    .position(|byte| *byte != 0)
+                    .unwrap_or(bytes.len());
+                let trimmed = &bytes[start..];
+                if trimmed.len() > field_len {
+                    return Err(anyhow!("{error}"));
+                }
+                let mut padded = vec![0u8; field_len];
+                padded[field_len - trimmed.len()..].copy_from_slice(trimmed);
+                Ok(padded)
+            };
+            let x = pad_coordinate(
+                jwk_bytes(jwk, "EC", "x")?,
+                format!("invalid {crv} JWK public point"),
+            )?;
+            let y = pad_coordinate(
+                jwk_bytes(jwk, "EC", "y")?,
+                format!("invalid {crv} JWK public point"),
+            )?;
             macro_rules! import {
                 ($c:ident) => {{
+                    let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
+                    sec1.push(0x04); // uncompressed point
+                    sec1.extend_from_slice(&x);
+                    sec1.extend_from_slice(&y);
+                    let public = $c::PublicKey::from_sec1_bytes(&sec1)
+                        .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
                     if want_private {
-                        let d = jwk_bytes(jwk, "EC", "d")?;
+                        let d = pad_coordinate(
+                            jwk_bytes(jwk, "EC", "d")?,
+                            format!("invalid {crv} JWK private scalar"),
+                        )?;
                         let key = $c::SecretKey::from_slice(&d)
                             .map_err(|_| anyhow!("invalid {} JWK private scalar", crv))?;
                         // x and y are not decoration: a JWK whose public
@@ -614,13 +836,7 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                             .as_bytes()
                             .to_vec()
                     } else {
-                        let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
-                        sec1.push(0x04); // uncompressed point
-                        sec1.extend_from_slice(&x);
-                        sec1.extend_from_slice(&y);
-                        let key = $c::PublicKey::from_sec1_bytes(&sec1)
-                            .map_err(|_| anyhow!("invalid {} JWK public point", crv))?;
-                        $c::pkcs8::EncodePublicKey::to_public_key_der(&key)?
+                        $c::pkcs8::EncodePublicKey::to_public_key_der(&public)?
                             .as_bytes()
                             .to_vec()
                     }
@@ -633,7 +849,11 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
             // by hand. Both structures are fixed-shape for this algorithm:
             // PKCS#8 carries the scalar in an OCTET STRING inside an OCTET
             // STRING, SPKI the public point as a BIT STRING.
-            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            let x = jwk_bytes(jwk, "OKP", "x")?;
+            let point: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
@@ -642,16 +862,15 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                     .map_err(|_| anyhow!("X25519 JWK private key must be 32 bytes"))?;
                 Ok(x25519_pkcs8(&seed))
             } else {
-                let x = jwk_bytes(jwk, "OKP", "x")?;
-                let point: [u8; 32] = x
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("X25519 JWK public key must be 32 bytes"))?;
                 Ok(x25519_spki(&point))
             }
         }
         ("OKP", Some("Ed25519")) => {
-            let _ = jwk_bytes(jwk, "OKP", "x")?;
+            let x = jwk_bytes(jwk, "OKP", "x")?;
+            let point: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
             if want_private {
                 let d = jwk_bytes(jwk, "OKP", "d")?;
                 let seed: [u8; 32] = d
@@ -662,11 +881,6 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
                 use ed25519_dalek::pkcs8::EncodePrivateKey;
                 Ok(key.to_pkcs8_der()?.as_bytes().to_vec())
             } else {
-                let x = jwk_bytes(jwk, "OKP", "x")?;
-                let point: [u8; 32] = x
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("Ed25519 JWK public key must be 32 bytes"))?;
                 let key = ed25519_dalek::VerifyingKey::from_bytes(&point)
                     .map_err(|_| anyhow!("invalid Ed25519 JWK public key"))?;
                 use ed25519_dalek::pkcs8::EncodePublicKey;
@@ -879,7 +1093,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-pkcs1-verify" => {
-            use rsa::pkcs8::DecodePublicKey;
             use rsa::signature::Verifier;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
@@ -889,14 +1102,17 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256")
                 .to_string();
-            let key = rsa::PublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {
                 ($hash:ty) => {{
                     let key = rsa::pkcs1v15::VerifyingKey::<$hash>::new(key);
-                    rsa::pkcs1v15::Signature::try_from(signature.as_slice())
-                        .map(|signature| key.verify(&data, &signature).is_ok())
-                        .unwrap_or(false)
+                    rsa::pkcs1v15::Signature::from_bytes_with_max_len(
+                        signature.as_slice(),
+                        RSA_MAX_MODULUS_BITS / 8,
+                    )
+                    .map(|signature| key.verify(&data, &signature).is_ok())
+                    .unwrap_or(false)
                 }};
             }
             let ok = match hash.as_str() {
@@ -930,7 +1146,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .map_err(|_| anyhow!("InvalidAccessError: invalid RSA private key"))?;
             // A salt the modulus cannot hold is refused before the signer
             // allocates it or asserts on it.
-            let max = pss_max_salt_len(key.n().bit_width(), hash)?;
+            let max = pss_max_salt_len(key.n().bit_width_vartime(), hash)?;
             if salt_len > max {
                 return Err(anyhow!(
                     "OperationError: RSA-PSS saltLength {salt_len} is larger than the {max} this key allows"
@@ -954,7 +1170,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "bytes": bytes }))
         }
         "rsa-pss-verify" => {
-            use rsa::pkcs8::DecodePublicKey;
             use rsa::signature::Verifier;
             use rsa::traits::PublicKeyParts;
             let key = crypto_bytes(args, "key")?;
@@ -966,12 +1181,12 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .unwrap_or("SHA-256")
                 .to_string();
             let salt_len = args.get("saltLength").and_then(serde_json::Value::as_u64);
-            let key = rsa::PublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             // No signature carries a salt longer than the modulus allows, and
             // a modulus too small for the hash holds no signature at all.
             // Only an unsupported hash is an error.
-            let max = match pss_max_salt_len(key.n().bit_width(), &hash) {
+            let max = match pss_max_salt_len(key.n().bit_width_vartime(), &hash) {
                 Ok(max) => Some(max),
                 Err(error) if error.to_string().starts_with("NotSupportedError") => {
                     return Err(error);
@@ -991,9 +1206,12 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         Some(len) => rsa::pss::VerifyingKey::<$hash>::new_with_salt_len(key, len),
                         None => rsa::pss::VerifyingKey::<$hash>::new_with_auto_salt_len(key),
                     };
-                    rsa::pss::Signature::try_from(signature.as_slice())
-                        .map(|signature| key.verify(&data, &signature).is_ok())
-                        .unwrap_or(false)
+                    rsa::pss::Signature::from_bytes_with_max_len(
+                        signature.as_slice(),
+                        RSA_MAX_MODULUS_BITS / 8,
+                    )
+                    .map(|signature| key.verify(&data, &signature).is_ok())
+                    .unwrap_or(false)
                 }};
             }
             let ok = match hash.as_str() {
@@ -1005,7 +1223,6 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             Ok(serde_json::json!({ "ok": ok }))
         }
         "rsa-oaep-encrypt" => {
-            use rsa::pkcs8::DecodePublicKey;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
             let label = crypto_bytes(args, "label")?;
@@ -1013,8 +1230,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256");
-            let key = rsa::PublicKey::from_public_key_der(&key)
-                .map_err(|_| anyhow!("invalid RSA public key"))?;
+            let key =
+                rsa_public_key_from_spki(&key).map_err(|_| anyhow!("invalid RSA public key"))?;
             let bytes = with_oaep!(hash, label, |padding| key.encrypt(
                 &mut os_rng(),
                 padding,
@@ -1056,10 +1273,16 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .get("visibility")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|visibility| visibility == "private");
+            // Web Crypto's import has its own rules for the size and exponent of
+            // an RSA key; the `node:crypto` importer keeps its own.
+            let webcrypto = args
+                .get("webcrypto")
+                .and_then(|webcrypto| webcrypto.get("strict"))
+                .and_then(serde_json::Value::as_bool);
 
             let (der, is_private) = if format == "jwk" {
                 let jwk = args.get("key").ok_or_else(|| anyhow!("missing JWK"))?;
-                (key_from_jwk(jwk, want_private)?, want_private)
+                (key_from_jwk(jwk, want_private, webcrypto)?, want_private)
             } else if format == "raw" {
                 // Web Crypto's `raw` format for the Secure Curves: a public
                 // key is its 32-byte point, with no structure around it. The
@@ -1131,6 +1354,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 (der, false)
             } else {
                 let key = crypto_bytes(args, "key")?;
+                check_key_length(key.len(), format == "pem")?;
                 let stated = args.get("type").and_then(serde_json::Value::as_str);
                 let passphrase = args
                     .get("passphrase")
@@ -1143,29 +1367,26 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     if text.contains("ENCRYPTED PRIVATE KEY") {
                         let passphrase = passphrase
                             .ok_or_else(|| anyhow!("Passphrase required for encrypted key"))?;
-                        use pkcs8::DecodePrivateKey as _;
-                        let document =
-                            pkcs8::SecretDocument::from_pkcs8_encrypted_pem(text, &passphrase)
-                                .map_err(|_| anyhow!("Failed to decrypt private key"))?;
-                        (document.as_bytes().to_vec(), true)
+                        let (label, document) = rsa::pkcs8::Document::from_pem(text)
+                            .map_err(|_| anyhow!("Failed to decrypt private key"))?;
+                        anyhow::ensure!(
+                            label == "ENCRYPTED PRIVATE KEY",
+                            "Failed to decrypt private key"
+                        );
+                        (decrypt_pkcs8(document.as_bytes(), &passphrase)?, true)
                     } else {
                         let (label, document) = rsa::pkcs8::Document::from_pem(text)
                             .map_err(|_| anyhow!("invalid PEM key"))?;
                         normalize_key(document.as_bytes(), pem_structure(label)?)?
                     }
-                } else if let Ok(sealed) =
-                    pkcs8::EncryptedPrivateKeyInfoRef::try_from(key.as_slice())
-                {
+                } else if pkcs8::EncryptedPrivateKeyInfoRef::try_from(key.as_slice()).is_ok() {
                     // An encrypted PKCS#8 blob is its own structure, so it is
                     // recognized before the sniffer runs: the sniffer would
                     // read it as an unknown key and report a parse failure
                     // rather than a missing or wrong passphrase.
                     let passphrase = passphrase
                         .ok_or_else(|| anyhow!("Passphrase required for encrypted key"))?;
-                    let document = sealed
-                        .decrypt(&passphrase)
-                        .map_err(|_| anyhow!("Failed to decrypt private key"))?;
-                    (document.as_bytes().to_vec(), true)
+                    (decrypt_pkcs8(&key, &passphrase)?, true)
                 } else {
                     (
                         normalize_key_sniffing(&key, stated, want_private)?,
@@ -1182,6 +1403,23 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 ));
             }
             let parsed = describe_key(&der, is_private)?;
+            if let (Some(strict), true) = (webcrypto, format != "jwk" && parsed.kind == "rsa") {
+                use rsa::pkcs8::DecodePrivateKey;
+                use rsa::traits::PublicKeyParts;
+                let (n, e) = if is_private {
+                    let key = rsa::PrivateKey::from_pkcs8_der(&der)?;
+                    (key.n().as_ref().clone(), key.e().clone())
+                } else {
+                    let key = rsa_public_key_from_spki(&der)?;
+                    (key.n().as_ref().clone(), key.e().clone())
+                };
+                // BoringSSL reads no RSA document whose modulus is under 512 bits, so
+                // workerd calls such a key malformed before it asks about its size.
+                if n.bit_width_vartime() < 512 {
+                    return Err(anyhow!("Failed to parse the RSA key"));
+                }
+                validate_rsa_jwk_params(&n, &e, strict)?;
+            }
             Ok(serde_json::json!({
                 "keyType": parsed.kind,
                 "der": parsed.der,
@@ -1254,6 +1492,10 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                         .and_then(serde_json::Value::as_u64)
                         .ok_or_else(|| anyhow!("missing modulusLength"))?
                         as usize;
+                    anyhow::ensure!(
+                        bits <= RSA_MAX_MODULUS_BITS,
+                        "modulusLength {bits} is over {RSA_MAX_MODULUS_BITS}"
+                    );
                     let mut key = rsa::PrivateKey::new(&mut rng, bits)?;
                     key.precompute()?;
                     let public = rsa::PublicKey::from(&key);
@@ -1377,8 +1619,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                     ("RSA PRIVATE KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 ("pkcs1", "rsa") => {
-                    use rsa::pkcs8::DecodePublicKey;
-                    let key = rsa::PublicKey::from_public_key_der(&der)?;
+                    let key = rsa_public_key_from_spki(&der)?;
                     ("RSA PUBLIC KEY", key.to_pkcs1_der()?.as_bytes().to_vec())
                 }
                 // With the curve named in `parameters`, as OpenSSL writes it:
@@ -1468,9 +1709,8 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let parsed = describe_key(&der, private)?;
             let jwk = match (parsed.kind, private) {
                 ("rsa", false) => {
-                    use rsa::pkcs8::DecodePublicKey;
                     use rsa::traits::PublicKeyParts;
-                    let key = rsa::PublicKey::from_public_key_der(&der)?;
+                    let key = rsa_public_key_from_spki(&der)?;
                     serde_json::json!({
                         "kty": "RSA",
                         "n": rsa_jwk_encode(key.n()),
@@ -2903,5 +3143,259 @@ mod aes_gcm_tests {
             buffer,
             aes_ctr::<aes::Aes128>(&key, &start, 32, &[0u8; 16 * 5])
         );
+    }
+}
+
+/// Numbers and documents of a key come from outside, and an import must refuse
+/// what is too big before it computes with it, in a time that does not depend
+/// on how big it is.
+#[cfg(test)]
+mod key_size_tests {
+    use super::*;
+    use base64::Engine;
+    use std::time::{Duration, Instant};
+
+    /// A thread with the stack of a test thread, the smallest one imports run on.
+    fn on_a_small_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(test)
+            .expect("spawn")
+            .join()
+            .expect("the import ended in a panic");
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn small_key() -> rsa::PrivateKey {
+        let mut key = rsa::PrivateKey::new(&mut os_rng(), 1024).expect("a 1024-bit key");
+        key.precompute().expect("precompute");
+        key
+    }
+
+    fn number(value: &rsa::BoxedUint) -> Vec<u8> {
+        value.to_be_bytes_trimmed_vartime().to_vec()
+    }
+
+    fn import(args: serde_json::Value) -> (Result<serde_json::Value>, Duration) {
+        let started = Instant::now();
+        let result = crypto_operation("asym-key-import", &args);
+        (result, started.elapsed())
+    }
+
+    fn refused(args: serde_json::Value, wanted: &str) {
+        let (result, elapsed) = import(args);
+        let error = result.expect_err("a number over the limit is refused");
+        assert!(error.to_string().contains(wanted), "{error}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            length if length < 128 => out.push(length as u8),
+            length => {
+                let bytes = (length as u32).to_be_bytes();
+                let bytes = &bytes[bytes.iter().position(|b| *b != 0).unwrap()..];
+                out.push(0x80 | bytes.len() as u8);
+                out.extend_from_slice(bytes);
+            }
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// An SPKI document of an RSA key whose modulus is `modulus`.
+    fn spki(modulus: &[u8]) -> Vec<u8> {
+        let mut integer = vec![0];
+        integer.extend_from_slice(modulus);
+        let mut key = der(0x02, &integer);
+        key.extend(der(0x02, &[1, 0, 1]));
+        let mut bits = vec![0];
+        bits.extend(der(0x30, &key));
+        let mut info = der(
+            0x30,
+            &[
+                0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+            ],
+        );
+        info.extend(der(0x03, &bits));
+        der(0x30, &info)
+    }
+
+    #[test]
+    fn zeros_in_front_of_a_modulus_do_not_make_it_wider() {
+        on_a_small_stack(|| {
+            let key = small_key();
+            use rsa::traits::PublicKeyParts;
+            let mut padded = vec![0; 400_000];
+            padded.extend(number(key.n().as_ref()));
+            let (result, elapsed) = import(serde_json::json!({
+                "format": "jwk",
+                "visibility": "public",
+                "webcrypto": { "strict": true },
+                "key": { "kty": "RSA", "n": b64(&padded), "e": "AQAB" },
+            }));
+            assert!(result.is_ok(), "{result:?}");
+            assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn a_number_of_a_megabyte_in_a_jwk_is_refused() {
+        on_a_small_stack(|| {
+            let key = small_key();
+            use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+            let huge = b64(&vec![0xff; 1 << 20]);
+            let n = b64(&number(key.n().as_ref()));
+            // The modulus, in a public key and in a private one.
+            for visibility in ["public", "private"] {
+                for webcrypto in [
+                    serde_json::json!({ "strict": true }),
+                    serde_json::Value::Null,
+                ] {
+                    refused(
+                        serde_json::json!({
+                            "format": "jwk", "visibility": visibility, "webcrypto": webcrypto,
+                            "key": { "kty": "RSA", "n": huge, "e": "AQAB",
+                                     "d": n, "p": n, "q": n, "dp": n, "dq": n, "qi": n },
+                        }),
+                        "invalid RSA JWK",
+                    );
+                }
+            }
+            // The factors of a private key.
+            let d = b64(&number(key.d()));
+            for name in ["d", "p", "q", "dp", "dq", "qi"] {
+                let mut jwk = serde_json::json!({
+                    "kty": "RSA", "n": n, "e": "AQAB", "d": d,
+                    "p": n, "q": n, "dp": n, "dq": n, "qi": n,
+                });
+                jwk[name] = huge.clone().into();
+                refused(
+                    serde_json::json!({
+                        "format": "jwk", "visibility": "private",
+                        "webcrypto": { "strict": true }, "key": jwk,
+                    }),
+                    "invalid RSA JWK",
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_document_over_the_limit_is_refused() {
+        on_a_small_stack(|| {
+            let megabyte = vec![0x30_u8; 1 << 20];
+            for (format, visibility) in
+                [("pkcs8", "private"), ("spki", "public"), ("der", "public")]
+            {
+                for webcrypto in [
+                    serde_json::json!({ "strict": true }),
+                    serde_json::Value::Null,
+                ] {
+                    refused(
+                        serde_json::json!({
+                            "format": format, "visibility": visibility,
+                            "webcrypto": webcrypto, "key": megabyte,
+                        }),
+                        "are too many",
+                    );
+                }
+            }
+            refused(
+                serde_json::json!({
+                    "format": "pem", "visibility": "private",
+                    "key": vec![b'A'; 1 << 20],
+                }),
+                "are too many",
+            );
+        });
+    }
+
+    #[test]
+    fn a_modulus_a_document_can_hold_is_refused_in_time() {
+        on_a_small_stack(|| {
+            let document = spki(&vec![0xff; 30_000]);
+            assert!(document.len() < 32 * 1024);
+            for webcrypto in [
+                serde_json::json!({ "strict": true }),
+                serde_json::Value::Null,
+            ] {
+                let (result, elapsed) = import(serde_json::json!({
+                    "format": "spki", "visibility": "public",
+                    "webcrypto": webcrypto, "key": document,
+                }));
+                assert!(result.is_err(), "{result:?}");
+                assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+            }
+        });
+    }
+
+    /// A public key of the widest modulus, and a signature of "a message to
+    /// verify" by each padding with its private half, made by another
+    /// implementation.
+    fn widest_key() -> (Vec<u8>, serde_json::Value) {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/rsa-16384.json")).unwrap();
+        let spki = base64::engine::general_purpose::STANDARD
+            .decode(vectors["spki"].as_str().unwrap())
+            .unwrap();
+        (spki, vectors)
+    }
+
+    fn signature(vectors: &serde_json::Value, name: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(vectors[name].as_str().unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_signature_of_the_widest_modulus_verifies() {
+        on_a_small_stack(|| {
+            let (spki, vectors) = widest_key();
+            let (imported, _) = import(serde_json::json!({
+                "format": "spki", "visibility": "public",
+                "webcrypto": { "strict": true }, "key": spki,
+            }));
+            let imported = imported.expect("a key of 16384 bits imports");
+            assert_eq!(imported["details"]["modulusLength"], 16384);
+            let data = b"a message to verify".to_vec();
+            for (operation, name, extra) in [
+                ("rsa-pkcs1-verify", "pkcs1", serde_json::json!({})),
+                (
+                    "rsa-pss-verify",
+                    "pss",
+                    serde_json::json!({ "saltLength": 32 }),
+                ),
+            ] {
+                let mut args = serde_json::json!({
+                    "key": spki, "data": data, "hash": "SHA-256",
+                    "signature": signature(&vectors, name),
+                });
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let verdict = crypto_operation(operation, &args).expect(operation);
+                assert_eq!(verdict, serde_json::json!({ "ok": true }), "{operation}");
+                let mut wrong = signature(&vectors, name);
+                wrong[100] ^= 1;
+                args["signature"] = serde_json::json!(wrong);
+                let verdict = crypto_operation(operation, &args).expect(operation);
+                assert_eq!(verdict, serde_json::json!({ "ok": false }), "{operation}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_key_to_generate_over_the_limit_is_refused() {
+        let error = crypto_operation(
+            "asym-key-generate",
+            &serde_json::json!({ "type": "rsa", "modulusLength": 1 << 20 }),
+        )
+        .expect_err("refused");
+        assert!(error.to_string().contains("modulusLength"), "{error}");
     }
 }

@@ -1,0 +1,10 @@
+{
+  "description": "Which public exponents an imported RSA key may have on this compatibility date.",
+  "requests": [
+    {
+      "name": "exponents",
+      "method": "GET",
+      "path": "/exponents"
+    }
+  ]
+}

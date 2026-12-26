@@ -6,6 +6,6 @@ export default {
     return new Response("ok");
   },
   async scheduled(controller) {
-    console.log(`TICK ${controller.cron} ${TAG}`);
+    console.log(`TICK ${controller.cron} ${TAG} ${controller.scheduledTime}`);
   },
 };

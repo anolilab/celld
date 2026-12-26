@@ -1,0 +1,11 @@
+{
+  "cancelled": {
+    "message": "write-boom",
+    "name": "Error"
+  },
+  "outcome": {
+    "message": "write-boom",
+    "name": "Error"
+  },
+  "sourceLocked": false
+}

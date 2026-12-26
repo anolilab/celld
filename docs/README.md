@@ -731,6 +731,10 @@ release, so keep operator tooling and celld releases together.
   call between two nodes, so the rule in [Limitations](limitations.md) holds
   for every call only when each node runs this version. Finish the upgrade
   before you run Workers that you do not trust.
+- **Container images in parts: rolling.** A node that predates the ranged read
+  loads the tar of an image with one request that ends after 15 seconds, so a
+  large image that was uploaded in parts does not load on it over a slow link.
+  Upgrade every node before you deploy such an image.
 
 ## Diagnose a fleet
 
