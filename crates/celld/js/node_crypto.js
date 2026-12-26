@@ -316,13 +316,16 @@
     }
   }
   class HmacHandle {
+    // A private field: a setter on `Object.prototype` is not handed the key.
+    #key;
     constructor(algorithm, key) {
       const info = digestInfo(algorithm);
       if (!info) throw new Error("Digest method not supported");
       this.info = info;
       // key: bytes, or a CryptoKey (from a KeyObject or WebCrypto).
-      this.key = copyU8(
-        key instanceof CryptoKey ? __celld.$$cryptoKeyMaterial(key).bytes : key);
+      const material = __celld.$$cryptoKeyMaterial(key);
+      this.#key = material === undefined
+        ? copyU8(key) : __celld.$$copyKeyBytes(material.bytes);
       this.chunks = [];
     }
     update(data) {
@@ -332,7 +335,7 @@
       return 1;
     }
     digest() {
-      const sig = $$hmacSign(this.info[0], this.key, concatU8(this.chunks));
+      const sig = $$hmacSign(this.info[0], this.#key, concatU8(this.chunks));
       this.chunks = null;
       if (!sig) throw new Error("HMAC digest failed");
       return sig;
@@ -771,7 +774,7 @@
   }
   class SecretKeyObject extends KeyObject {
     get symmetricKeySize() {
-      return keyMaterial(this[kHandle]).byteLength;
+      return __celld.$$keyLength(asymmetricMaterial(this[kHandle]).bytes);
     }
     get type() { return "secret"; }
     [kInspect](depth, options) {

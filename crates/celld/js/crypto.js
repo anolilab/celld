@@ -141,40 +141,60 @@
     return kept;
   }
 
+  // The algorithms whose keys a JSON Web Key marks with `use: "enc"`. The
+  // others sign, and are marked `sig`.
+  const _JWK_ENC = new Set(["RSA-OAEP", "ECDH", "X25519"]);
+
   // What the fields of a JSON Web Key that say what the key is for ask of an
   // asymmetric import: `ext` must not forbid what was asked, `use` must be the
-  // one the algorithm's keys carry when usages are asked for, and `key_ops` must
-  // list every usage asked for. The messages are workerd's.
+  // one of the algorithm when usages are asked for, and `key_ops` must name no
+  // operation twice, agree with `use`, and list every usage asked for. The
+  // messages are workerd's: the first one says "sig" for every algorithm.
   function _checkJwkFields(name, algorithm, jwk, usages, extractable) {
-    if (jwk.key_ops !== undefined && !Array.isArray(jwk.key_ops)) {
+    const { key_ops: listed, use, ext } = jwk;
+    const refuse = (message) => { throw new DOMException(message, "DataError"); };
+    if (listed !== undefined && !Array.isArray(listed)) {
       throw new TypeError(
         "Incorrect type for the 'key_ops' field on 'JsonWebKey': the " +
           "provided value is not of type 'Array'.");
     }
-    if (jwk.ext === false && extractable) {
-      throw new DOMException(
-        `JWK ext field for "${_requestedName(algorithm)}" is set to false but ` +
-          "extractable is true",
-        "DataError");
+    if (ext !== undefined && !ext && extractable) {
+      refuse(`JWK ext field for "${_requestedName(algorithm)}" is set to false ` +
+        "but extractable is true");
     }
-    if (jwk.use !== undefined && `${jwk.use}` !== "sig") {
-      throw new DOMException(
-        usages.length > 0
-          ? 'Asymmetric "jwk" key import with usages requires a JSON Web Key ' +
-            `with Public Key Use parameter "use" ("${jwk.use}") equal to "sig".`
-          : 'Asymmetric "jwk" import requires a JSON Web Key with Public Key ' +
-            `Use "use" ("${jwk.use}") equal to "sig".`,
-        "DataError");
+    const wanted = _JWK_ENC.has(name) ? "enc" : "sig";
+    if (usages.length > 0 && use !== undefined && `${use}` !== wanted) {
+      refuse('Asymmetric "jwk" key import with usages requires a JSON Web Key ' +
+        `with Public Key Use parameter "use" ("${use}") equal to "sig".`);
     }
-    if (jwk.key_ops !== undefined) {
-      const ops = jwk.key_ops.map((op) => `${op}`);
-      for (const usage of usages) {
-        if (!ops.includes(usage)) {
-          throw new DOMException(
-            "All specified key usages must be present in the JSON Web Key's " +
-              'Key Operations parameter ("key_ops").',
-            "DataError");
+    if (listed !== undefined) {
+      const ops = listed.map((op) => `${op}`);
+      if (new Set(ops).size !== ops.length) {
+        refuse('A JSON Web Key\'s Key Operations parameter ("key_ops") must ' +
+          "not contain duplicates.");
+      }
+      if (use !== undefined) {
+        if (`${use}` !== wanted) {
+          refuse('Asymmetric "jwk" import requires a JSON Web Key with Public ' +
+            `Key Use "use" ("${use}") equal to "${wanted}".`);
         }
+        const fitting = wanted === "enc" ? _KEY_USAGES[name].public : ["sign", "verify"];
+        const other = ops.find((op) => !fitting.includes(op));
+        if (other !== undefined) {
+          const reported = _ASYM_NAMES[name];
+          refuse('A JSON Web Key should have either a Public Key Use parameter ("use") ' +
+            'or a Key Operations parameter ("key_ops"); otherwise, the parameters ' +
+            "must be consistent with each other. " + (fitting.length === 0
+              ? `For public ${reported} keys, there are no valid usages,so keys ` +
+                'with a non-empty "key_ops" parameter are not allowed.'
+              : `A Public Key Use for ${reported} would allow a Key Operations ` +
+                `array with only "${fitting[0]}" and/or "${fitting[1]}" values ` +
+                `(not "${other}").`));
+        }
+      }
+      if (!usages.every((usage) => ops.includes(usage))) {
+        refuse("All specified key usages must be present in the JSON Web Key's " +
+          'Key Operations parameter ("key_ops").');
       }
     }
   }
@@ -204,12 +224,36 @@
     };
   }
 
+  // What reads a view is captured before any script runs: a getter or an
+  // `instanceof` of the script's own is handed the view, which can hold a key.
+  const _Bytes = Uint8Array;
+  const _apply = Reflect.apply;
+  const _isView = ArrayBuffer.isView;
+  const _getters = (prototype) => {
+    const get = (name) => Object.getOwnPropertyDescriptor(prototype, name).get;
+    return { buffer: get("buffer"), offset: get("byteOffset"), length: get("byteLength") };
+  };
+  const _typed = _getters(Object.getPrototypeOf(Uint8Array.prototype));
+  const _dataView = _getters(DataView.prototype);
+  const _typedTag = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+  const _bufferLength = Object.getOwnPropertyDescriptor(
+    ArrayBuffer.prototype, "byteLength").get;
+  const _bufferOf = (bytes) => _apply(_typed.buffer, bytes, []);
+  const _lengthOf = (bytes) => _apply(_typed.length, bytes, []);
+
   function _toBuf(data) {
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (ArrayBuffer.isView(data)) {
-      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (_isView(data)) {
+      const view = _apply(_typedTag, data, []) === undefined ? _dataView : _typed;
+      return new _Bytes(_apply(view.buffer, data, []),
+        _apply(view.offset, data, []), _apply(view.length, data, []));
     }
-    throw new TypeError("expected an ArrayBuffer or ArrayBufferView");
+    try {
+      _apply(_bufferLength, data, []);
+    } catch {
+      throw new TypeError("expected an ArrayBuffer or ArrayBufferView");
+    }
+    return new _Bytes(data);
   }
 
   function _algorithmName(algorithm) {
@@ -375,12 +419,9 @@
   const _stringify = JSON.stringify;
   const _parse = JSON.parse;
   const _setPrototypeOf = Object.setPrototypeOf;
-  const _Bytes = Uint8Array;
-  const _viewLength = Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(Uint8Array.prototype), "length").get;
   function _keyList(bytes) {
     const list = _setPrototypeOf([], null);
-    const length = _APPLY(_viewLength, bytes, []);
+    const length = _lengthOf(bytes);
     for (let i = 0; i < length; i++) list[i] = bytes[i];
     return list;
   }
@@ -395,6 +436,10 @@
     for (let i = 0; i < list.length; i++) bytes[i] = list[i];
     return bytes;
   }
+
+  // `TextDecoder.prototype.decode` is the script's to replace; the op is not.
+  const _decodeOnce = $$textDecoderDecodeOnce;
+  const _utf8 = (buffer) => _decodeOnce("utf-8", new _Bytes(buffer), false, false);
 
   function _extra(operation, input) {
     return _parse(__crypto_operation(
@@ -498,7 +543,7 @@
         }
         out = $$pbkdf2(hash, ikm, salt, iterations, bits / 8);
       }
-      return _copyBytes(out).buffer;
+      return _bufferOf(_copyBytes(out));
     }
     if (name !== "ECDH" && name !== "X25519") {
       throw _notSupported("unsupported derive algorithm: " + name);
@@ -515,12 +560,12 @@
         private: _keyList(base.material.bytes),
         public: _keyList(peer.material.bytes),
       }).bytes);
-    if (length === null || length === undefined) return shared.buffer;
+    if (length === null || length === undefined) return _bufferOf(shared);
     const bytes = Number(length) / 8;
-    if (!Number.isInteger(bytes) || bytes < 0 || bytes > shared.byteLength) {
+    if (!Number.isInteger(bytes) || bytes < 0 || bytes > _lengthOf(shared)) {
       throw _operationError("requested length exceeds the derived secret");
     }
-    return _copyBytes(new _Bytes(shared.buffer, shared.byteOffset, bytes)).buffer;
+    return _bufferOf(_copyBytes(new _Bytes(_bufferOf(shared), 0, bytes)));
   
   }
 
@@ -565,7 +610,7 @@
         name + (encrypting ? " encrypt failed" : " decrypt failed"),
       );
     }
-    return _copyBytes(out).buffer;
+    return _bufferOf(_copyBytes(out));
   }
 
   // RFC 3394 key wrap. `wrapKey` and `unwrapKey` are the only operations
@@ -582,7 +627,128 @@
       throw _operationError(String(error?.message ?? error));
     }
     if (!out) throw _operationError("AES-KW unwrap failed");
-    return _copyBytes(out).buffer;
+    return _bufferOf(_copyBytes(out));
+  }
+
+  function _importKey(format, keyData, algorithm, extractable, usages) {
+    const name = _algorithmName(algorithm);
+    const requested = _requestedUsages(usages);
+    if (format === "raw" && (name === "HKDF" || name === "PBKDF2")) {
+      // The spec makes KDF secrets non-extractable, so the password
+      // material cannot come back out through exportKey.
+      if (extractable) {
+        throw new DOMException(
+          name + " keys must not be extractable", "SyntaxError");
+      }
+      return _makeKey(
+        "secret", { name }, false,
+        _checkedUsages(name, "secret", requested, "import"),
+        { bytes: _copyBytes(_toBuf(keyData)) },
+      );
+    }
+    if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
+      const raw = _copyBytes(_toBuf(keyData));
+      const keyUsages = _checkedUsages(name, "secret", requested, "import");
+      // Only Key Wrap checks the size here; the other modes fail at use.
+      if (name === "AES-KW" && !_AES_KEY_BYTES[name].includes(_lengthOf(raw))) {
+        throw new DOMException(
+          `${name} keys must be ${_aesKeySizes(name)} bits`, "DataError");
+      }
+      const normalized = name === "HMAC"
+        ? { name, hash: { name: _hashName(algorithm?.hash) }, length: _lengthOf(raw) * 8 }
+        : { name, length: _lengthOf(raw) * 8 };
+      return _makeKey(
+        "secret", normalized, extractable, keyUsages, { bytes: raw },
+      );
+    }
+    // A Secure Curves public key has a `raw` form: the 32-byte point on
+    // its own. An EC public key's is the uncompressed point
+    // `0x04 || X || Y`. Either is checked before the asymmetric block
+    // below, because that block reads `raw` bytes as a DER document and
+    // can only report a parse failure for them. The host reads the point;
+    // the curve cannot be told from the bytes, so it goes in `type`.
+    const ec = name === "ECDSA" || name === "ECDH";
+    if (format === "raw" && (ec || _OKP_CURVES[name] !== undefined)) {
+      let curve = _OKP_CURVES[name];
+      const keyUsages = _checkedUsages(name, "public", requested, "import");
+      if (ec) {
+        curve = _canonicalEcCurve(algorithm?.namedCurve);
+        if (curve === undefined) {
+          throw _notSupported(
+            "unsupported EC namedCurve: " + String(algorithm?.namedCurve));
+        }
+      }
+      let imported;
+      try {
+        imported = _extra("asym-key-import", {
+          key: Array.from(_toBuf(keyData)),
+          format: "raw",
+          type: curve,
+          visibility: "public",
+          passphrase: null,
+        });
+      } catch (error) {
+        throw _fromHost(error);
+      }
+      return _makeKey(
+        "public",
+        _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
+        extractable,
+        keyUsages,
+        {
+          bytes: _keyBytes(imported.der),
+          keyType: imported.keyType,
+          details: imported.details,
+        },
+      );
+    }
+    // A JWK's `alg` names the algorithm it was made for. Anything that is
+    // not a string is not an algorithm name, and importing it would leave
+    // a key claiming to be something it cannot be. Web Crypto ignores a
+    // mismatched `alg` on EC keys, so only the type is checked here.
+    if (format === "jwk" && keyData?.alg !== undefined &&
+        typeof keyData.alg !== "string") {
+      throw new DOMException(
+        `Unrecognized or unimplemented algorithm "${String(keyData.alg)}"`,
+        "NotSupportedError",
+      );
+    }
+    // Asymmetric keys go through the same host import node:crypto uses, so
+    // the CryptoKey carries the key type and details beside its bytes.
+    // KeyObject.from() then sees a real asymmetric key rather than opaque
+    // material, and the key is validated at import instead of at first use.
+    if (
+      (format === "spki" || format === "pkcs8" ||
+        format === "jwk") &&
+      _ASYM_ALGS.has(name)
+    ) {
+      const jwk = format === "jwk";
+      const visibility =
+        format === "pkcs8" || (jwk && keyData?.d !== undefined)
+          ? "private"
+          : "public";
+      const keyUsages = _checkedUsages(name, visibility, requested, "import");
+      if (jwk) _checkJwkFields(name, algorithm, keyData, keyUsages, extractable);
+      const imported = _extra("asym-key-import", {
+        key: jwk ? keyData : _keyList(_toBuf(keyData)),
+        format: jwk ? "jwk" : "der",
+        type: jwk ? null : format,
+        visibility,
+        passphrase: null,
+      });
+      return _makeKey(
+        visibility,
+        _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
+        extractable,
+        keyUsages,
+        {
+          bytes: _keyBytes(imported.der),
+          keyType: imported.keyType,
+          details: imported.details,
+        },
+      );
+    }
+    throw _notSupported("unsupported key import");
   }
 
   class SubtleCrypto {
@@ -598,124 +764,7 @@
     }
 
     async importKey(format, keyData, algorithm, extractable, usages) {
-      const name = _algorithmName(algorithm);
-      const requested = _requestedUsages(usages);
-      if (format === "raw" && (name === "HKDF" || name === "PBKDF2")) {
-        // The spec makes KDF secrets non-extractable, so the password
-        // material cannot come back out through exportKey.
-        if (extractable) {
-          throw new DOMException(
-            name + " keys must not be extractable", "SyntaxError");
-        }
-        return _makeKey(
-          "secret", { name }, false,
-          _checkedUsages(name, "secret", requested, "import"),
-          { bytes: _copyBytes(_toBuf(keyData)) },
-        );
-      }
-      if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
-        const raw = _copyBytes(_toBuf(keyData));
-        const keyUsages = _checkedUsages(name, "secret", requested, "import");
-        // Only Key Wrap checks the size here; the other modes fail at use.
-        if (name === "AES-KW" && !_AES_KEY_BYTES[name].includes(raw.byteLength)) {
-          throw new DOMException(
-            `${name} keys must be ${_aesKeySizes(name)} bits`, "DataError");
-        }
-        const normalized = name === "HMAC"
-          ? { name, hash: { name: _hashName(algorithm?.hash) }, length: raw.byteLength * 8 }
-          : { name, length: raw.byteLength * 8 };
-        return _makeKey(
-          "secret", normalized, extractable, keyUsages, { bytes: raw },
-        );
-      }
-      // A Secure Curves public key has a `raw` form: the 32-byte point on
-      // its own. An EC public key's is the uncompressed point
-      // `0x04 || X || Y`. Either is checked before the asymmetric block
-      // below, because that block reads `raw` bytes as a DER document and
-      // can only report a parse failure for them. The host reads the point;
-      // the curve cannot be told from the bytes, so it goes in `type`.
-      const ec = name === "ECDSA" || name === "ECDH";
-      if (format === "raw" && (ec || _OKP_CURVES[name] !== undefined)) {
-        let curve = _OKP_CURVES[name];
-        const keyUsages = _checkedUsages(name, "public", requested, "import");
-        if (ec) {
-          curve = _canonicalEcCurve(algorithm?.namedCurve);
-          if (curve === undefined) {
-            throw _notSupported(
-              "unsupported EC namedCurve: " + String(algorithm?.namedCurve));
-          }
-        }
-        let imported;
-        try {
-          imported = _extra("asym-key-import", {
-            key: Array.from(_toBuf(keyData)),
-            format: "raw",
-            type: curve,
-            visibility: "public",
-            passphrase: null,
-          });
-        } catch (error) {
-          throw _fromHost(error);
-        }
-        return _makeKey(
-          "public",
-          _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
-          extractable,
-          keyUsages,
-          {
-            bytes: _keyBytes(imported.der),
-            keyType: imported.keyType,
-            details: imported.details,
-          },
-        );
-      }
-      // A JWK's `alg` names the algorithm it was made for. Anything that is
-      // not a string is not an algorithm name, and importing it would leave
-      // a key claiming to be something it cannot be. Web Crypto ignores a
-      // mismatched `alg` on EC keys, so only the type is checked here.
-      if (format === "jwk" && keyData?.alg !== undefined &&
-          typeof keyData.alg !== "string") {
-        throw new DOMException(
-          `Unrecognized or unimplemented algorithm "${String(keyData.alg)}"`,
-          "NotSupportedError",
-        );
-      }
-      // Asymmetric keys go through the same host import node:crypto uses, so
-      // the CryptoKey carries the key type and details beside its bytes.
-      // KeyObject.from() then sees a real asymmetric key rather than opaque
-      // material, and the key is validated at import instead of at first use.
-      if (
-        (format === "spki" || format === "pkcs8" ||
-          format === "jwk") &&
-        _ASYM_ALGS.has(name)
-      ) {
-        const jwk = format === "jwk";
-        const visibility =
-          format === "pkcs8" || (jwk && keyData?.d !== undefined)
-            ? "private"
-            : "public";
-        const keyUsages = _checkedUsages(name, visibility, requested, "import");
-        if (jwk) _checkJwkFields(name, algorithm, keyData, keyUsages, extractable);
-        const imported = _extra("asym-key-import", {
-          key: jwk ? keyData : Array.from(_toBuf(keyData)),
-          format: jwk ? "jwk" : "der",
-          type: jwk ? null : format,
-          visibility,
-          passphrase: null,
-        });
-        return _makeKey(
-          visibility,
-          _keyAlgorithm(name, algorithm, imported.keyType, imported.details),
-          extractable,
-          keyUsages,
-          {
-            bytes: _keyBytes(imported.der),
-            keyType: imported.keyType,
-            details: imported.details,
-          },
-        );
-      }
-      throw _notSupported("unsupported key import");
+      return _importKey(format, keyData, algorithm, extractable, usages);
     }
 
     async exportKey(format, key) {
@@ -832,9 +881,9 @@
             ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
               _hashName(derived?.hash)] ?? 512)
             : null);
-      const bits = await _derive(algorithm, baseKey, length, "deriveKey");
-      return this.importKey(
-        "raw", bits, derived, extractable, usages);
+      // Not awaited: `await` asks the bytes for a `then`.
+      const bits = _derive(algorithm, baseKey, length, "deriveKey");
+      return _importKey("raw", bits, derived, extractable, usages);
     }
 
     async generateKey(algorithm, extractable, usages) {
@@ -855,11 +904,11 @@
             ? Number(algorithm.length) / 8
             : defaults[hash];
           if (!byteLength) throw _notSupported("unsupported HMAC hash: " + hash);
-          const raw = new Uint8Array(byteLength);
+          const raw = new _Bytes(byteLength);
           _randomValues(raw);
           return _makeKey(
             "secret",
-            { name, hash: { name: hash }, length: raw.byteLength * 8 },
+            { name, hash: { name: hash }, length: _lengthOf(raw) * 8 },
             extractable,
             keyUsages,
             { bytes: raw },
@@ -874,11 +923,11 @@
           throw new DOMException(
             `${name} length must be ${_aesKeySizes(name)}`, "OperationError");
         }
-        const raw = new Uint8Array(byteLength);
+        const raw = new _Bytes(byteLength);
         _randomValues(raw);
         return _makeKey(
           "secret",
-          { name, length: raw.byteLength * 8 },
+          { name, length: _lengthOf(raw) * 8 },
           extractable,
           keyUsages,
           { bytes: raw },
@@ -1002,7 +1051,7 @@
       } catch (error) {
         throw _fromHost(error);
       }
-      return _keyBytes(result.bytes).buffer;
+      return _bufferOf(_keyBytes(result.bytes));
     }
 
     async verify(algorithm, key, signature, data) {
@@ -1095,11 +1144,13 @@
       _requireKey("unwrapKey", 3, unwrappingKey);
       const raw = _algorithmName(unwrapAlgorithm) === "AES-KW"
         ? _aesKw(unwrappingKey, wrapped, false, _requestedName(unwrapAlgorithm))
-        : await _decrypt(unwrapAlgorithm, unwrappingKey, wrapped, "unwrapKey");
+        : _decrypt(unwrapAlgorithm, unwrappingKey, wrapped, "unwrapKey");
+      // The key read here has no prototype, so no accessor of the script's own
+      // is asked for its members or handed it.
       const keyData = format === "jwk"
-        ? JSON.parse(new TextDecoder().decode(raw))
+        ? _setPrototypeOf(_parse(_utf8(raw)), null)
         : raw;
-      return this.importKey(format, keyData, algorithm, extractable, usages);
+      return _importKey(format, keyData, algorithm, extractable, usages);
     }
   }
 
@@ -1120,7 +1171,7 @@
         hash,
         label: _rsaOaepLabel(algorithm),
       });
-      return _keyBytes(result.bytes).buffer;
+      return _bufferOf(_keyBytes(result.bytes));
     }
     // The key is asked first: a key that cannot be used for the operation says
     // so before the algorithm is found unsupported.
@@ -1145,7 +1196,7 @@
         hash,
         label: _rsaOaepLabel(algorithm),
       });
-      return _keyBytes(result.bytes).buffer;
+      return _bufferOf(_keyBytes(result.bytes));
     }
     _checkKeyUse(name, key, usage, _requestedName(algorithm));
     throw _notSupported("unsupported decrypt algorithm: " + name);
@@ -1291,5 +1342,7 @@
   // node:crypto hands key bytes to the host the same way Web Crypto does.
   __celld.$$keyList = _keyList;
   __celld.$$keyBytes = _keyBytes;
+  __celld.$$copyKeyBytes = _copyBytes;
+  __celld.$$keyLength = _lengthOf;
   __celld.$$cryptoKeyExtractable = (key) => _peekKey(key)?.extractable === true;
 })();

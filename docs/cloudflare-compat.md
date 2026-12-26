@@ -244,7 +244,8 @@ unavailable.
   they do any work. `deriveKey()` needs `deriveKey` and `deriveBits()` needs
   `deriveBits`.
 - Importing an asymmetric key as a `jwk` checks the fields that say what the key
-  is for: `ext: false` with `extractable` true, a `use` other than `sig`, and
+  is for: `ext: false` with `extractable` true, a `use` that is not the
+  algorithm's (`enc` for RSA-OAEP, ECDH and X25519, `sig` for the others), and
   `key_ops` that lack a usage asked for are each a `DataError`. A key that is not
   extractable gives no extractable copy through `KeyObject.toCryptoKey()` (an
   `InvalidAccessError`), and `wrapKey()` checks the wrapping key before it

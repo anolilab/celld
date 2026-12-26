@@ -215,8 +215,26 @@ const routes = {
       extFalseNot: await tryImport({ ...pub, ext: false }, ec, false, ["verify"]),
       keyOpsHave: await tryImport({ ...pub, key_ops: ["verify"] }, ec, true, ["verify"]),
       keyOpsNotAList: await tryImport({ ...pub, key_ops: "verify" }, ec, true, ["verify"]),
-      useSigNoUsages: await tryImport({ ...pub, use: "enc" }, ec, true, []),
+      // The two runtimes export different fields, so the ones that matter here
+      // are given.
+      useEncNoUsages: await tryImport({ ...pub, key_ops: undefined, use: "enc" }, ec, true, []),
+      useEncKeyOpsNoUsages: await tryImport({ ...pub, key_ops: ["verify"], use: "enc" }, ec, true, []),
     };
+    // A key that encrypts or derives is marked `enc`.
+    for (const [name, algorithm, usages, publicUsages] of [
+      ["RSA-OAEP", { name: "RSA-OAEP", ...RSA }, ["decrypt"], ["encrypt"]],
+      ["ECDH", { name: "ECDH", namedCurve: "P-256" }, ["deriveBits"], []],
+      ["X25519", { name: "X25519" }, ["deriveBits"], []],
+    ]) {
+      const keys = await crypto.subtle.generateKey(algorithm, true, [...usages, ...publicUsages]);
+      const bare = async (key) => ({ ...(await crypto.subtle.exportKey("jwk", key)), key_ops: undefined });
+      const [open, closed] = [await bare(keys.publicKey), await bare(keys.privateKey)];
+      out[name] = {
+        publicEnc: await tryImport({ ...open, use: "enc" }, algorithm, true, publicUsages),
+        privateEnc: await tryImport({ ...closed, use: "enc" }, algorithm, true, usages),
+        privateSig: await tryImport({ ...closed, use: "sig" }, algorithm, true, usages),
+      };
+    }
     return out;
   },
 
@@ -261,34 +279,57 @@ const routes = {
         return false; // A spy must not throw into what it watches.
       }
     };
-    const watched = [
-      [Array, "from"], [Uint8Array, "from"], [Array.prototype, "slice"], [Array.prototype, "map"],
-      [Array.prototype, "concat"], [Array.prototype, "toJSON"], [Uint8Array.prototype, "slice"],
-      [Uint8Array.prototype, "set"], [Uint8Array.prototype, "subarray"], [ArrayBuffer.prototype, "slice"],
-      [JSON, "stringify"], [Array.prototype, Symbol.iterator], [Object.getPrototypeOf(Uint8Array.prototype), Symbol.iterator],
-      [Object.getPrototypeOf(Uint8Array.prototype), "values"], [Object.getPrototypeOf(Uint8Array.prototype), "map"],
-      [Object.getPrototypeOf(Uint8Array.prototype), "slice"], [Object.getPrototypeOf(Uint8Array.prototype), "set"],
+    // Every function the language gives a script for arrays, buffers, views,
+    // strings, maps, sets, promises and JSON, and every getter of those, is
+    // replaced by one that looks for the known bytes in what it is handed. What
+    // the replacements themselves use is held aside first, and a replacement
+    // does nothing while another is running.
+    const apply = Reflect.apply;
+    const ownKeys = Reflect.ownKeys;
+    const describe = Object.getOwnPropertyDescriptor;
+    const define = Object.defineProperty;
+    const TypedArray = Object.getPrototypeOf(Uint8Array);
+    const holders = [
+      Array, Array.prototype, TypedArray, TypedArray.prototype, Uint8Array.prototype,
+      ArrayBuffer, ArrayBuffer.prototype, DataView.prototype, JSON, Map.prototype,
+      Set.prototype, Promise.prototype, String.prototype, TextDecoder.prototype,
+      TextEncoder.prototype, Object, Number, BigInt.prototype,
     ];
+    const never = new Set(["constructor", "prototype", "name", "length", "caller", "arguments", "callee"]);
+    const watched = [];
+    for (const holder of holders) {
+      for (const key of ownKeys(holder)) {
+        if (never.has(key)) continue;
+        const descriptor = describe(holder, key);
+        if (!descriptor?.configurable) continue;
+        if (typeof descriptor.value === "function") watched.push([holder, key, descriptor, "value"]);
+        else if (typeof descriptor.get === "function") watched.push([holder, key, descriptor, "get"]);
+      }
+    }
+    let busy = false;
     const spied = async (operation) => {
       let seen = 0;
-      const originals = watched.map(([holder, name]) => Object.getOwnPropertyDescriptor(holder, name));
-      watched.forEach(([holder, name]) => {
-        const original = holder[name];
-        Object.defineProperty(holder, name, {
-          configurable: true, writable: true,
-          value: function (...args) {
-            if (shows(this) || shows(args[0])) seen++;
-            return typeof original === "function" ? Reflect.apply(original, this, args) : this;
+      for (const [holder, key, descriptor, slot] of watched) {
+        const original = descriptor[slot];
+        define(holder, key, {
+          ...descriptor,
+          [slot]: function (...args) {
+            if (!busy) {
+              busy = true;
+              try {
+                if (shows(this) || shows(args[0])) seen++;
+              } finally {
+                busy = false;
+              }
+            }
+            return apply(original, this, args);
           },
         });
-      });
+      }
       try {
         await operation();
       } finally {
-        watched.forEach(([holder, name], i) => {
-          if (originals[i] === undefined) delete holder[name];
-          else Object.defineProperty(holder, name, originals[i]);
-        });
+        for (const [holder, key, descriptor] of watched) define(holder, key, descriptor);
       }
       return seen;
     };
@@ -372,6 +413,7 @@ const routes = {
         // A key that cannot be exported says so.
       }
     });
+    out.replaced = watched.length > 300;
     out.knownSecrets = secrets.length;
     return out;
   },
