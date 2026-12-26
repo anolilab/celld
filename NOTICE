@@ -25,8 +25,9 @@ that hosts it, contain code adapted from Cello under the same licence. Each of
 them says so in a header line that names the project.
 
 Parts of the Fetch implementation are adapted from Cello as well, under the same
-license: the pump that sends a request body stream while it is read
-(crates/celld/js/harness.js and the request-stream operations in
+license: the pump that sends a request body stream while it is read, and the
+follower of redirects with the deadline of a fetch and its chain
+(crates/celld/js/harness.js and the request-stream and fetch operations in
 crates/celld/js.rs).
 
 Third-party software
