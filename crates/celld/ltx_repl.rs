@@ -1431,6 +1431,10 @@ pub struct LtxRepl {
     ltx_host: LtxHost,
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     stopped_cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
+    /// How each stream that left `cells` ended, until the stop that ended it is
+    /// over (`forget_endings`), so that a retry of the stop can tell a stream
+    /// that was stopped from one that shutdown took.
+    endings: Mutex<BTreeMap<(String, u64), Ending>>,
     /// Serializes a release admission with the final shutdown snapshot. A
     /// release that crosses shutdown must belong to either the retained close
     /// group or the stopped-cell snapshot, never neither and never both.
@@ -1851,6 +1855,7 @@ impl LtxRepl {
             ltx_host,
             cells,
             stopped_cells: Arc::new(Mutex::new(BTreeMap::new())),
+            endings: Mutex::new(BTreeMap::new()),
             replica_close_gate: Mutex::new(()),
             activating: Arc::new(Mutex::new(BTreeMap::new())),
             pruning: Arc::new(Mutex::new(BTreeSet::new())),
@@ -3221,6 +3226,13 @@ impl LtxRepl {
             if self.stop.is_stopped() || close_incomplete {
                 (false, close_incomplete)
             } else {
+                // A stream that comes back at an epoch (a facet whose open lost
+                // to a stop that was then abandoned) leaves its old ending
+                // behind, which would answer for the handle that is here now.
+                self.endings
+                    .lock()
+                    .unwrap()
+                    .remove(&(cell.to_string(), epoch));
                 cells.insert((cell.to_string(), epoch), handle.clone());
                 registration.keep();
                 if let Some(resume) = &mut resume {
@@ -3648,7 +3660,7 @@ impl LtxRepl {
         // handoff snapshot that eviction publishes. The durable L0 chain and
         // this certified local base cover both a later node and this node's
         // successor activation.
-        self.remove_local(cell, epoch, Retained::Base);
+        self.remove_local(cell, epoch, Retained::Base, Ending::Proven);
         Ok(())
     }
 
@@ -3709,7 +3721,16 @@ impl LtxRepl {
                 });
             }
         }
-        self.remove_local(cell, epoch, Retained::Nothing);
+        self.remove_local(
+            cell,
+            epoch,
+            Retained::Nothing,
+            if prove {
+                Ending::Proven
+            } else {
+                Ending::Discarded
+            },
+        );
         Ok(())
     }
 
@@ -4099,7 +4120,7 @@ impl LtxRepl {
         if let Some(pause) = compaction_pause {
             pause.handed_off();
         }
-        self.remove_local(cell, epoch, retained);
+        self.remove_local(cell, epoch, retained, Ending::Proven);
         Ok(artifact)
     }
 
@@ -4710,6 +4731,35 @@ impl LtxRepl {
             .contains_key(&(cell.to_string(), epoch))
     }
 
+    /// What the absence of this stream's handle means. A stop that is retried
+    /// asks it: only a stream that a stop ended is stopped; one that shutdown
+    /// took is not, and releasing its record would hand the next owner a cell
+    /// whose acknowledged tail it cannot find.
+    pub(crate) fn standing(&self, cell: &str, epoch: u64) -> Standing {
+        let key = (cell.to_string(), epoch);
+        if self.cells.lock().unwrap().contains_key(&key) {
+            return Standing::Resident;
+        }
+        if let Some(ending) = self.endings.lock().unwrap().get(&key) {
+            return Standing::Ended(*ending);
+        }
+        if self.stopped_cells.lock().unwrap().contains_key(&key) || self.stop.is_stopped() {
+            return Standing::TakenByShutdown;
+        }
+        Standing::NeverHere
+    }
+
+    /// The stop of `cell` at `epoch` is over, for good: nothing retries it, so
+    /// what ended it is no longer needed. A facet's stream is nested under its
+    /// root's name.
+    pub(crate) fn forget_endings(&self, cell: &str, epoch: u64) {
+        let nested = format!("{cell}/facets/");
+        self.endings
+            .lock()
+            .unwrap()
+            .retain(|(name, at), _| !(*at == epoch && (name == cell || name.starts_with(&nested))));
+    }
+
     /// Discard a reset runtime without another durability attempt.
     ///
     /// The proof that triggered Reset already failed. Retrying it here can keep
@@ -4718,7 +4768,7 @@ impl LtxRepl {
     /// Its fleet-acked rows are still acknowledged writes, so it keeps them
     /// uncredited behind an undrained tail until a successor fold uploads them.
     pub(crate) fn discard(&self, cell: &str, epoch: u64) {
-        self.remove_local(cell, epoch, Retained::Nothing);
+        self.remove_local(cell, epoch, Retained::Nothing, Ending::Discarded);
     }
 
     /// Remove the handle of a stream that `ctx.facets.delete()` destroys.
@@ -4755,11 +4805,19 @@ impl LtxRepl {
         }
     }
 
-    fn remove_local(&self, cell: &str, epoch: u64, retained: Retained) {
+    fn remove_local(&self, cell: &str, epoch: u64, retained: Retained, ending: Ending) {
         // Held until the files have their final names: a prune must not delete
         // the directory this is closing and renaming to `.evicted`.
         let _held = self.hold_epoch(cell, epoch);
         let removed = self.remove_active_and_record_tail(cell, epoch);
+        // Recorded with the removal, so that no retry sees the stream gone
+        // before it can see how it went.
+        if removed.is_some() {
+            self.endings
+                .lock()
+                .unwrap()
+                .insert((cell.to_string(), epoch), ending);
+        }
         self.close_removed(cell, epoch, removed, retained);
     }
 
@@ -5149,7 +5207,7 @@ impl LtxRepl {
         // Discard it after the proof, so the successor pages the complete
         // position in again from the bucket.
         if self.paged_vfs_name(cell, epoch).is_some() {
-            self.remove_local(cell, epoch, Retained::Nothing);
+            self.remove_local(cell, epoch, Retained::Nothing, Ending::Proven);
             return Ok(());
         }
         let removed = self
@@ -5571,6 +5629,33 @@ fn refusal_or(handle: &Cell, error: anyhow::Error) -> anyhow::Error {
     } else {
         error
     }
+}
+
+/// How a stream that has left the replicator ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// Its stop proved the position it held, and closed it.
+    Proven,
+    /// Its stop discarded it on purpose: the proof had failed, or the stream
+    /// never ran, and the acknowledged rows it held are recorded as an
+    /// undrained tail for the next activation.
+    Discarded,
+}
+
+/// What the absence of a stream's handle says about the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// The handle is there.
+    Resident,
+    /// A stop of the stream ended it, and says how.
+    Ended(Ending),
+    /// Shutdown took the handle without proving it, and without recording the
+    /// tail it held. Nothing says the stream is stopped: its acknowledged tail
+    /// may be in the node log alone.
+    TakenByShutdown,
+    /// The replicator never held the stream, or held it only to give it up
+    /// before it ran.
+    NeverHere,
 }
 
 /// How a capture treats a log that no longer matches the last captured file.
