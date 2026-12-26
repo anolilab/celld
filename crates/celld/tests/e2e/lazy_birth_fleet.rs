@@ -321,6 +321,7 @@ impl Fleet {
             .arg(fixture_dir(fixture))
             .args(["--bucket", &spec, "--endpoint", &store])
             .args(["--region", &region()])
+            .envs(envs.first().copied().unwrap_or(&[]).iter().copied())
             .env("CELLD_CONFIG_DIR", home.path().join("deploy"))
             .current_dir(home.path())
             .output()

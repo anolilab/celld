@@ -694,7 +694,7 @@ async fn a_body_over_one_part_goes_up_in_parts_and_reads_back() {
     let (store, log, bucket) = bucket_with_parts(None, Duration::ZERO);
     let body: Vec<u8> = (0..18).collect();
     bucket
-        .put_multipart_in_parts("image", &body, 4)
+        .put_multipart_in_parts("image", &body, 4, std::future::pending())
         .await
         .unwrap();
     assert_eq!(
@@ -712,7 +712,10 @@ async fn a_body_over_one_part_goes_up_in_parts_and_reads_back() {
 async fn an_empty_body_is_one_put() {
     crate::asyncrt::install_test_host_runtime();
     let (store, log, bucket) = bucket_with_parts(None, Duration::ZERO);
-    bucket.put_multipart_bytes("empty", &[]).await.unwrap();
+    bucket
+        .put_multipart_bytes("empty", &[], std::future::pending())
+        .await
+        .unwrap();
     assert_eq!(log.started.load(Ordering::SeqCst), 0);
     assert_eq!(store.puts.load(Ordering::SeqCst), 1);
 }
@@ -723,7 +726,7 @@ async fn a_failed_part_waits_for_the_parts_in_flight_before_the_abort() {
     let (store, log, bucket) = bucket_with_parts(Some(1), Duration::from_millis(100));
     let body = vec![7_u8; 8];
     let error = bucket
-        .put_multipart_in_parts("image", &body, 1)
+        .put_multipart_in_parts("image", &body, 1, std::future::pending())
         .await
         .expect_err("the second part fails");
     assert!(format!("{error:#}").contains("a part failed"), "{error:#}");
@@ -745,8 +748,8 @@ async fn a_caller_that_stops_waiting_still_has_its_parts_drained_before_the_abor
     let (_store, log, bucket) = bucket_with_parts(None, Duration::from_millis(200));
     let body = vec![7_u8; 8];
     let waited = crate::asyncrt::timeout(
-        Duration::from_millis(40),
-        bucket.put_multipart_in_parts("image", &body, 1),
+        Duration::from_millis(300),
+        bucket.put_multipart_in_parts("image", &body, 1, std::future::pending()),
     )
     .await;
     assert!(waited.is_err(), "the caller gave up");
@@ -763,4 +766,79 @@ async fn a_caller_that_stops_waiting_still_has_its_parts_drained_before_the_abor
         "the abort arrived with parts on the wire"
     );
     assert_eq!(log.completed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_interrupted_upload_is_drained_and_aborted_before_the_error() {
+    crate::asyncrt::install_test_host_runtime();
+    let (_store, log, bucket) = bucket_with_parts(None, Duration::from_millis(200));
+    let body = vec![7_u8; 8];
+    let error = bucket
+        .put_multipart_in_parts(
+            "image",
+            &body,
+            1,
+            crate::asyncrt::sleep(Duration::from_millis(300)),
+        )
+        .await
+        .expect_err("the upload was interrupted");
+    assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+    let (started, finished) = log.aborted.lock().unwrap().expect("aborted by now");
+    assert!(started >= 2, "parts were in flight: {started}");
+    assert_eq!(started, finished, "the abort waited for the parts");
+    assert_eq!(log.completed.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_link_that_carries_more_gets_more_parts_and_a_slow_one_gets_one() {
+    let secs = Duration::from_secs;
+    // 0.5 s a part: every step adds one, up to the most.
+    let mut limit = 1;
+    for _ in 0..10 {
+        limit = parts_in_flight_after(limit, Duration::from_millis(500));
+    }
+    assert_eq!(limit, MULTIPART_MAX_PARTS_IN_FLIGHT);
+    // 4 s alone would be 8 s for two, over a third of the timeout each: stay.
+    assert_eq!(parts_in_flight_after(1, secs(4)), 1);
+    // 2 s alone is 4 s for two.
+    assert_eq!(parts_in_flight_after(1, secs(2)), 2);
+    // More than half of the timeout: one fewer, and never fewer than one.
+    assert_eq!(parts_in_flight_after(3, secs(8)), 2);
+    assert_eq!(parts_in_flight_after(1, secs(14)), 1);
+}
+
+#[test]
+fn a_body_over_ten_thousand_parts_gets_bigger_parts_or_is_refused() {
+    const MIB: usize = 1024 * 1024;
+    assert_eq!(part_bytes_for(100 * MIB, 5 * MIB).unwrap(), 5 * MIB);
+    // 10,000 parts of 5 MiB hold 50,000 MiB.
+    assert_eq!(part_bytes_for(50_000 * MIB, 5 * MIB).unwrap(), 5 * MIB);
+    assert_eq!(part_bytes_for(50_001 * MIB, 5 * MIB).unwrap(), 6 * MIB);
+    assert_eq!(part_bytes_for(100_000 * MIB, 5 * MIB).unwrap(), 10 * MIB);
+    let too_big = part_bytes_for(MULTIPART_MAX_PARTS * MULTIPART_MAX_PART_BYTES + 1, 5 * MIB);
+    assert!(too_big.is_err());
+}
+
+#[tokio::test]
+async fn an_object_is_read_in_ranges_that_add_up_to_it() {
+    crate::asyncrt::install_test_host_runtime();
+    let store = Arc::new(CheckThenWrite::default());
+    let bucket = bucket_on(&store);
+    let body: Vec<u8> = (0..(12 * 1024 * 1024)).map(|n| (n % 251) as u8).collect();
+    bucket.put("image", body.clone()).await.unwrap();
+    let (size, mut ranges) = bucket.get_in_ranges("image").await.unwrap().unwrap();
+    assert_eq!(size, body.len() as u64);
+    let mut read = Vec::new();
+    let mut lengths = Vec::new();
+    while let Some(range) = ranges.next().await {
+        let range = range.unwrap();
+        lengths.push(range.len());
+        read.extend_from_slice(&range);
+    }
+    assert_eq!(
+        lengths,
+        vec![MULTIPART_PART_BYTES, MULTIPART_PART_BYTES, 2 * 1024 * 1024]
+    );
+    assert!(read == body, "the ranges are not the object");
+    assert!(bucket.get_in_ranges("absent").await.unwrap().is_none());
 }

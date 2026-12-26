@@ -265,9 +265,8 @@ impl Docker {
     }
 
     /// Upload a request body that is not JSON: `POST /images/load` takes a
-    /// tar. The whole body is in memory, which bounds an image at what a
-    /// node can hold; a streaming upload is the next step when an image
-    /// outgrows that.
+    /// tar. The whole body is in memory; [`Self::post_octets_stream`] is for one
+    /// that is too large for that.
     pub async fn post_octets(&self, path: &str, body: Bytes, what: &str) -> anyhow::Result<Reply> {
         let request = Request::builder()
             .method("POST")
@@ -277,6 +276,57 @@ impl Docker {
             .body(Full::new(body))
             .context("build Docker request")?;
         let (response, _sender) = self.send(request).await?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .context("read Docker response")?
+            .to_bytes();
+        let reply = Reply { status, body };
+        if !reply.status.is_success() {
+            return Err(anyhow!(
+                "{what} failed with [{}] {}",
+                reply.status.as_u16(),
+                reply.message()
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// [`Self::post_octets`] for a body that arrives in pieces: the engine
+    /// reads each as it comes, so a tar is never held whole. `length` is the sum
+    /// of the pieces, which the request announces.
+    pub async fn post_octets_stream(
+        &self,
+        path: &str,
+        length: u64,
+        pieces: impl futures_util::Stream<Item = anyhow::Result<Bytes>> + Send + 'static,
+        what: &str,
+    ) -> anyhow::Result<Reply> {
+        use futures_util::TryStreamExt;
+        let body = http_body_util::StreamBody::new(
+            pieces
+                .map_ok(hyper::body::Frame::data)
+                .map_err(|error| std::io::Error::other(format!("{error:#}"))),
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{API}{path}"))
+            .header(HOST, "docker")
+            .header(CONTENT_TYPE, "application/x-tar")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(body)
+            .context("build Docker request")?;
+        let stream = self.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("HTTP handshake with the container engine")?;
+        drive_streaming(connection);
+        let response = sender
+            .send_request(request)
+            .await
+            .context("send request to the container engine")?;
         let status = response.status();
         let body = response
             .into_body()
@@ -343,6 +393,19 @@ impl Docker {
 fn drive(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>, Full<Bytes>>) {
     tokio::spawn(async move {
         let _ = connection.with_upgrades().await;
+    });
+}
+
+/// [`drive`] for a request whose body streams.
+#[allow(clippy::disallowed_methods)]
+fn drive_streaming<B>(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>, B>)
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    tokio::spawn(async move {
+        let _ = connection.await;
     });
 }
 

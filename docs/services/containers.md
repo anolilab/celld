@@ -176,11 +176,20 @@ stream again.
 with the `docker` CLI on `PATH` or the CLI that `CELLD_DOCKER` names. A Podman
 CLI works. It saves the image to `deploy/images/<key>.tar` in the fleet bucket,
 where the key hashes the image layers and config, so a redeploy of an unchanged
-image uploads nothing. The tar goes up in parts of 8 MiB, four at a time, so a
-multi-gigabyte image does not depend on one request finishing within the
-client's timeout, and a failed upload waits for its parts in flight before it is
-aborted. A node loads the image into its own engine the first time
-a cell of the class starts, and never contacts a registry. The `celld-fence`
+image uploads nothing. The tar goes up in parts of 5 MiB, so a multi-gigabyte
+image does not have to cross in one request. A request to the bucket ends after
+15 seconds, so a part needs an uplink of about 3 Mbit/s, and that is the least
+a deploy works on: the stores take no part under 5 MiB. The deploy sends one
+part at a time, and sends more at once, up to four, while each ends well inside
+that time; it goes back to fewer when one takes more than half of it. An image
+over 50,000 MiB gets larger parts, because an upload has at most 10,000. A
+failed or interrupted upload, on Ctrl-C or on TERM, waits for its parts in
+flight and then aborts the upload. A deploy that is killed with KILL leaves its
+parts in the bucket; a lifecycle rule that aborts incomplete multipart uploads
+removes them. A node loads the image into its own engine the first time a cell
+of the class starts, and never contacts a registry. It reads the tar in ranges
+of 5 MiB, one request each and under the same limit, and hands each to the
+engine as it arrives, so the tar is never held whole. The `celld-fence`
 image rides with every deployment that has a container.
 
 `celld deploy` builds and pulls for `linux/amd64`, as Wrangler does.

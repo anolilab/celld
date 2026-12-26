@@ -123,6 +123,10 @@ struct State {
     resize_error: Option<String>,
     /// Fail every exec inspect with this message.
     exec_inspect_error: Option<String>,
+    /// An image is absent until one has been loaded.
+    require_load: bool,
+    /// The size of every `POST /images/load` body, in order.
+    loads: Vec<usize>,
     resizes: Vec<(String, u64, u64)>,
     /// The ports, as `8080/tcp`, that an image inspect reports the image exposes.
     exposed_ports: Vec<String>,
@@ -445,6 +449,16 @@ esac
         self.state.lock().unwrap().resize_error = Some(message.to_string());
     }
 
+    /// Make the engine report no image until an image has been loaded into it.
+    pub fn require_image_load(&self) {
+        self.state.lock().unwrap().require_load = true;
+    }
+
+    /// The size of each image tar the engine was handed to load, in order.
+    pub fn image_loads(&self) -> Vec<usize> {
+        self.state.lock().unwrap().loads.clone()
+    }
+
     /// Make every exec inspect fail with `message`.
     pub fn fail_exec_inspect(&self, message: &str) {
         self.state.lock().unwrap().exec_inspect_error = Some(message.to_string());
@@ -465,6 +479,8 @@ struct Request {
     path: String,
     query: String,
     body: Value,
+    /// How many bytes the body had, whether or not they are JSON.
+    body_len: usize,
 }
 
 async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Option<Request> {
@@ -495,6 +511,7 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Option<Request> 
         path: path.to_string(),
         query: query.to_string(),
         body: serde_json::from_slice(&raw).unwrap_or(Value::Null),
+        body_len: raw.len(),
     })
 }
 
@@ -655,6 +672,13 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
     let gone = |what: &str| Action::Reply(404, message(what));
     let mut guard = state.lock().unwrap();
     match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["images", ..]) if guard.require_load && guard.loads.is_empty() => {
+            gone("no such image")
+        }
+        ("POST", ["images", "load"]) => {
+            guard.loads.push(request.body_len);
+            Action::Reply(200, json!({ "stream": "Loaded image" }))
+        }
         ("GET", ["images", ..]) => {
             let image = request
                 .path

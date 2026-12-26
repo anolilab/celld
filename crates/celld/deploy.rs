@@ -1089,7 +1089,27 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
-    bucket.put_multipart_bytes(&key, &output.stdout).await
+    bucket
+        .put_multipart_bytes(&key, &output.stdout, interrupted())
+        .await
+}
+
+/// Ends when the command is interrupted: by Ctrl-C, or by the TERM that a
+/// process manager sends. A process that exits in the middle of a multipart
+/// upload leaves its parts in the bucket, where nothing lists or deletes them.
+async fn interrupted() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+        return std::future::pending().await;
+    };
+    crate::asyncrt::select! {
+        result = tokio::signal::ctrl_c() => {
+            if result.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        _ = terminate.recv() => {}
+    }
 }
 
 /// What a deploy selects once the version is uploaded.
