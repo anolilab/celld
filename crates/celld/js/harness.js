@@ -4575,12 +4575,14 @@ class DurableObjectState {
     const message = reason instanceof Error
       ? reason.message
       : String(reason);
-    // Direct host-dispatched event on this actor: the uncatchable
-    // terminate_execution path. Under a same-isolate stub caller,
-    // termination would unwind the caller too, so break in JS.
+    // Direct host-dispatched event on this actor: the script stops with an
+    // error of its own, which the event fails with and a caller reads as the
+    // abort. V8 is not stopped: ending a loop of promise jobs would drop the
+    // jobs of every other event in the isolate. Under a same-isolate stub
+    // caller the error would unwind the caller too, so break in JS.
     if (__currentActorScope() === cell) {
-      __actor_abort(cell, message);
-      return;
+      __actor_abort(cell);
+      throw new Error("__CELLD_ACTOR_ABORT__:" + message);
     }
     __actorBreak(cell,
       reason instanceof Error ? reason : new Error(message));
@@ -5869,7 +5871,7 @@ const __newEntry = (target) => {
 // exported stubs abort (in-flight ops reject with the reason,
 // later ops with the post-abort message) and RPC dispatch to the
 // scope rejects with the reason. Direct host-dispatched DO events
-// keep the uncatchable terminate_execution path.
+// stop the script with an error of their own.
 const __brokenActors = new Map();
 const __actorBreak = (scope, reason) => {
   if (__mapHas(__brokenActors, scope)) return;
@@ -13709,7 +13711,12 @@ globalThis.process.exit = (code = 0) => {
     if (instance?.__celldState)
       instance.__celldState._resetAfterConcurrencyFailure();
   }
-  __process_exit(Number(code) || 0, actorScope);
+  const exit = Number(code) || 0;
+  // The script stops with an error of its own, as `ctx.abort()` does.
+  if (__process_exit(exit, actorScope))
+    throw new Error(
+      "__CELLD_PROCESS_EXIT__:The Node.js process.exit(" + exit +
+      ") API was called.");
 };
 globalThis.process.getBuiltinModule =
   (id) => __builtin_module(String(id));

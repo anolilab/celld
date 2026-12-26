@@ -3419,9 +3419,7 @@ impl EndedContexts {
 
 struct ExecutionTermination {
     error: String,
-    actor_scope: Option<String>,
-    context_id: Option<u64>,
-    /// The limit that ended the script, when one did.
+    /// The limit that ended the script.
     limit: Option<StopLimit>,
 }
 
@@ -3575,8 +3573,6 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
             if termination.is_none() {
                 *termination = Some(ExecutionTermination {
                     error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
-                    actor_scope: None,
-                    context_id: None,
                     limit: Some(StopLimit::Cpu),
                 });
                 drop(termination);
@@ -3597,12 +3593,6 @@ fn cpu_watchdog_for_context(scope: &mut v8::PinScope, context: &IoContext) -> Op
         scope.thread_safe_handle(),
         runtime_state,
     )
-}
-
-fn finish_terminated_actor_event(scope: &mut v8::PinScope, context: &IoContext) {
-    context.force_retire_cross_entry_gates();
-    let _ = abandon_context_input_gates(context);
-    retire_input_gate_js_context_within_budget(scope, context, None);
 }
 
 /// Retire the gates of an ended event in the harness, with no watch of an event
@@ -3748,20 +3738,6 @@ fn take_execution_termination_in_context(
         }
     }
     if let Some(termination) = termination {
-        if termination.actor_scope.is_some() {
-            if let Some(context_id) = termination.context_id {
-                if let Some(context) = state
-                    .as_ref()
-                    .and_then(|state| state.io_context(context_id))
-                {
-                    finish_terminated_actor_event(scope, &context);
-                }
-            } else if let Some(context) = context {
-                finish_terminated_actor_event(scope, context);
-            } else {
-                finish_terminated_actor_event(scope, &current_context());
-            }
-        }
         return Some(if termination.limit.is_some() {
             anyhow::Error::new(LimitStop(termination.error))
         } else {
@@ -4050,8 +4026,6 @@ unsafe extern "C" fn stop_script_over_heap_limit(
         if let Ok(mut termination) = stop.runtime_state.termination.lock() {
             termination.get_or_insert_with(|| ExecutionTermination {
                 error: HEAP_LIMIT_ERROR.to_string(),
-                actor_scope: None,
-                context_id: None,
                 limit: Some(StopLimit::Heap),
             });
         }
@@ -13918,63 +13892,43 @@ fn op_actor_abort(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(context) = current_reaction_io_context(scope) else {
-        return;
-    };
     let cell = args.get(0).to_rust_string_lossy(scope);
-    let reason = args.get(1).to_rust_string_lossy(scope);
-    let state = actor_runtime_state(scope);
-    state
+    actor_runtime_state(scope)
         .pending_puts
         .lock()
         .expect("pending puts lock poisoned")
         .remove(&cell);
-    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
-        actor_scope: Some(cell),
-        context_id: context.continuation_id(),
-        limit: None,
-    });
-    scope.terminate_execution();
 }
 
+/// `__process_exit(code, cell)`: answers whether the call ends the running
+/// event. The script then stops with an error of its own, and the event fails
+/// with it; V8 is not stopped, because ending a loop of promise jobs drops the
+/// jobs of every other event.
 fn op_process_exit(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let code = args.get(0).integer_value(scope).unwrap_or(0);
-    let Some(context) = current_reaction_or_untracked_io_context(scope) else {
+    let active =
+        current_reaction_or_untracked_io_context(scope).is_some_and(|context| context.depth() != 0);
+    if !active {
         tracing::warn!(
             code,
             "process.exit called without an active request; ignoring"
         );
-        return;
-    };
-    if context.depth() == 0 {
-        tracing::warn!(
-            code,
-            "process.exit called without an active request; ignoring"
-        );
+        rv.set_bool(false);
         return;
     }
-    let actor_scope = args.get(1).to_rust_string_lossy(scope);
-    let actor_scope = (!actor_scope.is_empty()).then_some(actor_scope);
-    let state = actor_runtime_state(scope);
-    if let Some(actor_scope) = actor_scope.as_deref() {
-        state
+    let cell = args.get(1).to_rust_string_lossy(scope);
+    if !cell.is_empty() {
+        actor_runtime_state(scope)
             .pending_puts
             .lock()
             .expect("pending puts lock poisoned")
-            .remove(actor_scope);
+            .remove(&cell);
     }
-    *state.termination.lock().expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
-        actor_scope,
-        context_id: context.continuation_id(),
-        limit: None,
-    });
-    scope.terminate_execution();
+    rv.set_bool(true);
 }
 
 /// `__mark_span_error(message)`: the current event's span ends as an error
