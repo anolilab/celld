@@ -563,6 +563,189 @@
     "value": null
    }
   ],
+  "content-type-of-other-bodies": [
+   200,
+   {
+    "array": {
+     "request": {
+      "value": {
+       "text": "1,2",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "1,2",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "bigint": {
+     "request": {
+      "value": {
+       "text": "5",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "5",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "boolean": {
+     "request": {
+      "value": {
+       "text": "true",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "true",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "date": {
+     "request": {
+      "value": {
+       "text": "Invalid Date",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "Invalid Date",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "function": {
+     "request": {
+      "value": {
+       "text": "() => 1",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "() => 1",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "null": {
+     "request": {
+      "value": {
+       "text": "",
+       "type": null
+      }
+     },
+     "response": {
+      "value": {
+       "text": "",
+       "type": null
+      }
+     }
+    },
+    "number": {
+     "request": {
+      "value": {
+       "text": "5",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "5",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "number-object": {
+     "request": {
+      "value": {
+       "text": "7",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "7",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "object": {
+     "request": {
+      "value": {
+       "text": "[object Object]",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "[object Object]",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "plain-null-prototype": {
+     "request": {
+      "message": "Cannot convert object to primitive value",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "Cannot convert object to primitive value",
+      "threw": true,
+      "type": "TypeError"
+     }
+    },
+    "string-object": {
+     "request": {
+      "value": {
+       "text": "x",
+       "type": "text/plain;charset=UTF-8"
+      }
+     },
+     "response": {
+      "value": {
+       "text": "x",
+       "type": "text/plain;charset=UTF-8"
+      }
+     }
+    },
+    "symbol": {
+     "request": {
+      "message": "Cannot convert a Symbol value to a string",
+      "threw": true,
+      "type": "TypeError"
+     },
+     "response": {
+      "message": "Cannot convert a Symbol value to a string",
+      "threw": true,
+      "type": "TypeError"
+     }
+    },
+    "undefined": {
+     "request": {
+      "value": {
+       "text": "",
+       "type": null
+      }
+     },
+     "response": {
+      "value": {
+       "text": "",
+       "type": null
+      }
+     }
+    }
+   }
+  ],
   "content-type-search": [
    200,
    {

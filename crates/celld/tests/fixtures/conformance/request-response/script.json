@@ -430,6 +430,11 @@
       "name": "request-init-with-internal-keys",
       "method": "GET",
       "path": "/request-init-with-internal-keys"
+    },
+    {
+      "name": "content-type-of-other-bodies",
+      "method": "GET",
+      "path": "/content-type-of-other-bodies"
     }
   ]
 }

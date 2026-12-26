@@ -230,6 +230,31 @@ const cases = {
     const copy = new Request(source, { __lend: true, __trusted: true });
     return { sourceUsed: source.bodyUsed, copy: await copy.text() };
   },
+  // The body of a message that is none of the body types is made a string, and
+  // the string gives its content type.
+  "/content-type-of-other-bodies": async () => {
+    const bodies = {
+      number: () => 5, boolean: () => true, bigint: () => 5n, object: () => ({ a: 1 }),
+      array: () => [1, 2], date: () => new Date(NaN), "string-object": () => new String("x"),
+      null: () => null, undefined: () => undefined, "number-object": () => new Number(7),
+      symbol: () => Symbol("s"), function: () => () => 1,
+      "plain-null-prototype": () => Object.create(null),
+    };
+    const out = {};
+    for (const [name, make] of Object.entries(bodies)) {
+      out[name] = {
+        response: await settle(async () => {
+          const r = new Response(make());
+          return { type: r.headers.get("content-type"), text: await r.text() };
+        }),
+        request: await settle(async () => {
+          const r = new Request("http://a/", { method: "POST", body: make() });
+          return { type: r.headers.get("content-type"), text: await r.text() };
+        }),
+      };
+    }
+    return out;
+  },
   "/request-relative-url": async () => settle(() => new Request("/relative").url),
   "/request-bad-url": async () => settle(() => new Request("http://").url),
   // A stream that is used as a body in each state it can be in.

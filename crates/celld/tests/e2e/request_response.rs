@@ -590,3 +590,20 @@ async fn a_signal_that_another_request_aborts_fails_the_read_of_this_one() {
             .expect("the origin said so");
     }
 }
+
+/// A script that puts its own `Response` or `Headers` in place still passes on
+/// what a fetch or an object gave it.
+#[tokio::test]
+async fn an_answer_is_passed_on_when_the_script_has_replaced_the_classes() {
+    let origin = tiny_origin().await;
+    for (kind, body) in [
+        ("fetch", "tiny"),
+        ("rewrite", "tiny"),
+        ("object", r#"{"method":"GET"}"#),
+        ("headers", "own headers"),
+    ] {
+        let server = Server::start(TARGETS, &[]).await;
+        let path = format!("/replaced/{kind}?origin=http://127.0.0.1:{origin}");
+        assert_eq!(server.get_text(&path).await, body, "{kind}");
+    }
+}

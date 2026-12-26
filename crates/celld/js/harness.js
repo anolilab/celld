@@ -99,8 +99,16 @@ function __bodyBytes(body) {
   if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
   if (ArrayBuffer.isView(body))
     return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
-  return new TextEncoder().encode(String(body));
+  // A template, not `String`: a symbol is no body, as in workerd.
+  return new TextEncoder().encode(`${body}`);
 }
+// Whether a body that is none of the typed ones is turned into a string, and so
+// gives the content type of one: not bytes, not a stream, not what carries its
+// own type.
+const __givesTextType = (body, stream, typed) =>
+  body != null && stream === null && typed === null &&
+  !(body instanceof ArrayBuffer) && !ArrayBuffer.isView(body) &&
+  !(body.__celldBodyBytes instanceof Uint8Array);
 // Bodies that carry their own Content-Type. A Blob's is its `type`, a
 // FormData serializes to multipart with a generated boundary, and a
 // URLSearchParams to urlencoded. Returns null for every other body so the
@@ -254,7 +262,7 @@ class CelldBodyStream extends ReadableStream {
     // cannot be installed from different arrays. Copying the owner's bytes
     // again here doubles the external memory held for every constructed body.
     if (!(owner instanceof globalThis.Request) &&
-        !(owner instanceof globalThis.Response))
+        !(owner instanceof __Response))
       throw new TypeError("CelldBodyStream requires a buffered body owner");
     const bytes = owner._bodyBytes;
     if (!(bytes instanceof Uint8Array))
@@ -598,7 +606,7 @@ globalThis.Response = class Response {
     this.headers = new Headers(init.headers);
     if (typed && typed.type && !this.headers.has("content-type"))
       this.headers.set("content-type", typed.type);
-    else if (typeof body === "string") {
+    else if (__givesTextType(body, stream, typed)) {
       // With no headers given there is none to name a type: the list takes it
       // when something reads or changes the headers, and not before.
       if (init.headers === undefined) __headersDefaultType(this.headers);
@@ -693,7 +701,9 @@ globalThis.Response = class Response {
 Object.defineProperty(Response.prototype, "bodyUsed", __bodyUsedAccessor);
 // The class itself, for the answers the harness builds: a script that replaces
 // `globalThis.Response` does not see them or their inits.
-const __Response = Response;
+// What the engine asks of an answer it is given is asked of this class too, or
+// a script that puts its own in place could not pass on what a fetch gave it.
+const __Response = __celld.__Response = Response;
 // Hoisted: this would otherwise allocate an array and scan it on
 // every Request construction, which is the HTTP hot path.
 const __HTTP_METHODS = new Set(
@@ -830,7 +840,7 @@ globalThis.Request = class Request {
     // typed bodies reach this, never the incoming request path.
     if (typed && typed.type && !this.headers.has("content-type")) {
       this.headers.set("content-type", typed.type);
-    } else if (hasBody && typeof body === "string") {
+    } else if (hasBody && __givesTextType(body, stream, typed)) {
       if (init.headers === undefined && init.__headersJson === undefined &&
           prior === null) this._textType = true;
       else if (!this.headers.has("content-type"))
@@ -1536,7 +1546,6 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     const response = new __Response(body, __trusted({
       status: raw.status,
       headers: raw.headers,
-      
     }));
     response.url = req.url;
     return response;
@@ -3662,7 +3671,6 @@ class DurableObjectFacets {
           status: response.status,
           headers: response.headers,
           __wsTarget: response.wsTarget,
-          
         })), req.url);
       }));
     };
@@ -5219,7 +5227,6 @@ const __wrapServiceResponse = (res, url) => {
       headers: res.headers,
       webSocket: res.webSocket || bound,
       __wsTarget: res._wsTarget,
-      
     }),
   );
   // The constructor copies headers, so mark the copy.
@@ -5352,7 +5359,6 @@ __celld.__makeLoader = () => {
         return __wrapServiceResponse(
           new __Response(responseBody, __trusted({
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
-            
           })),
           req.url);
         });
@@ -5872,7 +5878,7 @@ const __rpcProject = (value) => {
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
         __weakHas(__stubMeta, v) || __weakHas(__svcMeta, v) || __weakHas(__doStubMeta, v) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
-        v instanceof Response || v instanceof ReadableStream ||
+        v instanceof __Response || v instanceof ReadableStream ||
         v instanceof WritableStream || v instanceof AbortSignal ||
         v instanceof Date || v instanceof RegExp || v instanceof Error ||
         v instanceof ArrayBuffer || ArrayBuffer.isView(v) ||
@@ -6504,7 +6510,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       marker = { "__celld$req": v.url, m: v.method,
                  h: [...v.headers], r: v.redirect, c: v.cf,
                  k: v.cache, e: v.encodeResponseBody, b: liftBody(v) };
-    } else if (v instanceof Response) {
+    } else if (v instanceof __Response) {
       if (!allowCapabilities) return v;
       marker = { "__celld$res": v.status,
                  t: v.statusText ||
@@ -7192,7 +7198,7 @@ const __storedLift = (value) => {
     if (v instanceof Headers) host = { "__celld$hdr": [...v] };
     else if (v instanceof Blob && !(v instanceof File))
       host = { "__celld$blob": v._bytes, y: v.type };
-    else if (v instanceof Request || v instanceof Response) {
+    else if (v instanceof Request || v instanceof __Response) {
       // A request whose method takes a body carries an empty stream when it
       // was given none; that is no body.
       const bodyless = v.body === null ||
@@ -7579,7 +7585,6 @@ class DurableObjectNamespace {
           status: r.status,
           headers: r.headers,
           __wsTarget: r.wsTarget,
-          
           webSocket: r.status === 101 && r.wsTarget
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
@@ -7612,7 +7617,7 @@ const __attachResponseRequestCancellation = (
   requestController,
   wrapBody,
 ) => {
-  if (!(response instanceof Response) ||
+  if (!(response instanceof __Response) ||
       response._bodyBytes !== null ||
       response.body === null) {
     return;
@@ -7711,7 +7716,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
     // that would cancel the body reaches it through the routed channel's own
     // controller rather than this one.
     __attachResponseRequestCancellation(response, requestController, false);
-    if (response instanceof Response && response.status === 101 &&
+    if (response instanceof __Response && response.status === 101 &&
         response.webSocket && !response.webSocket._target) {
       const socket = response.webSocket._peer;
       if (!socket && response.webSocket._outbound) {
@@ -14669,7 +14674,7 @@ const __bridgeResponseStream = (body, requestControllers) => {
   return streamId;
 };
 __celld.__readResponse = (r) => {
-  if (!(r instanceof Response)) {
+  if (!(r instanceof __Response)) {
     return {
       status: 200,
       bodyBytes: new TextEncoder().encode(String(r)),

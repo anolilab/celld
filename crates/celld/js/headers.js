@@ -129,9 +129,13 @@ class Headers {
 
   static {
     // Only the harness, which holds `__celld`, can ask for it.
-    __celld.__headersDefaultType = (headers) => { headers.#pending = true; };
+    // A script can put its own `Headers` in place, which has no such mark.
+    __celld.__headersDefaultType = (headers) => {
+      if (#pending in headers) headers.#pending = true;
+      else headers.set("content-type", _TEXT_TYPE);
+    };
     __celld.__headersOnlyDefaultType = (headers) =>
-      headers.#pending && headers.#list.list.length === 0;
+      #pending in headers && headers.#pending && headers.#list.list.length === 0;
   }
 
   #settle() {

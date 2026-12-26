@@ -235,6 +235,21 @@ export default {
             .then(() => controller.abort(new Error("why"))));
           return response;
         }
+        // A script that puts its own classes in place, as a library that
+        // instruments them does. They stay, so a test has a server for it.
+        case "replaced": {
+          if (kind === "headers") {
+            globalThis.Headers = class extends Map {
+              constructor(init) { super(init === undefined ? [] : [...init]); }
+            };
+            return new Response("own headers");
+          }
+          globalThis.Response = class extends Response {};
+          if (kind === "fetch") return await fetch(`${query("origin")}/`);
+          if (kind === "rewrite")
+            return new HTMLRewriter().transform(await fetch(`${query("origin")}/`));
+          return await env.OBJ.get(env.OBJ.idFromName("a")).fetch("http://t/");
+        }
         // The signal of one request aborts the fetch of another.
         case "shared": {
           if (kind === "start") return Response.json(await waitForTheNextPiece(shared, query("origin")));
