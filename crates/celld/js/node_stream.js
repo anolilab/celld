@@ -4813,8 +4813,12 @@ var require_passthrough = __commonJS({
 var require_pipeline = __commonJS({
   "lib/internal/streams/pipeline.js"(exports, module) {
     var process = require_browser2();
-    var { ArrayIsArray, Promise: Promise2, SymbolAsyncIterator } =
-      require_primordials();
+    var {
+      ArrayIsArray,
+      Promise: Promise2,
+      SymbolAsyncIterator,
+      SymbolIterator,
+    } = require_primordials();
     var eos = require_end_of_stream();
     var destroyImpl = require_destroy();
     var Duplex = require_duplex();
@@ -4884,7 +4888,58 @@ var require_pipeline = __commonJS({
       }
       yield* Readable.prototype[SymbolAsyncIterator].call(val);
     }
-    async function pump(iterable, writable, finish, { end }) {
+    // The chunks of a source, for a pump. With a signal, the pump gives up on a
+    // source that has nothing to say once the signal aborts, cancelling a web
+    // stream with the reason: a pipeline that was told to stop is not kept open
+    // by an idle source for ever, as workerd does not keep it.
+    async function* chunksOf(source, signal) {
+      if (!signal) {
+        yield* source;
+        return;
+      }
+      const reader = isReadableStream(source) ? source.getReader() : null;
+      const iterator = reader ? null : (source[SymbolAsyncIterator] ??
+        source[SymbolIterator]).call(source);
+      let onAbort;
+      const aborted = new Promise2((_, reject) => {
+        onAbort = () => reject(new AbortError());
+      });
+      aborted.catch(() => {});
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      let ended = false;
+      let failure;
+      try {
+        for (;;) {
+          const step = await Promise2.race([
+            reader ? reader.read() : iterator.next(),
+            aborted,
+          ]);
+          if (step.done) {
+            ended = true;
+            return;
+          }
+          yield step.value;
+        }
+      } catch (err) {
+        failure = err;
+        throw err;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        if (reader) {
+          if (!ended) {
+            reader.cancel(failure).catch(() => {});
+          }
+          reader.releaseLock();
+        } else if (!ended && typeof iterator.return === "function") {
+          Promise2.resolve(iterator.return()).catch(() => {});
+        }
+      }
+    }
+    async function pump(iterable, writable, finish, { end, signal }) {
       let error;
       let onresolve = null;
       const resume = (err) => {
@@ -4923,7 +4978,7 @@ var require_pipeline = __commonJS({
         if (writable.writableNeedDrain) {
           await wait();
         }
-        for await (const chunk of iterable) {
+        for await (const chunk of chunksOf(iterable, signal)) {
           if (!writable.write(chunk)) {
             await wait();
           }
@@ -4940,15 +4995,26 @@ var require_pipeline = __commonJS({
         writable.off("drain", resume);
       }
     }
-    async function pumpToWeb(readable, writable, finish, { end }) {
+    async function pumpToWeb(readable, writable, finish, { end, signal }) {
       if (isTransformStream(writable)) {
         writable = writable.writable;
       }
       // A write waits for the writer to be ready, as the Streams standard
       // advises, so the source is not read faster than the destination takes.
-      const writer = writable.getWriter();
+      let writer;
       try {
-        for await (const chunk of readable) {
+        writer = writable.getWriter();
+      } catch (err) {
+        // A locked destination: nothing was read, and nobody else reports it.
+        // A web source is told, as it is for any other failure of the pipe.
+        if (isReadableStream(readable) && !readable.locked) {
+          readable.cancel(err).catch(() => {});
+        }
+        finish(err);
+        return;
+      }
+      try {
+        for await (const chunk of chunksOf(readable, signal)) {
           await writer.ready;
           writer.write(chunk).catch(() => {});
         }
@@ -5070,7 +5136,9 @@ var require_pipeline = __commonJS({
             ret = Duplex.from(stream);
           }
         } else if (typeof stream === "function") {
-          ret = makeAsyncIterable(ret);
+          ret = makeAsyncIterable(
+            isTransformStream(ret) ? ret.readable : ret,
+          );
           ret = stream(ret, {
             signal,
           });
@@ -5145,11 +5213,13 @@ var require_pipeline = __commonJS({
             finishCount++;
             pump(toRead, stream, finish, {
               end,
+              signal: outerSignal,
             });
           } else if (isIterable(ret)) {
             finishCount++;
             pump(ret, stream, finish, {
               end,
+              signal: outerSignal,
             });
           } else {
             throw new ERR_INVALID_ARG_TYPE("val", [
@@ -5166,16 +5236,19 @@ var require_pipeline = __commonJS({
             finishCount++;
             pumpToWeb(makeAsyncIterable(ret), stream, finish, {
               end,
+              signal: outerSignal,
             });
           } else if (isReadableStream(ret) || isIterable(ret)) {
             finishCount++;
             pumpToWeb(ret, stream, finish, {
               end,
+              signal: outerSignal,
             });
           } else if (isTransformStream(ret)) {
             finishCount++;
             pumpToWeb(ret.readable, stream, finish, {
               end,
+              signal: outerSignal,
             });
           } else {
             throw new ERR_INVALID_ARG_TYPE("val", [

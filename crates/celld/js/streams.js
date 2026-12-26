@@ -208,7 +208,8 @@ class ReadableStreamDefaultReader {
         "ReadableStreamDefaultReader requires a " +
         "ReadableStream argument");
     if (stream._locked)
-      throw new TypeError("ReadableStream is locked");
+      throw new TypeError(
+        "This ReadableStream is currently locked to a reader.");
     this.#stream = stream;
     stream._locked = true;
     stream._reader = this;
@@ -559,7 +560,7 @@ class ReadableStream {
   cancel(reason) {
     if (this._locked)
       return Promise.reject(new TypeError(
-        "Cannot cancel a locked ReadableStream"));
+        "This ReadableStream is currently locked to a reader."));
     return this._cancel(reason);
   }
 
@@ -798,10 +799,10 @@ class ReadableStream {
     }
     if (this._locked)
       return Promise.reject(new TypeError(
-        "ReadableStream is locked"));
+        "This ReadableStream is currently locked to a reader."));
     if (destination._locked)
       return Promise.reject(new TypeError(
-        "WritableStream is locked"));
+        "This WritableStream is currently locked to a writer"));
     if (signal && signal.aborted) {
       const err = signal.reason || new DOMException(
         "The operation was aborted", "AbortError");
@@ -932,10 +933,10 @@ class ReadableStream {
         "transform.writable must be WritableStream");
     if (this._locked)
       throw new TypeError(
-        "ReadableStream is locked");
+        "This ReadableStream is currently locked to a reader.");
     if (transform.writable._locked)
       throw new TypeError(
-        "WritableStream is locked");
+        "This WritableStream is currently locked to a writer.");
     // Spec: mark the pipeTo promise as handled --
     // pipeTo already mirrors errors between the two
     // streams via the readable's error state, so a

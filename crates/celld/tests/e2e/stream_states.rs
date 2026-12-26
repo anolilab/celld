@@ -301,8 +301,16 @@ async fn pipeline_takes_web_streams_as_node_does() {
             "pipeline-through-transform",
             "pipeline-into-transform-writable",
             "pipeline-web-to-web",
+            "pipeline-function-and-locked",
+            "pipeline-abort-idle-source",
             "pipeline-arguments",
         ],
     )
     .await;
+}
+
+/// A locked stream says to each way of using it what workerd says.
+#[tokio::test]
+async fn a_locked_stream_says_what_workerd_says() {
+    agrees("stream-states", &["locked-messages"]).await;
 }

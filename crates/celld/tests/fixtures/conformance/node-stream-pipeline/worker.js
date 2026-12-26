@@ -106,6 +106,51 @@ const routes = {
     return Response.json(out);
   },
 
+  // A function after a TransformStream reads what the transform emits; a
+  // destination that is locked refuses the pipeline and the source is told.
+  async "/function-and-locked"() {
+    const out = {};
+    const text = async (iterable) => { let all = ""; for await (const chunk of iterable) all += new TextDecoder().decode(chunk); return all; };
+    {
+      const log = [];
+      await settle("functionAfterTransform", out, () => pipelineP(Readable.from([enc.encode("ab")]), new TransformStream(), async (iterable) => { log.push("saw:" + await text(iterable)); }), log);
+    }
+    {
+      const log = [];
+      await settle("functionBetweenTransforms", out, () => pipelineP(Readable.from([enc.encode("ab")]), new TransformStream(), async function* (iterable) { for await (const chunk of iterable) yield chunk; }, nodeSink(log)), log);
+    }
+    for (const kind of ["node", "web"]) {
+      const log = [];
+      const destination = sinkWeb(log);
+      destination.getWriter();
+      const source = kind === "node"
+        ? Readable.from(["a"])
+        : new ReadableStream({ start: (c) => c.enqueue("a"), cancel: (reason) => log.push("src cancel " + info(reason).message) });
+      await settle(`lockedDestination ${kind} source`, out, () => pipelineP(source, destination), log);
+    }
+    return Response.json(out);
+  },
+
+  // A signal that aborts ends a pipeline whose source is idle, cancelling a web
+  // source with the abort, in each place the signal can come.
+  async "/abort-idle-source"() {
+    const out = {};
+    const idleWeb = (log) => new ReadableStream({ cancel: (reason) => log.push("src cancel " + info(reason).message) });
+    for (const when of ["before", "later"]) {
+      for (const destination of ["node", "web", "transform then node"]) {
+        const log = [];
+        const controller = new AbortController();
+        if (when === "before") controller.abort();
+        const target = destination === "web" ? sinkWeb(log) : nodeSink(log);
+        const stages = destination === "transform then node" ? [new TransformStream(), target] : [target];
+        const run = race(pipelineP(idleWeb(log), ...stages, { signal: controller.signal }));
+        if (when === "later") setTimeout(() => controller.abort(), 20);
+        out[`${when}, idle web source, ${destination}`] = { ...(await run), log: log.slice() };
+      }
+    }
+    return Response.json(out);
+  },
+
   // A pipeline of one stream, or none, is refused.
   async "/arguments"() {
     const out = {};

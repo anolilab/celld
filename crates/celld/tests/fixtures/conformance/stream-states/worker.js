@@ -505,6 +505,32 @@ const routes = {
     return report(out);
   },
 
+  // What a locked stream says to each way of using it.
+  async "/locked-messages"() {
+    const locked = new WritableStream();
+    locked.getWriter();
+    const reading = new ReadableStream({ start: (c) => c.enqueue("a") });
+    reading.getReader();
+    const call = async (fn) => {
+      try {
+        return "ok " + String(await fn());
+      } catch (error) {
+        return `${error.name}: ${error.message}`;
+      }
+    };
+    return report({
+      getWriterTwice: await call(() => locked.getWriter()),
+      pipeToLocked: await call(() => new ReadableStream({ start: (c) => c.close() }).pipeTo(locked)),
+      pipeThroughLockedWritable: await call(() => new ReadableStream().pipeThrough({ readable: new ReadableStream(), writable: locked })),
+      closeLocked: await call(() => locked.close()),
+      abortLocked: await call(() => locked.abort()),
+      getReaderTwice: await call(() => reading.getReader()),
+      cancelLocked: await call(() => reading.cancel()),
+      pipeFromLocked: await call(() => reading.pipeTo(new WritableStream())),
+      pipeThroughLockedReadable: await call(() => reading.pipeThrough(new TransformStream())),
+    });
+  },
+
   // The reason a signal or a controller carries when none is given.
   async "/default-abort-text"() {
     const out = {};
