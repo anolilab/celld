@@ -573,6 +573,16 @@ async fn a_loop_that_allocates_what_it_drops_is_ended_by_the_cpu_limit() {
     .await;
 }
 
+/// `Atomics.wait` would block the isolate with no CPU for any limit to see, so
+/// it is disabled and throws, as on workerd's main thread.
+#[tokio::test]
+async fn atomics_wait_is_disabled() {
+    let server = start(&[]).await;
+    let answer = probe(&server, "name=atomicsWait").await;
+    assert_eq!(error_of(&answer).0, "TypeError", "{answer}");
+    assert_serving(&server, "Atomics.wait").await;
+}
+
 /// A script that asks for more typed-array memory than it may is refused the
 /// allocation, and the loop that asked ends with the error.
 #[tokio::test]

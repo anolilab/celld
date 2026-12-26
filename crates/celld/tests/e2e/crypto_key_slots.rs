@@ -39,7 +39,8 @@ async fn a_crypto_key_keeps_its_state_out_of_guest_reach() {
 
     assert_eq!(out["verifyWithSignOnly"], "InvalidAccessError", "{out:#}");
     assert_eq!(out["exportNonExtractable"], "InvalidAccessError", "{out:#}");
-    assert_eq!(out["exportExtractable"], 32, "{out:#}");
+    // An HMAC key made without a length is as long as the block of its hash.
+    assert_eq!(out["exportExtractable"], 64, "{out:#}");
     assert_eq!(out["signVerify"], true, "{out:#}");
 
     assert_eq!(out["aes"], "hello", "{out:#}");
@@ -54,7 +55,7 @@ async fn a_crypto_key_keeps_its_state_out_of_guest_reach() {
         assert_ne!(out[field], "TypeError", "{field}: {out:#}");
     }
     assert_eq!(out["keyObjectType"], "secret", "{out:#}");
-    assert_eq!(out["keyObjectExport"], 32, "{out:#}");
+    assert_eq!(out["keyObjectExport"], 64, "{out:#}");
     assert_eq!(out["keyObjectEquals"], true, "{out:#}");
     assert_eq!(out["asymmetric"], "private/ec", "{out:#}");
     assert_eq!(out["toCryptoKey"], true, "{out:#}");

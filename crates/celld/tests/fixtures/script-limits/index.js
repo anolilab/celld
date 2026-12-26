@@ -210,6 +210,10 @@ function attempt(call) {
 }
 
 const probes = {
+  atomicsWait: () => {
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    return Atomics.wait(cell, 0, 0, 1000);
+  },
   decoder: (q) => {
     const decoder = new TextDecoder(q.get("label"));
     return [decoder.encoding, decoder.decode(new Uint8Array([97]))];

@@ -460,6 +460,27 @@ pub fn resolve_env_endpoint() -> Option<String> {
         .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()))
 }
 
+/// A range that starts at or past the end of the object. A store that knows it
+/// puts this at the root of its error, so the R2 layer can answer R2's own
+/// `(10039)` and not a path of the node's.
+#[derive(Debug)]
+pub struct RangeNotSatisfiable;
+
+impl std::fmt::Display for RangeNotSatisfiable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the requested range is not satisfiable")
+    }
+}
+
+impl std::error::Error for RangeNotSatisfiable {}
+
+/// Whether `error` is, at its root, a [`RangeNotSatisfiable`].
+pub fn is_range_not_satisfiable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<RangeNotSatisfiable>().is_some())
+}
+
 /// The byte range a `get` asked for. R2 spells a range four ways and so
 /// does `object_store`, so the request reaches the backend as the caller
 /// wrote it rather than widened to a whole-object read.
@@ -473,6 +494,18 @@ pub enum BlobRange {
     Bounded { offset: u64, length: u64 },
     /// The last `length` bytes.
     Suffix(u64),
+}
+
+impl BlobRange {
+    /// Whether no byte of an object of `size` bytes is in the range.
+    fn is_empty_in(self, size: u64) -> bool {
+        match self {
+            BlobRange::Whole => false,
+            BlobRange::From(offset) => offset >= size,
+            BlobRange::Bounded { offset, length } => length == 0 || offset >= size,
+            BlobRange::Suffix(length) => length == 0 || size == 0,
+        }
+    }
 }
 
 /// R2's `onlyIf`, split by who can answer it. The etag halves ride down
@@ -1725,14 +1758,27 @@ impl Bucket {
                 })
             }
             Err(error) => {
+                // Each store words its 416 in its own way, and names the bucket
+                // in it. The size of the object says whether this was one.
+                if !matches!(range, BlobRange::Whole) {
+                    if let Ok(Some(meta)) = self.head_blob(key).await {
+                        if range.is_empty_in(meta.size) {
+                            return Err(anyhow!(RangeNotSatisfiable));
+                        }
+                    }
+                }
                 return Err(anyhow!(error).context(format!(
                     "read {}://{}/{scoped}",
                     self.scheme(),
                     self.name
-                )))
+                )));
             }
         };
         let meta = self.blob_meta(&result.meta, &result.attributes);
+        // Some stores serve an empty range as an empty body.
+        if range.is_empty_in(meta.size) {
+            return Err(anyhow!(RangeNotSatisfiable));
+        }
         // The upload-time half of `onlyIf` is answered here, against the
         // millisecond the object carries. The body is dropped unread.
         if !conditions.time_met(meta.uploaded_ms) {

@@ -960,9 +960,10 @@ fn seed_token_file(project: &Path, env: &[(String, String)]) {
 
 pub fn client() -> reqwest::Client {
     // A request to a cell behind `blockConcurrencyWhile` waits for the hold,
-    // so the timeout only bounds a hung server.
+    // so the timeout only bounds a hung server. A few requests compute for 6 to
+    // 13 s in a debug build, and for longer on a busy machine.
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60))
         .build()
         .expect("build http client")
 }
