@@ -800,7 +800,12 @@
           `data (${raw}).`,
         "DataError");
     }
-    return { name: "HMAC", hash: { name: _hashName(algorithm.hash) }, length };
+    const hash = _hashName(algorithm.hash);
+    // workerd has no SHA-224 for a key, and says so after the length.
+    if (hash === "SHA-224") {
+      throw _notSupported("Unrecognized or unimplemented digest algorithm requested.");
+    }
+    return { name: "HMAC", hash: { name: hash }, length };
   }
   function _requireHash(algorithm) {
     if (algorithm.hash === undefined) {
@@ -868,7 +873,10 @@
     let reported;
     if (hmac) {
       const hash = _hashName(algorithm.hash);
-      checkAlg(_HMAC_JWK_ALG[hash],
+      if (hash === "MD5" && alg !== undefined) {
+        throw _notSupported(`Unrecognized or unimplemented hash algorithm requested${alg}`);
+      }
+      checkAlg(_HMAC_JWK_ALG[hash] ?? (hash === "SHA-224" ? "HS224" : undefined),
         (expected) => 'HMAC "jwk" key import specifies "alg" that is ' +
           `incompatible with the hash name (encountered "${alg}", expected "${expected}").`);
       reported = _hmacKeyAlgorithm(algorithm, bytes);
@@ -912,6 +920,10 @@
     const alg = algorithm.name === "HMAC"
       ? _HMAC_JWK_ALG[algorithm.hash.name]
       : `A${algorithm.length}${_AES_JWK_ALG[algorithm.name]}`;
+    if (alg === undefined) {
+      throw _notSupported(
+        `Unimplemented JWK key export format for key algorithm "${algorithm.hash.name}".`);
+    }
     return {
       kty: "oct",
       key_ops: [...slots.usages],
@@ -1114,7 +1126,7 @@
       if (format === "jwk" && slots?.type === "secret" &&
           slots.material?.bytes !== undefined &&
           slots.material.keyType === undefined &&
-          slots.algorithm.name !== "HKDF" && slots.algorithm.name !== "PBKDF2") {
+          _SECRET_KEY_ALGS.has(slots.algorithm.name)) {
         return _exportJwkSecret(slots);
       }
       if (format === "jwk" && slots?.material?.jwk) {

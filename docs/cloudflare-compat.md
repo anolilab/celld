@@ -206,7 +206,8 @@ unavailable.
 
 ### [Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/)
 
-- HMAC accepts MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512.
+- A Web Crypto HMAC key takes SHA-1, SHA-256, SHA-384, SHA-512 and MD5 (an MD5 key
+  has no `jwk` form). A SHA-224 key is a `NotSupportedError`, as in workerd.
 - ECDSA signs and verifies on P-256, P-384 and P-521 with SHA-256, SHA-384 or
   SHA-512.
 - AES-GCM, AES-CBC and AES-CTR take 128-, 192- and 256-bit keys. AES-GCM takes an

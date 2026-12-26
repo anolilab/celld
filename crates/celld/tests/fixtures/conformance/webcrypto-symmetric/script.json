@@ -7,6 +7,7 @@
     { "name": "block-params", "method": "GET", "path": "/block-params" },
     { "name": "raw-import", "method": "GET", "path": "/raw-import" },
     { "name": "gcm-iv", "method": "GET", "path": "/gcm-iv" },
+    { "name": "gcm-mix", "method": "GET", "path": "/gcm-mix" },
     { "name": "gcm-tag", "method": "GET", "path": "/gcm-tag" }
   ]
 }

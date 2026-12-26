@@ -50,6 +50,16 @@ const routes = {
     out.hmacLength248 = await importRow(jwk({}), { ...HMAC, length: 248 });
     out.hmacLength255 = await importRow(jwk({}), { ...HMAC, length: 255 });
     out.hmacLength0 = await importRow(jwk({}), { ...HMAC, length: 0 });
+    for (const hash of ["MD5", "SHA-224"]) {
+      out[`hmac ${hash}`] = await importRow(jwk({}), { name: "HMAC", hash });
+      out[`hmac ${hash} with alg`] = await importRow(jwk({ alg: "HS256" }), { name: "HMAC", hash });
+      out[`hmac ${hash} raw`] = await attempt(async () =>
+        shape(await crypto.subtle.importKey("raw", ramp(32), { name: "HMAC", hash }, true, ["sign"])));
+      out[`hmac ${hash} export`] = await attempt(async () => {
+        const key = await crypto.subtle.importKey("raw", ramp(32), { name: "HMAC", hash }, true, ["sign"]);
+        return crypto.subtle.exportKey("jwk", key);
+      });
+    }
     out.hmacNoHash = await importRow(jwk({}), { name: "HMAC" });
     out.hmacSha1 = await importRow(jwk({ alg: "HS1" }), { name: "HMAC", hash: "SHA-1" });
     out.hmacSha384 = await importRow(jwk({ alg: "HS384" }), { name: "HMAC", hash: "SHA-384" });
@@ -252,7 +262,7 @@ const routes = {
       out[`ctrCounter${length}`] = await run({ name: "AES-CTR", counter: ramp(length), length: 64 }, ctr);
     }
     for (const length of [undefined, 0, 1, 64, 128, 129, 256, -1, 1.5, "64"]) {
-      out[`ctrLength${String(length)}`] = await run({ name: "AES-CTR", counter: ramp(16), length }, ctr);
+      out[`ctrLength ${typeof length} ${String(length)}`] = await run({ name: "AES-CTR", counter: ramp(16), length }, ctr);
     }
     out.ctrMissingCounter = await run({ name: "AES-CTR", length: 64 }, ctr);
     out.ctrCounterNotBytes = await run({ name: "AES-CTR", counter: "x", length: 64 }, ctr);
@@ -330,11 +340,35 @@ const routes = {
     return out;
   },
 
+  // Every key size with an IV, a tag and additional data that are not the usual.
+  async "/gcm-mix"() {
+    const out = {};
+    for (const keyLength of [16, 24, 32]) {
+      const key = await crypto.subtle.importKey("raw", ramp(keyLength), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+      for (const ivLength of [1, 8, 12, 16, 61]) {
+        for (const tagLength of [32, 64, 96, 128]) {
+          out[`key${keyLength} iv${ivLength} tag${tagLength}`] = await attempt(async () => {
+            const params = { name: "AES-GCM", iv: ramp(ivLength), tagLength, additionalData: ramp(7) };
+            const sealed = new Uint8Array(await crypto.subtle.encrypt(params, key, ramp(70)));
+            const opened = hex(await crypto.subtle.decrypt(params, key, sealed)) === hex(ramp(70));
+            const flipped = sealed.slice();
+            flipped[flipped.length - 1] ^= 1;
+            const refused = await attempt(() => crypto.subtle.decrypt(params, key, flipped));
+            const wrongData = await attempt(() =>
+              crypto.subtle.decrypt({ ...params, additionalData: ramp(8) }, key, sealed));
+            return { sealed: hex(sealed), opened, flipped: refused.name, wrongData: wrongData.name };
+          });
+        }
+      }
+    }
+    return out;
+  },
+
   async "/gcm-tag"() {
     const out = {};
     const key = await crypto.subtle.importKey("raw", ramp(32), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
     for (const tagLength of [0, 8, 31, 32, 33, 64, 95, 96, 104, 112, 120, 127, 128, 129, 256, "128", null, undefined, 1.5]) {
-      out[`tag${String(tagLength)}`] = await attempt(async () => {
+      out[`tag ${typeof tagLength} ${String(tagLength)}`] = await attempt(async () => {
         const params = { name: "AES-GCM", iv: ramp(12), tagLength };
         const sealed = await crypto.subtle.encrypt(params, key, ramp(21));
         const opened = await crypto.subtle.decrypt(params, key, sealed);

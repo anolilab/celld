@@ -2107,7 +2107,7 @@ where
 
     if encrypting {
         let mut out = data.to_vec();
-        ctr32_apply(&cipher, &j0, &mut out)?;
+        ctr32_apply(&cipher, &j0, &mut out);
         let tag = tag_for(&out);
         out.extend_from_slice(&tag[..tag_size]);
         Some(out)
@@ -2120,7 +2120,7 @@ where
             return None;
         }
         let mut out = body.to_vec();
-        ctr32_apply(&cipher, &j0, &mut out)?;
+        ctr32_apply(&cipher, &j0, &mut out);
         Some(out)
     }
 }
@@ -2192,7 +2192,7 @@ where
     j0[..12].copy_from_slice(iv);
     j0[15] = 1;
     let mut plaintext = body.to_vec();
-    ctr32_apply(&cipher, &j0, &mut plaintext)?;
+    ctr32_apply(&cipher, &j0, &mut plaintext);
     let gcm = aes_gcm::AesGcm::<C, U12, U16>::new_from_slice(key).ok()?;
     let mut check = plaintext.clone();
     let tag = gcm
@@ -2205,10 +2205,10 @@ where
 }
 
 /// XORs `buffer` with the GCM counter-mode keystream, which starts one block
-/// past J0. The counter is the low 32 bits, big-endian; a wrap is refused
-/// rather than silently reusing a keystream (SP 800-38D caps a message far
-/// below that anyway).
-fn ctr32_apply<C>(cipher: &C, j0: &ghash::Block, buffer: &mut [u8]) -> Option<()>
+/// past J0. The counter is the low 32 bits, big-endian, and wraps around
+/// (`inc32` of SP 800-38D): the low word of a J0 that GHASH made is any value, so
+/// a message can cross the wrap.
+fn ctr32_apply<C>(cipher: &C, j0: &ghash::Block, buffer: &mut [u8])
 where
     C: aes::cipher::BlockCipherEncrypt
         + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
@@ -2217,14 +2217,13 @@ where
     let mut block = ghash::Block::default();
     for chunk in buffer.chunks_mut(16) {
         let low = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
-        counter[12..].copy_from_slice(&low.checked_add(1)?.to_be_bytes());
+        counter[12..].copy_from_slice(&low.wrapping_add(1).to_be_bytes());
         block.copy_from_slice(&counter);
         cipher.encrypt_block(&mut block);
         for (byte, mask) in chunk.iter_mut().zip(block.iter()) {
             *byte ^= *mask;
         }
     }
-    Some(())
 }
 
 /// The AES modes the ops accept. The set is closed here, so a mode name is
@@ -2342,14 +2341,20 @@ where
         (1u128 << counter_bits) - 1
     };
     let mut out = data.to_vec();
-    let mut stream = aes::Block::default();
-    for chunk in out.chunks_mut(16) {
-        stream.copy_from_slice(&block.to_be_bytes());
-        cipher.encrypt_block(&mut stream);
-        for (byte, key_byte) in chunk.iter_mut().zip(stream.iter()) {
-            *byte ^= key_byte;
+    // Keystream blocks are made a batch at a time, so the cipher can work on
+    // several at once, as the crate's own counter mode does.
+    const BATCH: usize = 32;
+    let mut stream = [aes::Block::default(); BATCH];
+    for chunk in out.chunks_mut(16 * BATCH) {
+        let blocks = chunk.len().div_ceil(16);
+        for slot in &mut stream[..blocks] {
+            slot.copy_from_slice(&block.to_be_bytes());
+            block = (block & !mask) | (block.wrapping_add(1) & mask);
         }
-        block = (block & !mask) | (block.wrapping_add(1) & mask);
+        cipher.encrypt_blocks(&mut stream[..blocks]);
+        for (index, byte) in chunk.iter_mut().enumerate() {
+            *byte ^= stream[index / 16][index % 16];
+        }
     }
     out
 }
@@ -2803,5 +2808,87 @@ mod kdf_limit_tests {
         assert!(hkdf_kdf::<sha2::Sha512>(b"ikm", b"salt", b"info", 255 * 64).is_some());
         assert!(hkdf_kdf::<sha2::Sha512>(b"ikm", b"salt", b"info", 255 * 64 + 1).is_none());
         assert!(hkdf_kdf::<sha2::Sha256>(b"ikm", b"salt", b"info", usize::MAX / 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod aes_gcm_tests {
+    use super::{aes_ctr, ctr32_apply, webcrypto_aes_gcm};
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The test case of the GCM specification with a 64-bit IV: no IV but 96
+    /// bits goes through the arm that hashes it.
+    #[test]
+    fn a_64_bit_iv_gives_the_published_ciphertext_and_tag() {
+        let key = unhex("feffe9928665731c6d6a8f9467308308");
+        let iv = unhex("cafebabefacedbad");
+        let aad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let plain = unhex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
+        let expected = unhex(
+            "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c7423\
+             73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598\
+             3612d2e79e3b0785561be14aaca2fccb",
+        );
+        let sealed = webcrypto_aes_gcm(&key, &iv, &aad, &plain, 16, true).unwrap();
+        assert_eq!(sealed, expected);
+        assert_eq!(
+            webcrypto_aes_gcm(&key, &iv, &aad, &sealed, 16, false).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn every_key_iv_and_tag_size_opens_what_it_sealed_and_refuses_a_changed_tag() {
+        for key_len in [16, 24, 32] {
+            let key = vec![7u8; key_len];
+            for iv_len in [1, 8, 12, 13, 16, 60] {
+                let iv = vec![9u8; iv_len];
+                for tag in [4, 8, 12, 13, 14, 15, 16] {
+                    let plain = b"a message of some length that crosses blocks".to_vec();
+                    let mut sealed =
+                        webcrypto_aes_gcm(&key, &iv, b"aad", &plain, tag, true).unwrap();
+                    assert_eq!(sealed.len(), plain.len() + tag);
+                    assert_eq!(
+                        webcrypto_aes_gcm(&key, &iv, b"aad", &sealed, tag, false).unwrap(),
+                        plain,
+                        "key {key_len} iv {iv_len} tag {tag}"
+                    );
+                    *sealed.last_mut().unwrap() ^= 1;
+                    assert!(
+                        webcrypto_aes_gcm(&key, &iv, b"aad", &sealed, tag, false).is_none(),
+                        "key {key_len} iv {iv_len} tag {tag}: a changed tag opened"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The low word of J0 is any value when GHASH made it, so a message can cross
+    /// the wrap of `inc32`; the keystream there is the counter's, wrapped.
+    #[test]
+    fn the_gcm_counter_wraps_at_32_bits() {
+        use aes::cipher::KeyInit;
+        let key = [3u8; 16];
+        let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+        let mut j0 = ghash::Block::default();
+        j0[..12].copy_from_slice(&[0xAB; 12]);
+        j0[12..].copy_from_slice(&0xFFFF_FFFEu32.to_be_bytes());
+        let mut buffer = vec![0u8; 16 * 5];
+        ctr32_apply(&cipher, &j0, &mut buffer);
+        // Counters 0xFFFFFFFF, 0, 1, 2, 3 under the same 96 high bits.
+        let mut start = j0;
+        start[12..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        assert_eq!(
+            buffer,
+            aes_ctr::<aes::Aes128>(&key, &start, 32, &[0u8; 16 * 5])
+        );
     }
 }
