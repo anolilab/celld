@@ -174,3 +174,111 @@ fn a_damaged_commit_is_not_taken_for_a_clean_database() {
 
     assert!(db.has_uncaptured_changes().unwrap());
 }
+
+/// The frames of one transaction that spilled into the log: any of them
+/// damaged, the last of them the commit, fails the capture.
+#[test]
+fn a_damaged_frame_of_a_transaction_that_spilled_fails_the_capture() {
+    for damaged in [0, 5, u64::MAX] {
+        let (_dir, mut db, app) = open();
+        app.pragma_update(None, "cache_size", 10).unwrap();
+        put(&app, 1);
+        db.sync().unwrap();
+        let first = log_frames(&db);
+        app.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for row in 100..140 {
+            put(&app, row);
+        }
+        app.execute_batch("COMMIT").unwrap();
+        let frames = log_frames(&db) - first;
+        assert!(frames > 10, "it did not spill: {frames} frames");
+        zero_frame(&db, first + damaged.min(frames - 1));
+
+        let result = db.sync();
+
+        assert!(is_break(&result), "frame {damaged}: {result:?}");
+    }
+}
+
+/// A group of writes that one capture covers: the damage of one write in the
+/// middle of the group is as much a break as that of the last.
+#[test]
+fn a_damaged_write_in_the_middle_of_a_group_fails_the_capture() {
+    let (_dir, mut db, app) = open();
+    put(&app, 1);
+    db.sync().unwrap();
+    let first = log_frames(&db);
+    for row in 2..6 {
+        put(&app, row);
+    }
+    zero_frame(&db, first + 1);
+
+    let result = db.sync();
+
+    assert!(is_break(&result), "{result:?}");
+}
+
+/// A checkpoint that runs between the commit and the capture copies the frames
+/// into the database file, but the capture is of the log: the damaged frame
+/// still ends in a break, here or at the capture after it.
+#[test]
+fn a_checkpoint_between_the_commit_and_the_capture_does_not_hide_the_damage() {
+    let (_dir, mut db, app) = open();
+    put(&app, 1);
+    db.sync().unwrap();
+    put(&app, 2);
+    app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    zero_frame(&db, log_frames(&db) - 1);
+
+    let result = db.sync();
+
+    assert!(is_break(&result), "{result:?}");
+}
+
+/// The same checkpoint with a healthy log is no break, and is captured: the
+/// frames that were copied are still in the log until it restarts.
+#[test]
+fn a_checkpoint_between_the_commit_and_the_capture_of_a_healthy_log_is_no_break() {
+    let (_dir, mut db, app) = open();
+    put(&app, 1);
+    db.sync().unwrap();
+    put(&app, 2);
+    app.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    put(&app, 3);
+
+    let result = db.sync();
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!db.has_uncaptured_changes().unwrap());
+}
+
+/// A log that restarts has new salts and starts from frame 1 again, so its
+/// index of the last commit is a small number against a captured offset that is
+/// far past it. The salts say it is another log: no false break, and the
+/// frames of the new log are owed all the same.
+#[test]
+fn a_log_that_restarted_is_compared_by_its_salts_not_by_its_length() {
+    let (_dir, mut db, app) = open();
+    for row in 1..20 {
+        put(&app, row);
+    }
+    db.sync().unwrap();
+    let (before, salt) = internal::published_log(&db).expect("the wal-index");
+    db.checkpoint(celld_ltx::db::CheckpointMode::Truncate).ok();
+    db.sync().unwrap();
+    put(&app, 100);
+    let (after, new_salt) = internal::published_log(&db).expect("the wal-index");
+    assert!(
+        after < before,
+        "the log did not restart: {after} >= {before}"
+    );
+    assert_ne!(new_salt, salt, "the salts of a restarted log are new");
+
+    let healthy = db.sync();
+    assert!(healthy.is_ok(), "a restarted log was refused: {healthy:?}");
+
+    put(&app, 101);
+    zero_frame(&db, log_frames(&db) - 1);
+    let damaged = db.sync();
+    assert!(is_break(&damaged), "{damaged:?}");
+}
