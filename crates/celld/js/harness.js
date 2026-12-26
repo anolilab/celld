@@ -504,7 +504,17 @@ Object.defineProperty(Response.prototype, "bodyUsed", __bodyUsedAccessor);
 // every Request construction, which is the HTTP hot path.
 const __HTTP_METHODS = new Set(
   ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
-const __FETCH_REDIRECT_MODES = new Set(["follow", "manual", "error"]);
+// `redirect: "error"` needs the fetch_redirect_error compat flag; without it
+// workerd names the flag, and with it lists the three modes.
+function __checkRedirectMode(mode) {
+  const modes = __cell.compat.fetchRedirectError
+    ? ["follow", "manual", "error"] : ["follow", "manual"];
+  if (modes.includes(mode)) return;
+  throw new TypeError(__cell.compat.fetchRedirectError
+    ? 'Invalid redirect value, must be one of "follow", "manual", or "error".'
+    : 'Invalid redirect value. Use "follow" or "manual". To use "error", ' +
+      "enable the fetch_redirect_error compatibility flag.");
+}
 // The cache option needs the cache_option_enabled compat flag. celld has
 // no outbound HTTP cache, so only "no-store" is accepted, as a no-op.
 function __checkCacheOption(cache) {
@@ -605,9 +615,7 @@ globalThis.Request = class Request {
     this.redirect = String(init.redirect === undefined
       ? (prior ? prior.redirect : "follow")
       : init.redirect);
-    if (!__FETCH_REDIRECT_MODES.has(this.redirect)) {
-      throw new TypeError(`Invalid redirect mode: ${this.redirect}`);
-    }
+    __checkRedirectMode(this.redirect);
     const encodeResponseBody = init.encodeResponseBody === undefined
       ? (prior?.encodeResponseBody ?? "automatic")
       : String(init.encodeResponseBody);
@@ -692,6 +700,9 @@ const __makeRequest = __celld.__makeRequest = (
   // the forwarded-authority trust flag does not establish geolocation trust.
   method, body, __headersJson: headersJson, signal, cf: {},
   __celldIncomingSignal: incomingSignal,
+  // A redirect that a target answers to a request passed on is the client's to
+  // follow, as in workerd: the object's or the service's 302 reaches it.
+  redirect: "manual",
 });
 const __fmt = (a) => a.map((x) => {
   if (typeof x === "string") return x;
@@ -928,11 +939,6 @@ const __streamingUpload = (req) => {
     cancelUpload, upload,
   };
 };
-// The redirect statuses that send the body again: a 303 never does, and a 301
-// or 302 only drops it for a POST.
-const __redirectResendsBody = (status, method) =>
-  status === 307 || status === 308 ||
-  ((status === 301 || status === 302) && method !== "POST");
 const __ONE_TIME_BODY_MESSAGE =
   "A request with a one-time-use body (it was initialized from a stream, not " +
   "a buffer) encountered a redirect requiring the body to be retransmitted. " +
@@ -988,7 +994,114 @@ const __containerHost = (req) => {
   return entry !== undefined && new URL(req.url).host === entry.address
     ? entry.authority : undefined;
 };
-globalThis.fetch = async (input, init) => {
+// Must match the host's `FETCH_TYPED_ERROR_MARKER` exactly.
+const __TYPED_ERROR_MARKER = "CELLD_FETCH_TYPED_ERROR:";
+const __REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+// Workerd follows up to 20 redirects, and its over-limit TypeError names the
+// requests already sent.
+const __MAX_REDIRECTS = 20;
+const __INVALID_LOCATION_MESSAGE =
+  "Invalid Location header; unable to follow redirect.";
+const __REDIRECT_ERROR_MESSAGE =
+  'Received a redirect response with redirect mode set to "error".';
+// What a redirect sends again: the request as it was made. `copy` takes the
+// bytes of the body, for a request that a target in this isolate may change
+// before it answers. A stream has no copy to send again, and says so as `null`.
+const __redirectState = (req, copy) => ({
+  method: req.method,
+  headers: req.headers.__celldHeaderList,
+  body: req.body === null ? undefined
+    : req._bodyBytes === null ? null
+      : copy ? req._bodyBytes.slice() : req._bodyBytes,
+  signal: req._signalForSubrequests,
+  cf: req.cf,
+  encodeResponseBody: req.encodeResponseBody,
+});
+// The one follower of redirects, for a request that went to the network and
+// for one that went to a service, an object or a loaded Worker: `dispatch` sends
+// each hop, and answers it without following it. `replay` is the request's
+// state, or a function that makes it when a redirect needs it, so a fetch that
+// is not redirected never copies its body. `chainDeadline` is the deadline
+// that the host set on the first hop, which every hop of the chain shares.
+const __followRedirects = async (
+  response, req, replay, dispatch, chainDeadline,
+) => {
+  if (!__REDIRECT_STATUSES.has(response.status) || req.redirect === "manual")
+    return response;
+  const discard = async (current) => {
+    // Nobody can consume a redirect response that is not returned. Cancelling
+    // it releases a body stream instead of waiting for its idle deadline.
+    if (current.body !== null) {
+      try { await current.body.cancel(); } catch { /* the redirect still wins */ }
+    }
+  };
+  if (req.redirect === "error") {
+    await discard(response);
+    throw new TypeError(__REDIRECT_ERROR_MESSAGE);
+  }
+  if (response.headers.get("location") === null) return response;
+  const state = typeof replay === "function" ? replay() : replay;
+  let { method, body } = state;
+  const headers = new Headers(state.headers);
+  let current = response;
+  let url = req.url;
+  const visited = [url];
+  for (;;) {
+    const nextLocation = current.headers.get("location");
+    if (nextLocation === null) return current;
+    let nextUrl;
+    try {
+      const parsed = new URL(nextLocation, url);
+      if (parsed.host === "" && parsed.protocol !== "file:")
+        throw new Error("redirect Location has no host");
+      nextUrl = parsed.href;
+    } catch {
+      await discard(current);
+      throw new TypeError(__INVALID_LOCATION_MESSAGE);
+    }
+    await discard(current);
+    if (visited.length > __MAX_REDIRECTS)
+      throw new TypeError("Too many redirects." + visited.join(", "));
+    // A body that can be read once is not sent again: only a 303, which drops
+    // it, can be followed.
+    if (body === null && current.status !== 303)
+      throw new TypeError(__ONE_TIME_BODY_MESSAGE);
+    if ((current.status === 301 || current.status === 302) && method === "POST" ||
+        current.status === 303 && method !== "GET" && method !== "HEAD") {
+      method = "GET";
+      body = undefined;
+    }
+    // Workerd strips only Authorization when a redirect changes origin; the
+    // other headers of the request travel to the Location unchanged.
+    if (new URL(url).origin !== new URL(nextUrl).origin)
+      headers.delete("authorization");
+    const init = { method, headers, redirect: "manual" };
+    if (body !== undefined) init.body = body;
+    if (state.signal !== null) init.signal = state.signal;
+    if (state.cf !== undefined) init.cf = state.cf;
+    if (state.encodeResponseBody !== undefined)
+      init.encodeResponseBody = state.encodeResponseBody;
+    visited.push(nextUrl);
+    current = await dispatch(nextUrl, init, chainDeadline);
+    current.redirected = true;
+    url = nextUrl;
+    if (!__REDIRECT_STATUSES.has(current.status)) return current;
+  }
+};
+// The `fetch` of a Fetcher (a service binding, an object's stub, a loaded Worker
+// or a facet): a redirect it answers is followed by sending the hop to the same
+// target, whatever host its `Location` names, as workerd does. `send` makes one
+// request and answers it without following it. The state the hops are made
+// from is taken before the first goes out: a target in this isolate can use up
+// or change the request before it answers.
+const __fetcherFetch = async (input, init, send) => {
+  const req = new Request(input, init);
+  const replay = req.redirect === "follow" ? __redirectState(req, true) : null;
+  return __followRedirects(
+    await send(req), req, replay,
+    (url, hop) => send(new Request(url, hop)), undefined);
+};
+const __fetchImpl = async (input, init, chainDeadline) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
     // The Request constructor is skipped here, so check the option itself.
@@ -1001,6 +1114,15 @@ globalThis.fetch = async (input, init) => {
   if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
     return await __fetchWebSocketUpgrade(req);
   }
+  // The credentials of a URL are not sent, neither as `Authorization` nor in
+  // the address, as in workerd.
+  let sendUrl = req.url;
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(sendUrl)) {
+    const bare = new URL(sendUrl);
+    bare.username = "";
+    bare.password = "";
+    sendUrl = bare.href;
+  }
   // The caller's signal, never the incoming request's own.
   const signal = req._signalForSubrequests;
   if (signal?.aborted) throw signal.reason;
@@ -1008,7 +1130,7 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId, expectedLength, oneTime, cancelUpload, upload } =
+  const { body, streamId, expectedLength, cancelUpload, upload } =
     await __subrequestBody(req, ["GET", "HEAD"].includes(req.method), true);
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
@@ -1017,12 +1139,15 @@ globalThis.fetch = async (input, init) => {
   // which appends, so repeats survive.
   let raw;
   try {
+    // The host sends one hop and answers a redirect without following it:
+    // `__followRedirects` follows it, with the same checks for every path.
     const dispatch = __op_fetch(
-      req.method, req.url, body,
-      JSON.stringify(req.headers.__celldHeaderList), req.redirect,
+      req.method, sendUrl, body,
+      JSON.stringify(req.headers.__celldHeaderList),
       streamId, signal != null, req.encodeResponseBody === "manual",
       expectedLength,
       __containerHost(req),
+      chainDeadline,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -1047,15 +1172,17 @@ globalThis.fetch = async (input, init) => {
     // The body failed while it was sent: the fetch fails with what failed it,
     // not with the transport's account of a connection that was cut.
     if (upload?.failure !== undefined) throw upload.failure;
-    // The Fetch API represents a redirect refusal as a network error, which
-    // rejects with TypeError. Keep the host message for diagnostics.
-    if (req.redirect === "error") {
-      throw new TypeError(error?.message ?? String(error));
-    }
+    const refusal = String(error?.message ?? error);
     // An address the egress policy refuses (CELLD_EGRESS=public) is a
     // network error too.
-    if (String(error?.message).includes("egress refused:")) {
-      throw new TypeError(error.message);
+    if (refusal.includes("egress refused:")) throw new TypeError(refusal);
+    // A response head that is not HTTP, or a connection that could not be made
+    // (its name did not resolve, its TLS handshake failed): a TypeError with
+    // the compatibility flag, an Error without it.
+    if (refusal.startsWith(__TYPED_ERROR_MARKER)) {
+      const message = refusal.slice(__TYPED_ERROR_MARKER.length);
+      throw __cell.compat.fetchInvalidResponseTypeError
+        ? new TypeError(message) : new Error(message);
     }
     throw error;
   }
@@ -1076,17 +1203,23 @@ globalThis.fetch = async (input, init) => {
     { status: r.status, headers: r.headers },
   );
   response.url = req.url;
-  // The HTTP client sends a stream only once, so it hands back a redirect
-  // that needs the body again unfollowed. Following it would send an empty
-  // body in place of the one the Worker supplied: fetch treats it as an error.
-  if (oneTime === true && req.redirect === "follow" &&
-      __redirectResendsBody(r.status, req.method) &&
-      response.headers.has("location")) {
-    try { await response.body?.cancel(); } catch { /* the redirect still wins */ }
-    throw new TypeError(__ONE_TIME_BODY_MESSAGE);
-  }
-  return response;
+  const hostDeadline =
+    typeof r.fetchDeadlineMs === "number" ? r.fetchDeadlineMs : chainDeadline;
+  return await __followRedirects(
+    response, req, () => __redirectState(req, false),
+    (url, hopInit, deadline) => {
+      // A hop that stays at the container's address keeps the host the Worker
+      // gave; `__containerHost` sends it to no other address.
+      const containerHost = __weakGet(__containerHosts, req);
+      if (containerHost === undefined) return __fetchImpl(url, hopInit, deadline);
+      const next = new Request(url, hopInit);
+      __weakSet(__containerHosts, next, containerHost);
+      return __fetchImpl(next, undefined, deadline);
+    },
+    hostDeadline,
+  );
 };
+globalThis.fetch = async (input, init) => __fetchImpl(input, init);
 const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   async (req) => {
   const scope = __currentActorScope();
@@ -3158,9 +3291,8 @@ class DurableObjectFacets {
     // Arrow closures retain the manager because `target.fetch`'s method
     // receiver is the target object, not the DurableObjectFacets instance.
     const manager = this;
-    target.fetch = async function(input, init) {
-      return invoke(async ([loader, className, id, propsSc]) => {
-        const req = new Request(input, init);
+    target.fetch = function(input, init) {
+      return __fetcherFetch(input, init, (req) => invoke(async ([loader, className, id, propsSc]) => {
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const { body, streamId } = await __subrequestBody(req);
         const response = JSON.parse(await __facet_fetch(
@@ -3178,7 +3310,7 @@ class DurableObjectFacets {
           headers: response.headers,
           __wsTarget: response.wsTarget,
         }), req.url);
-      });
+      }));
     };
     record.stub = new Proxy(target, {
       get(base, prop) {
@@ -4745,69 +4877,6 @@ const __wrapServiceResponse = (res, url) => {
   }
   return wrapped;
 };
-const __SERVICE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const __REQUEST_BODY_HEADERS = [
-  "content-encoding", "content-language", "content-length",
-  "content-location", "content-type", "transfer-encoding",
-];
-const __CROSS_ORIGIN_SENSITIVE_HEADERS = [
-  "authorization", "cookie", "proxy-authorization",
-];
-// A service target only produces the first response. Fetch redirect handling
-// belongs to the caller, because the Location leaves through the caller's
-// ambient outbound policy rather than gaining the target service's authority.
-// Capture the replayable request state before dispatch: a same-isolate target
-// receives the Request itself and can consume or mutate it before it redirects.
-const __serviceRedirectState = (req) => ({
-  method: req.method,
-  headers: req.headers.__celldHeaderList,
-  body: req.body === null ? undefined
-    : req._bodyBytes === null ? null : req._bodyBytes.slice(),
-  signal: req._signalForSubrequests,
-});
-const __finishServiceFetch = async (res, req, replay) => {
-  const response = __wrapServiceResponse(res, req.url);
-  if (!__SERVICE_REDIRECT_STATUSES.has(response.status)) return response;
-  const location = response.headers.get("location");
-  if (location === null) return response;
-  if (req.redirect === "manual") return response;
-
-  // Nobody can consume the redirect response after this branch. Cancelling it
-  // releases a cross-isolate body stream instead of waiting for its idle TTL.
-  if (response.body !== null) {
-    try { await response.body.cancel(); } catch { /* the redirect still wins */ }
-  }
-  if (req.redirect === "error")
-    throw new TypeError("A redirect was returned for a request with redirect mode error.");
-
-  const url = new URL(location, req.url).href;
-  let method = replay.method;
-  let body = replay.body;
-  const headers = new Headers(replay.headers);
-  if ((response.status === 301 || response.status === 302) && method === "POST" ||
-      response.status === 303 && method !== "GET" && method !== "HEAD") {
-    method = "GET";
-    body = undefined;
-    for (const name of __REQUEST_BODY_HEADERS) headers.delete(name);
-  } else if (body === null) {
-    // A transferred or live JavaScript stream has no replay copy. Fetch treats
-    // the redirect as a network error instead of sending an empty replacement.
-    throw new TypeError("Cannot follow a redirect with a non-replayable request body.");
-  }
-  // The ambient fetch starts a new native request, so its HTTP client cannot
-  // know that these credentials came from another origin and remove them. Do
-  // that at the service-to-network boundary before they can leak to Location.
-  if (new URL(req.url).origin !== new URL(url).origin) {
-    for (const name of __CROSS_ORIGIN_SENSITIVE_HEADERS) headers.delete(name);
-  }
-  const init = { method, headers, redirect: "follow" };
-  if (body !== undefined) init.body = body;
-  if (replay.signal !== null) init.signal = replay.signal;
-  const followed = await globalThis.fetch(url, init);
-  followed.redirected = true;
-  if (followed.url === "") followed.url = url;
-  return followed;
-};
 // `[[services]]` binding: a Fetcher pointed at another Worker in this
 // process. No identity to resolve, so it goes straight to __svc_call.
 // Worker Loader (Code Mode): spawn a fresh isolate from supplied code and
@@ -4861,9 +4930,9 @@ __celld.__makeLoader = () => {
   };
   const makeEntrypoint = (loadPromise, entrypoint, propsSc, limitsJson) => {
     const target = {
-      async fetch(input, init) {
+      fetch(input, init) {
+        return __fetcherFetch(input, init, async (req) => {
         const { id, tails } = await loadPromise;
-        const req = new Request(input, init);
         // The caller's signal, never the incoming request's own, as for a
         // service binding.
         const signal = req._signalForSubrequests;
@@ -4908,6 +4977,7 @@ __celld.__makeLoader = () => {
             status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
           }),
           req.url);
+        });
       },
     };
     // Both the default and named entrypoints expose RPC: property access is a
@@ -5174,8 +5244,8 @@ __celld.__makeHyperdrive = (info) => Object.freeze(new Hyperdrive(info));
 const __makeServiceBinding = __celld.__makeServiceBinding =
   (script, entrypoint = null, propsSc = undefined) => {
   const target = {
-  async fetch(input, init) {
-    const req = new Request(input, init);
+  fetch(input, init) {
+    return __fetcherFetch(input, init, async (req) => {
     const signal = req._signalForSubrequests;
     if (signal?.aborted) throw signal.reason;
     // A stream body advertises its length the way the HTTP layer
@@ -5188,7 +5258,6 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
         req.headers.set("transfer-encoding", "chunked");
       else req.headers.set("content-length", String(length));
     }
-    const redirectState = __serviceRedirectState(req);
     // Fast path: the target is this same script, so its handler lives in
     // this isolate. Skip the op + pool-thread hop and call it directly,
     // inside its own event so the target's waitUntil does not attach to
@@ -5214,7 +5283,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
         : await dispatch;
       __attachResponseRequestCancellation(
         response, requestController, true);
-      return __finishServiceFetch(response, req, redirectState);
+      return __wrapServiceResponse(response, req.url);
     }
     if (script === __cell.script && entrypoint === null &&
         typeof __cell.selfFetch === "function") {
@@ -5224,10 +5293,10 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       __cell.svcDepth = (__cell.svcDepth || 0) + 1;
       const ctx = __beginEvent();
       try {
-        return __finishServiceFetch(
+        return __wrapServiceResponse(
           await __ctxRun(undefined,
             () => __cell.selfFetch(req, __cell.env, ctx)),
-          req, redirectState);
+          req.url);
       } finally {
         __cell.svcDepth--;
         __endEvent();
@@ -5254,11 +5323,12 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       : r.body !== undefined
         ? r.body
         : Uint8Array.from(r.bodyBytes || []);
-    return __finishServiceFetch(
+    return __wrapServiceResponse(
       new Response(responseBody, {
         status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
       }),
-      req, redirectState);
+      req.url);
+    });
   },
   // Workerd's test-visible Fetcher.scheduled(): invoke the target's
   // scheduled handler and report the outcome.
@@ -7074,8 +7144,7 @@ class DurableObjectNamespace {
         throw new Error(brokenReason);
       }
     };
-    const doFetch = async (input, init) => {
-        const req = new Request(input, init);
+    const doFetch = (input, init) => __fetcherFetch(input, init, async (req) => {
         const signal = req._signalForSubrequests;
         if (signal?.aborted) throw signal.reason;
         // A body already backed by a host stream forwards to the cell as its
@@ -7143,7 +7212,7 @@ class DurableObjectNamespace {
             ? new WebSocket(undefined, [], r.wsTarget)
             : undefined,
         });
-    };
+    });
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;
       if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);

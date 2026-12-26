@@ -752,30 +752,6 @@ pub fn worker_egress_builder(filter: Option<&Arc<Filter>>) -> reqwest::ClientBui
     crate::tls_roots::apply(guard(reqwest::Client::builder(), filter))
 }
 
-/// A redirect policy that checks each hop's destination, then applies `next`.
-pub fn redirect_policy(
-    filter: Arc<Filter>,
-    next: impl Fn(reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action + Send + Sync + 'static,
-) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt| {
-        if let Err(refusal) = filter.check_url(attempt.url()) {
-            return attempt.error(refusal);
-        }
-        next(attempt)
-    })
-}
-
-/// The redirect limit reqwest applies by default.
-pub fn default_redirect_limit(
-    attempt: reqwest::redirect::Attempt<'_>,
-) -> reqwest::redirect::Action {
-    if attempt.previous().len() >= 10 {
-        attempt.error("too many redirects")
-    } else {
-        attempt.follow()
-    }
-}
-
 /// `CELLD_EGRESS` and `CELLD_EGRESS_ALLOW`, validated. `None` is the open
 /// policy, which only `CELLD_EGRESS=open` selects; unset means `public`.
 pub fn from_env() -> anyhow::Result<Option<Filter>> {
@@ -1487,9 +1463,10 @@ mod tests {
         }
     }
 
+    /// Every hop of a redirect is a request of its own, so a hop to a listener
+    /// port of the node is refused for a name with another rule too.
     #[tokio::test]
     async fn a_redirect_to_a_listener_port_is_refused_for_a_name_with_another_rule_too() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener_port = listener.local_addr().unwrap().port();
         LISTENER.store(listener_port, std::sync::atomic::Ordering::SeqCst);
@@ -1500,42 +1477,25 @@ mod tests {
                 seen.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = public.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = public.accept().await {
-                tokio::spawn(async move {
-                    let mut buffer = [0_u8; 1024];
-                    let _ = stream.read(&mut buffer).await;
-                    let reply = format!(
-                        "HTTP/1.1 302 Found\r\nlocation: http://localhost:{listener_port}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
         // `localhost` is allowed on the listener port and on another one.
         let filter = Arc::new(
             Filter::public()
                 .with_node_endpoints(loopback_listener)
-                .with_exceptions(&format!(
-                    "127.0.0.1:{port} localhost:{listener_port} localhost:5432"
-                ))
+                .with_exceptions(&format!("localhost:{listener_port} localhost:5432"))
                 .unwrap(),
         );
         let client = guard(reqwest::Client::builder(), Some(&filter))
-            .redirect(redirect_policy(filter.clone(), default_redirect_limit))
             .build()
             .unwrap();
         let error = client
-            .get(format!("http://127.0.0.1:{port}/"))
+            .get(format!("http://localhost:{listener_port}/"))
             .send()
             .await
             .unwrap_err();
         assert!(format!("{error:?}").contains("egress refused"), "{error:?}");
         assert!(
             !hit.load(std::sync::atomic::Ordering::SeqCst),
-            "the redirect must not reach the listener"
+            "the hop must not reach the listener"
         );
     }
 
@@ -2102,54 +2062,6 @@ mod tests {
             !hit.load(std::sync::atomic::Ordering::SeqCst),
             "the connection must not reach the loopback listener"
         );
-    }
-
-    #[tokio::test]
-    async fn a_redirect_into_a_private_address_is_refused() {
-        // A server on loopback stands in for the public host; its client
-        // exception covers it, but not the address it redirects to.
-        let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = public.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = public.accept().await {
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buffer = [0_u8; 1024];
-                    let _ = stream.read(&mut buffer).await;
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                        )
-                        .await;
-                });
-            }
-        });
-        let filter = Arc::new(
-            Filter::public()
-                .with_exceptions(&format!("127.0.0.1:{port}"))
-                .unwrap(),
-        );
-        let client = guard(reqwest::Client::builder(), Some(&filter))
-            .redirect(redirect_policy(filter.clone(), default_redirect_limit))
-            .build()
-            .unwrap();
-        let url = format!("http://127.0.0.1:{port}/");
-        assert!(filter.check_url(&url::Url::parse(&url).unwrap()).is_ok());
-        let error = client.get(&url).send().await.unwrap_err();
-        let mut source: &(dyn std::error::Error + 'static) = &error;
-        let mut found = None;
-        loop {
-            if let Some(refused) = source.downcast_ref::<Refused>() {
-                found = Some(refused.to_string());
-                break;
-            }
-            match source.source() {
-                Some(next) => source = next,
-                None => break,
-            }
-        }
-        let message = found.expect("the redirect refusal is in the error chain");
-        assert!(message.contains("metadata"), "{message}");
     }
 
     /// A name that answers with a public address the first time and a private

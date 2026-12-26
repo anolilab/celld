@@ -1,0 +1,133 @@
+{
+  "description": "A redirect is followed up to 20 times, with the method and headers workerd gives it, a body that can be read once is not sent again, `redirect: \"error\"` refuses a redirect, and a fetch to a closed port is a lost connection.",
+  "requests": [
+    {
+      "name": "followed",
+      "method": "GET",
+      "path": "/followed"
+    },
+    {
+      "name": "manual",
+      "method": "GET",
+      "path": "/manual"
+    },
+    {
+      "name": "plain",
+      "method": "GET",
+      "path": "/plain"
+    },
+    {
+      "name": "too-many",
+      "method": "GET",
+      "path": "/too-many"
+    },
+    {
+      "name": "bad-location",
+      "method": "GET",
+      "path": "/bad-location"
+    },
+    {
+      "name": "no-location",
+      "method": "GET",
+      "path": "/no-location"
+    },
+    {
+      "name": "head",
+      "method": "GET",
+      "path": "/head"
+    },
+    {
+      "name": "cross-origin",
+      "method": "GET",
+      "path": "/cross-origin"
+    },
+    {
+      "name": "same-origin",
+      "method": "GET",
+      "path": "/same-origin"
+    },
+    {
+      "name": "post-302",
+      "method": "GET",
+      "path": "/post-302"
+    },
+    {
+      "name": "put-302",
+      "method": "GET",
+      "path": "/put-302"
+    },
+    {
+      "name": "post-303",
+      "method": "GET",
+      "path": "/post-303"
+    },
+    {
+      "name": "post-307",
+      "method": "GET",
+      "path": "/post-307"
+    },
+    {
+      "name": "stream-307",
+      "method": "GET",
+      "path": "/stream-307"
+    },
+    {
+      "name": "stream-303",
+      "method": "GET",
+      "path": "/stream-303"
+    },
+    {
+      "name": "stream-302-post",
+      "method": "GET",
+      "path": "/stream-302-post"
+    },
+    {
+      "name": "stream-302-put",
+      "method": "GET",
+      "path": "/stream-302-put"
+    },
+    {
+      "name": "error-mode",
+      "method": "GET",
+      "path": "/error-mode"
+    },
+    {
+      "name": "error-mode-no-location",
+      "method": "GET",
+      "path": "/error-mode-no-location"
+    },
+    {
+      "name": "error-mode-no-redirect",
+      "method": "GET",
+      "path": "/error-mode-no-redirect"
+    },
+    {
+      "name": "unknown-mode",
+      "method": "GET",
+      "path": "/unknown-mode"
+    },
+    {
+      "name": "connection-refused",
+      "method": "GET",
+      "path": "/connection-refused"
+    },
+    {
+      "name": "userinfo-direct",
+      "method": "GET",
+      "path": "/userinfo-direct"
+    },
+    {
+      "name": "userinfo-redirect",
+      "method": "GET",
+      "path": "/userinfo-redirect"
+    }
+  ],
+  "normalise": {
+    "regexes": [
+      {
+        "pattern": "localhost:\\d+",
+        "replace": "<origin>"
+      }
+    ]
+  }
+}
