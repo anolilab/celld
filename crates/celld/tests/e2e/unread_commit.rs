@@ -151,3 +151,68 @@ async fn a_write_is_acknowledged_only_once_its_own_commit_was_read() {
     assert!(hits >= 100, "the log was damaged {hits} times");
     assert!(missing.is_empty(), "acknowledged and missing: {missing:?}");
 }
+
+/// The same for a write of a facet, whose log is the facet's own. Each answer
+/// of `/` names the count the facet held before the write; an answer that was
+/// acknowledged means the count after it is in the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_facet_write_is_acknowledged_only_once_its_own_commit_was_read() {
+    let mut server = Server::start("facets", &[]).await;
+    let client = reqwest::Client::new();
+    let mut acknowledged_count = 0u64;
+    let count = |answer: &str| -> u64 { answer.split(':').next().unwrap().parse().unwrap() };
+    for _ in 0..3 {
+        let answer = get(&client, server.url("/")).await.unwrap();
+        acknowledged_count = count(&answer) + 1;
+    }
+    let cells: Vec<String> = std::fs::read_dir(server.project().join(".celld/dev/runtime"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cells.len(), 1, "{cells:?}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicU64::new(0));
+    let damager = {
+        let (stop, hits, project, cell) = (
+            stop.clone(),
+            hits.clone(),
+            server.project().to_path_buf(),
+            cells[0].clone(),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                hits.fetch_add(damage_logs(&project, &cell), Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+
+    let (mut acknowledged, mut failed) = (0, 0);
+    let until = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < until {
+        match get(&client, server.url("/")).await {
+            Ok(answer) => {
+                acknowledged += 1;
+                acknowledged_count = acknowledged_count.max(count(&answer) + 1);
+            }
+            Err(_) => failed += 1,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.store(true, Ordering::SeqCst);
+    damager.join().unwrap();
+    let hits = hits.load(Ordering::SeqCst);
+    eprintln!("damaged {hits} times, acknowledged {acknowledged}, failed {failed}");
+
+    server.restart_after(forget_local_state).await;
+    let restored = count(&get(&client, server.url("/")).await.unwrap());
+
+    assert!(hits >= 100, "the log was damaged {hits} times");
+    assert!(
+        restored >= acknowledged_count,
+        "the facet holds {restored} after a restart; {acknowledged_count} were acknowledged"
+    );
+}
