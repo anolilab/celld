@@ -139,6 +139,26 @@ async fn a_failed_first_resize_kills_the_exec() {
 }
 
 #[tokio::test]
+async fn an_exec_whose_inspect_fails_is_killed() {
+    let engine = FakeEngine::start().await;
+    engine.fail_exec_inspect("daemon is unwell");
+    let server = server(&engine).await;
+    let out: Value = server.get_json("/exec-hold").await;
+    assert!(
+        out["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("daemon is unwell"),
+        "{out}"
+    );
+    // No handle was returned, so nothing could ever stop the process.
+    wait_until("the exec to be killed", Duration::from_secs(10), || async {
+        (!engine.exec_running(0)).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_pty_command_that_ends_at_once_is_not_an_error() {
     // The daemon answers a resize of a process that has exited with a 404,
     // so a short command must not fail the exec for it.
