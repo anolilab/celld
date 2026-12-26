@@ -188,6 +188,22 @@ pub(super) fn may_address(scope: &mut v8::PinScope, target: &str) -> bool {
     false
 }
 
+/// Refuse a Worker's call of a method that only another cell of the runtime
+/// makes: a queue's dead-letter hand-off carries message ids and the queue a
+/// redrive returns to, which the target takes from the source queue as they
+/// are. Throws and returns `false`.
+pub(super) fn may_call_method(scope: &mut v8::PinScope, target: &str, method: &str) -> bool {
+    let internal = method == "__queueDlqAcceptBatch"
+        && target
+            .split_once(':')
+            .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS);
+    if !internal || runtime_event(&event_context(scope)) {
+        return true;
+    }
+    loader_throw(scope, "this method is a queue's own");
+    false
+}
+
 /// Refuse a service the script did not declare. Throws and returns `false`.
 pub(super) fn may_call_service(
     scope: &mut v8::PinScope,
@@ -452,6 +468,8 @@ const NOT_CELL_SCOPED: &[&str] = &[
     "__sc_encode",
     "__sc_decode",
     "__structured_clone",
+    "__host_type",
+    "__clone_host",
     "__op_fetch",
     "__ai_run",
     "__ai_redact",

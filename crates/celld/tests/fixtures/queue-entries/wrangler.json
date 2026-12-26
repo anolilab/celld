@@ -1,0 +1,9 @@
+{
+  "name": "queue-entries",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "jobs" }]
+  }
+}

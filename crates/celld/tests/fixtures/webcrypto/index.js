@@ -425,8 +425,8 @@ const checks = {
     equal(await subtle.verify(params, pub, signature, message), true, "ECDSA verify with the usage");
     const priv = await subtle.importKey("pkcs8", unhex(vector.pkcs8), ecdsa, true, ["sign"]);
     equal(await outcome(subtle.verify(params, priv, signature, message)), "InvalidAccessError", "ECDSA verify with a sign-only key");
-    const verifyOnly = await subtle.importKey("pkcs8", unhex(vector.pkcs8), ecdsa, true, []);
-    equal(await outcome(subtle.sign(params, verifyOnly, message)), "InvalidAccessError", "ECDSA sign with no usage");
+    equal(await outcome(subtle.sign(params, pub, message)), "InvalidAccessError", "ECDSA sign with a verify-only key");
+    equal(await outcome(subtle.importKey("pkcs8", unhex(vector.pkcs8), ecdsa, true, [])), "SyntaxError", "a private key with no usage");
     // A key of another algorithm is refused, even with the usage.
     const rsa = V["RSASSA-PKCS1-v1_5"];
     const rsaPub = await subtle.importKey("spki", unhex(rsa.spki), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, true, ["verify"]);
@@ -561,7 +561,7 @@ const checks = {
     equal(await outcome(subtle.unwrapKey("raw", altered, wrapping, "AES-KW", "AES-CBC", true, ["encrypt"])), "OperationError", "altered wrapped key");
     const wrapOnly = await subtle.importKey("raw", unhex("000102030405060708090a0b0c0d0e0f"), "AES-KW", true, ["wrapKey"]);
     equal(await outcome(subtle.unwrapKey("raw", unhex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"), wrapOnly, "AES-KW", "AES-CBC", true, ["encrypt"])), "InvalidAccessError", "unwrap without the usage");
-    equal(await outcome(subtle.encrypt({ name: "AES-KW" }, wrapping, keyData)), "NotSupportedError", "AES-KW has no encrypt");
+    equal(await outcome(subtle.encrypt({ name: "AES-KW" }, wrapping, keyData)), "InvalidAccessError", "AES-KW has no encrypt");
     equal(await outcome(subtle.importKey("raw", new Uint8Array(15), "AES-KW", true, unwrapUsages)), "DataError", "a 120-bit key");
     // Only wrapKey and unwrapKey are usages of a Key Wrap key, and its size is never defaulted.
     equal(await outcome(subtle.importKey("raw", unhex("000102030405060708090a0b0c0d0e0f"), "AES-KW", true, ["encrypt"])), "SyntaxError", "import with encrypt");
