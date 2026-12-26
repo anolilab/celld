@@ -62,6 +62,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The clients of a bucket: reads and writes, the same through the paginated
+/// listing, conditional writes, and the upload of an image.
+type Clients = (
+    Arc<dyn ObjectStore>,
+    Arc<dyn PaginatedListStore>,
+    Arc<dyn ObjectStore>,
+    Arc<dyn ObjectStore>,
+);
+
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
 
@@ -874,12 +883,7 @@ impl Bucket {
             retry_timeout: UPLOAD_REQUEST_TIMEOUT * 2,
             ..RetryConfig::default()
         };
-        let (store, paginated, cas_store, upload_store): (
-            Arc<dyn ObjectStore>,
-            Arc<dyn PaginatedListStore>,
-            Arc<dyn ObjectStore>,
-            Arc<dyn ObjectStore>,
-        ) = match backend {
+        let (store, paginated, cas_store, upload_store): Clients = match backend {
             StorageBackend::S3 => {
                 // An endpoint can also arrive through the environment:
                 // `AmazonS3Builder::from_env` reads the AWS SDK's standard
