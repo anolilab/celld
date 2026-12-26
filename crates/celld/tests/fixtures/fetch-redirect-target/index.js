@@ -104,6 +104,15 @@ export default {
         case "/mode/object-follow": return stub.fetch(new Request(mode, { redirect: "follow" }));
       }
     }
+    // A server on the network that redirects to another one.
+    if (url.pathname === "/network") {
+      const response = await fetch(url.searchParams.get("to"), {
+        headers: {
+          authorization: "a", cookie: "c=1", "proxy-authorization": "p", "x-keep": "k",
+        },
+      });
+      return new Response(await response.text());
+    }
     // The client's own request passed on to the object, as a router does.
     if (url.pathname === "/passed-on")
       return env.OBJECT.get(env.OBJECT.idFromName("m")).fetch(request);

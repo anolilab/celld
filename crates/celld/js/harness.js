@@ -1028,8 +1028,9 @@ const __redirectState = (req, copy) => ({
 // state, or a function that makes it when a redirect needs it, so a fetch that
 // is not redirected never copies its body. `chainDeadline` is the deadline
 // that the host set on the first hop, which every hop of the chain shares.
+// `network` says that a hop goes to the host its `Location` names.
 const __followRedirects = async (
-  response, req, replay, dispatch, chainDeadline,
+  response, req, replay, dispatch, chainDeadline, network,
 ) => {
   if (!__REDIRECT_STATUSES.has(response.status) || req.redirect === "manual")
     return response;
@@ -1078,8 +1079,14 @@ const __followRedirects = async (
     }
     // Workerd strips only Authorization when a redirect changes origin; the
     // other headers of the request travel to the Location unchanged.
-    if (new URL(url).origin !== new URL(nextUrl).origin)
+    if (new URL(url).origin !== new URL(nextUrl).origin) {
       headers.delete("authorization");
+      // CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS, the operator's stricter choice.
+      if (network && __cell.stripRedirectCredentials) {
+        headers.delete("cookie");
+        headers.delete("proxy-authorization");
+      }
+    }
     const init = { method, headers, redirect: "manual" };
     if (body !== undefined) init.body = body;
     if (state.signal !== null) init.signal = state.signal;
@@ -1104,7 +1111,7 @@ const __fetcherFetch = async (input, init, send) => {
   const replay = req.redirect === "follow" ? __redirectState(req, true) : null;
   return __followRedirects(
     await send(req), req, replay,
-    (url, hop) => send(new Request(url, hop)), undefined);
+    (url, hop) => send(new Request(url, hop)), undefined, false);
 };
 const __fetchImpl = async (input, init, chainDeadline) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
@@ -1222,6 +1229,7 @@ const __fetchImpl = async (input, init, chainDeadline) => {
       return __fetchImpl(next, undefined, deadline);
     },
     hostDeadline,
+    true,
   );
 };
 globalThis.fetch = async (input, init) => __fetchImpl(input, init);

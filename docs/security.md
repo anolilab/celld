@@ -282,6 +282,24 @@ The public policy also stops a Worker's `fetch()` from using an `HTTP_PROXY` or
 `ALL_PROXY` proxy. A proxy receives the name and resolves it where the filter
 cannot see the address.
 
+### Credentials on a redirect
+
+When a server on the network redirects a `fetch()` to another origin (another
+scheme, host or port), celld removes `Authorization` and sends every other
+header of the request on, as Workers do. A `Cookie`, a `Proxy-Authorization` or
+a header of your own, such as `X-Api-Key`, therefore reaches the server that the
+`Location` names, and the server that answers the redirect chooses that name.
+
+`CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS=1` on a node removes `Cookie` and
+`Proxy-Authorization` there too, for every Worker on the node. A header of your
+own is still sent, because celld cannot know that it holds a secret. A Worker
+that sends one to a server it does not trust uses `redirect: "manual"` and
+checks the `Location` itself.
+
+A redirect that a service binding, an object's stub or a loaded Worker answers
+goes back to that same target, whatever host the `Location` names, so the
+setting does not apply to it.
+
 ### Upgrade note
 
 `CELLD_EGRESS` now defaults to `public`; before, an unset value meant `open`.

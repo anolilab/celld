@@ -175,3 +175,80 @@ async fn a_request_that_comes_in_is_manual_and_a_target_always_sees_manual() {
         assert_eq!(result["redirect"], "manual", "service-{path}: {result}");
     }
 }
+
+/// Two servers on the network: the first redirects `/away` to the second and
+/// `/here` to itself, and both answer any other path with the request's head.
+async fn redirecting_origins() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", first.local_addr().unwrap());
+    let away = format!("http://{}/echo", second.local_addr().unwrap());
+    let here = format!("{origin}/echo");
+    for listener in [first, second] {
+        let (away, here) = (away.clone(), here.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read_u8().await {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                let location = match head.split(' ').nth(1) {
+                    Some("/away") => Some(&away),
+                    Some("/here") => Some(&here),
+                    _ => None,
+                };
+                let answer = match location {
+                    Some(to) => format!(
+                        "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    ),
+                    None => format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
+                        head.len()
+                    ),
+                };
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+    }
+    origin
+}
+
+/// A redirect to another origin takes `Authorization` off, as on workerd, and
+/// with `CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS` the other credentials too. One
+/// that stays at its origin, or at the target of a binding, keeps them.
+#[tokio::test]
+async fn the_credentials_that_leave_with_a_redirect_are_the_operators_choice() {
+    const ALL: [&str; 4] = [
+        "authorization: a",
+        "cookie: c=1",
+        "proxy-authorization: p",
+        "x-keep: k",
+    ];
+    let origin = redirecting_origins().await;
+    for (setting, sent_away) in [
+        ("0", [false, true, true, true]),
+        ("1", [false, false, false, true]),
+    ] {
+        let server = Server::start(
+            "fetch-redirect-target",
+            &[("CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS", setting)],
+        )
+        .await;
+        for (path, sent) in [("away", sent_away), ("here", [true; 4])] {
+            let head = server
+                .get_text(&format!("/network?to={origin}/{path}"))
+                .await;
+            let found = ALL.map(|header| head.lines().any(|line| line == header));
+            assert_eq!(found, sent, "{setting} {path}: {head}");
+        }
+        let result = through(&server, "/object").await;
+        let echoed: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
+        assert_eq!(echoed["cookie"], "c=1", "{setting}: {result}");
+    }
+}
