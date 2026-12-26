@@ -544,8 +544,8 @@ impl Schedule {
 /// One healthy schedule: the object writes, spills a transaction into the log
 /// and rolls it back or commits it, vacuums, pins the log with a reader, and
 /// the replicator captures, checkpoints in every mode and closes and resumes in
-/// between. Nothing damages the log, so no capture may be refused. Answers the
-/// reason of the first refusal.
+/// between. Nothing damages the log, so no capture may be refused, and the
+/// handoff snapshot of where it ends reads back. Answers the first failure.
 fn healthy_schedule(seed: u64) -> Option<String> {
     let mut schedule = Schedule(seed);
     let dir = tempfile::tempdir().unwrap();
@@ -661,6 +661,26 @@ fn healthy_schedule(seed: u64) -> Option<String> {
             return Some(reason);
         }
     }
+    // The handoff snapshot of wherever the schedule ended.
+    if !app.is_autocommit() {
+        let _ = app.execute_batch("ROLLBACK");
+    }
+    drop(reader);
+    if db.sync().is_ok() && db.sync_final().is_ok() {
+        let mut image = Vec::new();
+        match db.snapshot_to_writer(&mut image) {
+            Ok(_) => {
+                if let Err(error) = celld_ltx::ltx::Header::parse(&image)
+                    .map(|_| ())
+                    .and_then(|()| celld_ltx::ltx::decode_file_pages(&image).map(|_| ()))
+                {
+                    return Some(format!("the snapshot does not read back: {error}"));
+                }
+            }
+            Err(celld_ltx::Error::ContinuityBreak(reason)) => return Some(reason),
+            Err(error) => return Some(format!("the snapshot failed: {error}")),
+        }
+    }
     None
 }
 
@@ -698,4 +718,36 @@ fn random_healthy_schedules_are_never_refused() {
         .filter_map(|seed| healthy_schedule(seed).map(|reason| (seed, reason)))
         .collect();
     assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// The handoff snapshot of a log that ends in the frames of a transaction that
+/// spilled into it and rolled back: no commit follows those frames, and the
+/// header of the snapshot must still name a position it can be read back from.
+#[test]
+fn a_snapshot_of_a_log_that_ends_in_a_rolled_back_transaction_reads_back() {
+    let (_d, mut db, app) = open();
+    app.pragma_update(None, "cache_size", 10).unwrap();
+    app.execute_batch("INSERT INTO t VALUES (1, randomblob(100000));")
+        .unwrap();
+    db.sync().unwrap();
+    let before = std::fs::metadata(db.wal_path()).unwrap().len();
+    app.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for _ in 0..40 {
+        app.execute_batch("INSERT INTO t VALUES (2, randomblob(4000))")
+            .unwrap();
+    }
+    app.execute_batch("ROLLBACK").unwrap();
+    drop(app);
+    assert!(
+        std::fs::metadata(db.wal_path()).unwrap().len() > before + 20 * 4096,
+        "the transaction did not spill into the log"
+    );
+    db.sync_before_close().unwrap();
+
+    let mut image = Vec::new();
+    db.snapshot_to_writer(&mut image).unwrap();
+
+    celld_ltx::ltx::Header::parse(&image).expect("the header of the snapshot");
+    let pages = celld_ltx::ltx::decode_file_pages(&image).expect("the snapshot");
+    assert!(!pages.is_empty());
 }

@@ -1326,6 +1326,7 @@ pub(super) fn begin_job_event(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                held_ops: HashMap::new(),
                 retained_ops: std::collections::HashSet::new(),
                 timer_ops: std::collections::HashSet::new(),
                 rehomed_ops: std::collections::HashSet::new(),
