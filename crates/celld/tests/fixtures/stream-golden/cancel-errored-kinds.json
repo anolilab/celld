@@ -1,0 +1,29 @@
+{
+  "fixedAbort": "ok",
+  "gzipAbort": "ok",
+  "identityAbort": "ok",
+  "readable": {
+    "message": "boom",
+    "name": "Error"
+  },
+  "textEncoderAbort": {
+    "message": "abort-boom",
+    "name": "Error"
+  },
+  "transformAbort": {
+    "message": "abort-boom",
+    "name": "Error"
+  },
+  "transformControllerError": {
+    "message": "boom",
+    "name": "Error"
+  },
+  "transformStartThrows": {
+    "message": "start-boom",
+    "name": "Error"
+  },
+  "transformThrows": {
+    "message": "transform-boom",
+    "name": "Error"
+  }
+}

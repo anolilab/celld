@@ -20,6 +20,8 @@ function bytes(chunk) {
     return new Uint8Array(chunk.buffer, chunk.byteOffset,
                           chunk.byteLength);
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  // Workerd takes a string as its UTF-8 bytes.
+  if (typeof chunk === 'string') return new TextEncoder().encode(chunk);
   throw new TypeError(
     'This TransformStream is being used as a byte stream, but ' +
     'received an object of non-ArrayBuffer/ArrayBufferView type on ' +

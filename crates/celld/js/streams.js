@@ -517,7 +517,12 @@ class ReadableStream {
     // its stored error.
     this._disturbed = true;
     if (this._closed) return Promise.resolve(undefined);
-    if (this._errored) return Promise.reject(this._error);
+    // A stream the runtime builds, whose writable side was aborted, has
+    // nothing left to cancel, and workerd resolves; any other errored stream
+    // rejects with its error.
+    if (this._errored)
+      return this._erroredByAbort
+        ? Promise.resolve(undefined) : Promise.reject(this._error);
     // Spec section 4.2.6: cancel discards queued chunks and
     // transitions to closed. Without this, read() hits
     // the `_queue.length > 0` branch before the `_closed`
@@ -915,11 +920,20 @@ class ReadableStream {
             return;
           }
           const writeP = writer.write(value)
-            .catch((e) => {
+            .catch(() => {
               // A write the destination refuses ends the pipe, whether or not
               // the destination goes on to fail.
               writeFailed = true;
-              shutdownWith(e, false, !preventCancel, false);
+              // A byte stream the runtime builds refuses an invalid chunk and
+              // stays writable, so writer.closed never reports it: as workerd
+              // does, the pipe aborts the destination and cancels the source
+              // with its own error.
+              if (destination._validateChunk !== null &&
+                  destination._state === 'writable')
+                shutdownWith(
+                  new TypeError(
+                    "This WritableStream only supports writing byte types."),
+                  !preventAbort, !preventCancel, false);
             });
           currentWrite = writeP;
           writeP.then(() => {

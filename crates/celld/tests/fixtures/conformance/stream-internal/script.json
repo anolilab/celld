@@ -8,6 +8,12 @@
     { "name": "transform-same-turn-cancel", "method": "GET", "path": "/same-turn-cancel" },
     { "name": "identity-write-during-abort", "method": "GET", "path": "/write-during-abort?kind=identity" },
     { "name": "fixed-write-during-abort", "method": "GET", "path": "/write-during-abort?kind=fixed" },
+    { "name": "identity-pipe-string", "method": "GET", "path": "/pipe-chunks?kind=identity&chunks=bytes,str,bytes" },
+    { "name": "identity-pipe-object", "method": "GET", "path": "/pipe-chunks?kind=identity&chunks=bytes,num,bytes" },
+    { "name": "compression-pipe-string", "method": "GET", "path": "/pipe-chunks?kind=gzip&chunks=str" },
+    { "name": "compression-pipe-object", "method": "GET", "path": "/pipe-chunks?kind=gzip&chunks=bytes,obj,bytes" },
+    { "name": "fixed-pipe-string", "method": "GET", "path": "/pipe-chunks?kind=fixed8&chunks=str,str" },
+    { "name": "fixed-pipe-object", "method": "GET", "path": "/pipe-chunks?kind=fixed9&chunks=bytes,obj" },
     { "name": "transform-abort-order", "method": "GET", "path": "/abort-order" }
   ]
 }
