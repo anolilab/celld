@@ -920,7 +920,7 @@ class ReadableStream {
             return;
           }
           const writeP = writer.write(value)
-            .catch(() => {
+            .catch((e) => {
               // A write the destination refuses ends the pipe, whether or not
               // the destination goes on to fail.
               writeFailed = true;
@@ -934,6 +934,8 @@ class ReadableStream {
                   new TypeError(
                     "This WritableStream only supports writing byte types."),
                   !preventAbort, !preventCancel, false);
+              else
+                shutdownWith(e, false, !preventCancel, false);
             });
           currentWrite = writeP;
           writeP.then(() => {
