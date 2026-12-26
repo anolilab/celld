@@ -1444,10 +1444,15 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
     };
     let r = v8::Local::new(tc, g);
     match res {
-        Ok(asyncrt::OpOut::Str(v)) => {
-            let s = v8::String::new(tc, &v).unwrap();
-            r.resolve(tc, s.into());
-        }
+        Ok(asyncrt::OpOut::Str(v)) => match v8::String::new(tc, &v) {
+            Some(s) => {
+                r.resolve(tc, s.into());
+            }
+            None => {
+                let exception = string_length_error(tc);
+                r.reject(tc, exception);
+            }
+        },
         Ok(asyncrt::OpOut::Bytes(b)) => match bytes_value(tc, b) {
             Ok(v) => {
                 r.resolve(tc, v);
@@ -1461,8 +1466,10 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             }
         },
         Err(e) => {
-            let s = v8::String::new(tc, &e).unwrap();
-            let ex = v8::Exception::error(tc, s);
+            let ex = match v8::String::new(tc, &e) {
+                Some(s) => v8::Exception::error(tc, s),
+                None => string_length_error(tc),
+            };
             r.reject(tc, ex);
         }
     }
@@ -1513,7 +1520,7 @@ fn host_backing_store(
 /// raises for a refused allocation, naming the budget.
 fn host_store_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    refusal: &array_buffer_budget::HostStoreRefusal,
+    refusal: &impl std::fmt::Display,
 ) -> v8::Local<'s, v8::Value> {
     let message = v8::String::new(scope, &refusal.to_string()).unwrap();
     v8::Exception::range_error(scope, message)
@@ -1521,10 +1528,7 @@ fn host_store_error<'s>(
 
 /// Schedule the refusal's `RangeError`; the caller must return without running
 /// further JavaScript.
-fn throw_host_store_refusal(
-    scope: &mut v8::PinScope,
-    refusal: &array_buffer_budget::HostStoreRefusal,
-) {
+fn throw_host_store_refusal(scope: &mut v8::PinScope, refusal: &impl std::fmt::Display) {
     let exception = host_store_error(scope, refusal);
     scope.throw_exception(exception);
 }
@@ -1541,7 +1545,7 @@ fn throw_host_store_refusal(
 /// callback, that transaction rolls them back.
 fn throw_host_store_refusal_after_write(
     scope: &mut v8::PinScope,
-    refusal: &array_buffer_budget::HostStoreRefusal,
+    refusal: &impl std::fmt::Display,
 ) {
     let message = v8::String::new(
         scope,
@@ -2425,10 +2429,13 @@ impl WorkerIsolate {
     ///
     /// Removing the callback with the original limit puts back the limit
     /// `near_heap_limit` raised; re-adding it re-arms the guard.
-    fn recover_heap(&self, locker: &mut v8::Locker<'_>) {
-        let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
-            return;
-        };
+    ///
+    /// Answers why the turn about to begin must be refused, if it must: the
+    /// isolate was reset, or its own script state holds the heap over its line
+    /// and another turn would be given more room each time it overran. The
+    /// caller fails the job with that error instead of running it.
+    fn recover_heap(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
+        let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
         // A host store has no V8 collect-and-retry behind it, so buffers the
         // guest dropped but the collector has not freed would refuse the next
         // request body. Collect before the turn when the budget is past its
@@ -2452,17 +2459,27 @@ impl WorkerIsolate {
         } else if let Ok(mut backoff) = state.external_nudge.lock() {
             backoff.drained();
         }
-        if !state.excessively_exceeded.load(Ordering::Relaxed) {
-            return;
+        if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
+            reset_isolate(&self.runtime_state, &state, None);
         }
+        if state.reset.load(Ordering::Relaxed) {
+            return Some(refusal_error(&state));
+        }
+        if !state.excessively_exceeded.load(Ordering::Relaxed) {
+            return None;
+        }
+        // The callback fired without the script being stopped: the heap was not
+        // what was full, or it was and a collection has freed it. A heap that
+        // still is over its line after one is the script's own state, and the
+        // isolate is reset like any other whose script was stopped.
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if !state.due_for_gc_nudge() {
-                return;
+            if state.due_for_gc_nudge() {
+                reset_isolate(&self.runtime_state, &state, None);
             }
-            locker.low_memory_notification();
-            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                return;
-            }
+            return state
+                .reset
+                .load(Ordering::Relaxed)
+                .then(|| refusal_error(&state));
         }
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -2473,6 +2490,20 @@ impl WorkerIsolate {
             limit_bytes = state.limit,
             "isolate heap fell back under its limit, so it serves again"
         );
+        None
+    }
+
+    /// Why this isolate runs no script now, if it does not. A stop that no turn
+    /// has acted on yet is acted on here, so no turn runs after it.
+    fn script_refusal(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
+        let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
+        if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
+            reset_isolate(&self.runtime_state, &state, None);
+        }
+        state
+            .reset
+            .load(Ordering::Relaxed)
+            .then(|| refusal_error(&state))
     }
 
     /// Localise the realm for one turn.
@@ -2551,7 +2582,95 @@ struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// What `near_heap_limit` stops the running script with. Set once, right
+    /// after the isolate's runtime state exists and before any script runs.
+    stop: OnceLock<HeapStop>,
+    /// The interrupt ended a script because the heap was full. Read at the
+    /// next point the isolate is entered, which resets it (`reset_isolate`),
+    /// wherever the stop was taken.
+    stopped: AtomicBool,
+    /// The isolate was reset: it runs no script again, and the pool or the
+    /// loader replaces it while the actor moves what it held. Never cleared.
+    reset: AtomicBool,
+    /// Durable Objects were open in the isolate when it was reset, so what
+    /// the events it ended are told is the objects' text.
+    hosted_cells: AtomicBool,
 }
+
+/// The two things `near_heap_limit` needs to end the script that filled the
+/// heap: where a termination is recorded, and a handle that raises it.
+struct HeapStop {
+    isolate: v8::IsolateHandle,
+    runtime_state: Arc<ActorRuntimeState>,
+}
+
+/// The error a script gets when its isolate's heap reached its limit.
+const HEAP_LIMIT_ERROR: &str = "Worker exceeded memory limit";
+
+/// Whether this isolate was reset for its heap, and so runs no script.
+fn isolate_is_reset(scope: &v8::Isolate) -> bool {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .is_some_and(|state| state.reset.load(Ordering::Relaxed))
+}
+
+/// The reason a Durable Object was restarted for, until its new instance opens.
+/// The events of the object that the restart ends are told it, in place of the
+/// text of a restart for a storage error: a reset isolate is not one.
+static RESTART_NOTES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+
+fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, &'static str>> {
+    RESTART_NOTES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forget the reason when the cell's new instance opens.
+fn forget_restart_note(cell: &str) {
+    restart_notes().remove(cell);
+}
+
+/// What a turn that an isolate refuses is told.
+fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
+    anyhow!(if state.hosted_cells.load(Ordering::Relaxed) {
+        OBJECT_RESET_ERROR
+    } else {
+        HEAP_LIMIT_ERROR
+    })
+}
+
+/// End an event of a reset isolate without entering it: its script runs no
+/// more, so its client is answered and its gates and operations are let go
+/// from the host.
+fn end_event_without_script(entry: &mut InFlight, error: anyhow::Error) {
+    entry.context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(&entry.context);
+    entry.fail_cancelled(error);
+    entry.abandon();
+}
+
+/// The error of a script that ran past its CPU limit, as a stop.
+fn limit_error(message: String) -> anyhow::Error {
+    anyhow::Error::new(LimitStop(message))
+}
+
+/// The error of the script that was stopped for the heap or CPU limit, kept
+/// apart from the same text given to the events that were ended with it.
+#[derive(Debug)]
+struct LimitStop(String);
+
+impl std::fmt::Display for LimitStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitStop {}
+
+/// What the Durable Objects in an isolate that was reset for its heap are told,
+/// as Workers words it.
+const OBJECT_RESET_ERROR: &str = "Durable Object's isolate exceeded its memory limit and was reset";
 
 impl HeapLimitState {
     /// Whether a condemned isolate can pay for another forced collection.
@@ -2740,8 +2859,10 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
         .expect("the isolate clock hook is installed");
     let timestamp = v8::Number::new(scope, timestamp_ms as f64);
     let recv = v8::undefined(scope).into();
-    hook.call(scope, recv, &[timestamp.into()])
-        .expect("the isolate clock hook cannot throw");
+    // The hook itself cannot throw. It returns nothing only when the script is
+    // being stopped (the heap limit, the CPU limit), and the turn's own first
+    // call then fails the same way and reports the stop.
+    let _ = hook.call(scope, recv, &[timestamp.into()]);
     timestamp_ms
 }
 
@@ -3000,6 +3121,15 @@ struct ExecutionTermination {
     error: String,
     actor_scope: Option<String>,
     context_id: Option<u64>,
+    /// The limit that ended the script, when one did.
+    limit: Option<StopLimit>,
+}
+
+/// Which limit ended a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopLimit {
+    Cpu,
+    Heap,
 }
 
 fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), String> {
@@ -3147,6 +3277,7 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
                     error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
                     actor_scope: None,
                     context_id: None,
+                    limit: Some(StopLimit::Cpu),
                 });
                 drop(termination);
                 watch.isolate.terminate_execution();
@@ -3242,6 +3373,33 @@ fn take_execution_termination_in_context(
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
+    let mut termination = termination;
+    let limit = termination
+        .as_ref()
+        .and_then(|termination| termination.limit);
+    if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+        match context {
+            Some(context) => end_cell_after_cpu_stop(scope, context, state),
+            None => end_cell_after_cpu_stop(scope, &current_context(), state),
+        }
+    }
+    if let (Some(state), Some(heap)) = (
+        state.as_deref(),
+        scope.get_slot::<Arc<HeapLimitState>>().cloned(),
+    ) {
+        if heap.stopped.load(Ordering::Relaxed) {
+            let culprit = match context {
+                Some(context) => context.event_cell(),
+                None => current_context().event_cell(),
+            };
+            reset_isolate(state, &heap, culprit);
+        }
+        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
+            if let Some(termination) = termination.as_mut() {
+                termination.error = OBJECT_RESET_ERROR.to_string();
+            }
+        }
+    }
     if let Some(termination) = termination {
         if termination.actor_scope.is_some() {
             if let Some(context_id) = termination.context_id {
@@ -3257,9 +3415,143 @@ fn take_execution_termination_in_context(
                 finish_terminated_actor_event(scope, &current_context());
             }
         }
-        return Some(anyhow!(termination.error));
+        return Some(if termination.limit.is_some() {
+            anyhow::Error::new(LimitStop(termination.error))
+        } else {
+            anyhow!(termination.error)
+        });
     }
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
+}
+
+/// Retire the input gates of every live event of this isolate and drop the
+/// queued puts of every cell, from the host, for an isolate that is being reset
+/// and will not run its own cleanup.
+fn end_gates_and_puts(runtime_state: &ActorRuntimeState) {
+    runtime_state
+        .pending_puts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let contexts: Vec<Arc<IoContext>> = runtime_state
+        .io_contexts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for context in &contexts {
+        context.force_retire_cross_entry_gates();
+        let _ = abandon_context_input_gates(context);
+    }
+}
+
+/// Ask the harness a question about the object of `cell`, in the isolate that
+/// is running: whether it answers true.
+fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> bool {
+    internal_function(scope, question)
+        .ok()
+        .and_then(|function| {
+            let cell = v8::String::new(scope, cell)?;
+            let recv = v8::undefined(scope).into();
+            function.call(scope, recv, &[cell.into()])
+        })
+        .is_some_and(|answer| answer.is_true())
+}
+
+/// A script that was stopped for the CPU limit inside a Durable Object, or a
+/// facet, does not run its `catch` and `finally`, so the transaction it held is
+/// still open and the gates it held are still shut. The isolate is healthy, so
+/// the harness ends that one object's storage as `_discard` does for a reset,
+/// and the gates of the event are retired. Nothing else restarts: the neighbours
+/// in the isolate go on, and the caller keeps the error of the limit.
+///
+/// A stop can also leave a transaction that nothing owns: the event may have run
+/// the code of another object, whose promise it resolved, or the stop fell
+/// between the start of a transaction and the harness's record of it. One that
+/// an asynchronous callback still waits in is the callback's, and is left alone.
+/// Any other is rolled back, and its object is restarted.
+///
+/// Should the harness not answer, the host rolls the object's connection back,
+/// latches it and has the actor restart the object.
+fn end_cell_after_cpu_stop(
+    scope: &mut v8::PinScope,
+    context: &IoContext,
+    runtime_state: &ActorRuntimeState,
+) {
+    let stopped = context.event_cell();
+    if let Some(cell) = &stopped {
+        runtime_state
+            .pending_puts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cell);
+        if !ask_harness_about(scope, "__discardAfterStop", cell) {
+            if let Some((root, instance)) = storage::reset_cell(cell) {
+                crate::host_channels::report_runtime_broken(root, instance, true);
+            }
+        }
+    }
+    // The stop can fall between the start of a transaction and the harness's
+    // record of it, and the event can have been running the code of another
+    // object, whose promise it resolved. No script runs now, so a transaction
+    // that no asynchronous callback waits in has lost its owner.
+    for open in storage::scopes_in_a_transaction() {
+        if ask_harness_about(scope, "__transactionWaits", &open) {
+            continue;
+        }
+        if stopped.as_ref() == Some(&open) {
+            storage::roll_back_open_transaction(&open);
+        } else if let Some((root, instance)) = storage::reset_cell(&open) {
+            crate::host_channels::report_runtime_broken(root, instance, true);
+        }
+    }
+    finish_terminated_actor_event(scope, context);
+}
+
+/// Reset an isolate whose script was stopped for the heap limit, or whose heap
+/// stays over its line: it runs no script again, and what it held is moved.
+///
+/// The reset is the host's, inside the turn that found the stop, with the
+/// cells installed, because the script's own cleanup (`finally`, the harness's
+/// `_endStorage`) does not run after a termination and must not run in a full
+/// heap. Every open transaction rolls back and every scope latches, so no write
+/// is acknowledged from a transaction the stop left open; the queued puts are
+/// dropped and the input gates of the live events are retired. The pool is
+/// asked to replace the isolate (placement skips a condemned one), or the
+/// loader builds the Worker again for its next call. The events it still holds
+/// are ended without running the script, and the actor restarts each object on
+/// a fresh isolate, as it does when an object's SQL latches an error. The
+/// object whose event overran keeps the restart back-off; the others do not.
+fn reset_isolate(
+    runtime_state: &ActorRuntimeState,
+    heap: &HeapLimitState,
+    culprit: Option<String>,
+) {
+    if heap.reset.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let roots = storage::reset_open_cells();
+    end_gates_and_puts(runtime_state);
+    heap.hosted_cells
+        .store(!roots.is_empty(), Ordering::Relaxed);
+    tracing::warn!(
+        event = "isolate_reset",
+        limit_bytes = heap.limit,
+        cells = roots.len(),
+        "isolate reached its heap limit and was reset: it is replaced and its objects restart"
+    );
+    if let Some(slot) = crate::pool::current_slot() {
+        slot.condemn("the heap reached its limit");
+        slot.replace_loaded_worker();
+        slot.reset_events();
+    }
+    let culprit = culprit.map(|cell| storage::root_of(&cell));
+    for (cell, instance) in roots {
+        let backoff = culprit.as_deref() == Some(cell.as_str());
+        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR);
+        crate::host_channels::report_runtime_broken(cell, instance, backoff);
+    }
 }
 
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
@@ -3275,6 +3567,16 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // End the script that is filling the heap, the way the CPU limit ends one.
+    // The extension below is the room it has to unwind in. Whether the heap
+    // is what is full is decided by the script's own thread at its next check
+    // (`stop_script_over_heap_limit`): V8 also asks this callback while it
+    // collects after a refused backing store, and that allocation must fail
+    // with the catchable error it always did.
+    if let Some(stop) = state.stop.get() {
+        stop.isolate
+            .request_interrupt(stop_script_over_heap_limit, data);
+    }
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -3288,6 +3590,40 @@ extern "C" fn near_heap_limit(
     current_heap_limit
         .saturating_add(V8_HEAP_EMERGENCY_BYTES)
         .max(state.limit.saturating_mul(2))
+}
+
+/// Run on the isolate's thread, at the next point its script checks for
+/// interrupts, after `near_heap_limit` asked for it. Ends the script if the heap
+/// is still full, recording why the way the CPU limit does.
+///
+/// A termination already recorded (the CPU limit, an abort) is kept, because it
+/// names the first cause.
+unsafe extern "C" fn stop_script_over_heap_limit(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: `data` points into the Arc stored in the isolate slot, which
+    // lives as long as the isolate this interrupt runs in.
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    // SAFETY: V8 runs an interrupt on the thread that owns the isolate.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    if state.reset.load(Ordering::Relaxed)
+        || heap_share(isolate, state.limit) < HEAP_ADMISSION_SHARE
+    {
+        return;
+    }
+    state.stopped.store(true, Ordering::Relaxed);
+    if let Some(stop) = state.stop.get() {
+        if let Ok(mut termination) = stop.runtime_state.termination.lock() {
+            termination.get_or_insert_with(|| ExecutionTermination {
+                error: HEAP_LIMIT_ERROR.to_string(),
+                actor_scope: None,
+                context_id: None,
+                limit: Some(StopLimit::Heap),
+            });
+        }
+    }
+    isolate.terminate_execution();
 }
 
 /// Live heap use, as a share of `limit`.
@@ -3827,6 +4163,10 @@ pub struct InFlight {
     /// so the output gate sees a write this event made and ignores celld's
     /// own activation writes (the actor name, alarm bookkeeping).
     writes_before: Option<u64>,
+    /// The handler's own script was stopped for the heap or CPU limit. An alarm
+    /// that ended so counts against its retry limit, as one that threw does: it
+    /// is the handler's fault, unlike an event ended from outside.
+    limit_stopped: bool,
     request_id: Option<RequestId>,
     active_request_id: Option<RequestId>,
     reply: Option<Answer>,
@@ -4091,6 +4431,7 @@ impl InFlight {
     /// it. A write a handler made before it ran out of budget is therefore
     /// still an unproven commit with no barrier of its own.
     fn fail(&mut self, error: anyhow::Error) {
+        self.limit_stopped |= error.downcast_ref::<LimitStop>().is_some();
         if let Some(report) = &mut self.tail_report {
             report.record_failure(format!("{error:#}"));
         }
@@ -4122,6 +4463,8 @@ impl InFlight {
     /// other way still owes that record, and `turn_finish_alarm` samples again
     /// after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
+        // Read before the wrapper below hides the error's own type.
+        self.limit_stopped |= error.downcast_ref::<LimitStop>().is_some();
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
@@ -5139,7 +5482,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
+        if let Some(error) = inner.recover_heap(&mut locker) {
+            job.fail(error);
+            return (None, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5188,7 +5534,7 @@ impl Worker {
                     tail_report,
                 } = *failure;
                 let error = take_execution_termination(tc)
-                    .or_else(|| cpu_error.map(anyhow::Error::msg))
+                    .or_else(|| cpu_error.map(limit_error))
                     .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
                 if let Some((mut report, context)) = tail_report {
                     report.record_failure(format!("{error:#}"));
@@ -5228,6 +5574,9 @@ impl Worker {
             return (false, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.script_refusal(&mut locker).is_some() {
+            return (false, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5255,6 +5604,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5305,6 +5658,9 @@ impl Worker {
             return;
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.script_refusal(&mut locker).is_some() {
+            return;
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5325,6 +5681,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -5383,6 +5743,12 @@ impl Worker {
 /// turn, and the spawn and its classification drain together. Such an op
 /// does not defer retirement: see `retired`.
 fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
+    // A reset isolate runs no script, so the tail of a turn that found the
+    // reset (the microtask checkpoint, the frames of a socket) does not run
+    // either, and publishes nothing.
+    if isolate_is_reset(tc) {
+        return Vec::new();
+    }
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
@@ -5647,6 +6013,7 @@ fn begin<'s>(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id,
                 active_request_id,
                 reply: Some(Answer::Fetch(reply)),
@@ -5674,7 +6041,7 @@ fn begin<'s>(
             Begun::Running(Box::new(entry))
         }
         Err(error) => {
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5712,15 +6079,15 @@ fn begin_entrypoint_rpc(
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
-        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let entrypoint = string_or_err(tc, entrypoint)?;
         let (path, args) = match operation {
             crate::WorkerRpcOperation::Get { path } => (path, v8::null(tc).into()),
             crate::WorkerRpcOperation::Call { path, args } => (path, bytes_value(tc, args)?),
         };
         let path = path
             .iter()
-            .map(|part| v8::String::new(tc, part).unwrap().into())
-            .collect::<Vec<v8::Local<v8::Value>>>();
+            .map(|part| string_or_err(tc, part).map(Into::into))
+            .collect::<Result<Vec<v8::Local<v8::Value>>>>()?;
         let path = v8::Array::new_with_elements(tc, &path);
         // The caller's props, structured-clone bytes like `args`. `local` stays
         // false: the call crossed an isolate boundary.
@@ -5750,6 +6117,7 @@ fn begin_entrypoint_rpc(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5778,7 +6146,7 @@ fn begin_entrypoint_rpc(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5825,6 +6193,7 @@ fn begin_tail(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5853,7 +6222,7 @@ fn begin_tail(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -6006,13 +6375,13 @@ fn queue_batch_value<'s>(
     let mut message_values = Vec::with_capacity(messages.len());
     for message in messages {
         let object = v8::Object::new(scope);
-        let id = v8::String::new(scope, &message.id).unwrap();
+        let id = string_or_err(scope, &message.id)?;
         set_queue_property(scope, object, "id", id.into())?;
         let timestamp = v8::Number::new(scope, message.timestamp_ms as f64);
         set_queue_property(scope, object, "timestamp", timestamp.into())?;
         let body = bytes_value(scope, message.body)?;
         set_queue_property(scope, object, "body", body)?;
-        let content_type = v8::String::new(scope, message.content_type.as_str()).unwrap();
+        let content_type = string_or_err(scope, message.content_type.as_str())?;
         set_queue_property(scope, object, "contentType", content_type.into())?;
         let attempts = v8::Integer::new_from_unsigned(scope, u32::from(message.attempts));
         set_queue_property(scope, object, "attempts", attempts.into())?;
@@ -6031,7 +6400,7 @@ fn queue_batch_value<'s>(
     set_queue_property(scope, metrics_value, "oldestMessageTimestamp", oldest)?;
 
     let value = v8::Object::new(scope);
-    let queue = v8::String::new(scope, &queue).unwrap();
+    let queue = string_or_err(scope, &queue)?;
     set_queue_property(scope, value, "queue", queue.into())?;
     let messages = v8::Array::new_with_elements(scope, &message_values);
     set_queue_property(scope, value, "messages", messages.into())?;
@@ -6083,9 +6452,9 @@ fn begin_queue(
 fn rpc_data_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: RpcData,
-) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
+) -> Result<v8::Local<'s, v8::Value>> {
     Ok(match data {
-        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+        RpcData::Json(json) => string_or_err(scope, &json)?.into(),
         RpcData::V8(bytes) => bytes_value(scope, bytes.into())?,
     })
 }
@@ -6244,6 +6613,7 @@ fn start_cell_event<'s>(
                 context,
                 scope: Some(scope.to_string()),
                 writes_before,
+                limit_stopped: false,
                 request_id,
                 // A cell's dispatcher registers the incoming request itself,
                 // so there is nothing for the shell to finish; `cancel`
@@ -6278,7 +6648,7 @@ fn start_cell_event<'s>(
             // A V8 termination has a concrete stored cause. The dispatcher
             // wrapper can only report that its call returned no value, so do
             // not replace process.exit or actor-abort with that generic seam.
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -6310,6 +6680,7 @@ fn start_cell_event<'s>(
                     context,
                     scope: Some(scope.to_string()),
                     writes_before,
+                    limit_stopped: false,
                     request_id,
                     active_request_id: None,
                     reply: None,
@@ -6410,13 +6781,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                         ),
                     };
                     let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &url).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
+                        string_or_err(tc, &scope)?.into(),
+                        string_or_err(tc, &url)?.into(),
+                        string_or_err(tc, &method)?.into(),
                         body_value,
-                        v8::String::new(tc, &serde_json::to_string(&headers)?)
-                            .unwrap()
-                            .into(),
+                        string_or_err(tc, &serde_json::to_string(&headers)?)?.into(),
                         match request_id {
                             Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
                             None => v8::null(tc).into(),
@@ -6459,8 +6828,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 |tc| {
                     let f = internal_function(tc, "__dispatchRpc")?;
                     let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
+                        string_or_err(tc, &scope)?.into(),
+                        string_or_err(tc, &method)?.into(),
                         rpc_data_value(tc, args)?,
                     ];
                     let recv = v8::undefined(tc).into();
@@ -6515,9 +6884,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 true,
                 |tc| {
                     let (name, data) = match data {
-                        WsIn::Text(text) => {
-                            ("__wsMessage", v8::String::new(tc, &text).unwrap().into())
-                        }
+                        WsIn::Text(text) => ("__wsMessage", string_or_err(tc, &text)?.into()),
                         WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)?),
                     };
                     let f = internal_function(tc, name)?;
@@ -6732,6 +7099,9 @@ pub enum CancelCause {
     /// Its deployment outlived `CELLD_RETIRE_DEADLINE_S`. Ended as a shutdown
     /// ends it, and the client that still waits is told why.
     Superseded,
+    /// Its isolate reached its heap limit and was reset. Ended without running
+    /// the script, and the client is told its object was reset.
+    MemoryReset,
     /// Its `waitUntil` work ran past its limit after the handler answered:
     /// `CELLD_BACKGROUND_BUDGET_S` for a fetch-style event, the handler budget
     /// for any other. Ended as a shutdown ends it; nobody is left to tell.
@@ -6774,6 +7144,7 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
             "this deployment was superseded and its isolate was retired after {}s",
             crate::generation::retire_deadline().as_secs()
         ),
+        CancelCause::MemoryReset => anyhow!(OBJECT_RESET_ERROR),
         CancelCause::Moved => anyhow!(
             "{} ({})",
             crate::engine_api::CANCEL_MOVED_TEXT,
@@ -6800,7 +7171,8 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
 
 /// End a request whose client has hung up, so its handler stops running.
 fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
-    if entry.reply.is_none() || !take_request_cancellation(entry.request_id) {
+    if isolate_is_reset(tc) || entry.reply.is_none() || !take_request_cancellation(entry.request_id)
+    {
         return;
     }
     let cause = take_shutdown_cancellation(entry.request_id).unwrap_or(CancelCause::Client);
@@ -6843,7 +7215,15 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     drop(guard);
     // The reason is set here, inside the turn: the write delta it carries
     // reads the cell's storage, which only a turn installs.
-    let error = cancel_error(cause);
+    let note = (cause == CancelCause::Restarted)
+        .then(|| {
+            entry
+                .scope
+                .as_deref()
+                .and_then(|cell| restart_notes().get(cell).copied())
+        })
+        .flatten();
+    let error = note.map_or_else(|| cancel_error(cause), |text| anyhow!(text));
     let message = error.to_string();
     // The cut is not the answer's outcome: the client got its reply, and a
     // tail consumer is told that. The cut is logged where it is made.
@@ -7060,6 +7440,10 @@ impl Worker {
             tee: Arc::new(TeeSkewBudget::new()),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
+            stop: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
+            hosted_cells: AtomicBool::new(false),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -7075,6 +7459,10 @@ impl Worker {
             script_name: script_name.to_string(),
             declared: scoping::Declared::of(&config),
             ..Default::default()
+        });
+        let _ = heap_limit_state.stop.set(HeapStop {
+            isolate: isolate.thread_safe_handle(),
+            runtime_state: runtime_state.clone(),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
@@ -7632,6 +8020,10 @@ impl Worker {
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let (mut locker, _cells) = self.lock();
+        anyhow::ensure!(
+            !isolate_is_reset(&locker),
+            "the isolate of this cell reached its memory limit and was reset"
+        );
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
@@ -7653,7 +8045,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
+        if let Some(error) = inner.recover_heap(&mut locker) {
+            job.fail(error);
+            return (None, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7686,7 +8081,7 @@ impl Worker {
                 } = *failure;
                 answer.fail(
                     take_execution_termination(tc)
-                        .or_else(|| cpu_error.map(anyhow::Error::msg))
+                        .or_else(|| cpu_error.map(limit_error))
                         .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
                 );
                 (None, Vec::new())
@@ -7709,6 +8104,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7735,6 +8134,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7790,7 +8193,7 @@ impl Worker {
             return Ok(None);
         };
         let (_locker, _cells) = inner.lock();
-        entry.settle_alarm(false, false);
+        entry.settle_alarm(false, entry.limit_stopped);
         entry.write_delta()
     }
 }
@@ -8254,8 +8657,15 @@ fn op_kv_blob(
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
+///
+/// V8 gives no resolver when it cannot make one, and the script that reached
+/// this op is then past help. The op returns a plain object in the promise's
+/// place and stores nothing: its completion finds no promise to settle, and
+/// whatever is pending reaches the script as it would have anyway.
 fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::Object::new(scope).into();
+    };
     let promise = resolver.get_promise(scope);
     promise_store(scope, id, v8::Global::new(scope, resolver));
     promise.into()
@@ -8265,9 +8675,11 @@ fn rejected_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     message: &str,
 ) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::Object::new(scope).into();
+    };
     let promise = resolver.get_promise(scope);
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::error(scope, message);
     resolver.reject(scope, exception);
     promise.into()
@@ -8592,7 +9004,7 @@ fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone)]
-enum LoaderState {
+pub(crate) enum LoaderState {
     Loading,
     Ready(Arc<crate::pool::Slot>),
     Failed(Arc<str>),
@@ -8626,6 +9038,60 @@ impl LoaderOwner {
 pub struct LoaderEntry {
     owner: LoaderOwner,
     state: tokio::sync::watch::Receiver<LoaderState>,
+    /// What builds the Worker again when its isolate is reset. The entry owns
+    /// it; the Worker's slot holds it weakly, so the two do not keep each other
+    /// alive.
+    #[allow(dead_code)]
+    rebuild: Arc<LoadedRebuild>,
+}
+
+/// What builds a loaded Worker again.
+///
+/// A loaded Worker whose isolate was reset for its heap is not served any
+/// more: its entry builds it afresh from the config it was loaded with, and
+/// the calls that wait on the entry find the new one. The id the script holds
+/// stays the same, so nothing in the script has to know.
+pub(crate) struct LoadedRebuild {
+    config: OnceLock<Arc<WorkerConfig>>,
+    state: tokio::sync::watch::Sender<LoaderState>,
+}
+
+impl LoadedRebuild {
+    /// An entry that has no Worker to build, for a test that only needs an id.
+    #[cfg(test)]
+    pub(super) fn without_config(state: tokio::sync::watch::Sender<LoaderState>) -> Arc<Self> {
+        Arc::new(Self {
+            config: OnceLock::new(),
+            state,
+        })
+    }
+
+    /// Replace the Worker of this entry. The calls that come while the new one
+    /// builds wait for it, and the old one, which can own a V8 isolate that no
+    /// turn may free, is dropped on a blocking thread.
+    pub(crate) fn replace(self: &Arc<Self>) {
+        let (Ok(handle), Some(config)) = (tokio::runtime::Handle::try_current(), self.config.get())
+        else {
+            return;
+        };
+        let old = self.state.send_replace(LoaderState::Loading);
+        let (me, config) = (self.clone(), config.clone());
+        handle.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            let built = tokio::task::spawn_blocking(move || Worker::load_config(config)).await;
+            let state = match built {
+                Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(
+                    worker,
+                    Arc::downgrade(&me),
+                )),
+                Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
+                Err(error) => LoaderState::Failed(Arc::from(format!(
+                    "worker loader: load task failed: {error}"
+                ))),
+            };
+            me.state.send_replace(state);
+        });
+    }
 }
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
@@ -8682,6 +9148,7 @@ const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
 fn admit_loaded_worker(
     owner: LoaderOwner,
     state: tokio::sync::watch::Receiver<LoaderState>,
+    rebuild: Arc<LoadedRebuild>,
 ) -> Result<u64, String> {
     let mut registry = loader_registry().lock().unwrap();
     let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
@@ -8702,18 +9169,25 @@ fn admit_loaded_worker(
     }
 
     let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    registry.insert(id, LoaderEntry { owner, state });
+    registry.insert(
+        id,
+        LoaderEntry {
+            owner,
+            state,
+            rebuild,
+        },
+    );
     Ok(id)
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
 fn throw_range_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::range_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -9006,7 +9480,11 @@ fn op_loader_load(
         Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
     };
     let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
-    let id = match admit_loaded_worker(owner, state) {
+    let rebuild = Arc::new(LoadedRebuild {
+        config: OnceLock::new(),
+        state: loaded,
+    });
+    let id = match admit_loaded_worker(owner, state, rebuild.clone()) {
         Ok(id) => id,
         Err(error) => return loader_throw(scope, &error),
     };
@@ -9030,15 +9508,17 @@ fn op_loader_load(
         .with_tail_reporting(tail_reporting)
         .with_loader_env(loader_env),
     );
+    let _ = rebuild.config.set(config.clone());
+    let weak = Arc::downgrade(&rebuild);
     handle.spawn(async move {
         let state = match tokio::task::spawn_blocking(move || Worker::load_config(config)).await {
-            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker)),
+            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker, weak)),
             Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
             Err(error) => LoaderState::Failed(Arc::from(format!(
                 "worker loader: load task failed: {error}"
             ))),
         };
-        loaded.send_replace(state);
+        rebuild.state.send_replace(state);
     });
     rv.set(v8::Number::new(scope, id as f64).into());
 }
@@ -10165,7 +10645,7 @@ fn op_loader_drop(
         // different isolate is entered on the same thread. Hand the final
         // reference to the host scheduler so destruction happens after this
         // turn has left V8.
-        asyncrt::op_handle().spawn(async move { drop(entry.state) });
+        asyncrt::op_handle().spawn(async move { drop(entry) });
     }
 }
 
@@ -10972,7 +11452,7 @@ fn op_http_stream_tee(
     let ids = match tee_http_stream(&service, budget.clone(), source) {
         Ok(ids) => ids,
         Err(error) => {
-            let message = v8::String::new(scope, error).unwrap();
+            let message = v8_strings::message_string(scope, error);
             let exception = v8::Exception::type_error(scope, message);
             scope.throw_exception(exception);
             return;
@@ -11004,7 +11484,7 @@ fn op_http_stream_tee(
         }
     }
     let json = serde_json::to_string(&ids).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    return_string(scope, &mut rv, &json);
 }
 
 fn op_http_stream_cancel(
@@ -11550,7 +12030,7 @@ fn op_io_context_id(
         current_reaction_io_context(scope).and_then(|context| context.continuation_id())
     };
     let id = id.map(|id| id.to_string()).unwrap_or_default();
-    rv.set(v8::String::new(scope, &id).unwrap().into());
+    return_string(scope, &mut rv, &id);
 }
 
 fn return_gate_acquisition(
@@ -11817,7 +12297,7 @@ fn op_timer_cancel(
 }
 
 fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -12077,6 +12557,7 @@ fn op_actor_abort(
         error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
         actor_scope: Some(cell),
         context_id: context.continuation_id(),
+        limit: None,
     });
     scope.terminate_execution();
 }
@@ -12115,6 +12596,7 @@ fn op_process_exit(
         error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
         actor_scope,
         context_id: context.continuation_id(),
+        limit: None,
     });
     scope.terminate_execution();
 }
@@ -12282,12 +12764,7 @@ fn op_url_parse(
     };
     let u = match parsed {
         Ok(u) => u,
-        Err(e) => {
-            let msg = v8::String::new(scope, &format!("Invalid URL: {e}")).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &format!("Invalid URL: {e}")),
     };
     let o = v8::Object::new(scope);
     // The nine keys are fixed, so they come from the constant table rather
@@ -12310,7 +12787,9 @@ fn op_url_parse(
     ];
     for (k, v) in fields {
         let key = static_key(scope, k);
-        let val = v8::String::new(scope, v).unwrap();
+        let Some(val) = string_or_throw(scope, v) else {
+            return;
+        };
         match o.set(scope, key.into(), val.into()) {
             Some(true) => {}
             // The setter threw. Its exception is already pending, and it names
@@ -12341,9 +12820,46 @@ fn op_url_parse(
 // execution stays in JS `RegExp` (src/js/url_pattern.js). JSON is the
 // boundary — both ops run at construct/match-canonicalize time only.
 
-/// `$$urlPatternParse(inputJson, baseURL?, ignoreCase)` -> json. Input is a
-/// pattern string or an init object of string components. Returns
-/// per-component `{ patternString, regexpString, groupNameList }` plus
+/// The pattern or match input a script gave a URLPattern op: a string, or an
+/// array of the nine init members (`protocol` .. `hash`, `baseURL`), a member
+/// that is not a string counting as absent. Anything else is `None`.
+fn url_pattern_input(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<urlpattern::quirks::StringOrInit> {
+    use urlpattern::quirks;
+    if value.is_string() {
+        return Some(quirks::StringOrInit::String(
+            value.to_rust_string_lossy(scope),
+        ));
+    }
+    let members: v8::Local<v8::Array> = value.try_into().ok()?;
+    let member = |scope: &mut v8::PinScope, index: u32| {
+        let value = members.get_index(scope, index)?;
+        value.is_string().then(|| value.to_rust_string_lossy(scope))
+    };
+    Some(quirks::StringOrInit::Init(quirks::UrlPatternInit {
+        protocol: member(scope, 0),
+        username: member(scope, 1),
+        password: member(scope, 2),
+        hostname: member(scope, 3),
+        port: member(scope, 4),
+        pathname: member(scope, 5),
+        search: member(scope, 6),
+        hash: member(scope, 7),
+        base_url: member(scope, 8),
+    }))
+}
+
+fn throw_type_error(scope: &mut v8::PinScope, text: &str) {
+    let message = v8::String::new(scope, text).unwrap_or_else(|| v8::String::empty(scope));
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// `$$urlPatternParse(input, baseURL?, ignoreCase)` -> json. Input is a
+/// pattern string or the nine init members (see [`url_pattern_input`]).
+/// Returns per-component `{ patternString, regexpString, groupNameList }` plus
 /// `hasRegexpGroups`. Throws TypeError on an invalid pattern.
 fn op_urlpattern_parse(
     scope: &mut v8::PinScope,
@@ -12351,8 +12867,12 @@ fn op_urlpattern_parse(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
-    let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = url_pattern_input(scope, args.get(0)) else {
+        return throw_type_error(
+            scope,
+            "URLPattern: the input is neither a string nor a dictionary",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let options = urlpattern::UrlPatternOptions {
@@ -12362,12 +12882,7 @@ fn op_urlpattern_parse(
         .and_then(|init| quirks::parse_pattern(init, options));
     let p = match pattern {
         Ok(p) => p,
-        Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &e.to_string()),
     };
     let component = |c: &quirks::UrlPatternComponent| {
         serde_json::json!({
@@ -12387,7 +12902,7 @@ fn op_urlpattern_parse(
         "hash": component(&p.hash),
         "hasRegexpGroups": p.has_regexp_groups,
     });
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 
 /// `$$urlPatternMatchInput(inputJson, baseURL?)` -> json `[8 strings]` in
@@ -12399,8 +12914,12 @@ fn op_urlpattern_match_input(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
-    let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = url_pattern_input(scope, args.get(0)) else {
+        return throw_type_error(
+            scope,
+            "URLPattern: the input is neither a string nor a dictionary",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let null = v8::null(scope).into();
@@ -12410,17 +12929,12 @@ fn op_urlpattern_match_input(
             None => return rv.set(null),
         },
         Ok(None) => return rv.set(null),
-        Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &e.to_string()),
     };
     let out = serde_json::json!([
         m.protocol, m.username, m.password, m.hostname, m.port, m.pathname, m.search, m.hash,
     ]);
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 
 fn op_atob(
@@ -12474,7 +12988,7 @@ fn op_atob(
             }
             // atob returns a binary string (latin1)
             let s: String = bytes.iter().map(|&b| b as char).collect();
-            rv.set(v8::String::new(scope, &s).unwrap().into());
+            return_string(scope, &mut rv, &s);
         }
         Err(_) => {
             let msg = v8::String::new(scope, "Invalid base64").unwrap();
@@ -12864,6 +13378,16 @@ pub struct IoContext {
 type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
 
 impl IoContext {
+    /// The cell this event runs in, or the facet it runs in: the scope its first
+    /// frame stores under. `None` for an event of no cell.
+    fn event_cell(&self) -> Option<String> {
+        self.egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map(|frame| frame.storage.clone())
+    }
+
     fn record_tail_log(&self, level: &str, body: &str) {
         if !self.tail_reporting {
             return;
@@ -14122,7 +14646,7 @@ fn op_btoa(
             .collect()
     });
     let s = base64::engine::general_purpose::STANDARD.encode(bytes);
-    rv.set(v8::String::new(scope, &s).unwrap().into());
+    return_string(scope, &mut rv, &s);
 }
 
 // ---- WHATWG text decoders (encoding_rs) ----
@@ -14190,7 +14714,7 @@ fn op_text_decoder_label(
     let label = args.get(0).to_rust_string_lossy(scope);
     if let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
         let name = enc.name().to_ascii_lowercase();
-        rv.set(v8::String::new(scope, &name).unwrap().into());
+        return_string(scope, &mut rv, &name);
     }
 }
 
@@ -14202,7 +14726,10 @@ fn op_text_decoder_new(
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let ignore_bom = args.get(1).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else {
+        throw_invalid_encoding_label(scope, &name);
+        return;
+    };
     let dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
@@ -14233,17 +14760,27 @@ fn op_text_decoder_decode(
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = text_decoders(scope)
-        .remove(&id)
-        .expect("JS holds the only live id");
-    let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
-        throw_invalid_encoded_data(scope);
+    let Some(mut dec) = text_decoders(scope).remove(&id) else {
+        let message = v8::String::new(scope, "The decoder is no longer open.").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
         return;
+    };
+    let out = match run_decoder(&mut dec, &bytes, fatal, last) {
+        Ok(out) => out,
+        Err(DecodeFailure::Malformed) => {
+            throw_invalid_encoded_data(scope);
+            return;
+        }
+        Err(DecodeFailure::TooLarge) => {
+            throw_range_error(scope, "Invalid string length");
+            return;
+        }
     };
     if !last {
         text_decoders(scope).insert(id, dec);
     }
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    return_string(scope, &mut rv, &out);
 }
 
 /// `$$textDecoderDecodeOnce(name, view, fatal, ignoreBOM)` -> string, for
@@ -14266,41 +14803,61 @@ fn op_text_decoder_decode_once(
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
     let fatal = args.get(2).boolean_value(scope);
     let ignore_bom = args.get(3).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else {
+        throw_invalid_encoding_label(scope, &name);
+        return;
+    };
     let mut dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
         enc.new_decoder_with_bom_removal()
     };
     match run_decoder(&mut dec, &bytes, fatal, true) {
-        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
-        Err(()) => throw_invalid_encoded_data(scope),
+        Ok(out) => return_string(scope, &mut rv, &out),
+        Err(DecodeFailure::Malformed) => throw_invalid_encoded_data(scope),
+        Err(DecodeFailure::TooLarge) => throw_range_error(scope, "Invalid string length"),
     }
 }
 
-/// Feeds `bytes` to `dec` and answers the text. `Err` means `fatal` was
-/// set and the input was malformed.
+/// Why [`run_decoder`] gave no text.
+enum DecodeFailure {
+    /// `fatal` was set and the input was malformed.
+    Malformed,
+    /// The output would not fit in memory.
+    TooLarge,
+}
+
+/// A label the script gave that names no encoding, as `new TextDecoder` throws
+/// it for an unknown one.
+fn throw_invalid_encoding_label(scope: &mut v8::PinScope, label: &str) {
+    let label: String = label.chars().take(64).collect();
+    throw_range_error(scope, &format!("The encoding label '{label}' is invalid."));
+}
+
+/// Feeds `bytes` to `dec` and answers the text.
 fn run_decoder(
     dec: &mut encoding_rs::Decoder,
     bytes: &[u8],
     fatal: bool,
     last: bool,
-) -> Result<String, ()> {
+) -> Result<String, DecodeFailure> {
     let mut out = String::new();
     if fatal {
         let cap = dec
             .max_utf8_buffer_length_without_replacement(bytes.len())
-            .unwrap();
-        out.reserve(cap);
+            .ok_or(DecodeFailure::TooLarge)?;
+        out.try_reserve(cap).map_err(|_| DecodeFailure::TooLarge)?;
         if !matches!(
             dec.decode_to_string_without_replacement(bytes, &mut out, last),
             (encoding_rs::DecoderResult::InputEmpty, _),
         ) {
-            return Err(());
+            return Err(DecodeFailure::Malformed);
         }
     } else {
-        let cap = dec.max_utf8_buffer_length(bytes.len()).unwrap();
-        out.reserve(cap);
+        let cap = dec
+            .max_utf8_buffer_length(bytes.len())
+            .ok_or(DecodeFailure::TooLarge)?;
+        out.try_reserve(cap).map_err(|_| DecodeFailure::TooLarge)?;
         let _ = dec.decode_to_string(bytes, &mut out, last);
     }
     Ok(out)
@@ -14349,6 +14906,7 @@ use modules::{
     ModuleRegistry,
 };
 use v8_strings::key as static_key;
+use v8_strings::{return_string, string_length_error, string_or_err, string_or_throw};
 /// Like `make_request`, but marks the request as incoming. Its signal is
 /// registered only if the handler actually suspends, preserving the
 /// synchronous request path.
@@ -14360,13 +14918,12 @@ fn make_incoming_request<'s>(
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeIncomingRequest")?;
-    let url = v8::String::new(tc, url).unwrap();
-    let method = v8::String::new(tc, method).unwrap();
-    let headers = v8::String::new(
+    let url = string_or_err(tc, url)?;
+    let method = string_or_err(tc, method)?;
+    let headers = string_or_err(
         tc,
         &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into()),
-    )
-    .unwrap();
+    )?;
     // A streamed body passes its id, and the harness builds the body
     // stream around that id. A held body passes the bytes.
     let stream_id = body.stream_id();
@@ -14420,11 +14977,11 @@ fn make_request<'s>(
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeRequest")?;
-    let u = v8::String::new(tc, url).unwrap();
-    let m = v8::String::new(tc, method).unwrap();
+    let u = string_or_err(tc, url)?;
+    let m = string_or_err(tc, method)?;
     let bytes = body.into_held_bytes().unwrap_or_default();
     let b = bytes_value(tc, bytes)?;
-    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+    let h = string_or_err(tc, &serde_json::to_string(headers)?)?;
     let recv = v8::undefined(tc).into();
     f.call(tc, recv, &[u.into(), m.into(), b, h.into()])
         .ok_or_else(|| anyhow!("makeRequest threw"))

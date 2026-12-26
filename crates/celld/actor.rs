@@ -798,6 +798,8 @@ pub enum Message {
         cell: String,
         /// The instance that raised it; see `storage::instance_token`.
         instance: u64,
+        /// Whether the restart counts toward the cell's back-off.
+        backoff: bool,
     },
     /// Give up to `cells` idle cells to the fleet. The balancing loop sends
     /// this after it has confirmed from the leases that this node is the
@@ -3080,12 +3082,17 @@ impl Actor {
             }
             // A report from an instance that is gone, or replaced by a restart
             // since, describes a latch that died with it.
-            Message::RuntimeBroken { cell, instance } => {
+            Message::RuntimeBroken {
+                cell,
+                instance,
+                backoff,
+            } => {
                 if crate::storage::instance_token(&cell) == Some(instance) {
                     self.drive(
                         Event::RuntimeBroken {
                             cell,
                             now_mono_ms: crate::asyncrt::mono_ms(),
+                            backoff,
                         },
                         out,
                     );

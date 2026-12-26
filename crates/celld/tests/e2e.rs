@@ -65,6 +65,8 @@ mod e2e {
     pub mod rpc_streams;
     pub mod runtime_pool;
     pub mod scoping;
+    pub mod script_limits;
+    pub mod script_limits_facets;
     pub mod secrets;
     pub mod secrets_store;
     pub mod send_email;
