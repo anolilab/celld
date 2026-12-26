@@ -475,3 +475,37 @@ fn a_cell_that_was_not_refused_is_not_made_to_wait() {
     assert!(is_resident(&shell, "b"), "{:?}", shell.inbox);
     shell.finish(other);
 }
+
+/// Two damage events an hour apart are two first refusals: a cell that writes
+/// rarely has no write a minute after the first to end its count with.
+#[test]
+fn a_refusal_long_after_the_last_one_is_a_first_refusal_again() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    let retry = refused_then_asked(&mut shell, 0).expect("restored at once");
+    prove_a_write(&mut shell, retry);
+    shell.tick(3_600_000);
+    let write = shell.request("a");
+    shell.finish(write);
+
+    let again = refused_then_asked(&mut shell, 0);
+
+    assert!(again.is_some(), "{:?}", shell.inbox);
+}
+
+/// The count is forgotten after a minute, not before: damage 59 s after the
+/// last refusal is a repeated refusal, and waits.
+#[test]
+fn a_refusal_a_little_less_than_a_minute_after_the_last_one_is_a_repeated_one() {
+    let mut shell = Shell::new(crate::test_support::config());
+    resident(&mut shell);
+    let retry = refused_then_asked(&mut shell, 0).expect("restored at once");
+    prove_a_write(&mut shell, retry);
+    shell.tick(59_000);
+    let write = shell.request("a");
+    shell.finish(write);
+
+    let again = refused_then_asked(&mut shell, 0);
+
+    assert!(again.is_none(), "{:?}", shell.inbox);
+}

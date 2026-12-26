@@ -64,6 +64,13 @@ fn forget_local_state(project: &Path) {
     }
 }
 
+/// The time of a log line (`2026-01-31T13:05:07.123456Z ...`) in seconds of its day.
+fn seconds_of_day(line: &str) -> Option<f64> {
+    let time = line.split_once('T')?.1.split_once('Z')?.0;
+    let mut parts = time.split(':').map(|part| part.parse::<f64>().ok());
+    Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
+}
+
 async fn get(client: &reqwest::Client, url: String) -> Result<String, String> {
     let response = client
         .get(url)
@@ -143,6 +150,14 @@ async fn a_cell_whose_log_is_damaged_again_and_again_is_not_restored_at_the_rate
         .lines()
         .filter(|line| line.contains("event=\"capture_refused\""))
         .count();
+    let refused_at: Vec<f64> = server
+        .log_text()
+        .lines()
+        .filter(|line| line.contains("event=\"capture_refused\""))
+        .filter_map(seconds_of_day)
+        .take(refusals)
+        .collect();
+    assert_eq!(refused_at.len(), refusals, "a refusal without a time");
     eprintln!(
         "refusals {refusals}, failed at once {failed_at_once}, other failures {other_failures}, \
          neighbour: slowest {slowest_neighbour:?}, failures {neighbour_failures}"
@@ -170,6 +185,19 @@ async fn a_cell_whose_log_is_damaged_again_and_again_is_not_restored_at_the_rate
         failed_at_once > 2 * refusals,
         "{failed_at_once} requests failed at once, {refusals} refusals"
     );
+    // The waits themselves, whatever the speed of the machine: load only makes
+    // the next refusal later. The first refusal waits nothing, the second a
+    // second, and each one after it twice as long.
+    assert!(refusals >= 3, "{refusals} refusals show no wait");
+    for (nth, pair) in refused_at.windows(2).enumerate().skip(1) {
+        let waited = (pair[1] - pair[0]).rem_euclid(86_400.0);
+        let wait = f64::from(1u32 << (nth - 1).min(4)).min(30.0);
+        assert!(
+            waited >= wait - 0.05,
+            "refusal {} came {waited:.2} s after the one before it, not {wait} s: {refused_at:?}",
+            nth + 2
+        );
+    }
     assert_eq!(neighbour_failures, 0);
     assert!(
         slowest_neighbour < Duration::from_secs(2),

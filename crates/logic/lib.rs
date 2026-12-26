@@ -6187,6 +6187,10 @@ impl State {
         }
         // A refusal counts once, however many streams of the cell report it.
         if !cell.capture_refused {
+            // Damage long after the last refusal is damage that happened once.
+            if self.now_mono_ms.saturating_sub(cell.last_refusal_mono_ms) >= REFUSAL_FORGET_MS {
+                cell.refusals = 0;
+            }
             cell.refusals = cell.refusals.saturating_add(1);
             cell.last_refusal_mono_ms = self.now_mono_ms;
             let wait = match cell.refusals {
