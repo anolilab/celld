@@ -1,0 +1,4 @@
+{ "name": "forged-markers", "main": "index.js", "no_bundle": true, "compatibility_date": "2026-01-01", "compatibility_flags": ["nodejs_compat"],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "BOX", "class_name": "Box" }] }, "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Box"] }],
+  "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }], "consumers": [{ "queue": "jobs", "max_batch_size": 10, "max_batch_timeout": 0 }] } }

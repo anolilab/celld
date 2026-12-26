@@ -41,7 +41,9 @@ pub(super) fn analyse(root: &Path, entry: &Path) -> Result<Vec<String>, Unread> 
     let failed = |error: &dyn std::fmt::Display| Unread::Failed(error.to_string());
     let dir = tempfile::tempdir().map_err(|error| failed(&error))?;
     let metafile = dir.path().join("meta.json");
-    let output = std::process::Command::new(binary)
+    let mut command = std::process::Command::new(binary);
+    crate::hardening::minimal_child_environment(&mut command);
+    let output = command
         .current_dir(root)
         .arg(entry)
         .args([

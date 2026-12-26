@@ -160,6 +160,9 @@ enum LeftChange {
 }
 
 pub struct Session {
+    /// The own ids whose first claim has not been answered yet, and whether the
+    /// session's step for the record is done (the grant proven, the evidence read).
+    settling: Mutex<BTreeMap<u64, bool>>,
     tag: [u8; 8],
     mode: Mode,
     tags: SessionTags,
@@ -272,6 +275,7 @@ impl Session {
             hold_seen: Mutex::default(),
             claimed: Mutex::default(),
             left: Mutex::default(),
+            settling: Mutex::default(),
             pending: Mutex::default(),
             nudge: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
@@ -886,6 +890,32 @@ pub(crate) enum MarkKind {
 pub(crate) struct Hold {
     pub counter: u64,
     pub need: Need,
+}
+
+/// See [`Session::settle_birth`].
+pub(crate) struct Settling<'a> {
+    session: &'a Session,
+    counter: u64,
+    finished: bool,
+}
+
+impl Settling<'_> {
+    /// The claim was answered in a way that leaves the id as the rules want it.
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        let mut settling = self.session.settling.lock().expect("settling poisoned");
+        let settled = settling.get(&self.counter).copied().unwrap_or(false);
+        // Pending before the id leaves the set, so that no read finds it neither.
+        if !self.finished && !settled && self.session.fails_closed() {
+            self.session.mark_pending(self.counter);
+        }
+        settling.remove(&self.counter);
+    }
 }
 
 impl PendingMark {
@@ -1768,6 +1798,64 @@ impl Session {
                 "the leave trace of {scope} did not finish in time"
             )),
         }
+    }
+
+    /// The first claim of an id of this session (a birth, or a waived id) is being
+    /// settled from now until the guard is finished or dropped, in a session that
+    /// rests on its bits. Its record may be in the bucket before its grant (or the
+    /// evidence of an open header) is, so a read that comes meanwhile (the core
+    /// gives a claim up after its deadline and reads the record back) must not
+    /// activate the cell on the record alone: [`Self::refuses_claim_read`] says no
+    /// for as long as the id is settling. A guard that is dropped without
+    /// [`Settling::finish`] (the claim failed, was cancelled or timed out) leaves the
+    /// id pending, unless [`Self::note_settled`] says that the step for the record
+    /// was done: an error that the claim still returns then does not refuse an agent
+    /// whose grant is proven.
+    pub(crate) fn settle_birth(&self, scope: &str) -> Option<Settling<'_>> {
+        let counter = self
+            .own_counter_of_scope(scope)
+            .filter(|_| self.fails_closed())?;
+        self.settling
+            .lock()
+            .expect("settling poisoned")
+            .insert(counter, false);
+        Some(Settling {
+            session: self,
+            counter,
+            finished: false,
+        })
+    }
+
+    /// The session's step for the first record of the id is done: an error that the
+    /// claim still returns (a lost answer, a marker that failed) does not leave it
+    /// pending, and the read that settles the claim goes on.
+    pub(crate) fn note_settled(&self, counter: u64) {
+        if let Some(settled) = self
+            .settling
+            .lock()
+            .expect("settling poisoned")
+            .get_mut(&counter)
+        {
+            *settled = true;
+        }
+    }
+
+    /// Whether a read of the record of `scope` for a claim must be refused: the
+    /// grant of the id is pending, or its claim is being settled.
+    pub(crate) fn refuses_claim_read(&self, scope: &str) -> bool {
+        self.own_counter_of_scope(scope).is_some_and(|counter| {
+            // Settling first: a claim that fails moves its id from there to pending,
+            // so the other order can find it in neither.
+            self.settling
+                .lock()
+                .expect("settling poisoned")
+                .contains_key(&counter)
+                || self
+                    .pending
+                    .lock()
+                    .expect("pending poisoned")
+                    .contains(&counter)
+        })
     }
 
     pub fn mark_pending(&self, counter: u64) {
@@ -3140,6 +3228,33 @@ mod tests {
         }
         grants.join().unwrap();
         settling.join().unwrap();
+    }
+
+    /// A claim that fails moves its id from settling to pending. A read that comes
+    /// in between finds the id in one of the two, whenever it looks.
+    #[test]
+    fn a_read_is_refused_while_a_failed_claim_turns_pending() {
+        let session = Session::with_tag(Mode::Read, [4; 8], &[]);
+        for counter in 0..1_000 {
+            let scope = scope_for(&session, counter);
+            let settling = session.settle_birth(&scope).unwrap();
+            let dropping = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    dropping.store(true, std::sync::atomic::Ordering::Release);
+                    drop(settling);
+                });
+                while !dropping.load(std::sync::atomic::Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..20 {
+                    assert!(
+                        session.refuses_claim_read(&scope),
+                        "id {counter} was found neither settling nor pending"
+                    );
+                }
+            });
+        }
     }
 
     /// A leave mark rides a round only to members of the format that adds it; a

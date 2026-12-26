@@ -232,6 +232,7 @@ pub fn validate() -> anyhow::Result<()> {
     }
 
     for name in [
+        crate::hardening::ALLOW_CORE_DUMPS,
         "CELLD_CELL_DIRECTORY_SHADOW",
         "CELLD_CLOUD",
         "CELLD_REGISTRY_DEBUG_API",

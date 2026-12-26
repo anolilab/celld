@@ -1,0 +1,12 @@
+{
+  "description": "Web Crypto keys: which usages a key may carry when it is imported, generated or derived, what each operation asks of the key it is given, and what a script cannot reach of a key.",
+  "requests": [
+    { "name": "import-usages", "method": "GET", "path": "/import-usages" },
+    { "name": "generate-usages", "method": "GET", "path": "/generate-usages" },
+    { "name": "operations", "method": "GET", "path": "/operations" },
+    { "name": "derive", "method": "GET", "path": "/derive" },
+    { "name": "secrecy", "method": "GET", "path": "/secrecy" },
+    { "name": "jwk", "method": "GET", "path": "/jwk" },
+    { "name": "isolation", "method": "GET", "path": "/isolation" }
+  ]
+}
