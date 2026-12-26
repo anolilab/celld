@@ -62,6 +62,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The clients of a bucket: reads and writes, the same through the paginated
+/// listing, conditional writes, and the upload of an image.
+type Clients = (
+    Arc<dyn ObjectStore>,
+    Arc<dyn PaginatedListStore>,
+    Arc<dyn ObjectStore>,
+    Arc<dyn ObjectStore>,
+);
+
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
 
@@ -69,11 +78,19 @@ const EMPTY_SEGMENT: &str = "%";
 /// bound the node's self-fence relies on.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long one request of an image upload may take. A deploy holds no lease,
+/// so it does not need the bound of [`REQUEST_TIMEOUT`], and a part of 5 MiB
+/// that must end inside that bound makes about 2.8 Mbit/s the slowest uplink
+/// that can deploy an image. With this one a part needs about 50 kbit/s. Only
+/// [`Bucket::put_multipart_bytes`] sends through the client with this limit,
+/// and only `celld deploy` calls it: no node does.
+const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 /// The part size of [`Bucket::put_multipart_bytes`], and the size of a range
 /// that [`Bucket::get_in_ranges`] reads. Every part but the last must clear the
-/// object stores' 5 MiB floor, so this is also the least a request carries: it
-/// must end inside [`REQUEST_TIMEOUT`], which makes about 2.8 Mbit/s the
-/// slowest link a deploy works on.
+/// object stores' 5 MiB floor, so this is also the least a request carries.
+/// The ranges of a node's read end inside [`REQUEST_TIMEOUT`], which is why a
+/// node needs about 2.8 Mbit/s to load an image.
 const MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
 
 /// Most parts of one [`Bucket::put_multipart_bytes`] upload in flight at once,
@@ -210,6 +227,10 @@ pub struct Bucket {
     /// 412 — converting "may have committed" into a false rejection. The
     /// ambiguity must surface as `Err` so the caller reconciles.
     pub cas_store: Arc<dyn ObjectStore>,
+    /// The same store with the limits of an upload that a deploy sends, which
+    /// has no lease to keep: a request may take [`UPLOAD_REQUEST_TIMEOUT`].
+    /// Nothing but [`Self::put_multipart_bytes`] uses it.
+    upload_store: Arc<dyn ObjectStore>,
     pub backend: StorageBackend,
     /// Bucket name, for messages — the store is already bound to it.
     pub name: String,
@@ -769,7 +790,8 @@ impl Bucket {
         Bucket {
             store: store.clone(),
             paginated,
-            cas_store: store,
+            cas_store: store.clone(),
+            upload_store: store,
             backend,
             name: "test".to_owned(),
             prefix: prefix.to_owned(),
@@ -784,7 +806,8 @@ impl Bucket {
         Ok(Bucket {
             store: store.clone(),
             paginated: store.clone(),
-            cas_store: store,
+            cas_store: store.clone(),
+            upload_store: store,
             backend: StorageBackend::Local,
             name: database.display().to_string(),
             prefix: String::new(),
@@ -852,11 +875,15 @@ impl Bucket {
             retry_timeout: Duration::from_secs(30),
             ..RetryConfig::default()
         };
-        let (store, paginated, cas_store): (
-            Arc<dyn ObjectStore>,
-            Arc<dyn PaginatedListStore>,
-            Arc<dyn ObjectStore>,
-        ) = match backend {
+        // An image upload has no lease to keep: a part may take as long as it
+        // needs, and a failure may be retried for as long as one request takes.
+        let upload_options = options.clone().with_timeout(UPLOAD_REQUEST_TIMEOUT);
+        let upload_retry = RetryConfig {
+            max_retries: 2,
+            retry_timeout: UPLOAD_REQUEST_TIMEOUT * 2,
+            ..RetryConfig::default()
+        };
+        let (store, paginated, cas_store, upload_store): Clients = match backend {
             StorageBackend::S3 => {
                 // An endpoint can also arrive through the environment:
                 // `AmazonS3Builder::from_env` reads the AWS SDK's standard
@@ -893,11 +920,16 @@ impl Bucket {
                     }
                 }
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let upload_builder = builder
+                    .clone()
+                    .with_retry(upload_retry)
+                    .with_client_options(upload_options);
                 let client = Arc::new(builder.build().context("build s3 client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build s3 cas client")?),
+                    Arc::new(upload_builder.build().context("build s3 upload client")?),
                 )
             }
             StorageBackend::Gcs => {
@@ -923,11 +955,16 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let upload_builder = builder
+                    .clone()
+                    .with_retry(upload_retry)
+                    .with_client_options(upload_options);
                 let client = Arc::new(builder.build().context("build gcs client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build gcs cas client")?),
+                    Arc::new(upload_builder.build().context("build gcs upload client")?),
                 )
             }
             StorageBackend::Azure => {
@@ -952,11 +989,20 @@ impl Bucket {
                     .with_retry(retry)
                     .with_client_options(options);
                 let cas_builder = builder.clone().with_retry(cas_retry);
+                let upload_builder = builder
+                    .clone()
+                    .with_retry(upload_retry)
+                    .with_client_options(upload_options);
                 let client = Arc::new(builder.build().context("build azure client")?);
                 (
                     client.clone(),
                     client,
                     Arc::new(cas_builder.build().context("build azure cas client")?),
+                    Arc::new(
+                        upload_builder
+                            .build()
+                            .context("build azure upload client")?,
+                    ),
                 )
             }
             StorageBackend::Local => {
@@ -967,6 +1013,7 @@ impl Bucket {
             store,
             paginated,
             cas_store,
+            upload_store,
             backend,
             name: bucket.to_string(),
             prefix,
@@ -1163,7 +1210,7 @@ impl Bucket {
         mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
     ) -> Attempt {
         let upload = match self
-            .store
+            .upload_store
             .put_multipart_opts(&Path::from(key), PutMultipartOptions::default())
             .await
         {
@@ -1179,7 +1226,9 @@ impl Bucket {
         let mut parts = MultipartParts::new(upload);
         let part_failed = |error: Error| {
             anyhow!(error).context(format!(
-                "write part {}://{}/{key}",
+                "write part {}://{}/{key} (a part of 5 MiB has 15 minutes; if parts keep \
+                 failing, deploy from a machine with a faster link to the bucket, or check \
+                 the store's own limits and its lifecycle rule for incomplete uploads)",
                 self.scheme(),
                 self.name
             ))
