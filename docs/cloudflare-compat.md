@@ -192,6 +192,17 @@ unavailable.
     a `CompressionStream` that was aborted.
   - `AbortSignal.abort()`, `AbortController.abort()` and `node:events` give an
     aborted operation the reason `The operation was aborted`.
+  - A write, a queued write and `ready` of a `TransformStream` whose readable is
+    cancelled fail with `TypeError: The readable side of this TransformStream is
+    no longer readable.`; `closed` and later writes keep the cancel reason (or
+    the failure of the transformer's `cancel`).
+  - With `pipe_to_backward_propagation` (on from compatibility date 2026-11-17),
+    a destination that fails, or that was closed or closing under the pipe, is
+    passed back to the source: the source is cancelled with the failure and the
+    pipe rejects with it, or with the failure of that cancel. Before the date
+    the source is still cancelled but the pipe resolves. A write that the
+    destination refuses, and a destination that had failed before the pipe
+    began, reject the pipe on both sides of the date.
 
 ### [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
 
@@ -329,6 +340,24 @@ unavailable.
 `performance.timeOrigin` is `0`, and `performance.now()` matches `Date.now()`.
 Both clocks advance at an I/O boundary and stay fixed during JavaScript
 execution.
+
+User Timing follows workerd (the newer behaviour, from workerd 1.20261211.1):
+
+- `performance.mark()` and `measure()` record `PerformanceMark` and
+  `PerformanceMeasure` entries, listed by `getEntries()`, `getEntriesByName()`
+  and `getEntriesByType()`. A `detail` is stored as a structured clone and reads
+  back as `null` when absent; a value that cannot be cloned throws a
+  `DataCloneError` before anything is recorded. A negative time, a mark that does
+  not exist, a `PerformanceTiming` name such as `navigationStart`, and options
+  that name start, end and duration together throw as workerd's errors do.
+  `measure()` starts at the first mark of a name, not the latest.
+- An isolate keeps at most 10,000 entries; see [Limitations](limitations.md#isolate-memory).
+- `clearMarks(name)` and `clearMeasures(name)` remove the entries with that name
+  of either type; without a name they remove only marks, or only measures.
+- A `PerformanceObserver` never runs its callback inside a request and buffers
+  nothing: `observe()` and `disconnect()` do nothing and `takeRecords()` returns
+  an empty array. `PerformanceObserver.supportedEntryTypes` is `["mark",
+  "measure"]`, a fresh array on every read.
 
 ### [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)
 
@@ -573,6 +602,8 @@ that a Worker may test.
 | `fetch_invalid_response_type_error` | **Honoured** |  | A `fetch()` whose peer answers with a head that is not HTTP rejects with a `TypeError`, as workerd does with the flag; without it the rejection is an `Error`. A connection that could not be made (the name did not resolve, the TLS handshake failed) rejects with `Network connection failed: <reason>` in the same way. |
 | `cache_option_enabled` | **Honoured** | 2024-11-11 | A request accepts `cache: "no-store"`, a no-op because celld has no outbound HTTP cache. Any other mode throws. |
 | `cache_option_disabled` | **Honoured** |  | Turns off `cache_option_enabled`. |
+| `pipe_to_backward_propagation` | **Honoured** | 2026-11-17 | A `pipeTo()` or `pipeThrough()` whose destination fails passes the failure back to the source, then rejects with it. Before, the pipe still cancels the source but resolves. |
+| `no_pipe_to_backward_propagation` | **Honoured** |  | Turns off `pipe_to_backward_propagation`. |
 | `no_nodejs_compat_v2` | **Unsupported** |  | celld has no polyfill-based `nodejs_compat` to fall back to. |
 | `streaming_tail_worker` | **Unsupported** |  | The `tailStream` handler is unavailable. The `tail` handler works. |
 | `python_workers_314` | **Unsupported** | 2026-09-08, with `python_workers` | celld runs Pyodide 0.28 (Python 3.13). |
@@ -581,7 +612,7 @@ that a Worker may test.
 | `no_python_workers_20260610` | **Honoured** |  | Turns off `python_workers_20260610`, which celld does not run. |
 | `python_workers_development` | **Unsupported** |  | celld runs Pyodide 0.28 (Python 3.13). |
 
-263 more workerd flags are not classified yet; each warns like an unknown flag.
+261 more workerd flags are not classified yet; each warns like an unknown flag.
 <!-- compat-flags:end -->
 
 ## Wrangler configuration

@@ -294,6 +294,37 @@ const routes = {
     });
   },
 
+  // A write waiting on a TransformStream whose readable is cancelled: with no
+  // transformer cancel, with one that succeeds, and with one that fails; in the
+  // turn of the write, and after the stream started.
+  async "/parked-write-cancel-shapes"() {
+    const out = {};
+    const shapes = {
+      plain: () => new TransformStream(),
+      cancelOk: () => new TransformStream({ cancel() {} }),
+      cancelFails: () => new TransformStream({ cancel() { throw new Error("cancel failed"); } }),
+    };
+    for (const [name, make] of Object.entries(shapes)) {
+      for (const late of [false, true]) {
+        const { readable, writable } = make();
+        const writer = writable.getWriter();
+        const write = writer.write("a");
+        const queued = writer.write("b");
+        if (late) await flip();
+        const cancel = settle(readable.cancel(new Error("reason")));
+        out[`${name}${late ? "Late" : "SameTurn"}`] = {
+          cancel: await cancel,
+          write: await settle(write),
+          queued: await settle(queued),
+          closed: await settle(writer.closed),
+          ready: await settle(writer.ready),
+          after: await settle(writer.write("z")),
+        };
+      }
+    }
+    return report(out);
+  },
+
   // An aborted signal handed to node:events rejects with the same default
   // text as AbortSignal.abort() does.
   async "/events-abort-text"() {

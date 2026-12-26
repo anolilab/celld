@@ -1,0 +1,11 @@
+{
+  "cancelled": {
+    "message": "dest-idle",
+    "name": "Error"
+  },
+  "outcome": {
+    "message": "dest-idle",
+    "name": "Error"
+  },
+  "sourceLocked": false
+}

@@ -1,0 +1,137 @@
+{
+  "cancelFailsLate": {
+    "after": {
+      "message": "cancel failed",
+      "name": "Error"
+    },
+    "cancel": {
+      "message": "cancel failed",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "cancel failed",
+      "name": "Error"
+    },
+    "queued": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "ready": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "write": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    }
+  },
+  "cancelFailsSameTurn": {
+    "after": {
+      "message": "cancel failed",
+      "name": "Error"
+    },
+    "cancel": {
+      "message": "cancel failed",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "cancel failed",
+      "name": "Error"
+    },
+    "queued": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "ready": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "write": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    }
+  },
+  "cancelOkLate": {
+    "after": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "cancel": "ok",
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "queued": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "ready": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "write": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    }
+  },
+  "cancelOkSameTurn": {
+    "after": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "cancel": "ok",
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "queued": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "ready": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "write": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    }
+  },
+  "plainLate": {
+    "after": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "cancel": "ok",
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "queued": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "ready": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    },
+    "write": {
+      "message": "The readable side of this TransformStream is no longer readable.",
+      "name": "TypeError"
+    }
+  },
+  "plainSameTurn": {
+    "after": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "cancel": "ok",
+    "closed": {
+      "message": "reason",
+      "name": "Error"
+    },
+    "queued": "ok",
+    "ready": "ok",
+    "write": "ok"
+  }
+}

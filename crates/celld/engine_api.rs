@@ -341,6 +341,11 @@ pub struct Compat {
     /// `fetch_invalid_response_type_error`: a response head that is not HTTP
     /// rejects a `fetch()` with a `TypeError`, not an `Error`.
     pub fetch_invalid_response_type_error: bool,
+    /// `pipe_to_backward_propagation` (default on for dates >= 2026-11-17, off
+    /// with `no_pipe_to_backward_propagation`): a `pipeTo()` whose destination
+    /// fails rejects with that failure, after cancelling the source. Before
+    /// it, the pipe cancels the source and resolves.
+    pub pipe_to_backward_propagation: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

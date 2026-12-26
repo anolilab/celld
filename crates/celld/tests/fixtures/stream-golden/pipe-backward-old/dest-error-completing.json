@@ -1,0 +1,8 @@
+{
+  "cancelled": {
+    "message": "dest-broken",
+    "name": "Error"
+  },
+  "outcome": "done",
+  "sourceLocked": false
+}

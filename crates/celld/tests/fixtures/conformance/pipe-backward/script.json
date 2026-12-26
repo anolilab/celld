@@ -1,0 +1,15 @@
+{
+  "description": "A pipeTo whose destination fails or closes under it passes the failure back to the source from compatibility date 2026-11-17.",
+  "requests": [
+    { "name": "dest-error-completing", "method": "GET", "path": "/dest-error-completing" },
+    { "name": "dest-error-cancel-fails", "method": "GET", "path": "/dest-error-cancel-fails" },
+    { "name": "dest-error-prevent-cancel", "method": "GET", "path": "/dest-error-prevent-cancel" },
+    { "name": "dest-write-fails", "method": "GET", "path": "/dest-write-fails" },
+    { "name": "dest-already-errored", "method": "GET", "path": "/dest-already-errored" },
+    { "name": "source-error", "method": "GET", "path": "/source-error" },
+    { "name": "dest-error-idle", "method": "GET", "path": "/dest-error-idle" },
+    { "name": "dest-closing-idle", "method": "GET", "path": "/dest-closing-idle" },
+    { "name": "dest-closing-write", "method": "GET", "path": "/dest-closing-write" },
+    { "name": "feeder-cancel-idle", "method": "GET", "path": "/feeder-cancel-idle" }
+  ]
+}

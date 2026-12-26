@@ -1,0 +1,47 @@
+{
+  "afterClear": 0,
+  "afterClearMeasures": [
+    "mark:y"
+  ],
+  "afterClearMissing": 1,
+  "afterClearName": [
+    "mark:y"
+  ],
+  "all": [
+    "mark:x",
+    "mark:y",
+    "mark:x",
+    "measure:x"
+  ],
+  "byName": [
+    "mark",
+    "mark",
+    "measure"
+  ],
+  "byNameType": [
+    "mark",
+    "mark"
+  ],
+  "byType": 3,
+  "byTypeOther": 0,
+  "copy": true,
+  "entriesAcrossTurns": 1,
+  "entryJson": {
+    "detail": {
+      "a": 1
+    },
+    "duration": 0,
+    "entryType": "mark",
+    "name": "z",
+    "startTime": "now"
+  },
+  "entryNoDetailJson": {
+    "duration": 0,
+    "entryType": "mark",
+    "name": "w",
+    "startTime": "now"
+  },
+  "performanceJson": {
+    "timeOrigin": 0
+  }
+}

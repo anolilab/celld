@@ -1,0 +1,10 @@
+{
+  "aborted": {
+    "message": "source-broken",
+    "name": "Error"
+  },
+  "outcome": {
+    "message": "source-broken",
+    "name": "Error"
+  }
+}
