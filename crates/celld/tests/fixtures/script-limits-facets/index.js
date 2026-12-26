@@ -10,6 +10,21 @@ const kept = [];
 
 // Resolves the request of one object that waits, from the event of another.
 let parked;
+// How many events wait for the gate that the block of another object hands out.
+let waiting = 0;
+// A promise that one object's event settles and another's waits for, and how
+// many events wait for it.
+let shared;
+let sharedResolve;
+let waiters = 0;
+function sharedPromise() {
+  shared ??= new Promise((resolve) => {
+    sharedResolve = resolve;
+  });
+  return shared;
+}
+// The gate of the concurrency block of one object, for another to wait on.
+let exposed;
 
 // Honest work: about three milliseconds a unit.
 function work(units) {
@@ -28,6 +43,13 @@ export class Cell extends DurableObject {
     super(ctx, env);
     this.mem = 0;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS t (v TEXT)");
+    // A constructor that overruns, with a promise settled first.
+    if (ctx.storage.kv.get("ctor")) {
+      ctx.storage.kv.put("ctor", 0);
+      sharedPromise();
+      sharedResolve();
+      overrun("cpu");
+    }
     if (ctx.storage.kv.get("arm")) {
       ctx.storage.kv.put("arm", 0);
       ctx.blockConcurrencyWhile(async () => {
@@ -129,6 +151,133 @@ export class Cell extends DurableObject {
             });
           }
           overrun(mode);
+        });
+        return new Response("done");
+      // A block that hands its gate to another object, waits until that object
+      // waits for it, and then runs out of CPU time. The cleanup after the stop
+      // settles the gate, and the code of the other object runs in it.
+      case "gateblock":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          exposed = this.ctx._gate;
+          while (waiting === 0) await scheduler.wait(5);
+          overrun("cpu");
+        });
+        return new Response("done");
+      // Waits for the gate of another object's block, and then overruns inside
+      // a transaction of its own object, in the cleanup of the other's stop.
+      case "aftergate":
+        while (exposed === undefined) await scheduler.wait(5);
+        waiting++;
+        await exposed;
+        storage.transactionSync(() => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-cleanup')");
+          if (mode === "abort") this.ctx.abort("the object aborts itself");
+          overrun(mode);
+        });
+        return new Response("done");
+      // Waits for another object's event to settle a promise, then does honest
+      // work that is well under the CPU limit.
+      case "waitshared":
+        waiters++;
+        await sharedPromise();
+        work(Number(q.get("units") ?? 0));
+        storage.sql.exec("INSERT INTO t VALUES ('waiter')");
+        return new Response("waiter done");
+      // An answered event leaves a continuation that starts an operation and
+      // handles its refusal with honest work or with a loop.
+      case "leave": {
+        sharedPromise().then(async () => {
+          try {
+            await fetch("http://127.0.0.1:9/");
+          } catch {
+            if (q.get("honest")) work(Number(q.get("honest")));
+            if (q.get("loop")) for (;;);
+          }
+        });
+        return new Response("left");
+      }
+      // Settles the promise after a timer, in a later turn.
+      case "resolvelater":
+        sharedPromise();
+        await scheduler.wait(10);
+        sharedResolve();
+        return new Response("resolved later");
+      case "waiters":
+        return new Response(String(waiters));
+      // Settles it, and then runs out of CPU time, before its first await or
+      // after one.
+      case "resolveloop":
+        sharedPromise();
+        if (q.get("after")) await Promise.resolve();
+        sharedResolve();
+        overrun("cpu");
+        return new Response("done");
+      // The continuation of a promise another object settles runs out of CPU time.
+      case "armctor":
+        storage.kv.put("ctor", 1);
+        return new Response("armed");
+      // Settles it after a timer, and then runs out of CPU time, in a later turn.
+      case "laterloop":
+        sharedPromise();
+        await scheduler.wait(20);
+        sharedResolve();
+        overrun("cpu");
+        return new Response("done");
+      case "overrunafter":
+        waiters++;
+        await sharedPromise();
+        overrun("cpu");
+        return new Response("done");
+      case "resolve":
+        sharedPromise();
+        sharedResolve();
+        return new Response("resolved");
+      // An idle object keeps a chain on that promise in a field, and its next
+      // event waits for the chain.
+      case "armfield":
+        this.ready = sharedPromise().then(() => "resolved");
+        return new Response("armed");
+      case "useready":
+        return new Response(await (this.ready ?? Promise.resolve("fresh")));
+      // A callback of a timer runs out of CPU time.
+      case "timerloop":
+        setTimeout(() => overrun("cpu"), 5);
+        await scheduler.wait(200);
+        return new Response("late");
+      // Public API: a transaction that waits, and a second one queued behind
+      // it whose outcome another object waits for. Aborting this object's facet
+      // rejects the queued one.
+      case "queuetx": {
+        const first = storage.transaction(async () => {
+          await scheduler.wait(20000);
+        });
+        first.catch(() => {});
+        exposed = storage.transaction(async () => {}).then(
+          () => {},
+          () => {},
+        );
+        await first;
+        return new Response("done");
+      }
+      case "waiting":
+        return new Response(String(waiting));
+      // Waits for that outcome, and then runs an ordinary transaction.
+      case "aftergatetx":
+        while (exposed === undefined) await scheduler.wait(5);
+        waiting++;
+        await exposed;
+        await storage.transaction(async () => {
+          storage.sql.exec("INSERT INTO t VALUES ('honest')");
+        });
+        return new Response("honest done");
+      // The same, and the transaction overruns.
+      case "aftergateasync":
+        while (exposed === undefined) await scheduler.wait(5);
+        waiting++;
+        await exposed;
+        await storage.transaction(async () => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-cleanup')");
+          overrun("cpu");
         });
         return new Response("done");
       case "busy":
@@ -237,11 +386,28 @@ export class Root extends DurableObject {
   }
 }
 
+// A loaded Worker with a CPU limit, for requests that share its isolate.
+const LOOPS = "export default { async fetch(request) { const kind = new URL(request.url).searchParams.get('kind'); if (kind === 'sleep') { await new Promise((resolve) => setTimeout(resolve, 1500)); return new Response('slept'); } if (kind === 'awaitloop') { await 0; for (;;); } if (kind === 'spin') for (;;); return new Response('ok'); } };";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     if (url.pathname === "/ping") return new Response("pong");
+    if (url.pathname === "/loops") {
+      const stub = env.LOADER.get("loops", () => ({
+        compatibilityDate: "2026-01-01",
+        mainModule: "loops.js",
+        modules: { "loops.js": LOOPS },
+        limits: { cpuMs: 300 },
+      })).getEntrypoint();
+      try {
+        const response = await stub.fetch("http://loops/?kind=" + url.searchParams.get("kind"));
+        return new Response(await response.text(), { status: response.status });
+      } catch (error) {
+        return new Response(String(error.message), { status: 500 });
+      }
+    }
     return env.OBJ.get(env.OBJ.idFromName(url.pathname.split("/")[2])).fetch(request);
   },
 };
