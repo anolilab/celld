@@ -1,0 +1,6 @@
+{
+  "name": "zlib-pieces",
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-11-17"
+}

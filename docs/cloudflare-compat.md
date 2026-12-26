@@ -441,11 +441,14 @@ User Timing follows workerd (the newer behaviour, from workerd 1.20261211.1):
   and usages to an asymmetric key.
 - `node:zlib` implements only the synchronous gzip and deflate functions. A
   gzip, deflate or raw deflate input that ends before its stream does throws
-  `unexpected end of file` (`Z_BUF_ERROR`), and bytes after a gzip member throw
-  `incorrect header check` (`Z_DATA_ERROR`); a `DecompressionStream` rejects the
-  same inputs with a `TypeError`, `Called close() on a decompression stream with
-  incomplete data` or `Trailing bytes after end of compressed data`. There is no
-  brotli.
+  `unexpected end of file` (`Z_BUF_ERROR`). `gunzipSync` reads further gzip
+  members and takes zero padding after the last one as the end of the input; any
+  other bytes after a member throw `incorrect header check` (`Z_DATA_ERROR`).
+  `finishFlush: Z_SYNC_FLUSH` takes a cut deflate input on purpose, as in
+  Node.js. A `DecompressionStream` rejects the same cut and trailing inputs with
+  a `TypeError`, `Called close() on a decompression stream with incomplete data`
+  or `Trailing bytes after end of compressed data`, however the valid stream
+  is split into writes. There is no brotli.
 - `node:fs` provides `access`, `mkdir`, `realpath`, `stat`, `lstat`,
   `readFile`, `writeFile`, `appendFile`, `readdir`, `unlink`, and `rm`, in
   sync, callback, and `fs.promises` forms. It exposes a request-local `/tmp` and

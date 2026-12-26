@@ -277,6 +277,11 @@ and its value.
   does not take the part it has for the whole. An event that answered with a
   stream has no such limit while the stream goes on, and the budget counts from
   the moment the stream has ended or failed, or the client has left.
+- `fetch()` decodes a `gzip` or `br` response with two differences from workerd
+  that are errors there. A `200` with an empty body and a `Content-Encoding` reads
+  as an empty body here; workerd fails the read. A `br` body that has bytes after
+  the end of the compressed data reads as the decoded bytes here, and the bytes
+  after it are dropped; workerd fails the read.
 
 ## Object storage credentials
 

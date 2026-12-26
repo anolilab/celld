@@ -332,3 +332,17 @@ async fn a_cut_off_compressed_input_is_an_error_where_workerd_says_so() {
     .await;
 }
 
+/// Valid compressed streams that arrive in pieces, one byte at a time among them,
+/// decode to the bytes they were made from, and every cut of a stream is an error.
+#[tokio::test]
+async fn compressed_streams_that_arrive_in_pieces_decode_whole() {
+    agrees(
+        "zlib-pieces",
+        &[
+            "zlib-pieces-gzip",
+            "zlib-pieces-deflate",
+            "zlib-pieces-deflate-raw",
+        ],
+    )
+    .await;
+}
