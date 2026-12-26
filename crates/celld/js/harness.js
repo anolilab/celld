@@ -972,6 +972,9 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
+// The host that a request to a container port names, which only the harness sets:
+// the `Host` a script gives an outbound request is not sent.
+const __containerHosts = new WeakMap();
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -1006,6 +1009,7 @@ globalThis.fetch = async (input, init) => {
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
       expectedLength,
+      __weakGet(__containerHosts, input),
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -3524,7 +3528,7 @@ class ContainerPort {
     const authority = url.host;
     url.host = __container_address(this._scope, this._port);
     const forwarded = new Request(url.toString(), request);
-    forwarded.headers.set("host", authority);
+    __weakSet(__containerHosts, forwarded, authority);
     try {
       return await fetch(forwarded);
     } catch (error) {
@@ -3783,6 +3787,25 @@ const __rollBackCell = (state) => {
   } finally {
     __cell_delegate(cell, false);
   }
+};
+// For the host, when the script of an event of `scope` was stopped for its CPU
+// limit: the stop skipped every `catch` and `finally`, so what the object had
+// open is ended here as a reset does, and its next event builds the instance
+// afresh. Answers whether there was an instance to discard.
+__celld.__discardAfterStop = (scope) => {
+  const state = __cell.instances[scope]?.__celldState;
+  if (state === undefined) return false;
+  state._discard();
+  return true;
+};
+// For the host, after a script was stopped and with none running: whether an
+// asynchronous transaction of `scope` still waits, so that the open transaction
+// on its connection has an owner. A synchronous one that is still published was
+// cut off, and so was one that was opened and not published yet.
+__celld.__transactionWaits = (scope) => {
+  const storage = __cell.instances[scope]?.__celldState?.storage;
+  return storage !== undefined && storage._activeSyncTransaction === null &&
+    storage._activeTransaction !== null;
 };
 class DurableObjectState {
   constructor(scope) {

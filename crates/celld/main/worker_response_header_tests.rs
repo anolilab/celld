@@ -81,3 +81,142 @@ fn a_tunnelled_upgrade_answer_carries_the_workers_headers_without_the_reserved_o
         assert!(!answer.contains_key(name), "{name:?} reached the caller");
     }
 }
+
+#[test]
+fn the_headers_of_a_connection_never_forward_from_a_worker() {
+    for name in [
+        "connection",
+        "Connection",
+        "transfer-encoding",
+        "keep-alive",
+        "Keep-Alive",
+        "te",
+        "trailer",
+        "upgrade",
+        "Upgrade",
+    ] {
+        assert!(
+            !forwards_worker_header(name, false, StatusCode::OK),
+            "{name:?} forwards"
+        );
+        assert!(
+            !forwards_worker_header(name, true, StatusCode::OK),
+            "{name:?} forwards on a HEAD answer"
+        );
+    }
+    // A HEAD answer keeps the length of the representation, and only it.
+    assert!(forwards_worker_header(
+        "content-length",
+        true,
+        StatusCode::OK
+    ));
+    assert!(!forwards_worker_header(
+        "content-length",
+        false,
+        StatusCode::OK
+    ));
+}
+
+/// What a script puts on a request to a peer never frames it: the host decides
+/// from the body, and a body of no known size keeps only a length its message
+/// stated, once and in digits.
+mod tunnel_requests {
+    use super::*;
+
+    fn inner(
+        method: &str,
+        headers: &[(&str, &str)],
+        body: peer_tunnel::TunnelBodyForTest,
+    ) -> hyper::HeaderMap {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        peer_tunnel::inner_request_for_test(method, &headers, body)
+            .headers()
+            .clone()
+    }
+
+    #[test]
+    fn a_script_cannot_frame_a_request_to_a_peer() {
+        let sized = peer_tunnel::TunnelBodyForTest::Bytes(b"hello".to_vec());
+        for headers in [
+            vec![("content-length", "2")],
+            vec![("Content-LENGTH", "2")],
+            vec![("content-length", "2"), ("content-length", "3")],
+            vec![("transfer-encoding", "chunked")],
+            vec![("connection", "close"), ("keep-alive", "timeout=5")],
+            vec![("te", "trailers"), ("trailer", "x-a"), ("upgrade", "h2c")],
+        ] {
+            let sent = inner("POST", &headers, sized.clone());
+            for name in [
+                "transfer-encoding",
+                "connection",
+                "keep-alive",
+                "te",
+                "trailer",
+                "upgrade",
+            ] {
+                assert!(!sent.contains_key(name), "{headers:?}: {name} was sent");
+            }
+            assert!(
+                !sent.contains_key("content-length"),
+                "{headers:?}: the host frames a body of known size"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_of_no_known_size_keeps_only_a_length_its_message_stated() {
+        let stream = peer_tunnel::TunnelBodyForTest::Stream;
+        let sent = inner("PUT", &[("content-length", "3145728")], stream.clone());
+        assert_eq!(sent["content-length"], "3145728");
+        let sent = inner(
+            "PUT",
+            &[("content-length", "2"), ("content-length", "3")],
+            stream.clone(),
+        );
+        assert!(!sent.contains_key("content-length"));
+        let sent = inner("PUT", &[("content-length", "+5")], stream.clone());
+        assert!(!sent.contains_key("content-length"));
+        let sent = inner("PUT", &[("transfer-encoding", "chunked")], stream);
+        assert!(!sent.contains_key("transfer-encoding"));
+        assert!(!sent.contains_key("content-length"));
+    }
+
+    #[test]
+    fn a_call_without_a_body_states_a_length_of_zero_unless_it_is_a_get() {
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            let sent = inner(
+                method,
+                &[],
+                peer_tunnel::TunnelBodyForTest::Bytes(Vec::new()),
+            );
+            assert_eq!(sent["content-length"], "0", "{method}");
+        }
+        for method in ["GET", "HEAD"] {
+            let sent = inner(
+                method,
+                &[],
+                peer_tunnel::TunnelBodyForTest::Bytes(Vec::new()),
+            );
+            assert!(!sent.contains_key("content-length"), "{method}");
+        }
+    }
+
+    #[test]
+    fn a_websocket_handshake_keeps_its_own_upgrade() {
+        let sent = inner(
+            "GET",
+            &[
+                ("upgrade", "websocket"),
+                ("connection", "Upgrade"),
+                ("keep-alive", "x"),
+            ],
+            peer_tunnel::TunnelBodyForTest::Bytes(Vec::new()),
+        );
+        assert_eq!(sent["upgrade"], "websocket");
+        assert_eq!(sent["connection"], "Upgrade");
+        assert!(!sent.contains_key("keep-alive"));
+    }
+}

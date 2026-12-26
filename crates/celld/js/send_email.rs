@@ -10,6 +10,9 @@
 //! the host in [`crate::smtp`], after the write the handler made so far is
 //! durable, as for any effect that leaves the node.
 
+// An op takes what a script passed it, so none of them may panic on it.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use super::*;
 use crate::email::{too_large, EmailError, Prepared, SendEmailBinding};
 
@@ -111,8 +114,7 @@ pub(super) fn op_email_reserve(
             None => answer(Err(rate_limited())),
         },
     };
-    let text = v8::String::new(scope, &text).unwrap();
-    rv.set(text.into());
+    return_string(scope, &mut rv, &text);
 }
 
 /// The token of a reservation, as the binding passes it back.
@@ -270,6 +272,7 @@ pub(super) fn op_email_send(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

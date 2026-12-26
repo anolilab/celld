@@ -38,6 +38,7 @@ mod e2e {
     pub mod fake_engine;
     pub mod fetch_compat;
     pub mod fetch_framing;
+    pub mod fetch_framing_fleet;
     pub mod fetch_stream_body;
     pub mod harness;
     pub mod host_tee;
@@ -63,6 +64,8 @@ mod e2e {
     pub mod rpc_streams;
     pub mod runtime_pool;
     pub mod scoping;
+    pub mod script_limits;
+    pub mod script_limits_facets;
     pub mod secrets;
     pub mod secrets_store;
     pub mod send_email;

@@ -5,6 +5,8 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const origin = url.searchParams.get("origin");
+    // A request passed on whole, its body a stream of the host's.
+    if (url.pathname === "/proxy") return fetch(new Request(origin, request));
     const first = await fetch(origin, {
       method: "POST",
       body: "hello",

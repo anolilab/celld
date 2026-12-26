@@ -158,3 +158,33 @@ async fn a_script_cannot_frame_an_outbound_request_or_name_its_peer() {
     );
     assert!(!first.contains_key("connection"), "{first:?}");
 }
+
+/// A large body that a Worker passes on is a stream of the host's and is sent
+/// with the length its request stated, not chunked.
+#[tokio::test]
+async fn a_large_body_passed_on_keeps_the_length_its_request_stated() {
+    let origin = Origin::start().await;
+    let server = Server::start("fetch-framing", &[]).await;
+    let size = 3 * 1024 * 1024;
+    let target = format!("http://127.0.0.1:{}/", origin.port);
+    let answer = reqwest::Client::new()
+        .put(server.url(&format!(
+            "/proxy?origin={}",
+            url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+        )))
+        .body(vec![b'q'; size])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    let seen = origin.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].body.len(), size);
+    assert_eq!(
+        seen[0].headers.get("content-length").map(String::as_str),
+        Some("3145728"),
+        "{:?}",
+        seen[0].headers
+    );
+    assert!(!seen[0].headers.contains_key("transfer-encoding"));
+}
