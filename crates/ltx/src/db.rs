@@ -1248,11 +1248,12 @@ impl Db {
             let seeded = from > WAL_HEADER_SIZE + frame_size
                 && from <= end
                 && (from - WAL_HEADER_SIZE).is_multiple_of(frame_size);
-            let mut valid_end = None;
-            if seeded {
-                valid_end = scan_log_chain(file, &header, salt, from, end, frame_size)?;
-            }
-            let valid_end = match valid_end {
+            let from_seed = if seeded {
+                scan_log_chain(file, &header, salt, from, end, frame_size)?
+            } else {
+                None
+            };
+            let valid_end = match from_seed {
                 Some(valid_end) => valid_end,
                 None => scan_log_chain(file, &header, salt, WAL_HEADER_SIZE, end, frame_size)?
                     .unwrap_or(WAL_HEADER_SIZE),
