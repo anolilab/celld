@@ -1240,6 +1240,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.queueJsonMessages = {};\n\
          c.compat.cacheOption = {};\n\
          c.compat.fetchRedirectError = {};\n\
+         c.compat.strictCrypto = {};\n\
          c.compat.fetchInvalidResponseTypeError = {};\n\
          c.stripRedirectCredentials = {};\n\
          c.compat.pipeToBackwardPropagation = {};\n\
@@ -1251,6 +1252,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.queue_json_messages,
         compat.cache_option,
         compat.fetch_redirect_error,
+        compat.strict_crypto,
         compat.fetch_invalid_response_type_error,
         crate::env_vars::flag("CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS", false)?,
         compat.pipe_to_backward_propagation,
