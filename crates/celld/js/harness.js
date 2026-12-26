@@ -5429,7 +5429,7 @@ const __rpcProject = (value) => {
   const project = (v) => {
     if (v === null || (typeof v !== "object" && typeof v !== "function"))
       return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
         __weakHas(__stubMeta, v) || __weakHas(__svcMeta, v) || __weakHas(__doStubMeta, v) ||
@@ -5446,7 +5446,7 @@ const __rpcProject = (value) => {
         __util_proxy_details(v) !== undefined) return v;
     if (v instanceof Map) {
       const out = new Map();
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (const [key, entry] of v) {
         out.set(project(key), project(entry));
       }
@@ -5454,13 +5454,13 @@ const __rpcProject = (value) => {
     }
     if (v instanceof Set) {
       const out = new Set();
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (const entry of v) out.add(project(entry));
       return out;
     }
     if (Array.isArray(v)) {
       const out = new Array(v.length);
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       __weakSet(originals, out, v);
       for (const key of Object.keys(v)) set(out, key, project(v[key]));
       return out;
@@ -5468,7 +5468,7 @@ const __rpcProject = (value) => {
     if (Object.getPrototypeOf(v) !== Object.prototype)
       throw __rpcUnsupportedType(v);
     const out = {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     __weakSet(originals, out, v);
     for (const key of Object.keys(v)) set(out, key, project(v[key]));
     return out;
