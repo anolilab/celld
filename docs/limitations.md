@@ -297,17 +297,48 @@ and its value.
   of five seconds if it overruns again within it; its neighbours do not wait.
   An object is not placed apart from the ones it shares an isolate with because
   it overran before.
-- A script that is ended for its CPU limit inside a Durable Object, or a facet,
-  has the object's open transaction rolled back and its instance discarded, and
-  so has any other transaction that no asynchronous callback is waiting in, such
-  as one of another object whose code the stopped event was running. The
-  isolate and the other objects in it go on, and so do the concurrency blocks
-  and transactions that neighbours hold. An object whose script is stopped while
-  it is being constructed has no instance to discard, so it restarts.
+- A script that is ended for its CPU limit has its isolate reset, as it is for
+  the heap, when the stop fell inside V8's loop of promise jobs, which is where
+  the code of a handler runs after the handler starts. A stop there makes V8 drop
+  the queue of jobs, and nobody can say whose continuations it held: another
+  event's, or a promise that an idle object keeps in a field. So the isolate
+  runs no script again and is replaced; every Durable Object that shared it
+  restarts on a fresh one with what it had committed, a transaction that a
+  neighbour had open rolls back whole, and the events that were running in it end
+  at once with "Durable Object's isolate was reset: an event exceeded its CPU
+  limit, and the work that waited in the isolate was lost" (a Worker's events:
+  "Worker's isolate was reset: ..."). The object that overran waits for the
+  restart back-off if it overruns again within five seconds; its neighbours do
+  not. The same happens when the cleanup after a stop is cut off by its budget of
+  100 ms. A stop that falls in synchronous code, where no promise job of the
+  turn has run yet, leaves the queue as it was, and only the stopped event ends:
+  the open transaction of its object is rolled back and its instance discarded,
+  and so is any other transaction that no asynchronous callback waits in. Where
+  that is depends on who calls the code:
+  - A stateless Worker (an entrypoint of a Worker Loader's Worker) is called
+    straight from the host: a loop before its first `await` leaves the requests
+    in flight in its isolate alone, and one after an `await` resets it.
+  - A facet's handler is called from the harness inside the promise jobs, so
+    any stop in a handler, even before its first `await`, resets the isolate.
+    Telling that stop apart would need the host to call the handler directly.
+  - The constructor of a facet runs before any job: a stop there leaves the
+    isolate and the other objects alone.
+  - An object of the main script has no CPU limit; it is its heap limit that
+    resets the isolate.
+- An object that overruns twice within five seconds keeps the facets of its root
+  closed for the next five: a request to one is refused at once, with "the
+  Durable Object facet exceeded its limits again and waits before it runs",
+  instead of resetting the isolate once more. A neighbour that loops for 20
+  seconds sees about 7 resets in them, not 35. A Worker that a Worker Loader
+  built has no such hold: each of its stops resets its isolate, which the Worker
+  Loader builds again, and the requests in flight in it end with the reset.
+  `ctx.abort()` ends its object only and does not reset the isolate; an event
+  that waits on a promise the aborting event settled can be left waiting.
 - The caller of a script that was stopped is told which limit it was: "Worker
   exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
   objects of an isolate that was reset for its heap, "Durable Object's isolate
-  exceeded its memory limit and was reset". A Durable Object that overruns the
+  exceeded its memory limit and was reset"; the events of the other objects of an
+  isolate that was reset for a CPU stop are told that instead. A Durable Object that overruns the
   heap limit is not catchable by the script, as in Workers; a caller that
   reaches it through a stub sees it as an `Error`.
 - The heap limit is raised by about one more limit while the script is ended. A

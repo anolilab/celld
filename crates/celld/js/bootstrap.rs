@@ -1239,9 +1239,16 @@ pub(super) fn begin_event_context<'s>(
 ) -> Result<v8::Local<'s, v8::Value>> {
     let function = event_hook(scope, |hooks| &hooks.begin_event)?;
     let recv = v8::undefined(scope).into();
-    function
+    let begun = function
         .call(scope, recv, &[])
-        .ok_or_else(|| anyhow!("__beginEvent threw"))
+        .ok_or_else(|| anyhow!("__beginEvent threw"))?;
+    // V8 ran the queue of promise jobs when that call returned, and the probe
+    // with it. The queue is empty, so a new probe is its first job again, and a
+    // stop in the synchronous part of the handler is told apart. Unless the call
+    // was ended by a termination inside those jobs: the probe has run, and that
+    // is what the stop is taken for.
+    super::arm_microtask_probe(scope, true);
+    Ok(begun)
 }
 
 /// Start a stateless job's first turn on a fresh event context: the half of a
