@@ -776,10 +776,14 @@ that holds a binding:
   harness says whose puts or cursor it means when it drops them while another
   cell's event is running (a reset of an object, the collector).
 - What the harness keeps in tables of its own (the stubs, the markers it builds,
-  the facets a cell holds, the processes a signal watches) is read, written and
-  walked through functions captured before any script runs, and arrays it hands
-  back are built with their elements, so a method or an index setter that a
-  script put on a prototype never receives them.
+  the facets a cell holds, the processes a signal watches, the sockets of the
+  isolate) is read, written and walked through functions captured before any
+  script runs, and arrays it hands back are built with their elements, so a
+  method or an index setter that a script put on a prototype never receives
+  them. The call of a method of an object that an RPC reached goes through a
+  captured `Reflect.apply`, and the object and its method are passed as an object
+  and not as an array, so neither `Function.prototype.apply`, `Reflect.apply`,
+  the array iterator nor `Symbol.species` of `Array` is handed the instance.
 - A Queue's dead-letter hand-off (`__queueDlqAcceptBatch`) is a call between
   Queues. A Worker that holds a Queue's stub and calls it is answered as if the
   method did not exist.

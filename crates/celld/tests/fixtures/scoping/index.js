@@ -42,6 +42,24 @@ export class Vault extends DurableObject {
     });
     return [await this.ctx.storage.get("t"), await this.ctx.storage.get("u")];
   }
+  // A cursor that is half read while another object runs.
+  async readSlowly() {
+    this.ctx.storage.sql.exec("INSERT INTO s VALUES ('second'), ('third')");
+    const cursor = this.ctx.storage.sql.exec("SELECT v FROM s");
+    globalThis.__cursorId = cursor._cursorId;
+    cursor.next();
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    return cursor.toArray().length;
+  }
+  // A transaction that stays open while another object runs.
+  async slowTransaction() {
+    await this.ctx.storage.transaction(async (txn) => {
+      await txn.put("first", 1);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await txn.put("second", 2);
+    });
+    return [await this.ctx.storage.get("first"), await this.ctx.storage.get("second")];
+  }
   async arm() {
     await this.ctx.storage.setAlarm(Date.now() + 50);
   }
@@ -131,6 +149,37 @@ export class Thief extends DurableObject {
       return { ok: true };
     } catch (error) {
       return { error: String(error) };
+    }
+  }
+  // Ends the storage of another cell, by calling the method of the class of
+  // `ctx` on an object of its own that names that cell.
+  endStorageOf(scope) {
+    const layer = { committed: false, rollbackPerformed: false, parent: null };
+    let refused;
+    const fake = {
+      _scope: scope,
+      storage: {
+        _transactionRoot: { _activeTransaction: { _transactionControl: layer } },
+        _abortAfterFailedRollback(error) { refused = String(error); },
+      },
+    };
+    try {
+      Object.getPrototypeOf(this.ctx)._endStorage.call(fake, "x");
+    } catch (error) {
+      refused = String(error);
+    }
+    return { refused: refused ?? null };
+  }
+  // Makes cursors that claim to be another cell's, and has them collected.
+  async closeCursorOf(scope) {
+    const Cursor = this.ctx.storage.sql.exec("SELECT 1").constructor;
+    for (let i = 0; i < 2000; i++) {
+      new Cursor({ columns: [], row: [1], cursorId: globalThis.__cursorId }, scope);
+    }
+    for (let round = 0; round < 12; round++) {
+      const junk = [];
+      for (let i = 0; i < 400; i++) junk.push(new Array(5000).fill({ i }));
+      await new Promise((resolve) => setTimeout(resolve, 60));
     }
   }
   readLeakedList() {
@@ -267,6 +316,18 @@ export default {
     }
     if (url.pathname === "/thief/flush-foreign") {
       return Response.json(await env.THIEF.getByName("t").flushOf(arg));
+    }
+    if (url.pathname === "/thief/close-foreign") {
+      const slow = env.VAULT.getByName("v").readSlowly();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await env.THIEF.getByName("t").closeCursorOf(arg);
+      return Response.json(await slow.catch(String));
+    }
+    if (url.pathname === "/thief/end-foreign") {
+      const slow = env.VAULT.getByName("v").slowTransaction();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const attack = await env.THIEF.getByName("t").endStorageOf(arg);
+      return Response.json({ attack, stored: await slow.catch(String) });
     }
     if (url.pathname === "/thief/read-kv") {
       return Response.json(await env.THIEF.getByName("t").readKv(arg));

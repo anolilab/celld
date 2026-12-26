@@ -90,6 +90,25 @@ async fn a_cell_cannot_flush_the_queued_puts_of_another_cell() {
 }
 
 #[tokio::test]
+async fn a_cell_cannot_end_the_transaction_of_another_cell() {
+    let (server, scope) = vault().await;
+    let out: Value = server
+        .get_json(&format!("/thief/end-foreign?v={scope}"))
+        .await;
+    assert!(out["attack"]["refused"].is_string(), "{out}");
+    assert_eq!(out["stored"], json!([1, 2]), "{out}");
+}
+
+#[tokio::test]
+async fn a_cell_cannot_close_the_cursor_of_another_cell() {
+    let (server, scope) = vault().await;
+    let left: Value = server
+        .get_json(&format!("/thief/close-foreign?v={scope}"))
+        .await;
+    assert_eq!(left, json!(2), "the cursor was closed under its reader");
+}
+
+#[tokio::test]
 async fn a_cell_cannot_query_the_sql_storage_of_another_cell() {
     let (server, scope) = vault().await;
     let out: Value = server.get_json(&format!("/thief/read-sql?v={scope}")).await;

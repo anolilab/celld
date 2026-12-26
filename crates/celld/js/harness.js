@@ -9,6 +9,9 @@
 // through a prototype would pass the table itself to that code. The host
 // checks each route it receives as well (see `scoping.rs`).
 const __primReflectApply = Reflect.apply;
+const __primReflectGet = Reflect.get;
+const __primReflectHas = Reflect.has;
+const __primFunctionBind = Function.prototype.bind;
 const __primFreeze = Object.freeze;
 const __primWeakMapGet = WeakMap.prototype.get;
 const __primWeakMapHas = WeakMap.prototype.has;
@@ -1098,7 +1101,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   socket._polled = !scope;
   socket.url = req.url;
   socket.readyState = WebSocket.READY_STATE_CONNECTING;
-  __sockets.set(id, socket);
+  __mapSet(__sockets, id, socket);
   let raw;
   try {
     raw = JSON.parse(await __ws_upgrade(
@@ -1116,7 +1119,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
       JSON.stringify(Array.from(req.headers)),
     ));
   } catch (error) {
-    __sockets.delete(id);
+    __mapDelete(__sockets, id);
     if (String(error?.message).includes("egress refused:")) {
       throw new TypeError(error.message);
     }
@@ -1125,7 +1128,7 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   if (!raw.upgraded) {
     // The server answered without upgrading. That is an ordinary response,
     // not a connection error, and it is returned unchanged.
-    __sockets.delete(id);
+    __mapDelete(__sockets, id);
     // A body the host did not keep is not an empty one: reading it fails.
     const body = raw.bodyError
       ? new ReadableStream({
@@ -2198,6 +2201,8 @@ globalThis.setInterval = (cb, ms, ...a) => {
 globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
 
+const __primFinalizerRegister = FinalizationRegistry.prototype.register;
+const __primFinalizerUnregister = FinalizationRegistry.prototype.unregister;
 const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry(({ id, cell }) => {
     // The collector can run in another cell's event, so the close says whose
@@ -2214,13 +2219,24 @@ const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
     }
   })
   : null;
+// Closes the host's cursor `id` of `cell` once `cursor` is collected. Not done
+// by the constructor: a script reaches that through `cursor.constructor`, and
+// could name another cell and its cursor. The registry is called through
+// captured functions, so no script is handed it either.
+const __closeWhenCollected = (cursor, id, cell) => {
+  if (!cursor._cursorId || !__sqlCursorFinalizer) return cursor;
+  cursor._finalizerToken = {};
+  __primReflectApply(__primFinalizerRegister, __sqlCursorFinalizer,
+    [cursor, { id, cell }, cursor._finalizerToken]);
+  return cursor;
+};
 
 // A `SqlStorageCursor` over one exec's result (Cloudflare DO SQL API).
 class SqlCursor {
   // `res` is what `__sql_cursor_start` returns: V8 values throughout, with the
   // first row already stepped. A failing query throws out of the op, so there
   // is no in-band error field to test here.
-  constructor(res, cell) {
+  constructor(res) {
     this.columns = res.columns;
     this.rowsWritten = Number(res.rowsWritten || 0);
     this.reusedCachedQueryForTest = Boolean(res.reusedCachedQuery);
@@ -2229,17 +2245,12 @@ class SqlCursor {
     this._prefetched = res.row;
     this.rowsRead = this._prefetched === null ? 0 : 1;
     this._finalizerToken = null;
-    if (this._cursorId && __sqlCursorFinalizer) {
-      this._finalizerToken = {};
-      __sqlCursorFinalizer.register(
-        this, { id: this._cursorId, cell }, this._finalizerToken,
-      );
-    }
   }
   _obj(r) { const o = {}; for (let i = 0; i < this.columns.length; i++) o[this.columns[i]] = r[i]; return o; }
   _finishNative() {
     if (this._finalizerToken && __sqlCursorFinalizer)
-      __sqlCursorFinalizer.unregister(this._finalizerToken);
+      __primReflectApply(__primFinalizerUnregister, __sqlCursorFinalizer,
+        [this._finalizerToken]);
     this._finalizerToken = null;
     this._cursorId = 0;
   }
@@ -2361,9 +2372,11 @@ class SqlStorage {
       }
     }
     const json = JSON.stringify(jsonBinds);
-    return new SqlCursor(byteBinds.length === 0
-      ? __sql_cursor_start(this._scope, query, json)
-      : __sql_cursor_start(this._scope, query, json, byteBinds), this._scope);
+    const cell = this._scope;
+    const started = byteBinds.length === 0
+      ? __sql_cursor_start(cell, query, json)
+      : __sql_cursor_start(cell, query, json, byteBinds);
+    return __closeWhenCollected(new SqlCursor(started), started.cursorId, cell);
   }
   ingest(input) {
     this._storage._assertTransactionActive("sql.ingest");
@@ -3117,7 +3130,7 @@ class DurableObjectFacets {
         "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
     if (typeof getStartupOptions !== "function")
       throw new TypeError("The facet startup callback must be a function.");
-    let record = this._running.get(name);
+    let record = __mapGet(this._running, name);
     if (record !== undefined) return record.stub;
     // Each run gets a distinct host scope. An aborted request can still have
     // a pending continuation, so reusing its scope would let that continuation
@@ -3129,7 +3142,7 @@ class DurableObjectFacets {
       started: null,
       stub: null,
     };
-    const barrier = this._barriers.get(name);
+    const barrier = __mapGet(this._barriers, name);
     const start = () => record.started ??= Promise.resolve(barrier)
       .then(getStartupOptions)
       .then(async (options) => {
@@ -3193,21 +3206,21 @@ class DurableObjectFacets {
     record.stub = new Proxy(target, {
       get(base, prop) {
         if (prop === "then") return undefined;
-        if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+        if (__primReflectHas(base, prop)) return __primReflectGet(base, prop);
         if (typeof prop !== "string") return undefined;
         return __makeNode(session, [prop], null);
       },
     });
-    this._running.set(name, record);
+    __mapSet(this._running, name, record);
     return record.stub;
   }
   _abort(name, reason) {
     name = this._validName(name);
-    const record = this._running.get(name);
+    const record = __mapGet(this._running, name);
     if (record === undefined) return Promise.resolve();
     record.aborted = true;
     record.error = reason;
-    this._running.delete(name);
+    __mapDelete(this._running, name);
     const barrier = record.started === null ? Promise.resolve() : record.started
       .then(([loader, className]) =>
         __facet_abort(
@@ -3215,7 +3228,7 @@ class DurableObjectFacets {
     // An operation already pending on the name, such as a clone reading it
     // as its source, stays in force: later operations wait for it as well as
     // for the abort, and a failure it ends with is kept.
-    const pending = this._barriers.get(name);
+    const pending = __mapGet(this._barriers, name);
     if (pending === undefined) this._hold(name, barrier, false);
     else this._hold(name, Promise.all([pending, barrier]).then(() => {}), true);
     return barrier;
@@ -3227,16 +3240,16 @@ class DurableObjectFacets {
   // when `keepFailed`: clearing it would let the next `get` reload the image
   // of a facet whose storage the failed operation left in an unknown state.
   _hold(name, barrier, keepFailed) {
-    this._barriers.set(name, barrier);
+    __mapSet(this._barriers, name, barrier);
     const clear = () => {
-      if (this._barriers.get(name) === barrier) this._barriers.delete(name);
+      if (__mapGet(this._barriers, name) === barrier) __mapDelete(this._barriers, name);
     };
     barrier.then(clear, keepFailed ? () => {} : clear);
   }
   // Stops `name`, waits for the operations pending on it (a failed one does
   // not block a retry), then runs `replace`, which replaces its storage.
   _replace(name, reason, replace, keepFailed) {
-    const pending = this._barriers.get(name);
+    const pending = __mapGet(this._barriers, name);
     // Set when an earlier operation on the name failed: its storage is
     // still in an unknown state, whatever `replace` does.
     let failed;
@@ -3264,7 +3277,7 @@ class DurableObjectFacets {
     target = this._validName(target);
     if (source === target)
       throw new TypeError("Cannot clone a facet onto itself.");
-    const sourceBarrier = this._barriers.get(source);
+    const sourceBarrier = __mapGet(this._barriers, source);
     // `copying` never rejects, so the source's barrier fails only when an
     // earlier operation on the source had failed.
     let copied;
@@ -3808,13 +3821,21 @@ const __stateCells = new WeakMap();
 // a record through the methods of the collections, and the storage refers to the
 // state, so a record that held it would hand out the object and keep it alive.
 const __stateStorage = new WeakMap();
+// The cell of a state the harness made. Never the state's own `_scope`: a
+// script can call the methods of the class on an object of its own, and the
+// name in it would be another object's.
+const __cellOfState = (state) => {
+  const cell = __weakGet(__stateCells, state)?.cell;
+  if (cell === undefined) throw new Error("this object has no storage to end");
+  return cell;
+};
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
 // op is called directly with plain values, because no application code may run
 // while that holds.
 const __rollBackCell = (state) => {
-  const cell = __weakGet(__stateCells, state)?.cell ?? state._scope;
+  const cell = __cellOfState(state);
   __cell_delegate(cell, true);
   try {
     __storage_transaction_control(cell, "rollback", false, "");
@@ -3855,7 +3876,7 @@ __celld.__transactionWaits = (scope) => {
 // whose puts they are, because the event that drives a reset can be another
 // cell's.
 const __cancelPutsOfCell = (state) => {
-  const cell = __weakGet(__stateCells, state)?.cell ?? state._scope;
+  const cell = __cellOfState(state);
   __cell_delegate(cell, true);
   try {
     __storage_cancel_pending_puts(cell);
@@ -4183,7 +4204,7 @@ class DurableObjectState {
   // nothing has failed that an application could answer for.
   _discard() {
     if (__primReflectApply(__primWeakSetHas, __abortedStates, [this])) return;
-    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const cell = __cellOfState(this);
     __primReflectApply(__primEndStorage, this, []);
     __primReflectApply(__primRejectResetWaiters, this, []);
     const instance = __cell.instances[cell];
@@ -4246,15 +4267,15 @@ class DurableObjectState {
     return new Promise((resolve, reject) => {
       const waiters = this._resetWaiters ??= new Set();
       const fail = () => reject(new Error(RESET_BEFORE_START));
-      waiters.add(fail);
+      __setAdd(waiters, fail);
       slot.then(() => {
-        waiters.delete(fail);
+        __setDelete(waiters, fail);
         resolve();
       });
     });
   }
   _rejectResetWaiters() {
-    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const cell = __cellOfState(this);
     const waits = __mapGet(__cellWaits, cell);
     if (waits !== undefined) {
       const held = __setValues(waits);
@@ -4290,8 +4311,7 @@ class DurableObjectState {
   _endStorage(cause) {
     this._aborted = true;
     __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
-    const record = __weakGet(__stateCells, this);
-    const cell = record?.cell ?? this._scope;
+    const cell = __cellOfState(this);
     const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
@@ -4362,10 +4382,10 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
-    __sockets.set(ws._id, ws);
+    __mapSet(__sockets, ws._id, ws);
   }
   _socket(id) {
-    return __sockets.get(Number(id)) ||
+    return __mapGet(__sockets, Number(id)) ||
       this.getWebSockets().find((ws) => ws._id === id) ||
       __wsStub(id);
   }
@@ -4938,7 +4958,7 @@ __celld.__makeLoader = () => {
     return new Proxy(target, {
       get: (base, prop) => {
         if (prop === "then") return undefined;
-        if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+        if (__primReflectHas(base, prop)) return __primReflectGet(base, prop);
         if (typeof prop !== "string") return undefined;
         return __makeNode(session, [prop], null);
       },
@@ -5311,7 +5331,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     getPrototypeOf: () => __cf.ServiceStub.prototype,
     get: (base, prop) => {
     if (prop === "then") return undefined; // a stub is not a thenable
-    if (Reflect.has(base, prop)) return Reflect.get(base, prop);
+    if (__primReflectHas(base, prop)) return __primReflectGet(base, prop);
     if (typeof prop !== "string") return undefined;
     // Workerd's test hook: the named method as a callable handle,
     // resolved -- and refused -- on the receiver side.
@@ -5790,7 +5810,7 @@ const __rpcNoSuchMethod = (prop) => new TypeError(
 // as a remote property. Reading that property can turn a valid named RPC
 // method into a non-function. Keep this rule shared by every RPC binding site.
 const __rpcBindMethod = (value, receiver) =>
-  Reflect.apply(Function.prototype.bind, value, [receiver]);
+  __primReflectApply(__primFunctionBind, value, [receiver]);
 const __stubResolve = (target, prop) => {
   if (target instanceof __cf.RpcTarget) {
     if (Object.hasOwn(target, prop) || !(prop in target) ||
@@ -6485,8 +6505,8 @@ const __stubOp = (meta, path, args) => {
               decoded === null ? null : decoded.args, false);
           } finally {
             if (decoded !== null)
-              for (const handle of decoded.received)
-                __disposeStub(handle);
+              for (let i = 0; i < decoded.received.length; i++)
+                __disposeStub(decoded.received[i]);
           }
         }, true));
       reply = await (section === null ? run() : __withSection(section, run));
@@ -6533,7 +6553,7 @@ const __walkLocal = (parent, path, args) => {
     }
     // [[Call]] directly: `.apply` on a stub proxy would be a
     // remote property access, not an invocation.
-    return Reflect.apply(member, parent, args);
+    return __primReflectApply(member, parent, args);
   }
   if (args === null) return parent;
   const meta = __weakGet(__stubMeta, parent);
@@ -7157,7 +7177,7 @@ class DurableObjectNamespace {
     };
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;
-      if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
+      if (__primReflectHas(_target, prop)) return __primReflectGet(_target, prop);
       if (prop === "fetch") return doFetch;
       if (typeof prop !== "string") return undefined;
       if (__cell.compat.fetcherGetPutDelete &&
@@ -7299,7 +7319,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
         socket._target = target;
         if (!socket._hibernatable)
           __ws_accept_regular(socket._id, scope);
-        __sockets.set(socket._id, socket);
+        __mapSet(__sockets, socket._id, socket);
         socket._flushPending();
       }
     }
@@ -7325,7 +7345,9 @@ const __rpcTargetMethod = async (scope, method) => {
   const fn = inst[method];
   if (typeof fn !== "function")
     throw new TypeError(method + " is not a function");
-  return [inst, fn];
+  // An object, not an array: destructuring one asks the array iterator, which
+  // a script can replace, and is handed the instance.
+  return { inst, fn };
 };
 // The byte path always lifts stub-able values into the reply: the
 // markers carry the isolate token, so they revive only back in this
@@ -7338,8 +7360,9 @@ __celld.__dispatchRpc = async (scope, method, args) => {
     // A string is the legacy JSON flavor; bytes are V8 structured clone.
     // Answer in kind.
     if (typeof args === "string") {
-      const [inst, fn] = await __rpcTargetMethod(scope, method);
-      const result = await fn.apply(inst, JSON.parse(args));
+      const target = await __rpcTargetMethod(scope, method);
+      const result = await __primReflectApply(
+        target.fn, target.inst, JSON.parse(args));
       return JSON.stringify(result) ?? "null";
     }
     return await __ctxRun(undefined, () => (async () => {
@@ -7352,11 +7375,11 @@ __celld.__dispatchRpc = async (scope, method, args) => {
             const broken = __mapGet(__brokenActors, scope);
             if (broken !== undefined) throw broken;
           }
-          const [inst, fn] = await __rpcTargetMethod(scope, method);
-          return fn.apply(inst, decoded.args);
+          const target = await __rpcTargetMethod(scope, method);
+          return __primReflectApply(target.fn, target.inst, decoded.args);
         }, true);
       } finally {
-        for (const handle of decoded.received) __disposeStub(handle);
+        for (let i = 0; i < decoded.received.length; i++) __disposeStub(decoded.received[i]);
       }
     })());
   } finally {
@@ -7742,7 +7765,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
     return reply;
   } finally {
     if (decoded !== null)
-      for (const handle of decoded.received) __disposeStub(handle);
+      for (let i = 0; i < decoded.received.length; i++) __disposeStub(decoded.received[i]);
   }
   })();
   return Promise.race([running, cancellation]).finally(() => {
@@ -12962,7 +12985,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           "WebSocket Constructor: The subprotocols must be unique.",
           "SyntaxError");
       }
-      __sockets.set(this._id, this);
+      __mapSet(__sockets, this._id, this);
       const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
       if (this._polled) this._startPump();
@@ -12989,7 +13012,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         // abnormal-close `error` it would otherwise add a second time.
         this._dialFailed = true;
         this.readyState = WebSocket.READY_STATE_CLOSED;
-        __sockets.delete(this._id);
+        __mapDelete(__sockets, this._id);
         this.dispatchEvent(new ErrorEvent("error", { message: String(error?.message || error), error }));
         this._dispatchClose(1006, "", false, true);
       });
@@ -13203,7 +13226,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (this.readyState === WebSocket.READY_STATE_CLOSED && !this._dialFailed) return;
     this._closeDispatched = true;
     this.readyState = WebSocket.READY_STATE_CLOSED;
-    __sockets.delete(this._id);
+    __mapDelete(__sockets, this._id);
     // An abnormal closure fires `error` before `close`. Code written against
     // the standard onerror never ran otherwise, which matters most for an
     // outbound socket: its peer is a remote server that can simply vanish.
@@ -13227,10 +13250,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
 };
 const __makeSocket = __celld.__makeSocket = (id) => new WebSocket(id);
 const __socketFromRow = __celld.__socketFromRow = (row) => {
-  let ws = __sockets.get(Number(row.id));
+  let ws = __mapGet(__sockets, Number(row.id));
   if (!ws) {
     ws = __makeSocket(row.id);
-    __sockets.set(Number(row.id), ws);
+    __mapSet(__sockets, Number(row.id), ws);
   }
   ws._tags = row.tags || [];
   ws._hibernatable = true;
@@ -14250,7 +14273,7 @@ __celld.__readResponse = (r) => {
       __ws_prepare_worker_handoff(workerSocketId);
       server._target = { id: workerSocketId, scope: "" };
       server._polled = true;
-      __sockets.set(workerSocketId, server);
+      __mapSet(__sockets, workerSocketId, server);
       server._startPump();
       server._flushPending();
     }
@@ -14265,12 +14288,12 @@ __celld.__readResponse = (r) => {
   if (r.status === 101 && upstream && wsTarget === null && workerSocketId === 0 &&
       !upstream._peer && upstream._outbound && upstream._polled &&
       upstream._boundTarget === null && !upstream._transferred &&
-      __sockets.get(upstream._id) === upstream) {
+      __mapGet(__sockets, upstream._id) === upstream) {
     if (!upstream._accepted &&
         upstream.readyState === WebSocket.READY_STATE_CONNECTING &&
         __ws_prepare_upstream_handoff(upstream._id)) {
       upstreamSocketId = upstream._id;
-      __sockets.delete(upstreamSocketId);
+      __mapDelete(__sockets, upstreamSocketId);
       // The client is the socket's only user from here: the Worker's own
       // accept(), send() and close() would mix frames into the client's.
       upstream._transferred = true;
