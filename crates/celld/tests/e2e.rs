@@ -38,6 +38,8 @@ mod e2e {
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;
+    pub mod fetch_framing;
+    pub mod fetch_framing_fleet;
     pub mod harness;
     pub mod host_tee;
     pub mod hyperdrive;
