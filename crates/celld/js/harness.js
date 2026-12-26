@@ -5291,6 +5291,37 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
   return binding;
 };
 
+// What `process.env` holds of a loaded Worker's environment, under the
+// compatibility settings that give a Worker's text bindings to `process.env`:
+// text as it is, and a value that JSON carries without loss (a number, a
+// Boolean, null, a plain object or array of them) as its JSON, as in workerd.
+// Anything else (a service, a Date, a Map, a value reached twice) stays on
+// `env` alone.
+const __isProcessEnvJson = (value, seen) => {
+  if (value === null || typeof value === "boolean" ||
+      typeof value === "number" || typeof value === "string") return true;
+  if (typeof value !== "object" || seen.has(value) ||
+      Object.prototype.hasOwnProperty.call(value, __loaderServiceMarker))
+    return false;
+  seen.add(value);
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === Array.prototype) &&
+    Object.values(value).every((item) => __isProcessEnvJson(item, seen));
+};
+__celld.__populateLoaderProcessEnv = (bytes) => {
+  const env = __sc_decode(bytes);
+  if (env === null || typeof env !== "object" || env instanceof Map) return;
+  for (const name of Object.keys(env)) {
+    const value = env[name];
+    if (typeof value !== "string" && !__isProcessEnvJson(value, new Set()))
+      continue;
+    Object.defineProperty(globalThis.process.env, name, {
+      value: typeof value === "string" ? value : JSON.stringify(value),
+      enumerable: true, writable: true, configurable: true,
+    });
+  }
+};
+
 __celld.__installLoaderEnv = (bytes, routes) => {
   const env = __sc_decode(bytes);
   const seen = new Set();

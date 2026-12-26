@@ -787,3 +787,58 @@ writes. Three things differ while both exist, and after:
   way. It reads a row that stores `Headers`, a `Blob`, a `Request` or a
   `Response` as a plain object with the keys of the marker, so finish the
   upgrade of a fleet before a script depends on those rows.
+
+## A serving process is not dumpable
+
+A node holds the credentials of its deployment in its environment (the bucket's
+keys, the operator token, the variables of the Workers), and a host that runs
+other work under the same user, such as a build, can read them from
+`/proc/<pid>/environ`, `mem` and `maps` of any process of that user that the
+kernel calls dumpable.
+
+A node (`celld` with no command) and the `celld dev` supervisor therefore call
+`prctl(PR_SET_DUMPABLE, 0)` as the first thing they do. The kernel then:
+
+- refuses `/proc/<pid>/environ`, `mem`, `maps`, `smaps`, `io`, `fd`, `cwd` and
+  `exe` to every process without `CAP_SYS_PTRACE`, so `lsof` and a metrics agent
+  that runs as the same user see less of the node;
+- refuses `ptrace` from a process of the same user, so `gdb -p`, `strace -p` and
+  `perf record -p` cannot attach to the node;
+- writes no core dump when the node crashes, so `coredumpctl` and a crash
+  reporter find nothing of it.
+
+Root on the host, and a process that holds `CAP_SYS_PTRACE`, keep all of it.
+Root inside a container does not hold that capability by default, so
+`docker exec` needs `--privileged` or the container `--cap-add SYS_PTRACE`.
+
+The flag does not protect a node in a rootless container (rootless Podman or
+Docker) from its host user. That user created the container's user namespace and
+holds every capability over it, so any process of the user on the host still reads
+the node's environment. Run the builds of tenants under another user there.
+
+The commands an operator runs (`celld deploy`, `d1`, `kv`, `r2` and the rest) stay dumpable.
+
+To debug a node, or to keep its core dumps, start it with
+`CELLD_ALLOW_CORE_DUMPS=1`: the node then stays dumpable, and the rest of this
+section does not apply to it. The e2e suite starts every node it runs this way.
+
+The flag holds from the first instruction of `main`, not from `execve`: between
+the two the process is still dumpable, and so is a node that `celld dev`
+respawns, or the node that re-executes itself to take rotated credentials,
+until it reaches `main` again. A launcher that sets the flag before the image
+runs closes the window; celld does not ship one.
+
+A child of the node is dumpable again after its own `execve`, and it inherits the
+environment. The processes celld starts that need none of the node's variables
+(esbuild when a node builds or scans a bundle, and `hostname`) start with an
+emptied environment that holds `PATH`, `HOME`, `TMPDIR`, `NODE_PATH` and
+`ESBUILD_BINARY_PATH`. `docker` and
+`podman`, which read their own settings from the environment, are not among
+them.
+
+### Upgrading: dumpable
+
+The next release (placeholder: the version that ships this note) makes a node
+non-dumpable by default. A node run under a crash reporter, a profiler that
+attaches by pid, or an interactive debugger needs `CELLD_ALLOW_CORE_DUMPS=1`.
+Nothing crosses nodes, so a rolling upgrade has no mixed-version window.

@@ -622,12 +622,28 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     Ok(())
 }
 
-/// Fill `process.env` with the Worker's text bindings, when the compatibility
+/// Fill `process.env` with the Worker's text bindings (a loaded Worker's, the
+/// text of the environment its loader gave it), when the compatibility
 /// settings ask for it. It runs before the main module evaluates, so module
 /// scope reads the values; it runs once per isolate load, so a request reads a
 /// plain property and no per-request work is added.
 pub(super) fn populate_process_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
-    if !config.compat.populate_process_env || config.vars.is_empty() {
+    if !config.compat.populate_process_env {
+        return Ok(());
+    }
+    if let Some(env) = &config.loader_env {
+        // A loaded Worker has no vars: its environment is what its loader gave
+        // it, and `process.env` holds the text of it.
+        let populate = internal_function(scope, "__populateLoaderProcessEnv")?;
+        let bytes = super::bytes_value(scope, env.bytes.clone())?;
+        let receiver = v8::undefined(scope).into();
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = &mut tc.init();
+        populate
+            .call(tc, receiver, &[bytes])
+            .ok_or_else(|| anyhow!("loader process.env install: {}", exc!(tc)))?;
+    }
+    if config.vars.is_empty() {
         return Ok(());
     }
     let mut src = String::new();
