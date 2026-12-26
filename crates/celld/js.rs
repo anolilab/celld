@@ -20,7 +20,7 @@ use anyhow::{anyhow, Context as _, Result};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
@@ -2463,7 +2463,7 @@ impl WorkerIsolate {
             backoff.drained();
         }
         if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
-            reset_isolate(&self.runtime_state, &state, None);
+            reset_isolate(&self.runtime_state, &state, None, ResetReason::Heap);
         }
         if state.reset.load(Ordering::Relaxed) {
             return Some(refusal_error(&state));
@@ -2481,7 +2481,7 @@ impl WorkerIsolate {
             }
             locker.low_memory_notification();
             if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                reset_isolate(&self.runtime_state, &state, None);
+                reset_isolate(&self.runtime_state, &state, None, ResetReason::Heap);
                 return Some(refusal_error(&state));
             }
         }
@@ -2502,7 +2502,7 @@ impl WorkerIsolate {
     fn script_refusal(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
         let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
         if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
-            reset_isolate(&self.runtime_state, &state, None);
+            reset_isolate(&self.runtime_state, &state, None, ResetReason::Heap);
         }
         state
             .reset
@@ -2599,6 +2599,49 @@ struct HeapLimitState {
     /// Durable Objects were open in the isolate when it was reset, so what
     /// the events it ended are told is the objects' text.
     hosted_cells: AtomicBool,
+    /// Why the isolate was reset, as a [`ResetReason`], so that the events it
+    /// ends are told that and not the heap's text.
+    reason: AtomicU8,
+}
+
+/// Why an isolate was reset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetReason {
+    /// The heap reached its limit.
+    Heap,
+    /// An event was stopped for its CPU limit inside the microtask loop.
+    Cpu,
+    /// The cleanup after a stop was cut off by its budget.
+    Cleanup,
+}
+
+impl ResetReason {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Cpu,
+            2 => Self::Cleanup,
+            _ => Self::Heap,
+        }
+    }
+
+    /// Where V8 dropped its queue of promise jobs: nobody can say whose
+    /// continuations were in it, so the isolate is given up.
+    fn dropped_queue(self) -> bool {
+        self != Self::Heap
+    }
+
+    /// What the events of the isolate are told, for Durable Objects or for
+    /// Workers.
+    fn text(self, hosted: bool) -> &'static str {
+        match (self, hosted) {
+            (Self::Heap, true) => OBJECT_RESET_ERROR,
+            (Self::Heap, false) => HEAP_LIMIT_ERROR,
+            (Self::Cpu, true) => "Durable Object's isolate was reset: an event exceeded its CPU limit, and the work that waited in the isolate was lost",
+            (Self::Cpu, false) => "Worker's isolate was reset: an event exceeded its CPU limit, and the work that waited in the isolate was lost",
+            (Self::Cleanup, true) => "Durable Object's isolate was reset: the cleanup after the stop of an event ran code for too long, and the work that waited in the isolate was lost",
+            (Self::Cleanup, false) => "Worker's isolate was reset: the cleanup after the stop of an event ran code for too long, and the work that waited in the isolate was lost",
+        }
+    }
 }
 
 /// The two things `near_heap_limit` needs to end the script that filled the
@@ -2637,11 +2680,8 @@ fn forget_restart_note(cell: &str) {
 
 /// What a turn that an isolate refuses is told.
 fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
-    anyhow!(if state.hosted_cells.load(Ordering::Relaxed) {
-        OBJECT_RESET_ERROR
-    } else {
-        HEAP_LIMIT_ERROR
-    })
+    anyhow!(ResetReason::from_u8(state.reason.load(Ordering::Relaxed))
+        .text(state.hosted_cells.load(Ordering::Relaxed)))
 }
 
 /// End an event of a reset isolate without entering it: its script runs no
@@ -2675,11 +2715,6 @@ impl std::error::Error for LimitStop {}
 /// What the Durable Objects in an isolate that was reset for its heap are told,
 /// as Workers words it.
 const OBJECT_RESET_ERROR: &str = "Durable Object's isolate exceeded its memory limit and was reset";
-
-/// What the events of an object are told when it restarts because the cleanup
-/// after another event's stop ran its code past the cleanup's budget.
-const CLEANUP_CUT_ERROR: &str =
-    "Durable Object restarted: the cleanup after the stop of an event ran its code for too long";
 
 impl HeapLimitState {
     /// Whether a condemned isolate can pay for another forced collection.
@@ -2762,6 +2797,10 @@ struct TimerWake {
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
+    /// Whether V8 has begun to run the promise jobs of the turn in progress: a
+    /// termination before that, in synchronous code, leaves the queue as it
+    /// was, and one after it can have dropped it. See [`arm_microtask_probe`].
+    microtasks: AtomicU8,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
     /// The bells of answered events waiting on `waitUntil` work, by the id
@@ -3329,14 +3368,15 @@ fn retire_input_gate_js_context_within_budget(
         call_input_gate_js_context(scope, "__retireInputGateContext", context_id)
     });
     if retired.is_none() {
-        let cell = context.event_cell();
-        if let Some((root, instance)) = cell.as_deref().and_then(storage::reset_cell) {
-            restart_notes().insert(root.clone(), note.unwrap_or(CLEANUP_CUT_ERROR).to_string());
+        if let Some((root, instance)) = context
+            .event_cell()
+            .and_then(|cell| storage::reset_cell(&cell))
+        {
+            if let Some(note) = note {
+                restart_notes().insert(root.clone(), note.to_string());
+            }
             crate::host_channels::report_runtime_broken(root, instance, true);
         }
-        // The promises the call settled can have run code of another object,
-        // and the watch can have cut that code off inside its transaction.
-        end_unowned_transactions(scope, cell.as_deref(), note.unwrap_or(CLEANUP_CUT_ERROR));
     }
 }
 
@@ -3404,6 +3444,7 @@ fn take_execution_termination_in_context(
     let termination = state
         .as_ref()
         .and_then(|state| state.termination.lock().ok()?.take());
+    let dropped_jobs = termination_can_have_dropped_jobs(scope);
     let is_terminating = scope.is_execution_terminating();
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
@@ -3412,7 +3453,39 @@ fn take_execution_termination_in_context(
     let limit = termination
         .as_ref()
         .and_then(|termination| termination.limit);
-    if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+    let heap = scope.get_slot::<Arc<HeapLimitState>>().cloned();
+    let culprit = || match context {
+        Some(context) => context.event_cell(),
+        None => current_context().event_cell(),
+    };
+    if let (Some(state), Some(heap)) = (state.as_deref(), &heap) {
+        if heap.stopped.load(Ordering::Relaxed) {
+            reset_isolate(state, heap, culprit(), ResetReason::Heap);
+        }
+        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
+            if let Some(termination) = termination.as_mut() {
+                termination.error = OBJECT_RESET_ERROR.to_string();
+            }
+        }
+    }
+    // A CPU stop inside the loop of promise jobs drops V8's queue, and with it
+    // the continuations of every event whose promise the stopped turn settled.
+    // Nobody can say whose they were, so the isolate is reset as it is for the
+    // heap: its objects restart with what they committed, and the events in
+    // flight are told at once. A stop in synchronous code left the queue as it
+    // was, and only the stopped event is ended.
+    let isolate_reset = heap
+        .as_ref()
+        .is_some_and(|heap| heap.reset.load(Ordering::Relaxed));
+    if let (Some(state), Some(heap)) = (state.as_deref(), &heap) {
+        if dropped_jobs && !isolate_reset && limit == Some(StopLimit::Cpu) {
+            reset_isolate(state, heap, culprit(), ResetReason::Cpu);
+        }
+    }
+    let isolate_reset = heap
+        .as_ref()
+        .is_some_and(|heap| heap.reset.load(Ordering::Relaxed));
+    if let (Some(state), Some(StopLimit::Cpu), false) = (state.as_deref(), limit, isolate_reset) {
         let error = termination
             .as_ref()
             .map(|termination| termination.error.clone())
@@ -3420,23 +3493,6 @@ fn take_execution_termination_in_context(
         match context {
             Some(context) => end_cell_after_cpu_stop(scope, context, state, &error),
             None => end_cell_after_cpu_stop(scope, &current_context(), state, &error),
-        }
-    }
-    if let (Some(state), Some(heap)) = (
-        state.as_deref(),
-        scope.get_slot::<Arc<HeapLimitState>>().cloned(),
-    ) {
-        if heap.stopped.load(Ordering::Relaxed) {
-            let culprit = match context {
-                Some(context) => context.event_cell(),
-                None => current_context().event_cell(),
-            };
-            reset_isolate(state, &heap, culprit);
-        }
-        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
-            if let Some(termination) = termination.as_mut() {
-                termination.error = OBJECT_RESET_ERROR.to_string();
-            }
         }
     }
     if let Some(termination) = termination {
@@ -3501,16 +3557,14 @@ pub(super) fn within_cleanup_budget<T>(
     call: impl FnOnce(&mut v8::PinScope) -> Option<T>,
 ) -> Option<T> {
     let runtime_state = actor_runtime_state(scope);
-    // An isolate that was stopped for its heap runs no script again, and a
-    // cleanup whose code ends the same way as the one it cleans up after is not
-    // nested without end: the host's own path takes over.
+    // An isolate that was stopped for its heap, or reset, runs no script again:
+    // the host's own path takes over.
     let heap = scope.get_slot::<Arc<HeapLimitState>>().cloned();
     if heap.as_ref().is_some_and(|heap| {
         heap.stopped.load(Ordering::Relaxed) || heap.reset.load(Ordering::Relaxed)
     }) {
         return None;
     }
-    let _depth = CleanupDepth::enter()?;
     let watch = CpuWatchdog::start(
         Some(STOP_CLEANUP_BUDGET),
         Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
@@ -3521,76 +3575,32 @@ pub(super) fn within_cleanup_budget<T>(
     let tc = &mut tc.init();
     let answer = call(tc);
     drop(watch);
-    let record = runtime_state
+    let cut_off = runtime_state
         .termination
         .lock()
         .ok()
-        .and_then(|mut termination| termination.take());
-    if record.is_some() || tc.is_execution_terminating() {
+        .and_then(|mut termination| termination.take())
+        .is_some()
+        || tc.is_execution_terminating();
+    if cut_off {
         tc.cancel_terminate_execution();
     }
     // The call ran code of the objects, so it can have been ended by more than
-    // its own watch. A heap stop resets the isolate here, as it does wherever
-    // else it is found, and the `abort()` of another event ends that event, so
-    // neither is taken for the cleanup's own cut-off and lost.
-    if heap
-        .as_ref()
-        .is_some_and(|heap| heap.stopped.load(Ordering::Relaxed))
-    {
+    // its own watch: by the heap, or by an `abort()` of another event. Whatever
+    // ended it, it ended inside the call or the promise jobs that follow it, and
+    // V8 dropped its queue there, so the isolate is reset.
+    if cut_off {
         if let Some(heap) = &heap {
-            reset_isolate(&runtime_state, heap, current_context().event_cell());
-        }
-        return None;
-    }
-    if let Some(record) = record {
-        if let Some(cell) = record.actor_scope.clone() {
-            // No turn of that event is running to be told, so its object
-            // restarts, which ends every event it has with the abort's text.
-            if let Some((root, instance)) = storage::reset_cell(&cell) {
-                let reason = record
-                    .error
-                    .strip_prefix("__CELLD_ACTOR_ABORT__:")
-                    .unwrap_or(&record.error);
-                restart_notes().insert(root.clone(), reason.to_string());
-                crate::host_channels::report_runtime_broken(root, instance, true);
-            }
-            runtime_state
-                .termination
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .replace(record);
-            let _ = take_execution_termination_in_context(tc, None);
+            let reason = if heap.stopped.load(Ordering::Relaxed) {
+                ResetReason::Heap
+            } else {
+                ResetReason::Cleanup
+            };
+            reset_isolate(&runtime_state, heap, current_context().event_cell(), reason);
         }
         return None;
     }
     answer
-}
-
-thread_local! {
-    /// How many cleanup calls are running inside one another on this thread.
-    static CLEANUP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// The deepest the cleanup of one stop is nested in the cleanup of another.
-const MAX_CLEANUP_DEPTH: u32 = 3;
-
-struct CleanupDepth;
-
-impl CleanupDepth {
-    fn enter() -> Option<Self> {
-        CLEANUP_DEPTH.with(|depth| {
-            (depth.get() < MAX_CLEANUP_DEPTH).then(|| {
-                depth.set(depth.get() + 1);
-                Self
-            })
-        })
-    }
-}
-
-impl Drop for CleanupDepth {
-    fn drop(&mut self) {
-        CLEANUP_DEPTH.with(|depth| depth.set(depth.get() - 1));
-    }
 }
 
 /// Ask the harness a question about the object of `cell`, in the isolate that
@@ -3604,28 +3614,6 @@ fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> Op
             .call(scope, recv, &[cell.into()])
             .map(|answer| answer.is_true())
     })
-}
-
-/// End every transaction that nothing owns. A stop can fall between the start of
-/// a transaction and the harness's record of it, and the event can have run the
-/// code of another object, whose promise it resolved, or the cleanup after a
-/// stop can have been cut off inside that object's `transactionSync`. No script
-/// of the event runs now, so a transaction that no asynchronous callback waits
-/// in has lost its owner: that of the stopped object is rolled back, any other
-/// object is rolled back, latched and restarted with `note` for the events its
-/// restart ends.
-fn end_unowned_transactions(scope: &mut v8::PinScope, stopped: Option<&str>, note: &str) {
-    for open in storage::scopes_in_a_transaction() {
-        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
-            continue;
-        }
-        if stopped == Some(open.as_str()) {
-            storage::roll_back_open_transaction(&open);
-        } else if let Some((root, instance)) = storage::reset_cell(&open) {
-            restart_notes().insert(root.clone(), note.to_string());
-            crate::host_channels::report_runtime_broken(root, instance, true);
-        }
-    }
 }
 
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
@@ -3668,14 +3656,28 @@ fn end_cell_after_cpu_stop(
             }
         }
     }
-    end_unowned_transactions(scope, stopped.as_deref(), limit_error);
+    // The stop can fall between the start of a transaction and the harness's
+    // record of it, and the event can have been running the code of another
+    // object, whose promise it resolved. No script runs now, so a transaction
+    // that no asynchronous callback waits in has lost its owner.
+    for open in storage::scopes_in_a_transaction() {
+        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
+            continue;
+        }
+        if stopped.as_ref() == Some(&open) {
+            storage::roll_back_open_transaction(&open);
+        } else if let Some((root, instance)) = storage::reset_cell(&open) {
+            restart(root, instance);
+        }
+    }
     context.force_retire_cross_entry_gates();
     let _ = abandon_context_input_gates(context);
     retire_input_gate_js_context_within_budget(scope, context, Some(limit_error));
 }
 
 /// Reset an isolate whose script was stopped for the heap limit, or whose heap
-/// stays over its line: it runs no script again, and what it held is moved.
+/// stays over its line, or in which a termination dropped the queue of promise
+/// jobs: it runs no script again, and what it held is moved.
 ///
 /// The reset is the host's, inside the turn that found the stop, with the
 /// cells installed, because the script's own cleanup (`finally`, the harness's
@@ -3692,10 +3694,12 @@ fn reset_isolate(
     runtime_state: &ActorRuntimeState,
     heap: &HeapLimitState,
     culprit: Option<String>,
+    reason: ResetReason,
 ) {
     if heap.reset.swap(true, Ordering::Relaxed) {
         return;
     }
+    heap.reason.store(reason as u8, Ordering::Relaxed);
     let roots = storage::reset_open_cells();
     end_gates_and_puts(runtime_state);
     heap.hosted_cells
@@ -3704,17 +3708,26 @@ fn reset_isolate(
         event = "isolate_reset",
         limit_bytes = heap.limit,
         cells = roots.len(),
-        "isolate reached its heap limit and was reset: it is replaced and its objects restart"
+        reason = if reason.dropped_queue() {
+            "queue_dropped"
+        } else {
+            "heap"
+        },
+        "isolate was reset: it is replaced and its objects restart"
     );
     if let Some(slot) = crate::pool::current_slot() {
-        slot.condemn("the heap reached its limit");
+        slot.condemn(if reason.dropped_queue() {
+            "a stop dropped the work that waited in it"
+        } else {
+            "the heap reached its limit"
+        });
         slot.replace_loaded_worker();
         slot.reset_events();
     }
     let culprit = culprit.map(|cell| storage::root_of(&cell));
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
-        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR.to_string());
+        restart_notes().insert(cell.clone(), reason.text(true).to_string());
         crate::host_channels::report_runtime_broken(cell, instance, backoff);
     }
 }
@@ -5419,6 +5432,56 @@ fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>
     }
 }
 
+/// No turn is running the script of this isolate, so a termination cannot be
+/// placed.
+const MICROTASKS_NOT_ARMED: u8 = 0;
+/// A turn began, and V8 has not begun to run promise jobs since.
+const MICROTASKS_ARMED: u8 = 1;
+/// V8 began to run promise jobs after the turn began.
+const MICROTASKS_STARTED: u8 = 2;
+
+/// Mark the start of a turn. A promise job that names a function of the host is
+/// queued behind nothing, so it is the first job V8 runs when it runs them; when
+/// it has run, the jobs are being run, and a termination from then on can have
+/// landed inside them. V8 drops the queue of promise jobs when that happens, and
+/// nobody can say whose continuations it held. A termination before the probe
+/// ran fell in synchronous code, and the queue is as it was.
+fn arm_microtask_probe(scope: &mut v8::PinScope) {
+    let state = actor_runtime_state(scope);
+    state.microtasks.store(MICROTASKS_ARMED, Ordering::Relaxed);
+    let Some(probe) = v8::Function::new(scope, microtask_probe_ran) else {
+        // Unarmed, so that a termination is taken for one inside the jobs.
+        state
+            .microtasks
+            .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
+        return;
+    };
+    scope.enqueue_microtask(probe);
+}
+
+fn microtask_probe_ran(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let state = actor_runtime_state(scope);
+    let _ = state.microtasks.compare_exchange(
+        MICROTASKS_ARMED,
+        MICROTASKS_STARTED,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether the termination being handled can have dropped V8's queue of promise
+/// jobs: it did not fall in synchronous code of an armed turn.
+fn termination_can_have_dropped_jobs(scope: &mut v8::PinScope) -> bool {
+    actor_runtime_state(scope)
+        .microtasks
+        .load(Ordering::Relaxed)
+        != MICROTASKS_ARMED
+}
+
 /// Install the current cell event's native context in CPED. V8 restores this
 /// token for each reaction, including a reaction that runs during another
 /// event's microtask checkpoint.
@@ -5426,6 +5489,7 @@ fn install_io_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     context: &Arc<IoContext>,
 ) -> Option<v8::Local<'s, v8::Value>> {
+    arm_microtask_probe(scope);
     let Some((id, _)) = context.continuation.as_ref() else {
         return install_tmp_token(scope, context);
     };
@@ -5480,6 +5544,9 @@ fn tmp_token_id(scope: &mut v8::PinScope) -> Option<u64> {
 }
 
 fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
+    actor_runtime_state(scope)
+        .microtasks
+        .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
     if let Some(previous) = previous {
         scope.set_continuation_preserved_embedder_data(previous);
     }
@@ -7768,6 +7835,7 @@ impl Worker {
             stopped: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             hosted_cells: AtomicBool::new(false),
+            reason: AtomicU8::new(0),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -13237,6 +13305,8 @@ mod ai_ops;
 mod array_buffer_budget;
 #[cfg(test)]
 mod event_settlement_tests;
+#[cfg(test)]
+mod microtask_queue_tests;
 pub(crate) mod r2_ops;
 mod storage_ops;
 mod vfs;

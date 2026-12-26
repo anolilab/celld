@@ -12,6 +12,17 @@ const kept = [];
 let parked;
 // How many events wait for the gate that the block of another object hands out.
 let waiting = 0;
+// A promise that one object's event settles and another's waits for, and how
+// many events wait for it.
+let shared;
+let sharedResolve;
+let waiters = 0;
+function sharedPromise() {
+  shared ??= new Promise((resolve) => {
+    sharedResolve = resolve;
+  });
+  return shared;
+}
 // The gate of the concurrency block of one object, for another to wait on.
 let exposed;
 
@@ -157,6 +168,46 @@ export class Cell extends DurableObject {
           overrun(mode);
         });
         return new Response("done");
+      // Waits for another object's event to settle a promise, then does honest
+      // work that is well under the CPU limit.
+      case "waitshared":
+        waiters++;
+        await sharedPromise();
+        work(Number(q.get("units") ?? 0));
+        storage.sql.exec("INSERT INTO t VALUES ('waiter')");
+        return new Response("waiter done");
+      case "waiters":
+        return new Response(String(waiters));
+      // Settles it, and then runs out of CPU time, before its first await or
+      // after one.
+      case "resolveloop":
+        sharedPromise();
+        if (q.get("after")) await Promise.resolve();
+        sharedResolve();
+        overrun("cpu");
+        return new Response("done");
+      // The continuation of a promise another object settles runs out of CPU time.
+      case "overrunafter":
+        waiters++;
+        await sharedPromise();
+        overrun("cpu");
+        return new Response("done");
+      case "resolve":
+        sharedPromise();
+        sharedResolve();
+        return new Response("resolved");
+      // An idle object keeps a chain on that promise in a field, and its next
+      // event waits for the chain.
+      case "armfield":
+        this.ready = sharedPromise().then(() => "resolved");
+        return new Response("armed");
+      case "useready":
+        return new Response(await (this.ready ?? Promise.resolve("fresh")));
+      // A callback of a timer runs out of CPU time.
+      case "timerloop":
+        setTimeout(() => overrun("cpu"), 5);
+        await scheduler.wait(200);
+        return new Response("late");
       case "busy":
         work(Number(q.get("units") ?? 40));
         return new Response("busy done");
@@ -263,11 +314,28 @@ export class Root extends DurableObject {
   }
 }
 
+// A loaded Worker with a CPU limit, for requests that share its isolate.
+const LOOPS = "export default { async fetch(request) { const kind = new URL(request.url).searchParams.get('kind'); if (kind === 'sleep') { await new Promise((resolve) => setTimeout(resolve, 1500)); return new Response('slept'); } if (kind === 'awaitloop') { await 0; for (;;); } if (kind === 'spin') for (;;); return new Response('ok'); } };";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     if (url.pathname === "/ping") return new Response("pong");
+    if (url.pathname === "/loops") {
+      const stub = env.LOADER.get("loops", () => ({
+        compatibilityDate: "2026-01-01",
+        mainModule: "loops.js",
+        modules: { "loops.js": LOOPS },
+        limits: { cpuMs: 300 },
+      })).getEntrypoint();
+      try {
+        const response = await stub.fetch("http://loops/?kind=" + url.searchParams.get("kind"));
+        return new Response(await response.text(), { status: response.status });
+      } catch (error) {
+        return new Response(String(error.message), { status: 500 });
+      }
+    }
     return env.OBJ.get(env.OBJ.idFromName(url.pathname.split("/")[2])).fetch(request);
   },
 };
