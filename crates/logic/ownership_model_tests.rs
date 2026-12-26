@@ -180,6 +180,19 @@ fn pass_configs() -> Vec<(&'static str, ModelConfig)> {
             },
         ),
         (
+            "the drain reaches its deadline, fleet proofs, the stop uploads",
+            ModelConfig {
+                deadline: true,
+                upload_at_stop: true,
+                durability: Durability::Fleet,
+                drains: 1,
+                crashes: 1,
+                ambiguous: 0,
+                evicts: 0,
+                ..config(2, 2)
+            },
+        ),
+        (
             "a runtime start fails, a lost record, bucket proofs",
             ModelConfig {
                 start_failures: 1,
@@ -215,6 +228,8 @@ const REQUIRED_LABELS: &[&str] = &[
     "resumed",
     "capture_refused",
     "capture_refused_in_stop",
+    "drain_deadline",
+    "stop_after_deadline",
     "proof_refused",
     "start_failed",
     "takeover_applied",
@@ -450,6 +465,16 @@ fn mutant_config(mutant: ShellMutant) -> ModelConfig {
             durability: Durability::Bucket,
             ..base
         },
+        ShellMutant::StopAfterDeadlineReleases => ModelConfig {
+            deadline: true,
+            upload_at_stop: true,
+            durability: Durability::Fleet,
+            drains: 1,
+            crashes: 1,
+            ambiguous: 0,
+            evicts: 0,
+            ..base
+        },
         ShellMutant::StopRefusalNotReported => ModelConfig {
             refusals: 1,
             refuse_in_stop: true,
@@ -481,6 +506,10 @@ fn each_shell_mutant_breaks_an_invariant_its_control_keeps() {
         (ShellMutant::SkipBackfill, "record_without_trace"),
         (ShellMutant::LegacyIgnoresMarker, STALLED_CREATE),
         (ShellMutant::ProveAfterRefusal, "uploaded_after_refusal"),
+        (
+            ShellMutant::StopAfterDeadlineReleases,
+            "released_without_proof",
+        ),
         (
             ShellMutant::StopRefusalNotReported,
             "served_from_refused_database",
