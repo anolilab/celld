@@ -67,6 +67,21 @@ export class Cell extends DurableObject {
       return Response.json(rows.map((row) => row.v));
     }
     if (op === "grow") return grow(q.get("kind"), Number(q.get("n")));
+    // A refused buffer makes V8 ask for room while the heap is nearly empty, so
+    // the script is not stopped; then garbage that fills most of the heap and
+    // that nothing keeps.
+    if (op === "garbage") {
+      let refused = "no";
+      try {
+        new ArrayBuffer(2 ** 40);
+      } catch (error) {
+        refused = error.name;
+      }
+      let junk = [];
+      for (let i = 0; i < Number(q.get("n")); i++) junk.push({ i });
+      junk = null;
+      return new Response(refused);
+    }
     // Each of these writes a row and then fills the heap before it finishes.
     if (op === "tx-sync") {
       this.ctx.storage.transactionSync(() => {

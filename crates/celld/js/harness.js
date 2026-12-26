@@ -3784,6 +3784,10 @@ class Container {
 // `_scope` is a property that application code can write, so it cannot say for
 // which cell a reset may act.
 const __stateCells = new WeakMap();
+// The storage the harness made for each state. Not in the record: code can reach
+// a record through the methods of the collections, and the storage refers to the
+// state, so a record that held it would hand out the object and keep it alive.
+const __stateStorage = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
 // cell answered, so the host is told that this one call acts for the cell. The
@@ -3799,22 +3803,32 @@ const __rollBackCell = (state) => {
     __cell_delegate(cell, false);
   }
 };
+// The states that were ended, kept where no script reaches. `_aborted` is a
+// field of the object a script holds, and it can make that anything.
+const __abortedStates = new WeakSet();
+const __stateOf = (scope) => __cell.instances[scope]?.__celldState;
 // For the host, when the script of an event of `scope` was stopped for its CPU
 // limit: the stop skipped every `catch` and `finally`, so what the object had
 // open is ended here as a reset does, and its next event builds the instance
-// afresh. Answers whether there was an instance to discard.
+// afresh. Answers whether there was an instance to discard. The calls go to the
+// methods the harness captured, with the state named by its own tables; a field
+// of an object a script holds is not read when it can be avoided, and the host
+// bounds what is left.
 __celld.__discardAfterStop = (scope) => {
-  const state = __cell.instances[scope]?.__celldState;
+  const state = __stateOf(scope);
   if (state === undefined) return false;
-  state._discard();
+  __primReflectApply(__primDiscard, state, []);
   return true;
 };
 // For the host, after a script was stopped and with none running: whether an
 // asynchronous transaction of `scope` still waits, so that the open transaction
 // on its connection has an owner. A synchronous one that is still published was
-// cut off, and so was one that was opened and not published yet.
+// cut off, and so was one that was opened and not published yet. The fields of
+// the storage that this reads belong to an object a script holds; the host
+// bounds the call.
 __celld.__transactionWaits = (scope) => {
-  const storage = __cell.instances[scope]?.__celldState?.storage;
+  const state = __stateOf(scope);
+  const storage = state === undefined ? undefined : __weakGet(__stateStorage, state);
   return storage !== undefined && storage._activeSyncTransaction === null &&
     storage._activeTransaction !== null;
 };
@@ -4137,12 +4151,13 @@ class DurableObjectState {
   // Drops this object for the next event to build anew, as a reset does, when
   // nothing has failed that an application could answer for.
   _discard() {
-    if (this._aborted) return;
-    this._endStorage();
-    this._rejectResetWaiters();
-    const instance = __cell.instances[this._scope];
+    if (__primReflectApply(__primWeakSetHas, __abortedStates, [this])) return;
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    __primReflectApply(__primEndStorage, this, []);
+    __primReflectApply(__primRejectResetWaiters, this, []);
+    const instance = __cell.instances[cell];
     if (instance && instance.__celldState === this)
-      delete __cell.instances[this._scope];
+      delete __cell.instances[cell];
   }
   // The timers this object made never run for the next one. A replacement that
   // is already built keeps its own.
@@ -4208,7 +4223,8 @@ class DurableObjectState {
     });
   }
   _rejectResetWaiters() {
-    const waits = __mapGet(__cellWaits, this._scope);
+    const cell = __weakGet(__stateCells, this)?.cell ?? this._scope;
+    const waits = __mapGet(__cellWaits, cell);
     if (waits !== undefined) {
       const held = __setValues(waits);
       for (let i = 0; i < held.length; i++) held[i].cancelAlive?.();
@@ -4216,7 +4232,8 @@ class DurableObjectState {
     const waiters = this._resetWaiters;
     if (waiters === undefined) return;
     this._resetWaiters = undefined;
-    for (const fail of waiters) fail();
+    const failing = __setValues(waiters);
+    for (let i = 0; i < failing.length; i++) failing[i]();
   }
   _resetAfterConcurrencyFailure(error) {
     if (this._aborted) return;
@@ -4241,17 +4258,22 @@ class DurableObjectState {
   // fails is logged: the reset goes on, since it is what ends the object.
   _endStorage(cause) {
     this._aborted = true;
+    __primReflectApply(__primWeakSetAdd, __abortedStates, [this]);
+    const record = __weakGet(__stateCells, this);
+    const cell = record?.cell ?? this._scope;
+    const storage = __weakGet(__stateStorage, this) ?? this.storage;
     // The timers go first: nothing of the object runs after this, not even a
     // callback a step below lets in. A call that is still running keeps its own.
-    this._dropTimers();
-    __storage_cancel_pending_puts(this._scope);
+    __primReflectApply(__primDropTimers, this, []);
+    __storage_cancel_pending_puts(cell);
     try {
-      const root = this.storage._transactionRoot;
+      const root = storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
         ?._transactionControl;
+      // Indexed, not through the methods of arrays: those are code's to replace.
       const layers = [];
       for (; control; control = control.parent) __append(layers, control);
-      const outermost = layers.at(-1);
+      const outermost = layers[layers.length - 1];
       if (outermost === undefined || outermost.committed ||
           outermost.rollbackPerformed)
         return;
@@ -4259,11 +4281,11 @@ class DurableObjectState {
         __rollBackCell(this);
       } finally {
         // Whether or not it worked, no layer commits after the reset.
-        for (const layer of layers) layer.rolledBack = true;
+        for (let i = 0; i < layers.length; i++) layers[i].rolledBack = true;
       }
-      for (const layer of layers) layer.rollbackPerformed = true;
+      for (let i = 0; i < layers.length; i++) layers[i].rollbackPerformed = true;
     } catch (rollbackError) {
-      this.storage._abortAfterFailedRollback(rollbackError, cause);
+      storage._abortAfterFailedRollback(rollbackError, cause);
     }
   }
   abort(reason) {
@@ -4359,6 +4381,13 @@ class DurableObjectState {
     __registerWaitUntil(promise);
   }
 }
+// The methods of the class as they are now, for the host's entry points and
+// for the methods that call one another, which would otherwise look each up on
+// an object that a script holds.
+const __primDiscard = DurableObjectState.prototype._discard;
+const __primEndStorage = DurableObjectState.prototype._endStorage;
+const __primDropTimers = DurableObjectState.prototype._dropTimers;
+const __primRejectResetWaiters = DurableObjectState.prototype._rejectResetWaiters;
 function _instance(scope) {
   let inst = __cell.instances[scope];
   if (!inst) {
@@ -4369,6 +4398,7 @@ function _instance(scope) {
     // Frozen: the record rides on async frames that code can reach through the
     // methods of the collections, and a reset acts on the cell it names.
     const record = __primFreeze({ cell: scope });
+    __weakSet(__stateStorage, state, state.storage);
     __weakSet(__stateCells, state, record);
     state._constructing = true;
     __mapSet(__constructing, scope, record);
@@ -4525,14 +4555,15 @@ __celld.__retireInputGateContext = (context) => {
     // The open transaction is rolled back before the gate is released, so the
     // next event, which the release lets in, does not see it.
     const instance = __cell.instances[scope];
-    if (instance !== undefined) instance.__celldState._endStorage();
+    const ending = instance?.__celldState;
+    if (ending !== undefined) __primReflectApply(__primEndStorage, ending, []);
     __gate_release(
       scope,
       holderEvent,
       holderRecord.owner,
       "the cell's critical section ended without releasing",
     );
-    if (instance !== undefined) instance.__celldState._rejectResetWaiters();
+    if (ending !== undefined) __primReflectApply(__primRejectResetWaiters, ending, []);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
     const all = __mapValues(block.events);
@@ -5627,16 +5658,20 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   // The timers this residency left behind never run in the next one.
   __dropCellTimers(scope, true);
-  __cell.instances[scope]?.ctx?.facets?._release();
+  // The object leaves the table before a field of it is read: a script can make
+  // any of them a loop, the host then cuts this call off, and the next residency
+  // must not find the object here.
+  const leaving = __cell.instances[scope];
+  delete __cell.instances[scope];
+  leaving?.ctx?.facets?._release();
   // Calls that wait for their place on this residency's object are refused:
   // nothing will run them.
-  const released = __cell.instances[scope]?.__celldState;
+  const released = leaving?.__celldState;
   if (released !== undefined) {
-    released._endStorage();
-    released._rejectResetWaiters();
+    __primReflectApply(__primEndStorage, released, []);
+    __primReflectApply(__primRejectResetWaiters, released, []);
   }
   __mapDelete(__cellWaits, scope);
-  delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __mapDelete(__brokenActors, scope);

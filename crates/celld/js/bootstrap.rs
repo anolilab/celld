@@ -1135,13 +1135,20 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     // persists the id name before writing it here, so the take-in below reads
     // it back.
     let source = format!("__celld.__cell.release({cell:?});");
-    run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    if owned {
+        run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("adopt failed"))?;
+    } else {
+        // A release has the host close the connection whatever the script
+        // does: the harness's part is bounded, because an object that was
+        // stopped can have made a field it reads into a loop.
+        super::within_cleanup_budget(tc, |tc| run_internal_snippet(tc, &source).map(|_| ()));
+    }
     if !owned {
         // A facet of the root's own class lives in this isolate, and nothing
         // else releases it: its realm and connection would outlive the root.
         for facet in storage::embedded_facets(cell) {
             let source = format!("__celld.__cell.release({facet:?});");
-            run_internal_snippet(tc, &source).ok_or_else(|| anyhow!("release failed"))?;
+            super::within_cleanup_budget(tc, |tc| run_internal_snippet(tc, &source).map(|_| ()));
             storage::close(&facet);
             crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
         }
