@@ -324,3 +324,7 @@ capacity to measure this limit.
 Report a schedule that breaks a guarantee, an untested fault, or a measurement
 that you cannot reproduce in the
 [issue tracker](https://github.com/anolilab/celld/issues).
+
+The e2e harness starts every node with `CELLD_ALLOW_CORE_DUMPS=1`, so a node that
+crashes during a test leaves a core dump for `coredumpctl` and a debugger can
+attach to it. A test of the default passes `0`.

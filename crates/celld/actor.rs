@@ -807,6 +807,12 @@ pub enum Message {
     /// bounded by the drain deadline, so a wedged store still cannot hold
     /// the exit hostage.
     ReleaseAll,
+    /// A capture of `cell` at `epoch` was refused: its log no longer continues
+    /// the captured position. Stop the cell and restore it from the bucket.
+    CaptureRefused {
+        cell: String,
+        epoch: u64,
+    },
     /// SQL on `cell` latched a critical error: restart the cell.
     RuntimeBroken {
         cell: String,
@@ -1534,7 +1540,7 @@ where
         let refused = error
             .downcast_ref::<crate::replication::ProofRefused>()
             .is_some();
-        if deadline_mono_ms.is_some_and(|deadline| refused || crate::asyncrt::mono_ms() >= deadline)
+        if refused || deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline)
         {
             tracing::warn!(
                 event,
@@ -3111,6 +3117,9 @@ impl Actor {
                         out,
                     );
                 }
+            }
+            Message::CaptureRefused { cell, epoch } => {
+                self.drive(Event::CaptureRefused { cell, epoch }, out);
             }
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
