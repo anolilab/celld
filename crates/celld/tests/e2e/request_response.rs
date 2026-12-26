@@ -92,7 +92,14 @@ async fn differences(server: &Server, answers: &Value, names: &[String]) -> Vec<
             .1;
         let expected = &answers[name.as_str()];
         assert!(!expected.is_null(), "no recorded answer for {name}");
-        let actual = answered(server, path).await;
+        let mut actual = answered(server, path).await;
+        // The resolver of macOS has words of its own for a name that is unknown.
+        if let Some(Value::String(message)) = actual.pointer_mut("/1/message") {
+            *message = message.replace(
+                "nodename nor servname provided, or not known",
+                "Name or service not known",
+            );
+        }
         if &actual != expected {
             wrong.push(format!("{name}\n  workerd {expected}\n  celld   {actual}"));
         }
