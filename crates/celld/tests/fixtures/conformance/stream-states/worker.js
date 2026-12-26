@@ -1,6 +1,6 @@
 // Each route reports what the Worker saw in a state of a stream, as JSON. The
 // routes use bounded microtask drains, never wall time.
-import { once, on } from "node:events";
+import { once } from "node:events";
 
 const info = (error) => ({ name: error?.name ?? String(error), message: error?.message ?? String(error) });
 const settle = (promise) => promise.then((value) => (value === undefined ? "ok" : { value }), info);
@@ -363,6 +363,69 @@ const routes = {
     });
   },
 
+  // The order in which abort() and writer.closed settle on the streams the
+  // runtime builds, with no write and with a write in the same turn.
+  async "/abort-order-builtin"() {
+    const kinds = {
+      textEncoder: () => new TextEncoderStream(),
+      textDecoder: () => new TextDecoderStream(),
+      compression: () => new CompressionStream("gzip"),
+      decompression: () => new DecompressionStream("gzip"),
+      identity: () => new IdentityTransformStream(),
+      fixed: () => new FixedLengthStream(4),
+    };
+    const out = {};
+    for (const [name, make] of Object.entries(kinds)) {
+      for (const withWrite of [false, true]) {
+        // A write in the turn of an abort on a compression stream still
+        // differs; only its idle abort is compared.
+        if (withWrite && (name === "compression" || name === "decompression")) continue;
+        const writer = make().writable.getWriter();
+        const order = [];
+        const track = (label, promise) => promise.then(
+          () => (order.push(`${label}-ok`), "ok"),
+          (error) => (order.push(`${label}-rejected`), info(error)));
+        const abort = track("abort", writer.abort(new Error("abort-boom")));
+        const write = withWrite ? track("write", writer.write(new Uint8Array([1]))) : "none";
+        const closed = track("closed", writer.closed);
+        out[`${name}${withWrite ? "Write" : ""}`] = { abort: await abort, write: await write, closed: await closed, order };
+      }
+    }
+    return report(out);
+  },
+
+  // A stream that was cancelled after it ended is a used body, and fetch
+  // refuses it as one.
+  async "/disturbed-body"(request) {
+    const sink = new URL("/sink", request.url);
+    const attemptSend = async (stream) => {
+      try {
+        const response = await fetch(sink, { method: "POST", body: stream });
+        return await response.text();
+      } catch (error) {
+        return info(error);
+      }
+    };
+    const out = {};
+    const closed = new ReadableStream({ start: (c) => c.close() });
+    await closed.cancel("done");
+    out.closed = await attemptSend(closed);
+    const bytes = new ReadableStream({ type: "bytes", start: (c) => c.close() });
+    await bytes.cancel("done");
+    out.bytes = await attemptSend(bytes);
+    const identity = new IdentityTransformStream();
+    await identity.writable.getWriter().close();
+    await identity.readable.cancel("done");
+    out.identity = await attemptSend(identity.readable);
+    let controller;
+    const errored = new ReadableStream({ start: (c) => (controller = c) });
+    controller.error(new Error("boom"));
+    await errored.cancel("done").catch(() => {});
+    out.errored = await attemptSend(errored);
+    out.fresh = await attemptSend(new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode("x")), c.close()) }));
+    return report(out);
+  },
+
   // The reason a signal or a controller carries when none is given.
   async "/default-abort-text"() {
     const out = {};
@@ -389,8 +452,9 @@ export default {
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/__ready") return new Response("ready");
+    if (pathname === "/sink") return new Response("sent");
     const route = routes[pathname];
     if (!route) return new Response("not found", { status: 404 });
-    return route();
+    return route(request);
   },
 };

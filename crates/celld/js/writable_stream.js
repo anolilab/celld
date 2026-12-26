@@ -258,6 +258,10 @@ class WritableStream {
   // closed shape (desiredSize 0, ready fulfilled, later writes refused as a
   // closed stream) instead of the errored shape a script's sink leaves.
   _closedShape = false;
+  // Whether writer.closed rejects before an abort settles, as on the writable
+  // side of a plain TransformStream; every other stream settles the abort
+  // first.
+  _closedFirst = false;
 
   constructor(underlyingSink, queuingStrategy) {
     // Per spec: extract strategy fields first. Size is
@@ -473,10 +477,7 @@ class WritableStream {
       this._rejectCloseAndClosed();
       return;
     }
-    // The writable side of a plain TransformStream runs the pair's sink
-    // abort, and workerd rejects writer.closed before that abort settles.
-    // Every other stream settles the abort first.
-    const closedFirst = _unblockWriteHooks.get(this) !== undefined;
+    const closedFirst = this._closedFirst;
     let result;
     try {
       result = this._abortFn
@@ -947,6 +948,7 @@ class TransformStream {
     // error instead of waiting for a pull that will never come. Module
     // private so tenant code cannot shadow it.
     _unblockWriteHooks.set(writable, () => setBackpressure(false));
+    writable._closedFirst = true;
     // A controller.error()/terminate() from start() ran before the
     // writable existed; apply it now, before any write can queue.
     if (hasStartError)

@@ -160,6 +160,10 @@ export default {
     if (url.pathname === "/__ready") return new Response("ready");
     const route = routes[url.pathname];
     if (!route) return new Response("not found", { status: 404 });
-    return route(url);
+    try {
+      return await route(url);
+    } catch (error) {
+      return report({ uncaught: info(error) });
+    }
   },
 };

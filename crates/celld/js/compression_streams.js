@@ -64,6 +64,8 @@ function make(format, decompress) {
   // An invalid chunk rejects only its own write, when the write is accepted,
   // and leaves both sides usable.
   ts.writable._validateChunk = bytes;
+  // Unlike a plain TransformStream, an abort settles before closed rejects.
+  ts.writable._closedFirst = false;
   // Last, so nothing after it can throw and strand the native stream.
   // Throws a RangeError when the isolate holds too many.
   id = __zlib_stream_new(format, decompress);

@@ -8,6 +8,8 @@
     { "name": "tee-cancel-reason", "method": "GET", "path": "/tee-cancel-reason" },
     { "name": "readable-cancel-states", "method": "GET", "path": "/readable-cancel-states" },
     { "name": "default-abort-text", "method": "GET", "path": "/default-abort-text" },
+    { "name": "abort-order-builtin", "method": "GET", "path": "/abort-order-builtin" },
+    { "name": "disturbed-body", "method": "GET", "path": "/disturbed-body" },
     { "name": "parked-write-cancel", "method": "GET", "path": "/parked-write-cancel" },
     { "name": "events-abort-text", "method": "GET", "path": "/events-abort-text" },
     { "name": "abort-order-plain", "method": "GET", "path": "/abort-order-plain" }

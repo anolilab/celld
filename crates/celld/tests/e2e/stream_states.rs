@@ -84,10 +84,15 @@ async fn a_tee_cancels_its_source_with_the_reason_of_the_last_branch() {
     agrees("stream-states", &["tee-cancel-reason"]).await;
 }
 
-/// A cancel on a stream that has ended does not run the source again.
+/// A cancel on a stream that has ended does not run the source again, and the
+/// stream is a used body afterwards.
 #[tokio::test]
 async fn a_second_cancel_on_an_ended_stream_leaves_the_source_alone() {
-    agrees("stream-states", &["readable-cancel-states"]).await;
+    agrees(
+        "stream-states",
+        &["readable-cancel-states", "disturbed-body"],
+    )
+    .await;
 }
 
 /// `AbortSignal.abort()` and `node:events` carry the same default text.
@@ -103,7 +108,11 @@ async fn the_default_abort_text_is_the_same_everywhere() {
 /// `writer.closed` of a plain stream rejects before its abort resolves.
 #[tokio::test]
 async fn a_plain_stream_rejects_closed_before_its_abort_settles() {
-    agrees("stream-states", &["abort-order-plain"]).await;
+    agrees(
+        "stream-states",
+        &["abort-order-plain", "abort-order-builtin"],
+    )
+    .await;
     agrees("stream-internal", &["transform-abort-order"]).await;
 }
 
@@ -120,6 +129,7 @@ async fn a_write_beside_a_cancel_or_an_abort_settles_in_workerds_order() {
         ],
     )
     .await;
+    agrees("stream-states", &["parked-write-cancel"]).await;
 }
 
 /// A chunk that is not a BufferSource rejects only its own write on the
