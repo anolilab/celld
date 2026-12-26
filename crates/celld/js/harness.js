@@ -7546,7 +7546,18 @@ class CelldCronSchedule {
   // cell has no client to wake it. Arming is idempotent -- the same schedule
   // and the same clock give the same answer -- so it does not matter which
   // node wins the cell.
-  async fetch() {
+  async fetch(request) {
+    // A deployment that removes `triggers.crons` removes this class, so the
+    // alarm it last armed has to go while the cell still runs the old script.
+    // The route drops the alarm and any owed retry whatever `__cell.crons`
+    // says: both belong to the schedule being removed.
+    if (request !== undefined &&
+        new URL(request.url).pathname === "/disarm") {
+      this._owed = null;
+      this._retry = 0;
+      await this._state.storage.deleteAlarm();
+      return new Response(null, { status: 204 });
+    }
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
