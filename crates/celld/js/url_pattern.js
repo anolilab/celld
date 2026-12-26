@@ -9,26 +9,38 @@ return (() => {
 const KEYS = ['protocol', 'username', 'password', 'hostname', 'port',
               'pathname', 'search', 'hash'];
 
-// USVString: lone surrogates become U+FFFD so the value survives
-// JSON.stringify into the host op.
+// USVString: lone surrogates become U+FFFD, so the host op gets well-formed
+// text.
 const usv = (v) => String(v).toWellFormed();
 
 // (URLPatternInit or USVString): null/undefined and objects convert as a
 // dictionary of USVString members (baseURL included), anything else as a
-// string.
+// string. Answers `[input, wire]`: the value `exec()` reports, and what the
+// host ops take in its place, a string or an array of the nine members in
+// order (undefined where absent). Neither is JSON, because JSON.stringify
+// calls a `toJSON` that a script put on a prototype, and the host would be
+// handed whatever that returns.
 function toInput(v) {
-  if (v === undefined || v === null) return {};
-  if (typeof v !== 'object') return usv(v);
+  if (v !== undefined && v !== null && typeof v !== 'object') {
+    const s = usv(v);
+    return [s, s];
+  }
   const init = {};
-  for (const k of [...KEYS, 'baseURL'])
-    if (v[k] !== undefined) init[k] = usv(v[k]);
-  return init;
+  const wire = [undefined, undefined, undefined, undefined, undefined,
+                undefined, undefined, undefined, undefined];
+  if (v !== undefined && v !== null) {
+    for (let i = 0; i < 9; i++) {
+      const k = i < 8 ? KEYS[i] : 'baseURL';
+      if (v[k] !== undefined) wire[i] = init[k] = usv(v[k]);
+    }
+  }
+  return [init, wire];
 }
 
 // Canonicalized 8-component values for a match input, or null when the
 // input does not parse as a URL (per spec, a non-match).
-function matchValues(input, baseURL) {
-  const json = $$urlPatternMatchInput(JSON.stringify(input), baseURL);
+function matchValues(wire, baseURL) {
+  const json = $$urlPatternMatchInput(wire, baseURL);
   return json === null ? null : JSON.parse(json);
 }
 
@@ -45,7 +57,7 @@ class URLPattern {
     }
     const ignoreCase = !!(options && options.ignoreCase);
     const parsed = JSON.parse($$urlPatternParse(
-      JSON.stringify(toInput(input)), baseURL, ignoreCase));
+      toInput(input)[1], baseURL, ignoreCase));
     const flags = ignoreCase ? 'ui' : 'u';
     for (const k of KEYS) {
       const c = parsed[k];
@@ -70,16 +82,17 @@ class URLPattern {
 
   test(input, baseURL) {
     if (baseURL !== undefined) baseURL = usv(baseURL);
-    const values = matchValues(toInput(input), baseURL);
+    const values = matchValues(toInput(input)[1], baseURL);
     if (values === null) return false;
     const c = this[components];
     return KEYS.every((k, i) => c[k].regexp.test(values[i]));
   }
 
   exec(input, baseURL) {
-    input = toInput(input);
+    const [reported, wire] = toInput(input);
+    input = reported;
     if (baseURL !== undefined) baseURL = usv(baseURL);
-    const values = matchValues(input, baseURL);
+    const values = matchValues(wire, baseURL);
     if (values === null) return null;
     const inputs = [input];
     if (baseURL !== undefined) inputs.push(baseURL);
