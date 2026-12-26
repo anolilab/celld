@@ -378,6 +378,11 @@ pub struct Generation {
     pub(crate) stateless: crate::runtime::StatelessRuntime,
     pub(crate) services: HashMap<String, crate::runtime::StatelessRuntime>,
     pub(crate) cell_configs: HashMap<String, Arc<WorkerConfig>>,
+    /// A script of the deployment exports a Durable Object class named like the
+    /// cron cells' (`deploy` refuses one, but a deployment that was made before
+    /// that must still start). Its objects are the script's own, and none of
+    /// them is a schedule.
+    cron_class_is_users: bool,
     /// The isolates a Worker script's cells live in — the same `Pool` the
     /// stateless path admits into, because an isolate is an isolate. Cells
     /// of one script share them, so cells of one class share module scope
@@ -433,6 +438,10 @@ impl Generation {
     /// The primary script's asset resolver, which ingress consults.
     pub fn ingress_assets(&self) -> Option<&AssetResolver> {
         self.assets.get(&self.script_name)
+    }
+
+    pub fn cron_class_is_users(&self) -> bool {
+        self.cron_class_is_users
     }
 
     pub fn has_cell_classes(&self) -> bool {
@@ -709,6 +718,7 @@ impl Generation {
         let mut service_pools = HashMap::new();
         let mut assets = HashMap::new();
         let mut primary_config: Option<Arc<WorkerConfig>> = None;
+        let mut cron_class_is_users = false;
         // Primary first: shared reserved classes retain the first script's
         // config. Only this script owns ingress and the node's cron schedule;
         // bindings and runtime construction follow the same path for all scripts.
@@ -764,6 +774,15 @@ impl Generation {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
             for class in classes {
+                if class == celld_logic::cron::RESERVED_CLASS {
+                    cron_class_is_users = true;
+                    tracing::warn!(
+                        script,
+                        class,
+                        "a Durable Object class is named like the cron cells; their schedule \
+                         is not told apart from its objects"
+                    );
+                }
                 crate::session::register_class(&script, &class);
                 register_cell_class(&mut cell_configs, class, config.clone(), &|class| {
                     if is_primary {
@@ -822,6 +841,7 @@ impl Generation {
             stateless,
             services: service_pools,
             cell_configs,
+            cron_class_is_users,
             cell_isolates,
             assets,
             containers: all_containers,
