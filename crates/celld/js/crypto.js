@@ -141,6 +141,44 @@
     return kept;
   }
 
+  // What the fields of a JSON Web Key that say what the key is for ask of an
+  // asymmetric import: `ext` must not forbid what was asked, `use` must be the
+  // one the algorithm's keys carry when usages are asked for, and `key_ops` must
+  // list every usage asked for. The messages are workerd's.
+  function _checkJwkFields(name, algorithm, jwk, usages, extractable) {
+    if (jwk.key_ops !== undefined && !Array.isArray(jwk.key_ops)) {
+      throw new TypeError(
+        "Incorrect type for the 'key_ops' field on 'JsonWebKey': the " +
+          "provided value is not of type 'Array'.");
+    }
+    if (jwk.ext === false && extractable) {
+      throw new DOMException(
+        `JWK ext field for "${_requestedName(algorithm)}" is set to false but ` +
+          "extractable is true",
+        "DataError");
+    }
+    if (jwk.use !== undefined && `${jwk.use}` !== "sig") {
+      throw new DOMException(
+        usages.length > 0
+          ? 'Asymmetric "jwk" key import with usages requires a JSON Web Key ' +
+            `with Public Key Use parameter "use" ("${jwk.use}") equal to "sig".`
+          : 'Asymmetric "jwk" import requires a JSON Web Key with Public Key ' +
+            `Use "use" ("${jwk.use}") equal to "sig".`,
+        "DataError");
+    }
+    if (jwk.key_ops !== undefined) {
+      const ops = jwk.key_ops.map((op) => `${op}`);
+      for (const usage of usages) {
+        if (!ops.includes(usage)) {
+          throw new DOMException(
+            "All specified key usages must be present in the JSON Web Key's " +
+              'Key Operations parameter ("key_ops").',
+            "DataError");
+        }
+      }
+    }
+  }
+
   // The usages of the two halves of a generated pair: each asked-for usage
   // belongs to one half, and the private half keeps at least one.
   function _generatedPairUsages(name, usages) {
@@ -330,8 +368,37 @@
     return reported;
   }
 
+  // Key bytes cross to these ops as a JSON list of numbers. What builds, writes
+  // and reads that list is captured before any guest code runs, and neither the
+  // list nor the object around it has a prototype: a guest that replaces
+  // `Array.from`, `JSON.stringify` or a `toJSON` never sees the bytes.
+  const _stringify = JSON.stringify;
+  const _parse = JSON.parse;
+  const _setPrototypeOf = Object.setPrototypeOf;
+  const _Bytes = Uint8Array;
+  const _viewLength = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint8Array.prototype), "length").get;
+  function _keyList(bytes) {
+    const list = _setPrototypeOf([], null);
+    const length = _APPLY(_viewLength, bytes, []);
+    for (let i = 0; i < length; i++) list[i] = bytes[i];
+    return list;
+  }
+  // A copy of a view's bytes in a new buffer, made by the constructor and not
+  // by `slice`: what a key's bytes are copied with is not a method a script
+  // can replace.
+  function _copyBytes(view) {
+    return new _Bytes(view);
+  }
+  function _keyBytes(list) {
+    const bytes = new _Bytes(list.length);
+    for (let i = 0; i < list.length; i++) bytes[i] = list[i];
+    return bytes;
+  }
+
   function _extra(operation, input) {
-    return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+    return _parse(__crypto_operation(
+      operation, _stringify(_setPrototypeOf(input, null))));
   }
 
   // The AES modes the host ops accept. `encrypt` and `decrypt` both test
@@ -431,8 +498,7 @@
         }
         out = $$pbkdf2(hash, ikm, salt, iterations, bits / 8);
       }
-      return out.buffer.slice(
-        out.byteOffset, out.byteOffset + out.byteLength);
+      return _copyBytes(out).buffer;
     }
     if (name !== "ECDH" && name !== "X25519") {
       throw _notSupported("unsupported derive algorithm: " + name);
@@ -444,17 +510,17 @@
     // X25519 carries no `namedCurve`, so it cannot ride the curve match
     // `ecdh-derive` runs; its op is separate for that reason alone. Both
     // answer the raw shared secret, so everything below is shared.
-    const shared = Uint8Array.from(_extra(
+    const shared = _keyBytes(_extra(
       name === "X25519" ? "x25519-derive" : "ecdh-derive", {
-        private: Array.from(_toBuf(base.material.bytes)),
-        public: Array.from(_toBuf(peer.material.bytes)),
+        private: _keyList(base.material.bytes),
+        public: _keyList(peer.material.bytes),
       }).bytes);
     if (length === null || length === undefined) return shared.buffer;
     const bytes = Number(length) / 8;
     if (!Number.isInteger(bytes) || bytes < 0 || bytes > shared.byteLength) {
       throw _operationError("requested length exceeds the derived secret");
     }
-    return shared.slice(0, bytes).buffer;
+    return _copyBytes(new _Bytes(shared.buffer, shared.byteOffset, bytes)).buffer;
   
   }
 
@@ -499,7 +565,7 @@
         name + (encrypting ? " encrypt failed" : " decrypt failed"),
       );
     }
-    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    return _copyBytes(out).buffer;
   }
 
   // RFC 3394 key wrap. `wrapKey` and `unwrapKey` are the only operations
@@ -516,7 +582,7 @@
       throw _operationError(String(error?.message ?? error));
     }
     if (!out) throw _operationError("AES-KW unwrap failed");
-    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    return _copyBytes(out).buffer;
   }
 
   class SubtleCrypto {
@@ -544,11 +610,11 @@
         return _makeKey(
           "secret", { name }, false,
           _checkedUsages(name, "secret", requested, "import"),
-          { bytes: _toBuf(keyData).slice() },
+          { bytes: _copyBytes(_toBuf(keyData)) },
         );
       }
       if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
-        const raw = _toBuf(keyData).slice();
+        const raw = _copyBytes(_toBuf(keyData));
         const keyUsages = _checkedUsages(name, "secret", requested, "import");
         // Only Key Wrap checks the size here; the other modes fail at use.
         if (name === "AES-KW" && !_AES_KEY_BYTES[name].includes(raw.byteLength)) {
@@ -597,7 +663,7 @@
           extractable,
           keyUsages,
           {
-            bytes: Uint8Array.from(imported.der),
+            bytes: _keyBytes(imported.der),
             keyType: imported.keyType,
             details: imported.details,
           },
@@ -629,6 +695,7 @@
             ? "private"
             : "public";
         const keyUsages = _checkedUsages(name, visibility, requested, "import");
+        if (jwk) _checkJwkFields(name, algorithm, keyData, keyUsages, extractable);
         const imported = _extra("asym-key-import", {
           key: jwk ? keyData : Array.from(_toBuf(keyData)),
           format: jwk ? "jwk" : "der",
@@ -642,7 +709,7 @@
           extractable,
           keyUsages,
           {
-            bytes: Uint8Array.from(imported.der),
+            bytes: _keyBytes(imported.der),
             keyType: imported.keyType,
             details: imported.details,
           },
@@ -789,7 +856,7 @@
             : defaults[hash];
           if (!byteLength) throw _notSupported("unsupported HMAC hash: " + hash);
           const raw = new Uint8Array(byteLength);
-          crypto.getRandomValues(raw);
+          _randomValues(raw);
           return _makeKey(
             "secret",
             { name, hash: { name: hash }, length: raw.byteLength * 8 },
@@ -808,7 +875,7 @@
             `${name} length must be ${_aesKeySizes(name)}`, "OperationError");
         }
         const raw = new Uint8Array(byteLength);
-        crypto.getRandomValues(raw);
+        _randomValues(raw);
         return _makeKey(
           "secret",
           { name, length: raw.byteLength * 8 },
@@ -884,7 +951,7 @@
             _keyAlgorithm(name, algorithm, pair.keyType, pair.details),
             type === "public" ? true : extractable,
             keyUsages, {
-              bytes: Uint8Array.from(der),
+              bytes: _keyBytes(der),
               keyType: pair.keyType,
               details: pair.details,
             });
@@ -925,7 +992,7 @@
       let result;
       try {
         result = _extra(operation, {
-          key: Array.from(slots.material?.bytes || []),
+          key: _keyList(slots.material.bytes),
           data: Array.from(bytes),
           // ECDSA carries its hash on the call, RSA on the key; Ed25519
           // ignores the field.
@@ -935,7 +1002,7 @@
       } catch (error) {
         throw _fromHost(error);
       }
-      return Uint8Array.from(result.bytes).buffer;
+      return _keyBytes(result.bytes).buffer;
     }
 
     async verify(algorithm, key, signature, data) {
@@ -1001,6 +1068,8 @@
     async wrapKey(format, key, wrappingKey, wrapAlgorithm) {
       _requireKey("wrapKey", 2, key);
       _requireKey("wrapKey", 3, wrappingKey);
+      _checkKeyUse(_algorithmName(wrapAlgorithm), wrappingKey, "wrapKey",
+        _requestedName(wrapAlgorithm));
       const exported = await this.exportKey(format, key);
       let raw = format === "jwk"
         ? new TextEncoder().encode(JSON.stringify(exported))
@@ -1046,12 +1115,12 @@
         throw _notSupported("unsupported RSA-OAEP hash: " + hash);
       }
       const result = _extra("rsa-oaep-encrypt", {
-        key: Array.from(slots.material?.bytes || []),
+        key: _keyList(slots.material.bytes),
         data: Array.from(_toBuf(data)),
         hash,
         label: _rsaOaepLabel(algorithm),
       });
-      return Uint8Array.from(result.bytes).buffer;
+      return _keyBytes(result.bytes).buffer;
     }
     // The key is asked first: a key that cannot be used for the operation says
     // so before the algorithm is found unsupported.
@@ -1071,12 +1140,12 @@
         throw _notSupported("unsupported RSA-OAEP hash: " + hash);
       }
       const result = _extra("rsa-oaep-decrypt", {
-        key: Array.from(slots.material?.bytes || []),
+        key: _keyList(slots.material.bytes),
         data: Array.from(_toBuf(data)),
         hash,
         label: _rsaOaepLabel(algorithm),
       });
-      return Uint8Array.from(result.bytes).buffer;
+      return _keyBytes(result.bytes).buffer;
     }
     _checkKeyUse(name, key, usage, _requestedName(algorithm));
     throw _notSupported("unsupported decrypt algorithm: " + name);
@@ -1219,4 +1288,8 @@
   // `__celld`, and the slots never leave this file.
   __celld.$$makeCryptoKey = _makeKey;
   __celld.$$cryptoKeyMaterial = (key) => _peekKey(key)?.material;
+  // node:crypto hands key bytes to the host the same way Web Crypto does.
+  __celld.$$keyList = _keyList;
+  __celld.$$keyBytes = _keyBytes;
+  __celld.$$cryptoKeyExtractable = (key) => _peekKey(key)?.extractable === true;
 })();

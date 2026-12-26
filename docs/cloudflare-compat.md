@@ -236,7 +236,17 @@ unavailable.
   `verify()`, `encrypt()`, `decrypt()`, `wrapKey()`, `unwrapKey()`,
   `deriveBits()` and `deriveKey()` throw `InvalidAccessError` otherwise, before
   they do any work. `deriveKey()` needs `deriveKey` and `deriveBits()` needs
-  `deriveBits`. `exportKey()` checks extractability first, and `raw` of a private
+  `deriveBits`.
+- Importing an asymmetric key as a `jwk` checks the fields that say what the key
+  is for: `ext: false` with `extractable` true, a `use` other than `sig`, and
+  `key_ops` that lack a usage asked for are each a `DataError`. A key that is not
+  extractable gives no extractable copy through `KeyObject.toCryptoKey()` (an
+  `InvalidAccessError`), and `wrapKey()` checks the wrapping key before it
+  exports the key it wraps.
+- The bytes of a key that cannot be exported are read and written by functions
+  that a script cannot replace: a script that replaces `Array.from`,
+  `JSON.stringify`, `slice` or an iterator does not see them while a key is
+  used, imported, derived or unwrapped, through Web Crypto or `node:crypto`. `exportKey()` checks extractability first, and `raw` of a private
   key is an `InvalidAccessError`. An EC public key imports with `verify` (ECDSA)
   or no usages (ECDH).
 - Ed25519 signs and verifies. `NODE-ED25519` is its own algorithm name, as

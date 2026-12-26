@@ -1,4 +1,4 @@
-import { KeyObject } from "node:crypto";
+import nodeCrypto, { KeyObject } from "node:crypto";
 
 // What a call did, as data: its result, or the error's name and message.
 // Nothing recorded is key material.
@@ -195,6 +195,187 @@ const routes = {
     return out;
   },
 
+  // The fields of a JSON Web Key that say what the key may be used for: they are
+  // checked against the usages and the extractability asked for.
+  async "/jwk"() {
+    const out = {};
+    const tryImport = (jwk, algorithm, extractable, usages) =>
+      attempt(async () => shape(await crypto.subtle.importKey("jwk", jwk, algorithm, extractable, usages)));
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    const pub = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    const priv = await crypto.subtle.exportKey("jwk", pair.privateKey);
+    const ec = { name: "ECDSA", namedCurve: "P-256" };
+    out.ec = {
+      public: await tryImport(pub, ec, true, ["verify"]),
+      publicWithSign: await tryImport(pub, ec, true, ["sign"]),
+      privateKeyOpsLack: await tryImport({ ...priv, key_ops: ["verify"] }, ec, true, ["sign"]),
+      useEnc: await tryImport({ ...pub, use: "enc" }, ec, true, ["verify"]),
+      useSig: await tryImport({ ...pub, use: "sig" }, ec, true, ["verify"]),
+      extFalseExtractable: await tryImport({ ...pub, ext: false }, ec, true, ["verify"]),
+      extFalseNot: await tryImport({ ...pub, ext: false }, ec, false, ["verify"]),
+      keyOpsHave: await tryImport({ ...pub, key_ops: ["verify"] }, ec, true, ["verify"]),
+      keyOpsNotAList: await tryImport({ ...pub, key_ops: "verify" }, ec, true, ["verify"]),
+      useSigNoUsages: await tryImport({ ...pub, use: "enc" }, ec, true, []),
+    };
+    return out;
+  },
+
+  // The bytes of a key that cannot be exported never pass through a function a
+  // script can replace. The keys here are made from bytes the script knows, so
+  // that it can tell when they are shown to it: each operation runs with the
+  // functions that build, copy, iterate and write arrays and buffers replaced
+  // by ones that look for those bytes in what they are given.
+  async "/secrecy"() {
+    const secrets = [];
+    const toBytes = (value) => {
+      if (value instanceof ArrayBuffer) return new Uint8Array(value);
+      if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      return null;
+    };
+    const holds = (haystack, needle) => {
+      for (let at = 0; at + needle.length <= haystack.length; at++) {
+        let i = 0;
+        while (i < needle.length && haystack[at + i] === needle[i]) i++;
+        if (i === needle.length) return true;
+      }
+      return false;
+    };
+    const shows = (value, depth = 0) => {
+      try {
+        let list = null;
+        if (typeof value === "string") {
+          if (value.length < 32 || value[0] !== "[" && value[0] !== "{") return false;
+          list = (value.match(/\d+/g) ?? []).map(Number);
+        } else if (Array.isArray(value)) {
+          if (value.length < 16) {
+            return depth < 2 && value.some((item) => shows(item, depth + 1));
+          }
+          list = value;
+        } else if (toBytes(value)) {
+          list = toBytes(value);
+        } else if (value !== null && typeof value === "object" && depth < 2) {
+          return Object.values(value).some((item) => shows(item, depth + 1));
+        }
+        return list !== null && secrets.some((secret) => holds(list, secret));
+      } catch {
+        return false; // A spy must not throw into what it watches.
+      }
+    };
+    const watched = [
+      [Array, "from"], [Uint8Array, "from"], [Array.prototype, "slice"], [Array.prototype, "map"],
+      [Array.prototype, "concat"], [Array.prototype, "toJSON"], [Uint8Array.prototype, "slice"],
+      [Uint8Array.prototype, "set"], [Uint8Array.prototype, "subarray"], [ArrayBuffer.prototype, "slice"],
+      [JSON, "stringify"], [Array.prototype, Symbol.iterator], [Object.getPrototypeOf(Uint8Array.prototype), Symbol.iterator],
+      [Object.getPrototypeOf(Uint8Array.prototype), "values"], [Object.getPrototypeOf(Uint8Array.prototype), "map"],
+      [Object.getPrototypeOf(Uint8Array.prototype), "slice"], [Object.getPrototypeOf(Uint8Array.prototype), "set"],
+    ];
+    const spied = async (operation) => {
+      let seen = 0;
+      const originals = watched.map(([holder, name]) => Object.getOwnPropertyDescriptor(holder, name));
+      watched.forEach(([holder, name]) => {
+        const original = holder[name];
+        Object.defineProperty(holder, name, {
+          configurable: true, writable: true,
+          value: function (...args) {
+            if (shows(this) || shows(args[0])) seen++;
+            return typeof original === "function" ? Reflect.apply(original, this, args) : this;
+          },
+        });
+      });
+      try {
+        await operation();
+      } finally {
+        watched.forEach(([holder, name], i) => {
+          if (originals[i] === undefined) delete holder[name];
+          else Object.defineProperty(holder, name, originals[i]);
+        });
+      }
+      return seen;
+    };
+    const secret = (buffer) => {
+      const found = new Uint8Array(buffer.slice(0));
+      secrets.push(found);
+      return found;
+    };
+    const small = new TextEncoder().encode("data");
+    const out = {};
+    const twin = async (algorithm, usages) => {
+      const pair = await crypto.subtle.generateKey(algorithm, true, usages);
+      const der = secret(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+      return {
+        publicKey: pair.publicKey,
+        privateKey: await crypto.subtle.importKey("pkcs8", der, algorithm, false, pair.privateKey.usages),
+      };
+    };
+    const ecdsa = await twin({ name: "ECDSA", namedCurve: "P-256" }, ["sign", "verify"]);
+    const ecdh = await twin({ name: "ECDH", namedCurve: "P-256" }, ["deriveBits", "deriveKey"]);
+    const oaep = await twin({ name: "RSA-OAEP", ...RSA }, ["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+    const kekBytes = secret(bytes(16, 7));
+    const kek = await crypto.subtle.importKey("raw", kekBytes, "AES-KW", false, ["wrapKey", "unwrapKey"]);
+    const aesBytes = secret(bytes(16, 9));
+    const aes = await crypto.subtle.importKey("raw", aesBytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+    const hmacBytes = secret(bytes(32, 11));
+    const hmac = await crypto.subtle.importKey("raw", hmacBytes, HMAC, false, ["sign", "verify"]);
+    const inner = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]);
+    const innerBytes = secret(await crypto.subtle.exportKey("raw", inner));
+    const kdf = await crypto.subtle.importKey("raw", bytes(6), "HKDF", false, ["deriveKey", "deriveBits"]);
+    const hkdf = { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(), info: new Uint8Array() };
+    secret(await crypto.subtle.deriveBits(hkdf, kdf, 128));
+    secret(await crypto.subtle.deriveBits({ name: "ECDH", public: ecdh.publicKey }, ecdh.privateKey, 256));
+    const wrapped = await crypto.subtle.wrapKey("raw", inner, kek, "AES-KW");
+    const sealedInner = await crypto.subtle.wrapKey("raw", inner, oaep.publicKey, { name: "RSA-OAEP" });
+    const aesSealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv: bytes(12, 0) }, aes, small);
+    const rsaSealed = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, oaep.publicKey, small);
+    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ecdsa.privateKey, small);
+    const ecdsaParams = { name: "ECDSA", hash: "SHA-256" };
+    out.sign = await spied(() => crypto.subtle.sign(ecdsaParams, ecdsa.privateKey, small));
+    out.verify = await spied(() => crypto.subtle.verify(ecdsaParams, ecdsa.publicKey, signature, small));
+    out.hmacSign = await spied(() => crypto.subtle.sign("HMAC", hmac, small));
+    out.hmacVerify = await spied(() => crypto.subtle.verify("HMAC", hmac, bytes(32), small));
+    out.encryptAes = await spied(() => crypto.subtle.encrypt({ name: "AES-GCM", iv: bytes(12, 0) }, aes, small));
+    out.decryptAes = await spied(() => crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes(12, 0) }, aes, aesSealed));
+    out.decryptRsa = await spied(() => crypto.subtle.decrypt({ name: "RSA-OAEP" }, oaep.privateKey, rsaSealed));
+    out.deriveKeyEcdh = await spied(() =>
+      crypto.subtle.deriveKey({ name: "ECDH", public: ecdh.publicKey }, ecdh.privateKey, { name: "AES-GCM", length: 128 }, false, ["encrypt"]));
+    out.deriveKeyHkdf = await spied(() =>
+      crypto.subtle.deriveKey(hkdf, kdf, { name: "AES-GCM", length: 128 }, false, ["encrypt"]));
+    out.unwrapWithKek = await spied(() =>
+      crypto.subtle.unwrapKey("raw", wrapped, kek, "AES-KW", { name: "AES-GCM" }, false, ["encrypt"]));
+    out.unwrapWithRsa = await spied(() =>
+      crypto.subtle.unwrapKey("raw", sealedInner, oaep.privateKey, { name: "RSA-OAEP" }, { name: "AES-GCM" }, false, ["encrypt"]));
+    out.unwrapJwk = await spied(async () => {
+      const jwkWrapped = await crypto.subtle.wrapKey("jwk", inner, kek, "AES-KW").catch(() => null);
+      if (jwkWrapped) await crypto.subtle.unwrapKey("jwk", jwkWrapped, kek, "AES-KW", { name: "AES-GCM" }, false, ["encrypt"]).catch(() => {});
+    });
+    out.generateEcdsa = await spied(() => crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]));
+    out.generateAes = await spied(() => crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]));
+    out.generateHmac = await spied(() => crypto.subtle.generateKey(HMAC, false, ["sign"]));
+    // The same through node:crypto, which reads the key of a CryptoKey too.
+    out.nodeHmac = await spied(async () => {
+      try {
+        nodeCrypto.createHmac("sha256", hmac).update("data").digest("hex");
+      } catch {
+        // Whether the key is accepted is not what is asked.
+      }
+    });
+    out.nodeSign = await spied(async () => {
+      try {
+        nodeCrypto.sign("sha256", Buffer.from("data"), KeyObject.from(ecdsa.privateKey));
+      } catch {
+        // The same.
+      }
+    });
+    out.nodeKeyObject = await spied(async () => {
+      try {
+        KeyObject.from(aes).export();
+      } catch {
+        // A key that cannot be exported says so.
+      }
+    });
+    out.knownSecrets = secrets.length;
+    return out;
+  },
+
   async "/isolation"() {
     const out = {};
     const key = await crypto.subtle.importKey("raw", text.encode("s"), HMAC, false, ["sign"]);
@@ -227,6 +408,25 @@ const routes = {
     out.cloneKey = await attempt(() => structuredClone(key));
     out.cloneNested = await attempt(() => structuredClone({ inside: [key] }));
     out.keyObjectExport = await attempt(() => new Uint8Array(KeyObject.from(key).export()).byteLength);
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    out.keyObjectToCryptoKey = attemptSync(() => {
+      KeyObject.from(pair.privateKey).toCryptoKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+    });
+    const wrapper = await crypto.subtle.importKey("raw", bytes(16), "AES-GCM", true, ["encrypt"]);
+    out.wrapNonExtractableWithoutUsage = await attempt(() =>
+      crypto.subtle.wrapKey("raw", key, wrapper, { name: "AES-GCM", iv: bytes(12) }));
+
+    // No code of the script's own sees a key's bytes while the key is used.
+    const seen = [];
+    Object.defineProperty(Array.prototype, "toJSON", {
+      configurable: true, value() { if (this.length > 32) seen.push(this.length); return this; },
+    });
+    try {
+      await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, bytes(4));
+    } finally {
+      delete Array.prototype.toJSON;
+    }
+    out.bytesSeen = seen.length;
     out.exportNonExtractable = await attempt(() => crypto.subtle.exportKey("raw", key));
     return out;
   },

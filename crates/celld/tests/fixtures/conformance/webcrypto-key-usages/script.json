@@ -5,6 +5,8 @@
     { "name": "generate-usages", "method": "GET", "path": "/generate-usages" },
     { "name": "operations", "method": "GET", "path": "/operations" },
     { "name": "derive", "method": "GET", "path": "/derive" },
+    { "name": "secrecy", "method": "GET", "path": "/secrecy" },
+    { "name": "jwk", "method": "GET", "path": "/jwk" },
     { "name": "isolation", "method": "GET", "path": "/isolation" }
   ]
 }
