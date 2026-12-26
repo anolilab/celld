@@ -4407,8 +4407,11 @@ function _instance(scope) {
     try {
       inst = __withOwner(record, () => new cls(state, __cell.env));
     } catch (error) {
-      // What the constructor armed before it threw belongs to no instance.
-      __dropCellTimers(scope, false);
+      // What the constructor started before it threw belongs to no instance: its
+      // timers, its queued puts, and the blocks and transactions it put in line,
+      // none of which has started yet.
+      __primReflectApply(__primEndStorage, state, [error]);
+      __primReflectApply(__primRejectResetWaiters, state, []);
       throw error;
     } finally {
       state._constructing = false;

@@ -197,6 +197,10 @@ stopped.
   the transaction that is open, before the next event can read through it, and
   a callback of the old object that settles later neither commits nor rolls
   back anything.
+- When a constructor throws, the blocks and transactions it asked for never
+  start, and its `storage.put()` calls that are still queued are dropped. What it
+  wrote with `sql.exec()` or `transactionSync()` before it threw is stored, where
+  workerd discards it.
 - A failed handler still waits for the durability of any value or write that it
   can expose. A celld-generated failure that exposes no object value returns
   immediately.

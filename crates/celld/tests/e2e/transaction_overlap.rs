@@ -838,3 +838,23 @@ async fn process_exit_in_a_transaction_leaves_nothing_to_its_replacement() {
     let _ = fetch_text(&server, "/reset/exit").await;
     assert_the_replacement_is_clean(&server, &["exit"]).await;
 }
+
+/// A constructor throws after it asked for a put and two transactions. The object
+/// it was building is gone: the put is dropped and neither transaction starts, so
+/// the instance that replaces it finds none of them.
+#[tokio::test]
+async fn a_constructor_that_threw_leaves_no_transaction_to_its_replacement() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    let first = reqwest::get(server.url("/thrown")).await.expect("request");
+    assert_eq!(first.status(), 500);
+    let state = within(30, "the replacement", server.get_text("/thrown")).await;
+    let state: Value = serde_json::from_str(&state).expect("json body");
+    assert_eq!(
+        state,
+        serde_json::json!({
+            "values": { "next": 1 },
+            "log": ["built", "built"],
+        }),
+        "{state}"
+    );
+}

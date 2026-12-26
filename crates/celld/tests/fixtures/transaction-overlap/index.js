@@ -794,6 +794,42 @@ export class Reset extends DurableObject {
   }
 }
 
+// Its first instance throws in the constructor, after it asked for a put and two
+// transactions. The second one is served, and reports what is stored
+// once the callbacks of the first have had their time to settle.
+const thrownLog = [];
+export class Thrown extends DurableObject {
+  constructor(state, env) {
+    super(state, env);
+    thrownLog.push("built");
+    if (thrownLog.length > 1) return;
+    const { storage } = this.ctx;
+    storage.put("queued", 1);
+    const migrate = (name) =>
+      storage
+        .transaction(async (t) => {
+          thrownLog.push(`${name} ran`);
+          await t.put(name, 1);
+          await sleep(300);
+        })
+        .catch(() => {});
+    migrate("first");
+    migrate("second");
+    throw new Error("the constructor threw");
+  }
+
+  async fetch() {
+    await this.ctx.storage.transaction(async (t) => {
+      await t.put("next", 1);
+    });
+    await sleep(1000);
+    return Response.json({
+      values: Object.fromEntries(await this.ctx.storage.list()),
+      log: thrownLog,
+    });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -818,6 +854,8 @@ export default {
     }
     if (path.startsWith("/reset/"))
       return env.RESET.get(env.RESET.idFromName("reset")).fetch(request);
+    if (path === "/thrown")
+      return env.THROWN.get(env.THROWN.idFromName("thrown")).fetch(request);
     if (path.startsWith("/slow/"))
       return env.SLOW.get(env.SLOW.idFromName("slow")).fetch(request);
     if (path.startsWith("/stale/"))
