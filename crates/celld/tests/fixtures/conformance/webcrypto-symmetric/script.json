@@ -1,0 +1,20 @@
+{
+  "description": "Web Crypto secret keys: importing and exporting them as JSON Web Keys, and the IV and tag lengths of AES-GCM.",
+  "normalise": {
+    "regexes": [{ "pattern": "N7workerd3api12SubtleCrypto10JsonWebKeyE", "replace": "JsonWebKey" }]
+  },
+  "requests": [
+    { "name": "jwk-import", "method": "GET", "path": "/jwk-import" },
+    { "name": "jwk-export", "method": "GET", "path": "/jwk-export" },
+    { "name": "jwk-order", "method": "GET", "path": "/jwk-order" },
+    { "name": "block-params", "method": "GET", "path": "/block-params" },
+    { "name": "hmac-length", "method": "GET", "path": "/hmac-length" },
+    { "name": "jwk-k", "method": "GET", "path": "/jwk-k" },
+    { "name": "read-once", "method": "GET", "path": "/read-once" },
+    { "name": "derive-aes", "method": "GET", "path": "/derive-aes" },
+    { "name": "raw-import", "method": "GET", "path": "/raw-import" },
+    { "name": "gcm-iv", "method": "GET", "path": "/gcm-iv" },
+    { "name": "gcm-mix", "method": "GET", "path": "/gcm-mix" },
+    { "name": "gcm-tag", "method": "GET", "path": "/gcm-tag" }
+  ]
+}

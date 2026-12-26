@@ -236,7 +236,12 @@ and its value.
   `redirect: "manual"` to keep the `302`). `Authorization` is removed on every
   change of origin; workerd does that from 2025-09-01 under
   `strip_authorization_on_cross_origin_redirect`, and celld does it without the
-  date. The credentials in an address (`user:password@`) are not sent, as on
+  date. As on workerd, every other header of the request goes with a redirect to
+  another origin, `Cookie` and `Proxy-Authorization` included, where celld
+  removed those two before;
+  `CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS=1` removes them again (see
+  [Credentials on a redirect](security.md#credentials-on-a-redirect)).
+  The credentials in an address (`user:password@`) are not sent, as on
   workerd. A body that can be read once (a stream) is not sent again: a 303
   drops it, any other redirect that needs it is a `TypeError`.
   `redirect: "error"` needs the `fetch_redirect_error` flag (on from
@@ -307,7 +312,11 @@ and its value.
   reaches it through a stub sees it as an `Error`.
 - The heap limit is raised by about one more limit while the script is ended. A
   single heap allocation larger than that room is not covered: V8 refuses it
-  itself, and the node process stops.
+  itself, and the node process stops. Keep `CELLD_V8_HEAP_LIMIT_MB` (128 by
+  default) and the memory of the node well above the largest single value that
+  your Workers build.
+- `Atomics.wait` throws a `TypeError`, as on Workers: it would block the isolate
+  without spending CPU, so the CPU limit could not end it.
 - A Queue batch whose message bodies do not fit the consumer isolate's budget,
   or that finds no stateless slot to run in, is refused before the handler runs.
   That is not a delivery, so the broker releases the lease without spending an

@@ -438,6 +438,11 @@ TUNING:
                                   body and get the response head (default: 120)
   CELLD_FETCH_BODY_IDLE_S         How long a fetched response body may send nothing
                                   before it ends (default: 120)
+  CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS
+                                  Remove Cookie and Proxy-Authorization, as well as
+                                  Authorization, when a fetch, also one of a
+                                  binding, is redirected to another origin
+                                  (default: off, as on Workers)
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_BACKGROUND_BUDGET_S       How long waitUntil work may run after a Worker
                                   fetch or entrypoint RPC reply was released

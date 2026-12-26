@@ -1201,6 +1201,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.cacheOption = {};\n\
          c.compat.fetchRedirectError = {};\n\
          c.compat.fetchInvalidResponseTypeError = {};\n\
+         c.stripRedirectCredentials = {};\n\
          c.handlerBudgetMs = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1210,6 +1211,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.cache_option,
         compat.fetch_redirect_error,
         compat.fetch_invalid_response_type_error,
+        crate::env_vars::flag("CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS", false)?,
         super::handler_budget().as_millis(),
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;
