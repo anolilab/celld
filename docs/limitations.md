@@ -306,12 +306,20 @@ and its value.
   restart back-off if it overruns again within five seconds; its neighbours do
   not. The same happens when the cleanup after a stop is cut off by its budget of
   100 ms. A stop that falls in synchronous code, where no promise job of the
-  turn has run yet, leaves the queue as it was: the open transaction of the
-  object is rolled back and its instance discarded, and so is any other
-  transaction that no asynchronous callback waits in, but the isolate and the
-  other objects go on. That is the case for the constructor of an object, not for
-  a handler: V8 runs the code of a handler inside its loop of promise jobs, so a
-  handler that overruns, even before its first `await`, resets the isolate.
+  turn has run yet, leaves the queue as it was, and only the stopped event ends:
+  the open transaction of its object is rolled back and its instance discarded,
+  and so is any other transaction that no asynchronous callback waits in. Where
+  that is depends on who calls the code:
+  - A stateless Worker (an entrypoint of a Worker Loader's Worker) is called
+    straight from the host: a loop before its first `await` leaves the requests
+    in flight in its isolate alone, and one after an `await` resets it.
+  - A facet's handler is called from the harness inside the promise jobs, so
+    any stop in a handler, even before its first `await`, resets the isolate.
+    Telling that stop apart would need the host to call the handler directly.
+  - The constructor of a facet runs before any job: a stop there leaves the
+    isolate and the other objects alone.
+  - An object of the main script has no CPU limit; it is its heap limit that
+    resets the isolate.
 - An object that overruns twice within five seconds keeps the facets of its root
   closed for the next five: a request to one is refused at once, with "the
   Durable Object facet exceeded its limits again and waits before it runs",

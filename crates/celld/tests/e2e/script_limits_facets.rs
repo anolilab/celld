@@ -780,7 +780,7 @@ async fn a_cpu_stop_in_a_timer_callback_leaves_nobody_waiting() {
 /// Requests that share the isolate of one loaded Worker: when one of them is
 /// stopped, the others are answered or told within seconds, and the Worker is
 /// built again for the next request.
-async fn assert_requests_in_flight_are_told(stopper: &str) {
+async fn assert_requests_in_flight_are_told(stopper: &str, resets: bool) {
     let shared = std::sync::Arc::new(start().await);
     let sleeper = {
         let server = shared.clone();
@@ -797,26 +797,34 @@ async fn assert_requests_in_flight_are_told(stopper: &str) {
         .await
         .expect("the request in flight was never answered")
         .unwrap();
-    assert!(
-        (status, body.as_str()) == (200, "slept") || (status >= 500 && body.contains("was reset")),
-        "the request in flight answered {status}: {body}"
-    );
+    if resets {
+        assert!(
+            status >= 500 && body.contains("was reset"),
+            "the request in flight answered {status}: {body}"
+        );
+    } else {
+        assert_eq!((status, body.as_str()), (200, "slept"));
+    }
     assert!(
         stopped.elapsed() < Duration::from_secs(3),
         "the request in flight was answered after {:?}",
         stopped.elapsed()
     );
+    assert_eq!(logged_a_reset(&shared), resets);
     assert_eq!(wait_for_text(&shared, "/loops?kind=sleep").await, "slept");
+}
+
+/// The entrypoint of a stateless loaded Worker is called straight from the host,
+/// so a stop in its synchronous part leaves the queue as it was: the request in
+/// flight in the same isolate goes on.
+#[tokio::test]
+async fn a_request_in_flight_goes_on_when_another_in_a_loaded_worker_is_stopped_before_an_await() {
+    assert_requests_in_flight_are_told("spin", false).await;
 }
 
 #[tokio::test]
 async fn a_request_in_flight_is_told_when_another_in_a_loaded_worker_is_stopped_after_an_await() {
-    assert_requests_in_flight_are_told("awaitloop").await;
-}
-
-#[tokio::test]
-async fn a_request_in_flight_is_told_when_another_in_a_loaded_worker_is_stopped_before_an_await() {
-    assert_requests_in_flight_are_told("spin").await;
+    assert_requests_in_flight_are_told("awaitloop", true).await;
 }
 
 /// The release of a facet that its root aborts rejects what that facet had
