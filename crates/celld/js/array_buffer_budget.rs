@@ -1024,7 +1024,7 @@ export default {
         let inner = worker.inner.as_mut().expect("live worker");
         let (_locker, _cells) = inner.lock();
         let (cursor, _columns, _row, _written, _reused) =
-            crate::storage::sql_cursor_start_values(scope, sql, &[])
+            crate::storage::sql_cursor_start_values(scope, sql, &[], None)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         crate::storage::sql_cursor_close(cursor);
     }
@@ -1066,7 +1066,7 @@ export default {
         let tc = &mut tc.init();
 
         let (cursor, _columns, row, _written, _reused) =
-            crate::storage::sql_cursor_start_values(scope, sql, &[]).expect("cursor starts");
+            crate::storage::sql_cursor_start_values(scope, sql, &[], None).expect("cursor starts");
         assert!(
             crate::storage::sql_cursor_scope(cursor).is_some(),
             "the native cursor exists before the conversion"
@@ -1142,8 +1142,13 @@ export default {
             let inner = worker.inner.as_mut().expect("live worker");
             let (_locker, _cells) = inner.lock();
             let (cursor, _columns, row, _written, _reused) =
-                crate::storage::sql_cursor_start_values(&scope, "SELECT count(*) FROM child", &[])
-                    .expect("count runs");
+                crate::storage::sql_cursor_start_values(
+                    &scope,
+                    "SELECT count(*) FROM child",
+                    &[],
+                    None,
+                )
+                .expect("count runs");
             let count = match row.expect("a row").first() {
                 Some(crate::storage::SqlValue::Integer(count)) => *count,
                 other => panic!("count(*) answered {other:?}"),
@@ -1210,8 +1215,13 @@ export default {
             let inner = worker.inner.as_mut().expect("live worker");
             let (_locker, _cells) = inner.lock();
             let (cursor, _columns, row, _written, _reused) =
-                crate::storage::sql_cursor_start_values(&scope, "SELECT count(*) FROM w", &[])
-                    .expect("count runs");
+                crate::storage::sql_cursor_start_values(
+                    &scope,
+                    "SELECT count(*) FROM w",
+                    &[],
+                    None,
+                )
+                .expect("count runs");
             let count = match row.expect("a row").first() {
                 Some(crate::storage::SqlValue::Integer(count)) => *count,
                 other => panic!("count(*) answered {other:?}"),

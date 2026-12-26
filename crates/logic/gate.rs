@@ -257,6 +257,12 @@ impl TransactionHold {
         self.waiting.iter().map(|(place, _)| *place)
     }
 
+    /// Whether a transaction is open that `caller` is no part of.
+    pub fn excludes(&self, caller: &Caller) -> bool {
+        self.holder
+            .is_some_and(|holder| !caller.belongs_to(&holder))
+    }
+
     /// Whether a transaction is open.
     pub fn is_open(&self) -> bool {
         self.holder.is_some()
@@ -281,6 +287,10 @@ mod tests {
         assert_eq!(hold.resume(block(1, None), None), Resume::Now);
         assert_eq!(hold.resume(block(2, Some(6)), None), Resume::Wait(0));
         assert_eq!(hold.resume(block(3, None), None), Resume::Wait(1));
+        assert!(!hold.excludes(&block(2, Some(7))));
+        assert!(hold.excludes(&block(2, Some(6))));
+        assert_eq!(hold.end(), Some(0));
+        assert!(!hold.excludes(&block(3, None)));
     }
 
     #[test]

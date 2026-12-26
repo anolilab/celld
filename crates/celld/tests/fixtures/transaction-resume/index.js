@@ -1,6 +1,14 @@
-import { DurableObject, RpcTarget } from "cloudflare:workers";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Keeps the isolate for a while. The clock stands still during a turn.
+const busy = () => {
+  let x = 0;
+  for (let i = 0; i < 300_000_000; i++) x = (x * 31 + i) | 0;
+  return x;
+};
 
 // A stub of the object that another object calls.
 class Writer extends RpcTarget {
@@ -18,7 +26,19 @@ class Writer extends RpcTarget {
   }
 }
 
+// A stub that the other object hands out.
+class Desk extends RpcTarget {
+  async work(ms) {
+    await pause(ms);
+    return "done";
+  }
+}
+
 export class Far extends DurableObject {
+  desk() {
+    return new Desk();
+  }
+
   fetch(request) {
     const url = new URL(request.url);
     return pause(Number(url.searchParams.get("ms"))).then(() => new Response("far"));
@@ -26,6 +46,37 @@ export class Far extends DurableObject {
 
   invoke(target, ms, label) {
     return target.run(ms, label);
+  }
+}
+
+// Its first instance throws in the constructor, with a transaction open and a
+// second one behind it.
+let builds = 0;
+export class Broken extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    if (++builds > 1) return;
+    const started = () => ctx.storage.transaction(async (t) => {
+      await t.put("broken", 1);
+      await pause(300);
+    }).catch(() => {});
+    started();
+    started();
+    throw new Error("the constructor threw");
+  }
+
+  async fetch() {
+    await this.ctx.storage.transaction(async (t) => {
+      await pause(20);
+      await t.put("served", 1);
+    });
+    return new Response("served");
+  }
+}
+
+export class Hung extends WorkerEntrypoint {
+  wait() {
+    return new Promise(() => {});
   }
 }
 
@@ -58,6 +109,23 @@ export class Cell extends DurableObject {
 
   far() {
     return this.env.FAR.get(this.env.FAR.idFromName("far"));
+  }
+
+  // A call to a Worker that a loader runs.
+  loaded(ms) {
+    return this.env.LOADER.get("pause", () => ({
+      compatibilityDate: "2026-01-01",
+      mainModule: "pause.js",
+      modules: {
+        "pause.js": `export default {
+          async fetch(request) {
+            const ms = Number(new URL(request.url).searchParams.get("ms"));
+            await new Promise((resolve) => setTimeout(resolve, ms));
+            return new Response("loaded");
+          },
+        };`,
+      },
+    })).getEntrypoint().fetch(`http://loaded/?ms=${ms}`);
   }
 
   part() {
@@ -107,10 +175,20 @@ export class Cell extends DurableObject {
         const resumed = {
           timer: () => pause(ms),
           call: () => this.far().fetch(`http://far/?ms=${ms}`),
+          loaded: () => this.loaded(ms),
           stub: () => this.far().invoke(new Writer(this), ms, label),
+          // Counted once it has the stub, so the transaction opens in the call.
+          desk: async () => {
+            const desk = await this.far().desk();
+            this.parked++;
+            await desk.work(wait(500));
+          },
+          // Resumed by `/hold-shared`, or by the end of `/lender`.
+          shared: () => new Promise((resolve) => { this.share = resolve; }),
+          lent: () => this.lent.catch(() => {}),
         }[param("via", "timer")]();
         // The stub counts itself, once its method runs in this object.
-        if (param("via") !== "stub") this.parked++;
+        if (!["stub", "desk"].includes(param("via"))) this.parked++;
         let inside;
         try {
           inside = await resumed;
@@ -122,11 +200,66 @@ export class Cell extends DurableObject {
         if (via !== "stub") inside = this.open;
         this.log.push(label);
         const write = param("write", "sql");
-        if (write === "sync") storage.transactionSync(() => this.insert(label));
+        if (write === "none") storage.sql.exec("SELECT count(*) FROM rows").one();
+        else if (write === "forged") {
+          // Claims in turn to be each block that the open transaction can have.
+          let wrote = false;
+          await Promise.all(Array.from({ length: 40 }, (_, block) =>
+            AsyncLocalStorage.prototype.run.call("celld.stubCall", ["", block], () =>
+              storage.transaction(async () => {
+                if (wrote) return;
+                wrote = true;
+                this.insert(label);
+              }))));
+        } else if (write === "sync") storage.transactionSync(() => this.insert(label));
         else if (write === "kv") await storage.put("late", 1);
         else if (via !== "stub") this.insert(label);
         return Response.json({ inside, waited: Date.now() - started - ms >= 500 });
       }
+      // Settles, inside a transaction, a promise that another event awaits.
+      case "/hold-shared":
+        return new Response(await storage.transaction(async () => {
+          this.share();
+          await pause(ms);
+          throw new Error("rolled back");
+        }).catch((error) => error.message));
+      // Waits for an operation whose promise another event awaits too.
+      case "/lender":
+        this.lent = this.far().fetch(`http://far/?ms=${ms}`);
+        this.parked++;
+        await this.lent;
+        return new Response("lent");
+      // Resets the object when it resumes.
+      case "/reset":
+        this.parked++;
+        await pause(ms);
+        this.ctx.abort("asked");
+        return new Response("not reached");
+      // Two transactions in the line. The event goes on after the second.
+      case "/two": {
+        const first = this.hold(ms, false);
+        const second = storage.transaction(() => pause(10)).then(() => "ran", (e) => e.message);
+        await first;
+        return new Response(await second);
+      }
+      // Awaits an entrypoint call that nothing settles, and that the host ends in
+      // the next turn. `/hold-next` waits for that turn while this one is busy.
+      case "/hung":
+        this.parked++;
+        await pause(ms);
+        this.busy = busy();
+        await this.ctx.exports.Hung.wait().catch(() => {});
+        this.insert("late");
+        return new Response("ok");
+      // Writes and answers, which waits for the proof of the write.
+      case "/write":
+        this.parked++;
+        await pause(ms);
+        this.insert("written");
+        return new Response("written");
+      case "/hold-next":
+        await pause(ms);
+        return new Response(await this.hold(Number(param("for", 1000)), false));
       // Leaves a timer behind: the event waits for nothing, until it is ended.
       case "/timer":
         setTimeout(() => {
@@ -187,6 +320,8 @@ export class Cell extends DurableObject {
           steps.push("waitUntil");
           await (await this.part().fetch("http://part/?ms=50")).text();
           steps.push("facet");
+          await (await this.loaded(50)).text();
+          steps.push("loaded");
         });
         return Response.json(steps);
       }
@@ -246,6 +381,23 @@ export default {
   fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
+    if (url.pathname === "/broken")
+      return env.BROKEN.get(env.BROKEN.idFromName("one")).fetch(request);
+    if (url.pathname === "/send") {
+      return env.JOBS.send(url.searchParams.get("at")).then(() => new Response("sent"));
+    }
     return env.CELL.get(env.CELL.idFromName("one")).fetch(request);
+  },
+  async queue(batch, env) {
+    const cell = env.CELL.get(env.CELL.idFromName("one"));
+    for (const message of batch.messages) {
+      await cell.fetch(`http://cell/late?label=queue&at=${message.body}`);
+    }
+  },
+  async email(message, env) {
+    const cell = env.CELL.get(env.CELL.idFromName("one"));
+    const at = message.headers.get("subject");
+    const answer = await cell.fetch(`http://cell/late?label=email&at=${at}`);
+    if (!answer.ok) message.setReject(await answer.text());
   },
 };

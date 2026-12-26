@@ -5180,40 +5180,14 @@ const __ctxNow = () => {
 // fn started inside keeps the frame across its awaits. The prior
 // frame is cloned so user AsyncLocalStorage stores still flow into
 // same-isolate callees, as they did before contexts existed.
-const __ctxRun = (id, fn) => {
-  const prior = __als_get();
+const __ctxFrame = (id, prior = __als_get()) => {
   const frame = new Map(prior);
   frame.set(__ctxKey, id ?? __nextCtxId++);
-  __als_set(frame);
-  try {
-    return fn();
-  } finally {
-    __als_set(prior);
-  }
+  return frame;
 };
-// The critical section whose stub is running. A call of the stub carries the
-// token of the section that minted it, as workerd's makeReentryCallback does,
-// and what it starts nests under that section, whichever event runs it. The
-// frame keeps the token across the awaits of the call.
-//
-// The frame names the cell that minted the stub as well: `[cell, section]`,
-// which the host reads by this key (`stub_call`). An operation that the call
-// starts goes on in that cell, whichever cell's event drives it.
-const __stubCallKey = "celld.stubCall";
-const __sectionNow = () => {
-  const frame = __als_get();
-  return frame == null ? undefined : __mapGet(frame, __stubCallKey)?.[1];
-};
-const __withStubCall = (cell, section, fn) => {
+const __ctxRun = (id, fn) => {
   const prior = __als_get();
-  const frame = new Map();
-  if (prior != null) {
-    const held = __mapEntries(prior);
-    for (let i = 0; i < held.length; i++) __mapSet(frame, held[i][0], held[i][1]);
-  }
-  // A call inside a call that carries a token keeps it.
-  __mapSet(frame, __stubCallKey, [cell, section ?? __sectionNow() ?? null]);
-  __als_set(frame);
+  __als_set(__ctxFrame(id, prior));
   try {
     return fn();
   } finally {
@@ -5226,7 +5200,7 @@ const __withStubCall = (cell, section, fn) => {
 const __carriesSection = (scope) => {
   const block = __mapGet(__cellBlocks, scope);
   return block !== undefined && block.holder !== null &&
-    __sectionNow() === block.holder;
+    __stub_block() === block.holder;
 };
 const __belongsToBlock = (scope) => {
   const block = __mapGet(__cellBlocks, scope);
@@ -6107,27 +6081,42 @@ const __stubOp = (meta, path, args) => {
     // The target runs inside the caller's event, and its code acts on the
     // cell that minted it. The host is told so for the length of the call:
     // `entry.scope` is the harness's own record, which no script can write.
-    const delegated = entry.scope;
-    if (delegated !== undefined) __cell_delegate(delegated, true);
+    let delegated = false;
     let reply;
     try {
-      const run = () => __ctxRun(entry.ctx,
-        () => __rpcRun(async () => {
-          const decoded =
-            argsSc === null ? null : __rpcDesArgs(argsSc);
-          try {
-            return await __rpcWalk(entry.target, path,
-              decoded === null ? null : decoded.args, false);
-          } finally {
-            if (decoded !== null)
-              for (const handle of decoded.received)
-                __disposeStub(handle);
-          }
-        }, true));
-      reply = await (cell === undefined
-        ? run() : __withStubCall(cell, section, run));
+      const run = () => __rpcRun(async () => {
+        const decoded =
+          argsSc === null ? null : __rpcDesArgs(argsSc);
+        try {
+          return await __rpcWalk(entry.target, path,
+            decoded === null ? null : decoded.args, false);
+        } finally {
+          if (decoded !== null)
+            for (const handle of decoded.received)
+              __disposeStub(handle);
+        }
+      }, true);
+      if (cell === undefined) reply = await __ctxRun(entry.ctx, run);
+      else {
+        const outside =
+          __stub_call_enter(cell, section, __ctxFrame(entry.ctx));
+        delegated = true;
+        let running;
+        try {
+          running = run();
+        } finally {
+          __stub_call_leave(outside);
+        }
+        reply = await running;
+      }
     } finally {
-      if (delegated !== undefined) __cell_delegate(delegated, false);
+      if (delegated) __cell_delegate(cell, false);
+    }
+    // The call ended in a turn of the stub's cell. The caller goes on in a turn
+    // of its own cell, which waits for a transaction another event has open.
+    if (__mapSize(__cellBlocks) !== 0) {
+      const turn = __transaction_turn();
+      if (turn !== undefined) await turn;
     }
     if (__mapSize(__abortedCtxs) !== 0) {
       const aborted = __mapGet(__abortedCtxs, entry.ctx);

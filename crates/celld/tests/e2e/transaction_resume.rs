@@ -35,9 +35,13 @@ async fn start() -> Server {
 fn send(server: &Server, path: &str) -> Answer {
     let (client, url) = (reqwest::Client::new(), server.url(path));
     tokio::spawn(async move {
-        let response = client.get(url).send().await.expect("request");
-        let status = response.status().as_u16();
-        (status, response.text().await.expect("body"))
+        match client.get(url).send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                (status, response.text().await.unwrap_or_default())
+            }
+            Err(error) => (0, error.to_string()),
+        }
     })
 }
 
@@ -109,6 +113,209 @@ async fn a_synchronous_transaction_starts_after_the_transaction_of_another_event
 async fn a_stub_that_another_object_calls_waits_too() {
     let result = beside("/late?via=stub", "/hold?end=rollback").await;
     assert_eq!(result, (waited(), "rolled back".into(), json!(["late"])));
+}
+
+/// The call ends in the turn of an operation that resumed the other object, and
+/// this object's event goes on from there.
+#[tokio::test]
+async fn an_event_that_called_a_stub_of_another_object_waits() {
+    let result = beside("/late?via=desk", "/hold?end=rollback").await;
+    assert_eq!(result, (waited(), "rolled back".into(), json!(["late"])));
+}
+
+/// What an event that a transaction resumed answers after `write`, and the rows.
+async fn resumed_inside(write: &str) -> ((u16, String), Value) {
+    let server = start().await;
+    let late = send(&server, &format!("/late?via=shared&write={write}"));
+    parked(&server, 1).await;
+    assert_eq!(server.get_text("/hold-shared?ms=300").await, "rolled back");
+    let said = answer("the late writer", late).await;
+    (said, server.get_json("/rows").await)
+}
+
+/// No operation resumes an event whose promise the transaction's own event
+/// settles. It runs in that event's turn, where it can read and not write.
+#[tokio::test]
+async fn an_event_that_a_transaction_resumed_can_read_and_not_write() {
+    let ((status, text), _) = resumed_inside("none").await;
+    assert_eq!(status, 200, "{text}");
+    for write in ["sql", "kv", "sync"] {
+        let ((status, text), rows) = resumed_inside(write).await;
+        assert_eq!(status, 500, "{write}: {text}");
+        assert!(text.contains("has a transaction open"), "{write}: {text}");
+        assert_eq!(rows, json!([]), "{write}");
+    }
+}
+
+/// A script cannot name the block of a transaction: a transaction that claims to
+/// be part of it takes its own place in the line.
+#[tokio::test]
+async fn a_script_cannot_make_an_event_part_of_a_transaction() {
+    let ((status, text), rows) = resumed_inside("forged").await;
+    assert_eq!((status, rows), (200, json!(["late"])), "{text}");
+}
+
+/// Nothing can settle the entrypoint call that the event awaits, so the host
+/// ends the call. The event goes on after the transaction.
+#[tokio::test]
+async fn an_event_whose_hung_call_is_ended_waits() {
+    let server = start().await;
+    let from = clock() + 2500;
+    let late = send(&server, &format!("/hung?at={from}"));
+    parked(&server, 1).await;
+    assert_eq!(
+        server
+            .get_text(&format!("/hold-next?at={}", from + 100))
+            .await,
+        "rolled back"
+    );
+    assert_eq!(answer("the late writer", late).await, (200, "ok".into()));
+    assert_eq!(server.get_json::<Value>("/rows").await, json!(["late"]));
+}
+
+/// The end of a third event settles the promise that the late writer awaits.
+#[tokio::test]
+async fn an_event_that_the_end_of_another_resumed_does_not_write() {
+    let server = start().await;
+    let from = clock() + 2500;
+    let lender = send(&server, "/lender?ms=20000");
+    parked(&server, 1).await;
+    let late = send(&server, "/late?via=lent");
+    parked(&server, 2).await;
+    let holder = send(&server, &format!("/hold?at={}", from + 1500));
+    sleep_until(from).await;
+    lender.abort();
+    assert_eq!(answer("the holder", holder).await.1, "rolled back");
+    let (status, text) = answer("the late writer", late).await;
+    assert_eq!(status, 500, "{text}");
+    assert_eq!(server.get_json::<Value>("/rows").await, json!([]));
+}
+
+/// The second transaction has taken the gate and waits behind two events. The
+/// second of them resets the object, and the gate opens again.
+#[tokio::test]
+async fn an_object_reset_while_a_transaction_waits_to_start_serves_again() {
+    let server = start().await;
+    let from = clock() + 2500;
+    let late = send(&server, &format!("/late?at={from}"));
+    parked(&server, 1).await;
+    let reset = send(&server, &format!("/reset?at={}", from + 100));
+    parked(&server, 2).await;
+    let two = send(&server, &format!("/two?at={}", from + 900));
+    assert_eq!(answer("two transactions", two).await.0, 200);
+    assert_eq!(answer("the late writer", late).await.0, 200);
+    assert_eq!(answer("the event that resets", reset).await.0, 500);
+    let next = answer("the next event", send(&server, "/rows")).await;
+    assert_eq!(next, (200, json!(["late"]).to_string()));
+}
+
+#[tokio::test]
+async fn a_write_after_a_call_to_a_loaded_worker_waits() {
+    let result = beside("/late?via=loaded", "/hold?end=rollback").await;
+    assert_eq!(result, (waited(), "rolled back".into(), json!(["late"])));
+}
+
+/// The events that a queue consumer and an email handler start in the object.
+#[tokio::test]
+async fn the_events_of_a_queue_and_of_an_email_wait() {
+    let server = start().await;
+    let from = clock() + 5000;
+    assert_eq!(server.get_text(&format!("/send?at={from}")).await, "sent");
+    let email = {
+        let url = server
+            .internal_url("/email/inbound?from=ann%40example.org&to=bob%40example.com")
+            .await;
+        let request = reqwest::Client::new()
+            .post(url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                server.operator_token().await.bearer(),
+            )
+            .body(format!(
+                "From: ann@example.org\r\nTo: bob@example.com\r\nSubject: {from}\r\n\r\nhi\r\n"
+            ));
+        tokio::spawn(async move { request.send().await.expect("email").status().as_u16() })
+    };
+    parked(&server, 2).await;
+    assert_eq!(
+        server.get_text(&format!("/hold?at={}", from + 1500)).await,
+        "rolled back"
+    );
+    assert_eq!(email.await.expect("join"), 200);
+    let mut rows = wait_until("both rows", Duration::from_secs(10), || async {
+        let rows: Vec<String> = server.get_json("/rows").await;
+        (rows.len() == 2).then_some(rows)
+    })
+    .await;
+    rows.sort();
+    assert_eq!(rows, ["email", "queue"]);
+}
+
+/// The answer of an event that is done leaves while another event's transaction
+/// is open: nothing of the event has to resume for it.
+#[tokio::test]
+async fn an_answer_that_waits_for_its_proof_does_not_wait_for_a_transaction() {
+    let server = start().await;
+    let from = clock() + 2500;
+    let write = send(&server, &format!("/write?at={from}"));
+    parked(&server, 1).await;
+    let holder = send(&server, &format!("/hold-next?at={}&for=6000", from + 40));
+    let (status, text) = answer("the writer", write).await;
+    assert_eq!((status, text.as_str()), (200, "written"));
+    assert!(!holder.is_finished(), "the answer waited");
+    assert_eq!(answer("the holder", holder).await.1, "rolled back");
+    assert_eq!(server.get_json::<Value>("/rows").await, json!(["written"]));
+}
+
+/// A constructor that throws with a transaction open leaves nothing that the
+/// next instance waits for.
+#[tokio::test]
+async fn an_object_whose_constructor_threw_in_a_transaction_serves_again() {
+    let server = start().await;
+    let first = answer("the first event", send(&server, "/broken")).await;
+    assert_eq!(first.0, 500, "{}", first.1);
+    let next = answer("the next event", send(&server, "/broken")).await;
+    assert_eq!(next.0, 200, "{}", next.1);
+}
+
+/// The object moves to a new deployment while an event waits: the event is ended
+/// or answers with its write, and the object serves.
+#[tokio::test]
+async fn an_object_moves_while_an_event_waits() {
+    let server = Server::start_projects_watching(
+        &["transaction-resume"],
+        &[("CELLD_DEPLOY_MAX_AGE_S", "1")],
+        true,
+        |_| {},
+    )
+    .await;
+    let from = clock() + 2500;
+    let late = send(&server, &format!("/late?at={from}"));
+    parked(&server, 1).await;
+    let holder = send(&server, &format!("/hold?at={}", from + 6000));
+    sleep_until(from + 300).await;
+    let main = server.project().join("index.js");
+    let script = std::fs::read_to_string(&main).expect("the script");
+    std::fs::write(&main, format!("{script}\n// Deployed again.\n")).expect("deploy");
+    let _ = answer("the holder", holder).await;
+    let (status, text) = answer("the late writer", late).await;
+    let rows: Vec<String> = wait_until("the object", Duration::from_secs(20), || async {
+        let response = reqwest::get(server.url("/rows")).await.ok()?;
+        response
+            .status()
+            .is_success()
+            .then_some(response)?
+            .json()
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(
+        rows.contains(&"late".to_owned()),
+        status == 200,
+        "{status} {text}: {rows:?}"
+    );
+    assert!(!rows.contains(&"held".to_owned()), "{rows:?}");
 }
 
 #[tokio::test]
@@ -280,7 +487,8 @@ async fn what_belongs_to_a_transaction_does_not_wait_for_it() {
                 "nested",
                 "callback",
                 "waitUntil",
-                "facet"
+                "facet",
+                "loaded"
             ])
             .to_string()
         )

@@ -86,6 +86,15 @@ pub(super) fn opened(cell: &str, holder: Caller) {
     }
 }
 
+/// Whether a transaction is open on `cell` that `caller` is no part of.
+pub(super) fn excludes(cell: &str, caller: Caller) -> bool {
+    holds()
+        .lock()
+        .unwrap()
+        .get(cell)
+        .is_some_and(|hold| hold.core.excludes(&caller))
+}
+
 /// The transaction on `cell` ended, if one was open.
 pub(super) fn ended(cell: &str) {
     if !any() {

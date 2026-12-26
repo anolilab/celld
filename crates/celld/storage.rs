@@ -2413,17 +2413,18 @@ pub fn sql_cursor_start(
     binds: &[serde_json::Value],
 ) -> Result<SqlCursorStart, String> {
     let binds: Vec<rusqlite::types::Value> = binds.iter().map(json_to_sql).collect();
-    sql_cursor_start_values(scope, query, &binds)
+    sql_cursor_start_values(scope, query, &binds, None)
 }
 
 /// The typed cursor entry point used after the V8 op validates and installs
 /// its out-of-band BLOB values. Keeping the JSON adapter above preserves the
 /// existing internal caller contract without sending the hot BLOB path back
-/// through JSON.
+/// through JSON. A statement that can write fails with `refuse_writes`, if given.
 pub(crate) fn sql_cursor_start_values(
     scope: &str,
     query: &str,
     binds: &[rusqlite::types::Value],
+    refuse_writes: Option<&'static str>,
 ) -> Result<SqlCursorStart, String> {
     require_sql_healthy(scope)?;
     let (cached_statement, cached_query, cache_busy, reused_cached_query) =
@@ -2494,6 +2495,12 @@ pub(crate) fn sql_cursor_start_values(
                     }
                     if statement.is_null() {
                         return Err(anyhow::anyhow!("SQL code did not contain a statement"));
+                    }
+                    if let Some(reason) = refuse_writes {
+                        if rusqlite::ffi::sqlite3_stmt_readonly(statement) == 0 {
+                            discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
+                            return Err(anyhow::anyhow!(reason));
+                        }
                     }
 
                     let has_more = !using_cached
