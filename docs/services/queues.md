@@ -60,6 +60,13 @@ adds no exponential backoff to a retry. Compute the delay from
 `message.attempts`. A message that passes `max_retries` moves to the
 `dead_letter_queue`, or celld deletes it when the consumer names none.
 
+A batch that the consumer isolate cannot hold, because its message bodies exceed
+the isolate's `ArrayBuffer` budget or no stateless slot is free, is refused
+before the handler runs. That is not a delivery: celld releases the lease
+without spending an attempt and offers the batch again after a growing delay.
+A batch that keeps not fitting does spend attempts in the end; the
+[isolate memory limits](../limitations.md#isolate-memory) say when.
+
 ## Differences from Cloudflare
 
 - A queue has one writer. Use more queues to increase write capacity.

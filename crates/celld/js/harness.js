@@ -368,7 +368,9 @@ function __cloneBody(owner) {
 }
 const __bodyUsedAccessor = {
   get() { return __bodyIsUsed(this); },
-  set(value) { this._bodyUsed = Boolean(value); },
+  // Not an assignment: a script may have frozen the object, and its body is
+  // still read, as workerd reads it.
+  set(value) { Reflect.set(this, "_bodyUsed", Boolean(value)); },
   configurable: true,
   enumerable: true,
 };
@@ -4458,8 +4460,10 @@ const __endActorEventsForContext = (context) => {
 const __incomingRequestSignals = new Map();
 const __abortSignal = (signal, reason) => {
   if (signal.aborted) return;
-  signal.aborted = true;
-  signal.reason = reason;
+  // Not assignments: on a signal that a script froze they would throw, and the
+  // listeners that cancel the work would not run.
+  Reflect.set(signal, "aborted", true);
+  Reflect.set(signal, "reason", reason);
   signal.dispatchEvent(new Event("abort"));
 };
 const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
@@ -5340,8 +5344,8 @@ __celld.__installLoaderEnv = (bytes, routes) => {
       return __makeServiceBinding(
         routes[routeOffset], routes[routeOffset + 1], routes[routeOffset + 2]);
     }
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (v instanceof Map) {
       const entries = [...v];
       v.clear();
@@ -5428,7 +5432,7 @@ const __rpcProject = (value) => {
     if (Array.isArray(v)) {
       const out = new Array(v.length);
       seen.set(v, out);
-      originals.set(out, v);
+      __weakSet(originals, out, v);
       for (const key of Object.keys(v)) set(out, key, project(v[key]));
       return out;
     }
@@ -5436,7 +5440,7 @@ const __rpcProject = (value) => {
       throw __rpcUnsupportedType(v);
     const out = {};
     seen.set(v, out);
-    originals.set(out, v);
+    __weakSet(originals, out, v);
     for (const key of Object.keys(v)) set(out, key, project(v[key]));
     return out;
   };
@@ -5970,7 +5974,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     const meta = __weakGet(__stubMeta, v);
     if (meta) {
@@ -5985,7 +5989,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       __ctxUnregister(meta);
       const marker = { "__celld$stub": meta.entry.id,
                        t: __stubIsolate, c: meta.callable };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -5999,7 +6003,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       lifted = true;
       caps = true;
       const marker = { "__celld$svc": svc.name, t: __stubIsolate };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
@@ -6018,7 +6022,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$stub": __newEntry(v).id,
                        t: __stubIsolate,
                        c: typeof v === "function" };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6029,7 +6033,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       caps = true;
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6072,7 +6076,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     }
     if (marker !== undefined) {
       lifted = true;
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6090,9 +6094,9 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       return v; // host/other: leave to the clone
     }
     const out = Array.isArray(v) ? [] : {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     for (const key of Object.keys(v)) out[key] = lift(v[key]);
-    const disposerSource = originals?.get(v) ?? v;
+    const disposerSource = (originals === undefined ? undefined : __weakGet(originals, v)) ?? v;
     const disposer = disposerSource[Symbol.dispose];
     // The shared no-op on a plain RPC result releases nothing, so it is not
     // a capability to forward.
@@ -6160,8 +6164,8 @@ const __reviveResponse = (marker, revive) => {
 // real errors back through the write loop).
 const __foreignStreamOp = () => Promise.reject(new Error(
   "RPC streams cannot cross isolate boundaries yet."));
-const __reviveStream = (marker, id, readable) => {
-  const entry = marker.t === __stubIsolate
+const __reviveStream = (marker, id, readable, foreign) => {
+  const entry = !foreign && marker.t === __stubIsolate
     ? __mapGet(__stubEntries, id) : undefined;
   if (entry === undefined)
     return readable
@@ -6232,9 +6236,10 @@ const __reviveSignal = (marker, id) => {
 // disposal); `disposers` collects remote Symbol.dispose entries.
 // `foreign`: the message comes from another Worker's isolate. That Worker can
 // change what its own isolate writes, the list of markers included, so such a
-// message is given no Durable Object stub and no disposer: none is ever sent
-// between two Workers. (A stub or a service names its isolate, which the
-// sender cannot know.)
+// message gives nothing that is live: no stub, service, stream, Durable Object
+// or disposer. None is ever sent between two Workers: a stub, a service and a
+// stream revive only in the isolate that made them. The name of that isolate in
+// the marker is not what keeps another Worker out.
 const __stubRevive = (pair, foreign) => {
   const value = pair[0], trailer = pair[1];
   const marks = __marksOf(trailer);
@@ -6246,7 +6251,7 @@ const __stubRevive = (pair, foreign) => {
     if (__isMark(marks, v)) {
       const stubId = v["__celld$stub"];
       if (stubId !== undefined) {
-        const entry = v.t === __stubIsolate
+        const entry = !foreign && v.t === __stubIsolate
           ? __mapGet(__stubEntries, stubId) : undefined;
         const stub = entry === undefined
           ? __foreignStub()
@@ -6257,7 +6262,7 @@ const __stubRevive = (pair, foreign) => {
       }
       const svcName = v["__celld$svc"];
       if (svcName !== undefined)
-        return v.t === __stubIsolate
+        return !foreign && v.t === __stubIsolate
           ? __entrypointStub(svcName, revive(v.p))
           : __foreignStub();
       const doClass = v["__celld$do"];
@@ -6277,15 +6282,15 @@ const __stubRevive = (pair, foreign) => {
         return __reviveResponse(v, revive);
       const rsId = v["__celld$rs"];
       if (rsId !== undefined)
-        return __reviveStream(v, rsId, true);
+        return __reviveStream(v, rsId, true, foreign);
       const wsId = v["__celld$ws"];
       if (wsId !== undefined)
-        return __reviveStream(v, wsId, false);
+        return __reviveStream(v, wsId, false, foreign);
       const sigId = v["__celld$sig"];
       if (sigId !== undefined) return __reviveSignal(v, sigId);
     }
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
       return v;
@@ -6678,7 +6683,7 @@ const __storedLift = (value) => {
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
-    const cached = seen.get(v);
+    const cached = __mapGet(seen, v);
     if (cached !== undefined) return cached;
     // Ordering mirrors __stubLift: identify proxies by their
     // side tables and brands before touching any property -- a
@@ -6695,7 +6700,7 @@ const __storedLift = (value) => {
     if (svc !== undefined) {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
@@ -6713,7 +6718,7 @@ const __storedLift = (value) => {
       lifted = true;
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
-      seen.set(v, marker);
+      __mapSet(seen, v, marker);
       __append(marks, marker);
       return marker;
     }
@@ -6741,13 +6746,13 @@ const __storedLift = (value) => {
     }
     if (host !== undefined) {
       lifted = true;
-      seen.set(v, host);
+      __mapSet(seen, v, host);
       __append(marks, host);
       return host;
     }
     if (Array.isArray(v)) {
       const out = [];
-      seen.set(v, out);
+      __mapSet(seen, v, out);
       for (let i = 0; i < v.length; i++) out[i] = lift(v[i]);
       return out;
     }
@@ -6755,7 +6760,7 @@ const __storedLift = (value) => {
     if (proto !== Object.prototype && proto !== null)
       return v; // host/other: leave to the clone
     const out = {};
-    seen.set(v, out);
+    __mapSet(seen, v, out);
     for (const key of Object.keys(v)) out[key] = lift(v[key]);
     return out;
   };
@@ -6793,8 +6798,8 @@ const __storedRevive = (value, trailer) => {
         return __reviveRequest(v, v["__celld$req"], revive);
       if (v["__celld$res"] !== undefined) return __reviveResponse(v, revive);
     }
-    if (seen.has(v)) return v;
-    seen.add(v);
+    if (__setHas(seen, v)) return v;
+    __setAdd(seen, v);
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = revive(v[i]);
       return v;
@@ -8030,19 +8035,23 @@ class CelldCronSchedule {
     else await this._state.storage.setAlarm(plan.armAt);
   }
 }
+// These tables have no prototype, for the reason the internals object has none:
+// they are read and filled while the application's code runs. `env` is the
+// application's own object.
 const __cell = __celld.__cell = {
-  entrypoints: {},
-  objectEntrypoints: {},
-  doExports: {},
-  classes: { ".cron": CelldCronSchedule },
+  __proto__: null,
+  entrypoints: { __proto__: null },
+  objectEntrypoints: { __proto__: null },
+  doExports: { __proto__: null },
+  classes: { __proto__: null, ".cron": CelldCronSchedule },
   crons: [],
-  workflows: {},
-  containers: {},
-  instances: {},
-  facetConfigs: {},
+  workflows: { __proto__: null },
+  containers: { __proto__: null },
+  instances: { __proto__: null },
+  facetConfigs: { __proto__: null },
   env: {},
-  idNames: {},
-  namespaceKeys: {},
+  idNames: { __proto__: null },
+  namespaceKeys: { __proto__: null },
   node: "",
   deleteAllDeletesAlarm: false,
   // `CELLD_HANDLER_BUDGET_S`, in milliseconds. A workflow turn is one handler.
@@ -9383,7 +9392,98 @@ class __QueueCell {
     return matches ? rows : null;
   }
 
-  async _settle(body) {
+  _refusalPolicy(now, kind, unfittable) {
+    const count = Number(this._meta("refusal_count") ?? "0");
+    const startedAt = Number(this._meta("refusal_started_at") ?? "0");
+    const at = Number(this._meta("refusal_at") ?? "0");
+    const priorKind = this._meta("refusal_kind");
+    const known = Number.isSafeInteger(count) && count > 0 &&
+      Number.isSafeInteger(startedAt) && startedAt > 0 &&
+      Number.isSafeInteger(at) && at > 0 &&
+      (priorKind === "budget" || priorKind === "pressure");
+    return __queuePolicy({
+      op: "refusal",
+      now,
+      kind,
+      unfittable,
+      priorCount: known ? count : null,
+      priorKind: known ? priorKind : null,
+      priorStartedAt: known ? startedAt : null,
+      priorAt: known ? at : null,
+    });
+  }
+
+  // A batch the consumer isolate could not take never ran a line of the
+  // handler, so the delivery attempt is not the consumer's to spend. The policy
+  // decides between two outcomes:
+  //
+  //   release: clear the lease and make the rows visible after a backoff, so a
+  //     full isolate is not dispatched to in a loop;
+  //   charge: spend the attempt, as a settlement that retries the whole batch
+  //     after that backoff does. The lease must end here: a row that keeps an
+  //     expired lease and a later visibility arms the alarm for now, every
+  //     time, until the backoff is over.
+  //
+  // The fence is the settlement's own, so a report that lost a race with a new
+  // lease clears nothing. A settlement clears the streak, so refusals that
+  // come and go never push a healthy queue into charging.
+  async _refuse(body) {
+    const rows = this._matchingLease(body);
+    if (rows === null) return null;
+    const now = Date.now();
+    const kind = body.kind === "pressure" ? "pressure" : "budget";
+    const refusal = this._refusalPolicy(now, kind, body.unfittable === true);
+    const consumer = __cell.queueConsumers?.[this.queue];
+    const charge = refusal.action === "charge" && consumer !== undefined;
+    const sql = this._open();
+    this.ctx.storage.transactionSync(() => {
+      this._setMeta("refusal_count", refusal.count);
+      this._setMeta("refusal_kind", refusal.kind);
+      this._setMeta("refusal_started_at", refusal.startedAt);
+      this._setMeta("refusal_at", refusal.at);
+      if (charge) return;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        // A purge marked the row while it was leased. No alarm is armed for
+        // such a row without a lease, so it goes now.
+        if (row.purge_on_settle !== 0) {
+          sql.exec(
+            `DELETE FROM ${__QUEUE_MESSAGES}
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+          continue;
+        }
+        sql.exec(
+          `UPDATE ${__QUEUE_MESSAGES}
+              SET lease_id = NULL, leased_until = NULL, visible_at = ?
+            WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+          now + refusal.delayMs,
+          row.seq,
+          body.leaseId,
+          row.lease_generation,
+        );
+      }
+    });
+    if (!charge) {
+      await this._rearm(now);
+      return "release";
+    }
+    const delaySeconds = Math.max(
+      Math.ceil(refusal.delayMs / 1000),
+      consumer.retryDelaySeconds ?? 0,
+    );
+    const settled = await this._settle({
+      leaseId: body.leaseId,
+      leases: body.leases,
+      retryBatch: { retry: true, delaySeconds },
+    }, true);
+    return settled ? "charge" : null;
+  }
+
+  async _settle(body, refused = false) {
     const rows = this._matchingLease(body);
     if (rows === null) return false;
     const consumer = __cell.queueConsumers?.[this.queue];
@@ -9471,6 +9571,14 @@ class __QueueCell {
         );
       }
     });
+    // A consumer ran, so whatever refused the isolate is over: the next refusal
+    // starts free instead of resuming the old streak.
+    if (!refused && this._meta("refusal_count") !== undefined) {
+      this._setMeta("refusal_count", null);
+      this._setMeta("refusal_kind", null);
+      this._setMeta("refusal_started_at", null);
+      this._setMeta("refusal_at", null);
+    }
     try {
       await this._driveDlq();
     } catch (error) {
@@ -9668,6 +9776,14 @@ class __QueueCell {
         return await this._settle(body)
           ? new Response(null, { status: 204 })
           : new Response("stale Queue settlement", { status: 409 });
+      }
+      // The host reports a batch its consumer isolate could not take. The cell
+      // releases the lease or charges the attempt, and answers which.
+      if (path === "/__qRefuse") {
+        const action = await this._refuse(body);
+        return action === null
+          ? new Response("stale Queue lease", { status: 409 })
+          : Response.json({ action });
       }
       if (body.op === "info") {
         const metrics = this._metrics();
