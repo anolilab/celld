@@ -458,7 +458,7 @@ impl AssetResolver {
                 .map(|(name, value)| {
                     (
                         name.as_str().to_string(),
-                        value.to_str().unwrap_or_default().to_string(),
+                        crate::header_bytes::header_value_to_js(value.as_bytes()),
                     )
                 })
                 .collect(),
