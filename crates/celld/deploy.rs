@@ -1089,26 +1089,116 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
+    let _uploading = UploadInterrupts::begin();
     bucket
-        .put_multipart_bytes(&key, &output.stdout, interrupted())
-        .await
+        .put_multipart_bytes(&key, &output.stdout, UploadInterrupts::received())
+        .await?;
+    // A signal that came while the store completed the upload stops the deploy
+    // here: nothing of the version is selected yet.
+    if *INTERRUPTED.0.borrow() {
+        bail!("the deploy was interrupted");
+    }
+    Ok(())
 }
 
-/// Ends when the command is interrupted: by Ctrl-C, or by the TERM that a
-/// process manager sends. A process that exits in the middle of a multipart
-/// upload leaves its parts in the bucket, where nothing lists or deletes them.
-async fn interrupted() {
-    use tokio::signal::unix::{signal, SignalKind};
-    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-        return std::future::pending().await;
-    };
-    crate::asyncrt::select! {
-        result = tokio::signal::ctrl_c() => {
-            if result.is_err() {
-                std::future::pending::<()>().await;
+/// Where a deploy is when a signal comes, and whether one came during an upload.
+static INTERRUPTED: std::sync::LazyLock<(
+    tokio::sync::watch::Sender<bool>,
+    std::sync::atomic::AtomicU8,
+)> = std::sync::LazyLock::new(|| (tokio::sync::watch::channel(false).0, Phase::Idle.into()));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Phase {
+    /// Nothing is selected and no upload is going: a signal ends the command.
+    Idle,
+    /// An image goes up: the first signal aborts the upload.
+    Uploading,
+    /// The pointers are being written: a signal ends the command in the middle.
+    Publishing,
+}
+
+impl From<Phase> for std::sync::atomic::AtomicU8 {
+    fn from(phase: Phase) -> Self {
+        Self::new(phase as u8)
+    }
+}
+
+/// What Ctrl-C, and the TERM that a process manager sends, do from the first
+/// image upload on. A process that exits in the middle of a multipart upload
+/// leaves its parts in the bucket, where nothing lists or deletes them, so the
+/// first signal during an upload aborts it. Once the process listens for a
+/// signal, the signal no longer ends it by itself, so every other one, the
+/// second during an upload included, ends the process here, with a status that
+/// is not 0 and a line that says what state the fleet is in.
+struct UploadInterrupts;
+
+impl UploadInterrupts {
+    fn begin() -> Self {
+        Self::enter(Phase::Uploading)
+    }
+
+    /// The pointers are about to move.
+    fn publishing() -> Self {
+        Self::enter(Phase::Publishing)
+    }
+
+    fn enter(phase: Phase) -> Self {
+        use std::sync::atomic::Ordering;
+        use tokio::signal::unix::{signal, SignalKind};
+        static LISTENER: std::sync::Once = std::sync::Once::new();
+        LISTENER.call_once(|| {
+            for (kind, code) in [
+                (SignalKind::interrupt(), 130),
+                (SignalKind::terminate(), 143),
+            ] {
+                let Ok(mut signals) = signal(kind) else {
+                    continue;
+                };
+                crate::asyncrt::spawn(async move {
+                    while signals.recv().await.is_some() {
+                        let first = !INTERRUPTED.0.send_replace(true);
+                        let now = INTERRUPTED.1.load(Ordering::SeqCst);
+                        if first && now == Phase::Uploading as u8 {
+                            continue;
+                        }
+                        if now == Phase::Publishing as u8 {
+                            eprintln!(
+                                "interrupted while the deployment was being published: the \
+                                 fleet pointer may or may not name the new version; deploy \
+                                 again to settle it"
+                            );
+                        } else {
+                            eprintln!(
+                                "interrupted before the deployment was published: nothing is \
+                                 selected and the fleet keeps serving what it served"
+                            );
+                        }
+                        std::process::exit(code);
+                    }
+                })
+                .detach();
             }
+        });
+        INTERRUPTED.1.store(phase as u8, Ordering::SeqCst);
+        Self
+    }
+
+    async fn received() {
+        let mut interrupted = INTERRUPTED.0.subscribe();
+        if interrupted.wait_for(|received| *received).await.is_err() {
+            std::future::pending::<()>().await;
         }
-        _ = terminate.recv() => {}
+    }
+}
+
+impl Drop for UploadInterrupts {
+    fn drop(&mut self) {
+        // The publish ends the command, and a signal after it is not one to
+        // report on.
+        INTERRUPTED
+            .1
+            .store(Phase::Idle as u8, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1307,6 +1397,7 @@ pub async fn write(
     // the prefix is complete, so a node can never resolve a consumer to a
     // half-uploaded deployment. The named and fleet pointers can move later
     // without tearing this queue-to-consumer relationship.
+    let _publishing = UploadInterrupts::publishing();
     publish_queue_attachments(bucket, &built.manifest, &built.prefix, queue_attachments).await?;
 
     // The named pointer resolves service-binding components; the fleet-wide

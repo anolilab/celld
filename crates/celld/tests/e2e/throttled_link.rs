@@ -8,12 +8,16 @@
 // disallowed-methods policy protects.
 #![allow(clippy::disallowed_methods)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
+
+/// The request lines seen, and how long the completion of an upload is held.
+type Seen = (Arc<Mutex<Vec<String>>>, Arc<AtomicU64>);
 
 /// One direction of the link.
 struct Pacer {
@@ -37,6 +41,8 @@ impl Pacer {
 pub struct ThrottledLink {
     address: String,
     lines: Arc<Mutex<Vec<String>>>,
+    /// Milliseconds that the request that completes an upload is held back.
+    completion_hold: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -54,18 +60,22 @@ impl ThrottledLink {
             })
         };
         let (up, down) = (pace(up), pace(down));
+        let completion_hold = Arc::new(AtomicU64::new(0));
         let (upstream, seen) = (upstream.to_string(), lines.clone());
+        let hold = completion_hold.clone();
         let task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let (upstream, seen) = (upstream.clone(), seen.clone());
                 let (up, down) = (up.clone(), down.clone());
+                let hold = hold.clone();
                 tokio::spawn(async move {
                     let Ok(server) = TcpStream::connect(&upstream).await else {
                         return;
                     };
                     let (client_read, client_write) = client.into_split();
                     let (server_read, server_write) = server.into_split();
-                    let towards = tokio::spawn(copy(client_read, server_write, up, Some(seen)));
+                    let towards =
+                        tokio::spawn(copy(client_read, server_write, up, Some((seen, hold))));
                     let back = tokio::spawn(copy(server_read, client_write, down, None));
                     let _ = tokio::join!(towards, back);
                 });
@@ -74,8 +84,17 @@ impl ThrottledLink {
         Self {
             address,
             lines,
+            completion_hold,
             task,
         }
+    }
+
+    /// Hold back the request that completes a multipart upload for `hold`
+    /// once it has been seen, which is when a signal reaches a deploy that is
+    /// waiting for the store to complete it.
+    pub fn hold_completion(&self, hold: Duration) {
+        self.completion_hold
+            .store(hold.as_millis() as u64, Ordering::SeqCst);
     }
 
     pub fn url(&self) -> String {
@@ -99,7 +118,7 @@ async fn copy(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     pacer: Arc<Pacer>,
-    lines: Option<Arc<Mutex<Vec<String>>>>,
+    lines: Option<Seen>,
 ) {
     let mut buffer = vec![0_u8; 8192];
     let mut text = Vec::new();
@@ -108,7 +127,7 @@ async fn copy(
             break;
         }
         pacer.pass(read).await;
-        if let Some(lines) = &lines {
+        if let Some((lines, hold)) = &lines {
             text.extend_from_slice(&buffer[..read]);
             while let Some(end) = text.windows(2).position(|pair| pair == b"\r\n") {
                 let line = String::from_utf8_lossy(&text[..end])
@@ -116,7 +135,12 @@ async fn copy(
                     .to_string();
                 text.drain(..end + 2);
                 if line.ends_with(" HTTP/1.1") {
+                    let completes = line.starts_with("POST ") && line.contains("uploadId=");
                     lines.lock().unwrap().push(line);
+                    let held = hold.load(Ordering::SeqCst);
+                    if completes && held > 0 {
+                        tokio::time::sleep(Duration::from_millis(held)).await;
+                    }
                 }
             }
             // A body has no line ends worth keeping.

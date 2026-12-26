@@ -16,6 +16,7 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
@@ -34,6 +35,11 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The same for a call that creates, starts, or removes a container, which
 /// can wait on the disk and on the runtime.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long an engine may take nothing of an image that is being loaded into it
+/// before the load is given up. The engine is local, so one that reads nothing
+/// for this long has stopped.
+pub const LOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The kind of time a request is given; see [`budget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +82,7 @@ pub struct Docker {
     socket: PathBuf,
     control: Duration,
     lifecycle: Duration,
+    load_idle: Duration,
 }
 
 /// A raw bidirectional stream the daemon hijacked for an exec or attach.
@@ -107,6 +114,7 @@ impl Docker {
             socket: socket.into(),
             control: CONTROL_TIMEOUT,
             lifecycle: LIFECYCLE_TIMEOUT,
+            load_idle: LOAD_IDLE_TIMEOUT,
         }
     }
 
@@ -117,6 +125,14 @@ impl Docker {
     pub(crate) fn with_timeouts(mut self, control: Duration, lifecycle: Duration) -> Self {
         self.control = control;
         self.lifecycle = lifecycle;
+        self
+    }
+
+    /// The same daemon that stops waiting for an image load that it does not
+    /// read, after `idle`.
+    #[cfg(test)]
+    pub(crate) fn with_load_idle(mut self, idle: Duration) -> Self {
+        self.load_idle = idle;
         self
     }
 
@@ -297,6 +313,11 @@ impl Docker {
     /// [`Self::post_octets`] for a body that arrives in pieces: the engine
     /// reads each as it comes, so a tar is never held whole. `length` is the sum
     /// of the pieces, which the request announces.
+    ///
+    /// An engine that stops reading holds a piece it was handed for good, and
+    /// no timeout covers a request that is still being sent. It is given up on
+    /// after `load_idle` without a piece taken, which waiting for the next piece
+    /// from `pieces` does not count against.
     pub async fn post_octets_stream(
         &self,
         path: &str,
@@ -305,10 +326,14 @@ impl Docker {
         what: &str,
     ) -> anyhow::Result<Reply> {
         use futures_util::TryStreamExt;
+        let progress = Arc::new(EngineReads::default());
         let body = http_body_util::StreamBody::new(
-            pieces
-                .map_ok(hyper::body::Frame::data)
-                .map_err(|error| std::io::Error::other(format!("{error:#}"))),
+            Watched {
+                inner: Box::pin(pieces),
+                progress: progress.clone(),
+            }
+            .map_ok(hyper::body::Frame::data)
+            .map_err(|error| std::io::Error::other(format!("{error:#}"))),
         );
         let request = Request::builder()
             .method("POST")
@@ -323,18 +348,37 @@ impl Docker {
             .await
             .context("HTTP handshake with the container engine")?;
         drive_streaming(connection);
-        let response = sender
-            .send_request(request)
-            .await
-            .context("send request to the container engine")?;
-        let status = response.status();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .context("read Docker response")?
-            .to_bytes();
-        let reply = Reply { status, body };
+        let idle = self.load_idle;
+        let sending = async {
+            let response = sender
+                .send_request(request)
+                .await
+                .context("send request to the container engine")?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .context("read Docker response")?
+                .to_bytes();
+            anyhow::Ok(Reply { status, body })
+        };
+        let watching = async {
+            let step = (idle / 4).max(Duration::from_millis(10));
+            while !progress.stalled(idle) {
+                crate::asyncrt::sleep(step).await;
+            }
+        };
+        let reply = crate::asyncrt::select! {
+            reply = sending => reply?,
+            () = watching => {
+                return Err(anyhow!(
+                    "{what}: the container engine read nothing for {}s of the image it was \
+                     sent, so the load was given up",
+                    idle.as_secs_f64()
+                ));
+            }
+        };
         if !reply.status.is_success() {
             return Err(anyhow!(
                 "{what} failed with [{}] {}",
@@ -409,6 +453,51 @@ where
     });
 }
 
+/// What the engine has taken of a body that is sent in pieces.
+#[derive(Default)]
+struct EngineReads {
+    /// A piece was handed to the engine and it has not asked for another.
+    holding: std::sync::atomic::AtomicBool,
+    /// When that piece was handed over, in the clock of the node.
+    handed_ms: std::sync::atomic::AtomicU64,
+}
+
+impl EngineReads {
+    fn stalled(&self, idle: Duration) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.holding.load(SeqCst)
+            && crate::asyncrt::mono_ms().saturating_sub(self.handed_ms.load(SeqCst))
+                >= idle.as_millis() as u64
+    }
+}
+
+/// The pieces of a body, noting when the engine takes one and asks for the
+/// next: the body is polled only when the engine can take more.
+struct Watched {
+    inner: futures_util::stream::BoxStream<'static, anyhow::Result<Bytes>>,
+    progress: Arc<EngineReads>,
+}
+
+impl futures_util::Stream for Watched {
+    type Item = anyhow::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.progress.holding.store(false, SeqCst);
+        let next = self.inner.as_mut().poll_next(cx);
+        if matches!(next, std::task::Poll::Ready(Some(Ok(_)))) {
+            self.progress
+                .handed_ms
+                .store(crate::asyncrt::mono_ms(), SeqCst);
+            self.progress.holding.store(true, SeqCst);
+        }
+        next
+    }
+}
+
 /// Parse one frame header of Docker's multiplexed stream: one byte of
 /// stream id (1 stdout, 2 stderr), three reserved, four of big-endian
 /// length.
@@ -467,6 +556,45 @@ mod tests {
                 held.push(stream);
             }
         });
+    }
+
+    #[test]
+    fn an_engine_that_stops_reading_an_image_ends_its_load() {
+        use futures_util::StreamExt as _;
+        let runtime = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stuck.sock");
+        stuck_daemon(&runtime, &socket);
+        let docker = Docker::new(&socket).with_load_idle(Duration::from_millis(400));
+        // More than the sockets between the two hold.
+        let piece = Bytes::from(vec![0_u8; 1 << 20]);
+        let pieces = futures_util::stream::iter((0..256).map(move |_| Ok(piece.clone())));
+        let started = std::time::Instant::now();
+        let error = runtime
+            .block_on(docker.post_octets_stream(
+                "/images/load",
+                256 << 20,
+                pieces.boxed(),
+                "load image",
+            ))
+            .err()
+            .expect("the load ended");
+        assert!(error.to_string().contains("read nothing"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_wait_for_the_next_piece_is_not_the_engine_idling() {
+        let reads = EngineReads::default();
+        assert!(!reads.stalled(Duration::ZERO), "no piece was handed over");
+        reads
+            .holding
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(reads.stalled(Duration::ZERO));
+        reads
+            .holding
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!reads.stalled(Duration::ZERO), "the engine asked for more");
     }
 
     #[test]

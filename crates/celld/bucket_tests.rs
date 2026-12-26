@@ -40,6 +40,9 @@ struct PartScript {
     fail_part: Option<usize>,
     /// How long every other part stays in flight.
     delay: Duration,
+    /// A part fails when another is on the wire as it starts: a link that
+    /// does not carry two.
+    fail_when_shared: bool,
 }
 
 #[derive(Debug, Default)]
@@ -56,6 +59,7 @@ struct ScriptedUpload {
     log: Arc<PartLog>,
     fail_part: Option<usize>,
     delay: Duration,
+    fail_when_shared: bool,
     next: usize,
 }
 
@@ -69,7 +73,9 @@ impl fmt::Debug for ScriptedUpload {
 impl MultipartUpload for ScriptedUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
         let part = self.inner.put_part(data);
-        let fails = self.fail_part == Some(self.next);
+        let shared =
+            self.log.started.load(Ordering::SeqCst) > self.log.finished.load(Ordering::SeqCst);
+        let fails = self.fail_part == Some(self.next) || (self.fail_when_shared && shared);
         self.next += 1;
         self.log.started.fetch_add(1, Ordering::SeqCst);
         let (log, delay) = (self.log.clone(), self.delay);
@@ -204,6 +210,7 @@ impl ObjectStore for CheckThenWrite {
                 log: script.log.clone(),
                 fail_part: script.fail_part,
                 delay: script.delay,
+                fail_when_shared: script.fail_when_shared,
                 next: 0,
             }),
             None => upload,
@@ -681,11 +688,39 @@ fn bucket_with_parts(
             log: log.clone(),
             fail_part,
             delay,
+            ..Default::default()
         }),
         ..Default::default()
     });
     let bucket = bucket_on(&store);
     (store, log, bucket)
+}
+
+#[tokio::test]
+async fn a_link_that_fails_parts_beside_each_other_gets_the_upload_again_one_part_at_a_time() {
+    crate::asyncrt::install_test_host_runtime();
+    let log = Arc::new(PartLog::default());
+    let store = Arc::new(CheckThenWrite {
+        parts: Some(PartScript {
+            log: log.clone(),
+            fail_when_shared: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let bucket = bucket_on(&store);
+    let body: Vec<u8> = (0..32).collect();
+    bucket
+        .put_multipart_in_parts("image", &body, 4, std::future::pending())
+        .await
+        .unwrap();
+    assert_eq!(log.completed.load(Ordering::SeqCst), 1);
+    assert!(
+        log.aborted.lock().unwrap().is_some(),
+        "the first run was aborted"
+    );
+    let stored = store.inner.get(&Path::from("image")).await.unwrap();
+    assert_eq!(stored.bytes().await.unwrap().to_vec(), body);
 }
 
 #[tokio::test]
@@ -841,4 +876,19 @@ async fn an_object_is_read_in_ranges_that_add_up_to_it() {
     );
     assert!(read == body, "the ranges are not the object");
     assert!(bucket.get_in_ranges("absent").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_object_replaced_between_two_ranges_is_not_read_as_a_mixture() {
+    use futures_util::StreamExt as _;
+    crate::asyncrt::install_test_host_runtime();
+    let (_store, _log, bucket) = bucket_with_parts(None, Duration::ZERO);
+    let size = MULTIPART_PART_BYTES + 1;
+    bucket.put("image", vec![1_u8; size]).await.unwrap();
+    let (length, mut ranges) = bucket.get_in_ranges("image").await.unwrap().unwrap();
+    assert_eq!(length, size as u64);
+    assert_eq!(ranges.next().await.unwrap().unwrap()[0], 1);
+    bucket.put("image", vec![2_u8; size]).await.unwrap();
+    let second = ranges.next().await.unwrap();
+    assert!(second.is_err(), "the second range came from another object");
 }

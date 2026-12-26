@@ -279,6 +279,74 @@ async fn a_deploy_that_is_terminated_aborts_its_upload() {
     }
 }
 
+/// A signal that comes while the store completes the upload is not swallowed:
+/// the deploy ends with an error and selects nothing.
+#[tokio::test]
+async fn a_deploy_terminated_while_its_upload_completes_publishes_nothing() {
+    let Some((spec, endpoint, region)) = store() else {
+        return;
+    };
+    let link = ThrottledLink::start(&address_of(&endpoint), 100_000_000, 100_000_000).await;
+    link.hold_completion(Duration::from_secs(8));
+    let engine = FakeEngine::start().await;
+    engine.save_bytes(6 * MIB);
+    let home = tempfile::TempDir::new().expect("create a temp dir");
+    let mut deploy = deploy_command(&engine, home.path(), &spec, &link.url(), &region)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn celld deploy");
+    let store = celld::bucket::Bucket::open(&spec, Some(&endpoint), &region, None, Some("images"))
+        .expect("open the bucket");
+    let outcome = async {
+        wait_until(
+            "the request that completes the upload",
+            Duration::from_secs(120),
+            || async {
+                link.requests()
+                    .iter()
+                    .any(|line| line.starts_with("POST ") && line.contains("uploadId="))
+                    .then_some(())
+            },
+        )
+        .await;
+        super::harness::signal_group(deploy.id(), "TERM");
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = deploy.try_wait().expect("poll the deploy") {
+                break status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the deploy did not end after TERM"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut deploy.stderr.take().unwrap(), &mut stderr).ok();
+        assert!(
+            !status.success(),
+            "the deploy exited 0 after TERM: {stderr}"
+        );
+        assert!(stderr.contains("interrupted"), "{stderr}");
+        assert!(
+            store
+                .head(celld::fleet::CURRENT_POINTER_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "a version was selected after TERM"
+        );
+    };
+    let outcome =
+        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+    let _ = deploy.kill();
+    delete_all(&store).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// A node reads the tar of an image in ranges. All of it in one request must end
 /// in 15 seconds, and 30 MiB over a link of 1 MB/s takes 31; a range of 5 MiB
 /// takes five.

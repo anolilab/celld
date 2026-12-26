@@ -1101,17 +1101,48 @@ impl Bucket {
         let key = self.key(key);
         let part_bytes = part_bytes_for(body.len(), part_bytes)
             .with_context(|| format!("upload {}://{}/{key}", self.scheme(), self.name))?;
-        let upload = self
+        let mut most_in_flight = MULTIPART_MAX_PARTS_IN_FLIGHT;
+        loop {
+            match self
+                .put_multipart_attempt(&key, body, part_bytes, most_in_flight, stop.as_mut())
+                .await
+            {
+                Attempt::Done(result) => return result,
+                // A part that failed beside others may have failed for the
+                // sharing: the link got slower than the parts that went before it.
+                // The store numbers a part by the order of its calls, so the one
+                // that failed cannot be sent again, and the upload starts over
+                // with one part on the wire.
+                Attempt::Shared(error) => {
+                    tracing::warn!(%error, "a part failed beside others, sending the image one part at a time");
+                    most_in_flight = 1;
+                }
+            }
+        }
+    }
+
+    async fn put_multipart_attempt(
+        &self,
+        key: &str,
+        body: &[u8],
+        part_bytes: usize,
+        most_in_flight: usize,
+        mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+    ) -> Attempt {
+        let upload = match self
             .store
-            .put_multipart_opts(&Path::from(key.as_str()), PutMultipartOptions::default())
+            .put_multipart_opts(&Path::from(key), PutMultipartOptions::default())
             .await
-            .with_context(|| {
-                format!(
+        {
+            Ok(upload) => upload,
+            Err(error) => {
+                return Attempt::Done(Err(anyhow!(error).context(format!(
                     "begin multipart upload {}://{}/{key}",
                     self.scheme(),
                     self.name
-                )
-            })?;
+                ))));
+            }
+        };
         let mut parts = MultipartParts::new(upload);
         let part_failed = |error: Error| {
             anyhow!(error).context(format!(
@@ -1127,32 +1158,44 @@ impl Bucket {
             parts.start(chunk.to_vec().into());
             while parts.in_flight() >= limit {
                 match parts.next(stop.as_mut(), part_failed).await {
-                    Next::Done(took) => limit = parts_in_flight_after(limit, took),
+                    Next::Done(took) => {
+                        limit = parts_in_flight_after(limit, took).min(most_in_flight);
+                    }
                     Next::Failed(error) => {
-                        failed = Some(error);
+                        failed = Some((error, limit > 1));
+                        break 'parts;
+                    }
+                    Next::Stopped(error) => {
+                        failed = Some((error, false));
                         break 'parts;
                     }
                 }
             }
         }
         while failed.is_none() && parts.in_flight() > 0 {
-            if let Next::Failed(error) = parts.next(stop.as_mut(), part_failed).await {
-                failed = Some(error);
+            match parts.next(stop.as_mut(), part_failed).await {
+                Next::Done(_) => {}
+                Next::Failed(error) => failed = Some((error, limit > 1)),
+                Next::Stopped(error) => failed = Some((error, false)),
             }
         }
-        if let Some(error) = failed {
+        if let Some((error, shared)) = failed {
             parts.abort().await;
-            return Err(error);
+            return if shared && most_in_flight > 1 {
+                Attempt::Shared(error)
+            } else {
+                Attempt::Done(Err(error))
+            };
         }
         match parts.complete().await {
-            Ok(()) => Ok(()),
+            Ok(()) => Attempt::Done(Ok(())),
             Err(error) => {
                 parts.abort().await;
-                Err(anyhow!(error).context(format!(
+                Attempt::Done(Err(anyhow!(error).context(format!(
                     "complete multipart upload {}://{}/{key}",
                     self.scheme(),
                     self.name
-                )))
+                ))))
             }
         }
     }
@@ -1160,28 +1203,47 @@ impl Bucket {
     /// Read `key` as a stream of ranges, each its own request, so a large
     /// object does not have to arrive inside one request's timeout and is never
     /// held whole. The size comes with it. `None` when the key does not exist.
+    /// Every range is of the object that was there first: a write between two of
+    /// them is an error, not a mixture of both.
     pub async fn get_in_ranges(
         &self,
         key: &str,
     ) -> anyhow::Result<Option<(u64, BoxStream<'static, anyhow::Result<Bytes>>)>> {
-        let Some((size, _)) = self.head(key).await? else {
-            return Ok(None);
-        };
         let store = self.store.clone();
         let key = self.key(key);
         let path = Path::from(key.as_str());
         let label = format!("{}://{}/{key}", self.scheme(), self.name);
+        let meta = match store.head(&path).await {
+            Ok(meta) => meta,
+            Err(Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(anyhow!(error).context(format!("head {label}"))),
+        };
+        let size = meta.size;
+        let etag = meta
+            .e_tag
+            .with_context(|| format!("{label} has no ETag to read its ranges by"))?;
         let ranges = futures_util::stream::try_unfold(0_u64, move |start| {
             let (store, path, label) = (store.clone(), path.clone(), label.clone());
+            let etag = etag.clone();
             async move {
                 if start >= size {
                     return Ok(None);
                 }
                 let end = size.min(start + MULTIPART_PART_BYTES as u64);
-                let bytes = store
-                    .get_range(&path, start..end)
+                let options = GetOptions {
+                    range: Some((start..end).into()),
+                    if_match: Some(etag),
+                    ..GetOptions::default()
+                };
+                let read = async { store.get_opts(&path, options).await?.bytes().await };
+                let bytes = read
                     .await
                     .with_context(|| format!("read bytes {start}..{end} of {label}"))?;
+                anyhow::ensure!(
+                    bytes.len() as u64 == end - start,
+                    "bytes {start}..{end} of {label} came short: {}",
+                    bytes.len()
+                );
                 Ok(Some((bytes, end)))
             }
         });
@@ -2655,8 +2717,19 @@ type TimedPart = futures_util::future::BoxFuture<'static, (object_store::Result<
 enum Next {
     /// A part ended well, after this long.
     Done(Duration),
-    /// The upload must end: a part failed, or `stop` did.
+    /// A part failed.
     Failed(anyhow::Error),
+    /// `stop` ended first.
+    Stopped(anyhow::Error),
+}
+
+/// How one run of a multipart upload ended.
+enum Attempt {
+    /// The upload is over, well or not.
+    Done(anyhow::Result<()>),
+    /// A part failed while more than one was on the wire, and the upload is
+    /// aborted.
+    Shared(anyhow::Error),
 }
 
 impl MultipartParts {
@@ -2694,7 +2767,7 @@ impl MultipartParts {
             Either::Left((Some((Err(error), _)), _)) => Next::Failed(part_failed(error)),
             Either::Left((Some((Ok(()), took)), _)) => Next::Done(took),
             Either::Left((None, _)) => Next::Done(Duration::ZERO),
-            Either::Right(_) => Next::Failed(anyhow!("the upload was interrupted")),
+            Either::Right(_) => Next::Stopped(anyhow!("the upload was interrupted")),
         }
     }
 
