@@ -1374,7 +1374,10 @@ impl Db {
         let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook, continuing)?;
         // A log restarts at the first write after a checkpoint, however late
         // it comes, so the allowance stands until a capture has taken a frame.
-        if synced {
+        // A snapshot of a log that holds no committed frame (a transaction
+        // that spilled into it and may still roll back) has taken none: the
+        // next first write salts that log anew.
+        if synced && self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
             self.checkpointed_since_capture = false;
             self.resumed_after_clean_close = false;
         }
@@ -3146,6 +3149,16 @@ pub mod internal {
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
         db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, None, Some(hook))
+    }
+
+    /// `checkpoint` in `mode`, with `hook` run after the checkpoint and before
+    /// the sealing write that follows it.
+    pub fn checkpoint_with_post_barrier_hook(
+        db: &mut Db,
+        mode: CheckpointMode,
+        hook: Box<dyn FnOnce() + Send>,
+    ) -> Result<()> {
+        db.checkpoint_with_passive_hooks(mode, None, None, Some(hook))
     }
 
     pub fn be_u32(bytes: &[u8]) -> u32 {

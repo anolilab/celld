@@ -9,7 +9,7 @@ use celld_ltx::db::{internal, CheckpointMode, Db};
 use rusqlite::Connection;
 use std::os::unix::fs::FileExt as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FRAME: u64 = 24 + 4096;
@@ -484,4 +484,218 @@ fn damage_above_the_last_backfill_is_found_before_the_next_checkpoint() {
         "{result:?}"
     );
     drop(reader);
+}
+
+/// A TRUNCATE checkpoint empties the log, and a transaction of the object takes
+/// the writer lock before the sealing write, so that write is busy. The
+/// transaction spills into the log, a capture runs while it is open (the log
+/// holds frames that no commit follows, so the capture takes none), it rolls
+/// back, and the object writes again into a log that SQLite salts anew. That
+/// restart follows from our checkpoint, and the capture that took no frame
+/// must not have ended the allowance for it.
+#[test]
+fn a_capture_of_spilled_frames_that_roll_back_does_not_end_the_allowance() {
+    let (_d, mut db, app) = open();
+    app.pragma_update(None, "cache_size", 10).unwrap();
+    db.sync().unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let spill = {
+        let app = app.clone();
+        Box::new(move || {
+            let app = app.lock().unwrap();
+            app.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for _ in 0..40 {
+                app.execute_batch("INSERT INTO t VALUES (2, randomblob(4000))")
+                    .unwrap();
+            }
+        })
+    };
+
+    let sealed =
+        internal::checkpoint_with_post_barrier_hook(&mut db, CheckpointMode::Truncate, spill);
+    assert!(
+        sealed.is_err(),
+        "the sealing write was not busy: {sealed:?}"
+    );
+    db.sync()
+        .expect("the capture while the transaction is open");
+    {
+        let app = app.lock().unwrap();
+        app.execute_batch("ROLLBACK").unwrap();
+        app.execute_batch("INSERT INTO t VALUES (3, NULL)").unwrap();
+    }
+
+    let next = db.sync();
+
+    assert!(next.is_ok(), "a healthy cell was refused: {next:?}");
+}
+
+struct Schedule(u64);
+
+impl Schedule {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// One healthy schedule: the object writes, spills a transaction into the log
+/// and rolls it back or commits it, vacuums, pins the log with a reader, and
+/// the replicator captures, checkpoints in every mode and closes and resumes in
+/// between. Nothing damages the log, so no capture may be refused. Answers the
+/// reason of the first refusal.
+fn healthy_schedule(seed: u64) -> Option<String> {
+    let mut schedule = Schedule(seed);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let mut db = Db::open(&path).unwrap();
+    if schedule.below(2) == 0 {
+        db.truncate_page_n = 30;
+    }
+    if schedule.below(2) == 0 {
+        db.min_checkpoint_page_n = 20;
+    }
+    let cache = if schedule.below(2) == 0 { 10 } else { -2000 };
+    let connect = || {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .unwrap();
+        connection.pragma_update(None, "cache_size", cache).unwrap();
+        connection.busy_timeout(Duration::from_millis(50)).unwrap();
+        connection
+    };
+    let mut app = connect();
+    app.execute_batch("CREATE TABLE t(v INTEGER PRIMARY KEY, b BLOB);")
+        .unwrap();
+    let mut reader: Option<Connection> = None;
+    for _ in 0..60 {
+        let op = schedule.below(16);
+        let size = schedule.below(1000) + 10;
+        let result: celld_ltx::Result<()> = match op {
+            0..=3 => {
+                let row = schedule.below(200);
+                let _ = app.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO t VALUES ({row}, randomblob({size}))"
+                ));
+                Ok(())
+            }
+            4 => {
+                let row = schedule.below(200);
+                let _ = app.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO t VALUES ({row}, randomblob({}))",
+                    size * 400
+                ));
+                Ok(())
+            }
+            5 => {
+                if app.is_autocommit() {
+                    let _ = app.execute_batch("BEGIN IMMEDIATE");
+                    for i in 0..30 {
+                        let _ = app.execute_batch(&format!(
+                            "INSERT OR REPLACE INTO t VALUES ({}, randomblob(3000))",
+                            300 + i
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            6 | 7 => {
+                if !app.is_autocommit() {
+                    let _ = app.execute_batch(if op == 6 { "ROLLBACK" } else { "COMMIT" });
+                }
+                Ok(())
+            }
+            8 => {
+                let _ = app.execute_batch(if schedule.below(2) == 0 {
+                    "VACUUM"
+                } else {
+                    "CREATE TABLE x(v); DROP TABLE x; DELETE FROM t WHERE v > 100"
+                });
+                Ok(())
+            }
+            9 => {
+                reader = match reader.take() {
+                    Some(_) => None,
+                    None => {
+                        let pinned = connect();
+                        let _ = pinned.execute_batch("BEGIN; SELECT count(*) FROM t");
+                        Some(pinned)
+                    }
+                };
+                Ok(())
+            }
+            10..=12 => db.sync(),
+            13 => db.checkpoint(
+                [
+                    CheckpointMode::Passive,
+                    CheckpointMode::Truncate,
+                    CheckpointMode::Restart,
+                    CheckpointMode::Full,
+                ][schedule.below(4) as usize],
+            ),
+            14 => db.sync_final(),
+            _ => {
+                // A proven close and a resume.
+                if !app.is_autocommit() {
+                    let _ = app.execute_batch("ROLLBACK");
+                }
+                reader = None;
+                drop(app);
+                let proven = db.sync_final();
+                if proven.is_ok() && !db.has_uncaptured_changes().unwrap_or(true) {
+                    db.close().unwrap();
+                    db = Db::open(&path).unwrap();
+                    db.allow_snapshot_after_clean_close();
+                }
+                app = connect();
+                proven
+            }
+        };
+        if let Err(celld_ltx::Error::ContinuityBreak(reason)) = result {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Schedules that a healthy cell was refused on before the allowance of a
+/// restart that follows our own checkpoint ended only when a capture had taken
+/// a committed frame. Each is a spilled transaction that rolls back.
+#[test]
+fn schedules_that_refused_a_healthy_cell_are_not_refused() {
+    let refused: Vec<_> = [
+        3627012598553591981,
+        5225571230692777517,
+        9818768938140794469,
+        8092726902593801327,
+        9011783060741104013,
+        7476966130305822281,
+        14110754343017984259,
+        18695834245277997,
+        11548977140264780565,
+        17153721997370524103,
+    ]
+    .into_iter()
+    .filter_map(|seed| healthy_schedule(seed).map(|reason| (seed, reason)))
+    .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// Random healthy schedules, `CASES` of them from `SEED`.
+#[test]
+#[ignore]
+fn random_healthy_schedules_are_never_refused() {
+    let cases: u64 = std::env::var("CASES").map_or(300, |s| s.parse().unwrap());
+    let first: u64 = std::env::var("SEED").map_or(1, |s| s.parse().unwrap());
+    let refused: Vec<_> = (first..first + cases)
+        .map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+        .filter_map(|seed| healthy_schedule(seed).map(|reason| (seed, reason)))
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
 }
