@@ -5,7 +5,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::harness::Server;
 use super::script_limits::{ask, rows_of, wait_for_text};
@@ -266,5 +266,206 @@ async fn neighbours_work_through_twenty_overruns_a_second_apart() {
     }
     for object in neighbours {
         assert_eq!(rows(&server, object, "").await, ["base"], "{object}");
+    }
+}
+
+/// Two objects of one loaded Worker, `n` and `a`, that each hold a row.
+async fn seed_neighbours(server: &Server) {
+    for object in ["n", "a"] {
+        let (status, _) = ask(server, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+}
+
+/// After the stop of `a`, its neighbour is served at once and both keep what
+/// they stored.
+async fn assert_both_serve_again(server: &Server) {
+    let stopped = Instant::now();
+    assert_eq!(rows(server, "n", "&cpu=1").await, ["base"]);
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "the neighbour waited {:?}",
+        stopped.elapsed()
+    );
+    assert_eq!(rows(server, "a", "&cpu=1").await, ["base"]);
+}
+
+/// The cleanup after a stop is bounded and stays in the host's hands: a script
+/// that has made a field the harness reads into a loop cannot hold the isolate
+/// with it. The caller keeps the error of the limit, the object restarts with
+/// nothing half done, and the neighbours are served at once.
+async fn assert_cleanup_is_bounded(sabotage: &str) {
+    let server = start().await;
+    seed_neighbours(&server).await;
+    let (status, _) = ask(&server, &format!("/do/a/sabotage?how={sabotage}&cpu=1")).await;
+    assert_eq!(status, 200);
+    let how = if sabotage == "state" {
+        "&how=state"
+    } else {
+        ""
+    };
+    let (status, body) = ask(&server, &format!("/do/a/txover?mode=cpu&cpu=1{how}")).await;
+    assert!(
+        status >= 500,
+        "the stopped script answered {status}: {body}"
+    );
+    assert!(
+        body.contains("CPU limit"),
+        "the stopped script answered {status}: {body}"
+    );
+    let stopped = Instant::now();
+    assert_eq!(rows(&server, "n", "&cpu=1").await, ["base"]);
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "the neighbour waited {:?}",
+        stopped.elapsed()
+    );
+    assert_eq!(rows(&server, "a", "&cpu=1").await, ["base"]);
+}
+
+#[tokio::test]
+async fn a_script_that_replaces_the_discard_of_its_object_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("discard").await;
+}
+
+#[tokio::test]
+async fn a_script_that_puts_a_loop_in_the_storage_of_its_object_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("storage").await;
+}
+
+#[tokio::test]
+async fn a_script_that_replaces_the_methods_of_arrays_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("arrays").await;
+}
+
+#[tokio::test]
+async fn a_script_that_puts_a_loop_in_a_field_of_its_transaction_cannot_hold_the_isolate() {
+    assert_cleanup_is_bounded("state").await;
+}
+
+/// The calls the harness makes to end a block that a stop interrupted, and the
+/// microtasks they let in, run code of the object: a loop there cannot hold the
+/// isolate. The caller keeps the error of the limit and the object restarts.
+async fn assert_block_cleanup_is_bounded(op: &str) {
+    let server = start().await;
+    seed_neighbours(&server).await;
+    let (status, body) = ask(&server, &format!("/do/a/{op}?cpu=1")).await;
+    assert!(
+        status >= 500 && body.contains("CPU limit"),
+        "{op} answered {status}: {body}"
+    );
+    assert_both_serve_again(&server).await;
+}
+
+#[tokio::test]
+async fn a_script_that_puts_a_loop_in_what_ending_its_block_reads_cannot_hold_the_isolate() {
+    assert_block_cleanup_is_bounded("blockloop").await;
+}
+
+#[tokio::test]
+async fn a_script_that_runs_a_loop_when_the_gate_of_its_block_settles_cannot_hold_the_isolate() {
+    assert_block_cleanup_is_bounded("blockgate").await;
+}
+
+/// The same when it is the budget of the handler that ends the block.
+#[tokio::test]
+async fn a_block_the_handler_budget_ends_cannot_be_held_by_a_loop_in_its_cleanup() {
+    let server = Server::start(
+        "script-limits-facets",
+        &[
+            ("CELLD_V8_HEAP_LIMIT_MB", "32"),
+            ("CELLD_HANDLER_BUDGET_S", "8"),
+        ],
+    )
+    .await;
+    seed_neighbours(&server).await;
+    let (status, body) = ask(&server, "/do/a/hangblock?cpu=1").await;
+    assert!(
+        status >= 500 && body.contains("budget"),
+        "answered {status}: {body}"
+    );
+    assert_both_serve_again(&server).await;
+}
+
+/// A constructor that overruns inside its own block, in an object that was
+/// aborted and built again, is ended like any other block.
+#[tokio::test]
+async fn a_constructor_that_overruns_in_its_block_after_an_abort_cannot_hold_the_isolate() {
+    let server = start().await;
+    seed_neighbours(&server).await;
+    assert_eq!(ask(&server, "/do/a/arm?cpu=1").await.0, 200);
+    assert_eq!(ask(&server, "/do/a/abortfacet?cpu=1").await.0, 200);
+    let (status, body) = ask(&server, "/do/a/late?cpu=1").await;
+    assert!(
+        status >= 500 && body.contains("CPU limit"),
+        "answered {status}: {body}"
+    );
+    assert_both_serve_again(&server).await;
+}
+
+/// What the harness keeps for an object rides on frames that code can reach
+/// through the methods of the collections. It names a cell, and never hands out
+/// the storage that could end another object.
+#[tokio::test]
+async fn code_cannot_reach_the_storage_of_another_object_through_the_harness_records() {
+    let server = start().await;
+    seed_neighbours(&server).await;
+    assert_eq!(ask(&server, "/do/a/collect?cpu=1").await.0, 200);
+    assert_eq!(ask(&server, "/do/n/touch?cpu=1").await.0, 200);
+    let (status, body) = ask(&server, "/do/a/look?cpu=1").await;
+    assert_eq!(status, 200, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        seen["seen"].as_u64() > Some(0),
+        "no record was collected: {body}"
+    );
+    assert_eq!(seen["reached"], 0, "a record handed out a storage: {body}");
+}
+
+/// A stop that falls while an event resolves what another object waits for
+/// leaves that object's continuation alone: honest work of 120 ms, well under
+/// the limit and longer than the cleanup is given, still runs.
+#[tokio::test]
+async fn the_continuation_a_stopped_event_resolved_for_another_object_still_runs() {
+    let server = std::sync::Arc::new(start().await);
+    seed_neighbours(&server).await;
+    let waiter = {
+        let server = server.clone();
+        tokio::spawn(async move { ask(&server, "/do/x/waitshared?cpu=1&units=40").await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, body) = ask(&server, "/do/a/resolveloop?cpu=1").await;
+    assert!(
+        status >= 500 && body.contains("CPU limit"),
+        "answered {status}: {body}"
+    );
+    let (status, body) = waiter.await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "waiter done"));
+}
+
+/// The events that wait behind a block that a stop ends are honest ones, of its
+/// object and of its neighbour, and they run to the end.
+#[tokio::test]
+async fn honest_events_queued_behind_a_stopped_block_run_to_the_end() {
+    let server = std::sync::Arc::new(start().await);
+    seed_neighbours(&server).await;
+    let queued: Vec<_> = ["a", "n"]
+        .into_iter()
+        .map(|object| {
+            let server = server.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                ask(&server, &format!("/do/{object}/busy?cpu=1&units=40")).await
+            })
+        })
+        .collect();
+    let (status, body) = ask(&server, "/do/a/bcw?mode=cpu&cpu=1").await;
+    assert!(
+        status >= 500 && body.contains("CPU limit"),
+        "answered {status}: {body}"
+    );
+    for event in queued {
+        let (status, body) = event.await.unwrap();
+        assert_eq!((status, body.as_str()), (200, "busy done"));
     }
 }

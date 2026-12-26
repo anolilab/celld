@@ -10,6 +10,13 @@ const kept = [];
 
 // Resolves the request of one object that waits, from the event of another.
 let parked;
+let shared;
+let sharedResolve;
+
+// Honest work: about three milliseconds a unit.
+function work(units) {
+  for (let i = 0, x = 0; i < units * 1e5; i++) x += Math.sqrt(i);
+}
 
 // What a script does when it asks for more than it may.
 function overrun(mode) {
@@ -23,6 +30,13 @@ export class Cell extends DurableObject {
     super(ctx, env);
     this.mem = 0;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS t (v TEXT)");
+    if (ctx.storage.kv.get("arm")) {
+      ctx.storage.kv.put("arm", 0);
+      ctx.blockConcurrencyWhile(async () => {
+        await ctx.storage.get("k");
+        overrun("cpu");
+      });
+    }
   }
 
   rows() {
@@ -76,6 +90,135 @@ export class Cell extends DurableObject {
           await scheduler.wait(Number(q.get("ms") ?? 2000));
         });
         return new Response("block ok");
+      // What a script does to the harness's own calls after it is stopped:
+      // each of these is a loop in a field the harness reads.
+      case "sabotage": {
+        const how = q.get("how");
+        if (how === "discard") {
+          this.ctx._discard = () => {
+            for (;;) ;
+          };
+        } else if (how === "storage") {
+          Object.defineProperty(this.ctx, "storage", {
+            get() {
+              for (;;) ;
+            },
+          });
+        } else if (how === "arrays") {
+          // Only for the arrays of a transaction's layers, so that the
+          // neighbours, which share this realm, can still use arrays.
+          const layers = (array) =>
+            typeof array[0] === "object" && array[0] !== null && "rollbackPerformed" in array[0];
+          const iterate = Array.prototype[Symbol.iterator];
+          Array.prototype.at = function () {
+            for (;;) ;
+          };
+          Array.prototype[Symbol.iterator] = function () {
+            if (layers(this)) for (;;) ;
+            return iterate.call(this);
+          };
+        }
+        return new Response("set");
+      }
+      case "txover":
+        storage.transactionSync(() => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-transaction')");
+          if (q.get("how") === "state") {
+            Object.defineProperty(storage, "_activeSyncTransaction", {
+              get() {
+                for (;;) ;
+              },
+            });
+          }
+          overrun(mode);
+        });
+        return new Response("done");
+      // Waits for another object's event to resolve it, then does honest work
+      // that is well under the CPU limit, but longer than the cleanup after a
+      // stop is given.
+      case "waitshared":
+        shared ??= new Promise((resolve) => {
+          sharedResolve = resolve;
+        });
+        await shared;
+        work(Number(q.get("units") ?? 40));
+        storage.sql.exec("INSERT INTO t VALUES ('waiter')");
+        return new Response("waiter done");
+      // Resolves what waitshared waits for, then runs out of CPU time.
+      case "resolveloop":
+        shared ??= new Promise((resolve) => {
+          sharedResolve = resolve;
+        });
+        sharedResolve();
+        overrun("cpu");
+        return new Response("done");
+      case "busy":
+        work(Number(q.get("units") ?? 40));
+        return new Response("busy done");
+      // A constructor that overruns while it initialises, with public API only.
+      case "arm":
+        storage.kv.put("arm", 1);
+        return new Response("armed");
+      case "late":
+        overrun("cpu");
+        return new Response("done");
+      // A block whose callback overruns, with a loop in a field the harness
+      // reads when it ends the block.
+      case "blockloop":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await storage.get("k");
+          Object.defineProperty(storage, "_transactionRoot", {
+            get() {
+              for (;;);
+            },
+          });
+          overrun("cpu");
+        });
+        return new Response("done");
+      // A block whose callback overruns, with a loop that runs when its gate
+      // settles: code of the object runs in the microtasks of the cleanup.
+      case "blockgate":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await storage.get("k");
+          this.ctx._gate.then(() => {
+            for (;;);
+          });
+          overrun("cpu");
+        });
+        return new Response("done");
+      // A block that the budget of the handler ends, with a loop in what the
+      // harness calls to end it.
+      case "hangblock":
+        this.ctx._endStorage = () => {
+          for (;;);
+        };
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await scheduler.wait(20000);
+        });
+        return new Response("done");
+      // Collects every record the harness keeps for an object, as it is
+      // stored in a map, so that look can say whether one hands out the
+      // storage of another object.
+      case "collect": {
+        const set = Map.prototype.set;
+        globalThis.seen = [];
+        Map.prototype.set = function (key, value) {
+          if (value && typeof value === "object" && typeof value.cell === "string") {
+            globalThis.seen.push(value);
+          }
+          return set.call(this, key, value);
+        };
+        return new Response("collecting");
+      }
+      case "touch":
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return new Response("touched");
+      case "look": {
+        const seen = globalThis.seen ?? [];
+        const reached = seen.filter((record) => record.storage !== undefined);
+        return Response.json({ seen: seen.length, reached: reached.length });
+      }
       case "bcw":
         await this.ctx.blockConcurrencyWhile(async () => {
           await storage.get("k");
@@ -102,6 +245,11 @@ export class Root extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     try {
+      if (url.pathname.endsWith("/abortfacet")) {
+        this.facet(url.searchParams.get("cpu") === "1");
+        await this.ctx.facets._abort("app", new Error("aborted by the root"));
+        return new Response("aborted");
+      }
       const response = await this.facet(url.searchParams.get("cpu") === "1").fetch(request);
       return new Response(await response.text(), { status: response.status });
     } catch (error) {
