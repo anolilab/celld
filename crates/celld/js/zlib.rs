@@ -89,7 +89,7 @@ impl Inflater {
     fn push(&mut self, input: &[u8], limit: usize, failure: &'static str) -> Result<usize> {
         use flate2::{FlushDecompress, Status};
         let mut used = 0;
-        while !self.ended && used < input.len() {
+        while !self.ended {
             if self.out.capacity() - self.out.len() < 4096 {
                 self.out.reserve(32 * 1024);
             }
@@ -106,6 +106,12 @@ impl Inflater {
                 self.ended = true;
             } else if self.decoder.total_in() == before_in && self.decoder.total_out() == before_out
             {
+                // With its last input taken the decoder can still hold output,
+                // or bits it has not decoded: it is done only when a call does
+                // nothing.
+                if used == input.len() {
+                    break;
+                }
                 return Err(anyhow!(failure));
             }
         }
@@ -166,6 +172,7 @@ pub(super) fn op_zlib(
     use std::io::Write;
     let mode = args.get(0).to_rust_string_lossy(scope);
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
+    let partial = args.get(2).boolean_value(scope);
     let limit = decompressed_limit(scope);
     let result = (|| -> Result<Vec<u8>> {
         match mode.as_str() {
@@ -175,21 +182,21 @@ pub(super) fn op_zlib(
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "gunzip" => gunzip(&bytes, limit),
+            "gunzip" => gunzip(&bytes, limit, partial),
             "deflate" => {
                 let mut encoder =
                     flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "inflate" => inflate(&bytes, true, limit),
+            "inflate" => inflate(&bytes, true, limit, partial),
             "deflateRaw" => {
                 let mut encoder =
                     flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&bytes)?;
                 Ok(encoder.finish()?)
             }
-            "inflateRaw" => inflate(&bytes, false, limit),
+            "inflateRaw" => inflate(&bytes, false, limit, partial),
             _ => Err(anyhow!("unsupported zlib operation")),
         }
     })();
@@ -217,19 +224,35 @@ pub(super) fn op_zlib(
     }
 }
 
-/// A gzip member and nothing after it. What follows the member is read as the
-/// header of another, which it is not.
-fn gunzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut gzip = GzipInflater::new();
-    gzip.push(bytes, limit, "invalid stored block lengths")?;
-    gzip.finish()
+/// Every member of a gzip input, as in Node: what follows a member is read as
+/// another, unless it is zero padding, which ends the input. `partial` takes an
+/// input that ended early for what it holds (`finishFlush: Z_SYNC_FLUSH`).
+fn gunzip(bytes: &[u8], limit: usize, partial: bool) -> Result<Vec<u8>> {
+    let mut rest = bytes;
+    let mut out = Vec::new();
+    loop {
+        let mut gzip = GzipInflater::new();
+        gzip.inflater.out = out;
+        let used = gzip.push(rest, limit, "invalid stored block lengths")?;
+        rest = &rest[used..];
+        if partial && !gzip.complete() {
+            return Ok(gzip.inflater.out);
+        }
+        out = gzip.finish()?;
+        if rest.first().is_none_or(|byte| *byte == 0) {
+            return Ok(out);
+        }
+    }
 }
 
 /// A zlib or raw deflate stream, whole. Bytes after its end are not read, as
-/// in Node; one that ended before its stream did is an error.
-fn inflate(bytes: &[u8], zlib_header: bool, limit: usize) -> Result<Vec<u8>> {
+/// in Node; one that ended before its stream did is an error unless `partial`.
+fn inflate(bytes: &[u8], zlib_header: bool, limit: usize, partial: bool) -> Result<Vec<u8>> {
     let mut inflater = Inflater::new(zlib_header);
     inflater.push(bytes, limit, "invalid stored block lengths")?;
+    if partial {
+        return Ok(inflater.out);
+    }
     inflater.finish()
 }
 
@@ -303,14 +326,15 @@ impl GzipInflater {
         Ok((bytes.len() >= at).then_some(at))
     }
 
-    /// Feed `input`, in whatever pieces it comes. Bytes after the trailer are
-    /// an error.
-    fn push(&mut self, mut input: &[u8], limit: usize, failure: &'static str) -> Result<()> {
+    /// Feed `input`, in whatever pieces it comes. Returns how much of it the
+    /// member took: less than all of it when the member ended inside it.
+    fn push(&mut self, mut input: &[u8], limit: usize, failure: &'static str) -> Result<usize> {
+        let given = input.len();
         if !self.header_done {
             let already = self.header.len();
             self.header.extend_from_slice(input);
             let Some(length) = Self::header_len(&self.header)? else {
-                return Ok(());
+                return Ok(given);
             };
             self.header_done = true;
             input = &input[length - already..];
@@ -322,25 +346,29 @@ impl GzipInflater {
             self.crc.update(&self.inflater.out[before..]);
             input = &input[used..];
         }
-        if !self.inflater.ended || input.is_empty() {
-            return Ok(());
+        if !self.inflater.ended || input.is_empty() || self.complete() {
+            return Ok(given - input.len());
         }
-        self.trailer.extend_from_slice(input);
-        if self.trailer.len() > 8 {
-            return Err(Trailing.into());
-        }
-        if self.trailer.len() == 8 {
+        let taken = input.len().min(8 - self.trailer.len());
+        self.trailer.extend_from_slice(&input[..taken]);
+        input = &input[taken..];
+        if self.complete() {
             let crc = u32::from_le_bytes(self.trailer[..4].try_into().unwrap());
             let length = u32::from_le_bytes(self.trailer[4..].try_into().unwrap());
             if crc != self.crc.sum() || length != self.crc.amount() {
                 return Err(anyhow!(failure));
             }
         }
-        Ok(())
+        Ok(given - input.len())
+    }
+
+    /// Whether the member has been read to the end of its trailer.
+    fn complete(&self) -> bool {
+        self.trailer.len() == 8
     }
 
     fn finish(self) -> Result<Vec<u8>> {
-        if !self.header_done || !self.inflater.ended || self.trailer.len() < 8 {
+        if !self.complete() {
             return Err(Incomplete.into());
         }
         Ok(self.inflater.out)
@@ -454,7 +482,10 @@ impl ZlibStream {
             let mut offset = 0;
             while offset < input.len() {
                 let end = input.len().min(offset + STREAM_INPUT_SLICE);
-                gzip.push(&input[offset..end], limit, failure)?;
+                let used = gzip.push(&input[offset..end], limit, failure)?;
+                if used < end - offset {
+                    return Err(Trailing.into());
+                }
                 offset = end;
             }
             Ok(std::mem::take(&mut gzip.inflater.out))
@@ -987,7 +1018,7 @@ export default {
             encoder.write_all(&zeros).unwrap();
         }
         let gzipped = encoder.finish().unwrap();
-        let decode = |limit| gunzip(&gzipped[..], limit);
+        let decode = |limit| gunzip(&gzipped[..], limit, false);
         assert_eq!(MAX_DECOMPRESSED_BYTES, 128 << 20);
         assert!(decode(MAX_DECOMPRESSED_BYTES)
             .is_err_and(|e| e.downcast_ref::<OutputLimit>().is_some()));

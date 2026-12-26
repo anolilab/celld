@@ -13647,8 +13647,11 @@ if (!globalThis.structuredClone) {
 // Web Crypto is installed after the rest of the harness so it can use
 // DOMException, structuredClone, and Buffer.
 // `Buffer` is read at call time, which materializes the lazy global.
-const __zlibSync = (mode, data) =>
-  Buffer.from(__zlib(mode, Buffer.from(data)));
+// Any `finishFlush` but Z_FINISH takes an input that was cut off for what it
+// holds, as in Node.
+const __zlibSync = (mode, data, options) =>
+  Buffer.from(__zlib(mode, Buffer.from(data),
+    (options?.finishFlush ?? 4) !== 4));
 __celld.__zlibModule = {
   constants: {
     Z_NO_FLUSH: 0,
@@ -13659,11 +13662,11 @@ __celld.__zlibModule = {
     Z_BLOCK: 5,
   },
   gzipSync: (data, _options) => __zlibSync("gzip", data),
-  gunzipSync: (data, _options) => __zlibSync("gunzip", data),
+  gunzipSync: (data, options) => __zlibSync("gunzip", data, options),
   deflateSync: (data, _options) => __zlibSync("deflate", data),
-  inflateSync: (data, _options) => __zlibSync("inflate", data),
+  inflateSync: (data, options) => __zlibSync("inflate", data, options),
   deflateRawSync: (data, _options) => __zlibSync("deflateRaw", data),
-  inflateRawSync: (data, _options) => __zlibSync("inflateRaw", data),
+  inflateRawSync: (data, options) => __zlibSync("inflateRaw", data, options),
 };
 // A Node dependency reads a `process` field at module scope and passes it
 // straight to something that rejects `undefined` -- `dirname(process.execPath)`
