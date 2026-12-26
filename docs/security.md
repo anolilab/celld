@@ -750,14 +750,16 @@ that holds a binding:
   the like) with a `DataCloneError` that names the type, as workerd does. The
   object is not written as an empty one, and nothing is stored. Storage keeps
   what workerd keeps: `Headers`, a `Blob`, and a `Request` or a `Response` with
-  no body. A `DOMException` is stored as an `Error`, because V8 writes an error
-  itself.
+  no body. A `DOMException` comes back from storage as an `Error` with its
+  message and without its name, because V8 writes an error itself.
 - A key that spells one of the markers celld writes into a value it sends (any
   key that begins `__celld$`) is data, as in workerd. The sender lists beside
   the value, in the same clone, the objects that are its own markers, and a
   value revives only the stubs and host objects that its sender put in. A class
   instance or an object with a borrowed prototype that carries such a key is
   data too.
+- A message from another Worker (a service binding, a dynamic Worker, a facet of
+  one) never revives a Durable Object stub or a disposer, whatever it lists.
 - A stub names the isolate that made it by sixteen random bytes that the node
   drew from the operating system once, and a count. A script cannot work the
   name out, so it cannot write a marker for a stub it was not given.
@@ -774,8 +776,14 @@ came back as an empty object) or sent one in a Queue message of content type
 refused in the previous release is data now.
 
 A node reads what an older node wrote, and an older node reads what this one
-writes, with two differences. The list of markers is a second value in the
-clone, which an older reader stops before; it revives every key of that shape as
-before. A row that stores `Headers`, a `Blob`, a `Request` or a `Response` is
-read by an older node as a plain object with the keys of the marker, so finish
-the upgrade of a fleet before a script depends on those rows.
+writes. Three things differ while both exist, and after:
+
+- A message or a row from an older version has no list of markers, so a key of
+  their shape in it is read as before: it can revive a stub that its sender did
+  not put in. For calls between nodes this ends with the last older node.
+- For a row it ends when the row is written again. A script that stored a stub
+  beside data it did not check should write such rows again after the upgrade.
+- An older node stops before the list and reads every message and row in the old
+  way. It reads a row that stores `Headers`, a `Blob`, a `Request` or a
+  `Response` as a plain object with the keys of the marker, so finish the
+  upgrade of a fleet before a script depends on those rows.

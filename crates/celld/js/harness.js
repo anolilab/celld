@@ -3145,7 +3145,7 @@ class DurableObjectFacets {
             "Pipelined property paths on facets are not supported yet.");
         return __rpcDes(await __facet_rpc(
           loader, className, this._state._scope, record.owner, name, id,
-          propsSc, path[0], __rpcOut(args, false)));
+          propsSc, path[0], __rpcOut(args, false)), loader !== 0);
       }),
     };
     // Arrow closures retain the manager because `target.fetch`'s method
@@ -4868,7 +4868,7 @@ __celld.__makeLoader = () => {
         const { id } = await loadPromise;
         return __rpcDes(
           await __loader_rpc(id, entrypoint, path[0], __rpcOut(args, false),
-            propsSc, limitsJson));
+            propsSc, limitsJson), true);
       })(),
     };
     return new Proxy(target, {
@@ -5567,6 +5567,13 @@ __celld.__setStubIsolate = (id) => { __stubIsolate = id; };
 // is from an older version, whose markers are known by their keys alone.
 const __marksOf = (trailer) => {
   if (trailer === undefined) return undefined;
+  // A list that is there and cannot be read is not the absence of one: the
+  // message is refused, not read as an older version's.
+  if (trailer === null || typeof trailer !== "object" ||
+      !Array.isArray(trailer.m) ||
+      (trailer.d !== undefined && !Array.isArray(trailer.d)))
+    throw new DOMException(
+      "The list of markers of a message cannot be read.", "DataCloneError");
   const marks = new Set();
   for (let i = 0; i < trailer.m.length; i++) __setAdd(marks, trailer.m[i]);
   return marks;
@@ -6157,7 +6164,12 @@ const __reviveSignal = (marker, id) => {
 // The inverse: markers become live handles. `handles` collects the
 // revived stubs (for call-end param disposal or result-tree
 // disposal); `disposers` collects remote Symbol.dispose entries.
-const __stubRevive = (pair) => {
+// `foreign`: the message comes from another Worker's isolate. That Worker can
+// change what its own isolate writes, the list of markers included, so such a
+// message is given no Durable Object stub and no disposer: none is ever sent
+// between two Workers. (A stub or a service names its isolate, which the
+// sender cannot know.)
+const __stubRevive = (pair, foreign) => {
   const value = pair[0], trailer = pair[1];
   const marks = __marksOf(trailer);
   const handles = [];
@@ -6183,7 +6195,7 @@ const __stubRevive = (pair) => {
           ? __entrypointStub(svcName, revive(v.p))
           : __foreignStub();
       const doClass = v["__celld$do"];
-      if (doClass !== undefined) {
+      if (doClass !== undefined && !foreign) {
         const namespace = __cell.makeNamespace(doClass);
         return namespace.get(
           new DurableObjectId(doClass, v.v, v.n ?? undefined));
@@ -6215,7 +6227,7 @@ const __stubRevive = (pair) => {
     const proto = Object.getPrototypeOf(v);
     if (proto !== Object.prototype && proto !== null) return v;
     for (const key of Object.keys(v)) {
-      if (marks === undefined && key === "__celld$disp") {
+      if (marks === undefined && !foreign && key === "__celld$disp") {
         const entry = __mapGet(__stubEntries, v[key]);
         if (entry) __append(disposers, entry);
         delete v[key];
@@ -6226,7 +6238,7 @@ const __stubRevive = (pair) => {
     return v;
   };
   const revived = revive(value);
-  for (let i = 0; i < (trailer?.d.length ?? 0); i++) {
+  for (let i = 0; !foreign && i < (trailer?.d?.length ?? 0); i++) {
     const entry = __mapGet(__stubEntries, trailer.d[i]);
     if (entry) __append(disposers, entry);
   }
@@ -6449,7 +6461,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         await __entrypointOp(name, path, null, true, makeInst)))()
     : (async () => __rpcDes(
         await __svc_rpc(
-          script, name, JSON.stringify(path), null, propsSc)))(),
+          script, name, JSON.stringify(path), null, propsSc), true))(),
   call: (path, args) => (async () => {
     const argsSc = __rpcOut(args, local);
     if (local)
@@ -6457,7 +6469,7 @@ const __entrypointSession = (name, local, script, makeInst, propsSc) => ({
         name, path, argsSc, true, makeInst));
     return __rpcDes(
       await __svc_rpc(
-        script, name, JSON.stringify(path), argsSc, propsSc));
+        script, name, JSON.stringify(path), argsSc, propsSc), true);
   })(),
 });
 // Workerd's JsRpcPromise/JsRpcProperty: awaitable, callable, and
@@ -6705,6 +6717,9 @@ const __storedRevive = (value, trailer) => {
       if (doClass !== undefined)
         return __cell.makeNamespace(doClass).get(
           new DurableObjectId(doClass, v.v, v.n ?? undefined));
+    }
+    // An older version stored none of these: without a list they are data.
+    if (marks !== undefined && __setHas(marks, v)) {
       if (v["__celld$hdr"] !== undefined) return new Headers(v["__celld$hdr"]);
       if (v["__celld$blob"] !== undefined)
         return __reviveBlob(v, v["__celld$blob"]);
@@ -6804,10 +6819,10 @@ const __rpcRun = async (body, lift) => {
     return __rpcErrOut(error);
   }
 };
-const __rpcDesArgs = (bytes) => {
+const __rpcDesArgs = (bytes, foreign) => {
   if (bytes[0] === 0xff)
     return { args: __sc_decode(bytes), received: [] };
-  const revived = __stubRevive(__sc_decode(bytes.subarray(1), true));
+  const revived = __stubRevive(__sc_decode(bytes.subarray(1), true), foreign);
   return { args: revived.value, received: revived.handles };
 };
 // The caller half: decode a reply, rebuilding stubs and rethrowing
@@ -6828,11 +6843,11 @@ const __markPlainDisposable = (value) => {
   }
   return value;
 };
-const __rpcDes = (bytes) => {
+const __rpcDes = (bytes, foreign) => {
   if (bytes[0] === 0xff) return __markPlainDisposable(__sc_decode(bytes));
   if (bytes[0] === 1 || bytes[0] === 2) {
     const { value, handles, disposers } =
-      __stubRevive(__sc_decode(bytes.subarray(1), true));
+      __stubRevive(__sc_decode(bytes.subarray(1), true), foreign);
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
@@ -7570,7 +7585,7 @@ const __entrypointOp = (name, path, argsSc, local, makeInst, props) => {
   __mapSet(__pendingEvents, pendingId, cancel);
   __pending_event_begin(pendingId);
   const running = (async () => {
-  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc);
+  const decoded = argsSc === null ? null : __rpcDesArgs(argsSc, !local);
   let drain = null;
   try {
     const reply = await __rpcRun(async () => {

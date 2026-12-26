@@ -1320,8 +1320,20 @@ pub(super) fn deserialize_storage_value<'s>(
     }
 }
 
+/// Whether anything follows the first value of `bytes`.
+fn has_bytes_after_value(scope: &mut v8::PinScope, bytes: &[u8]) -> bool {
+    let context = scope.get_current_context();
+    let deserializer = v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), bytes);
+    deserializer.set_supports_legacy_wire_format(true);
+    deserializer.read_header(context).unwrap_or(false)
+        && deserializer.read_value(context).is_some()
+        && deserializer.read_raw_bytes(1).is_some()
+}
+
 /// Decode a value and the trailer behind it as `[value, trailer]`. The trailer
-/// is undefined in what an older version wrote.
+/// is undefined in what an older version wrote, which has nothing behind the
+/// value, and null when something is there that cannot be read as a value: a
+/// list that is damaged is not the absence of one.
 fn deserialize_with_trailer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: &[u8],
@@ -1337,7 +1349,11 @@ fn deserialize_with_trailer<'s>(
     v8::tc_scope!(let tc, scope);
     let trailer = deserializer.read_value(context);
     tc.reset();
-    let trailer = trailer.unwrap_or_else(|| v8::undefined(tc).into());
+    let trailer = match trailer {
+        Some(trailer) => trailer,
+        None if has_bytes_after_value(tc, bytes) => v8::null(tc).into(),
+        None => v8::undefined(tc).into(),
+    };
     Some((value, trailer))
 }
 
@@ -1351,10 +1367,9 @@ fn wrap_stored<'s>(
     sentinel: v8::Local<v8::Value>,
     value: v8::Local<v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, sentinel);
-    pair.set_index(scope, 1, value);
-    pair.into()
+    // Built with its elements, not filled by index: an index store would run
+    // a setter that a script put on `Array.prototype` and hand it the value.
+    v8::Array::new_with_elements(scope, &[sentinel, value]).into()
 }
 
 /// Decode one stored row for JS. A stub-tagged row comes back as
@@ -1368,11 +1383,8 @@ fn deserialize_stored<'s>(
     match value {
         storage::StoredValue::V8(bytes) if bytes.first() == Some(&STORED_STUB_TAG) => {
             let (tree, trailer) = deserialize_with_trailer(scope, &bytes[1..])?;
-            let wrapped = wrap_stored(scope, sentinel, tree);
-            v8::Local::<v8::Array>::try_from(wrapped)
-                .ok()?
-                .set_index(scope, 2, trailer);
-            Some((wrapped, true))
+            let wrapped = v8::Array::new_with_elements(scope, &[sentinel, tree, trailer]);
+            Some((wrapped.into(), true))
         }
         value => deserialize_storage_value(scope, value).map(|value| (value, false)),
     }
