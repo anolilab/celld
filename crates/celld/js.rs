@@ -109,9 +109,11 @@ pub(crate) use crate::http_streams::http_stream_read;
 pub(crate) use crate::http_streams::http_stream_service;
 pub(crate) use crate::http_streams::prepare_http_stream_tee;
 pub use crate::http_streams::register_body_stream;
+pub use crate::http_streams::register_body_stream_of_length;
 pub(crate) use crate::http_streams::response_stream_close;
 pub(crate) use crate::http_streams::response_stream_write;
 pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
+pub use crate::http_streams::stated_length_of;
 pub use crate::http_streams::take_body_stream;
 pub(crate) use crate::http_streams::HttpStreamClaim;
 pub(crate) use crate::http_streams::HttpStreamService;
@@ -3690,6 +3692,41 @@ pub enum Answer {
     Alarm(tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>),
 }
 
+/// A response stream that says when it is over, whichever way: it ended, it
+/// failed, or the reader dropped it.
+struct EndWatched {
+    inner: HttpChunkStream,
+    ended: tokio::sync::watch::Sender<bool>,
+}
+
+impl EndWatched {
+    fn new(inner: HttpChunkStream) -> (HttpChunkStream, tokio::sync::watch::Receiver<bool>) {
+        let (ended, signal) = tokio::sync::watch::channel(false);
+        (Box::pin(Self { inner, ended }), signal)
+    }
+}
+
+impl futures_util::Stream for EndWatched {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let next = self.inner.as_mut().poll_next(context);
+        if matches!(next, std::task::Poll::Ready(None | Some(Err(_)))) {
+            self.ended.send_replace(true);
+        }
+        next
+    }
+}
+
+impl Drop for EndWatched {
+    fn drop(&mut self) {
+        self.ended.send_replace(true);
+    }
+}
+
 /// What bounds the `waitUntil` work of an answered event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackgroundLimit {
@@ -4224,6 +4261,12 @@ pub struct InFlight {
     /// when the event starts, so an event that ends in any way, a client
     /// disconnect before the answer included, is bounded the same.
     background_limit: BackgroundLimit,
+    /// Says when the stream the event answered with is over: it ended, it
+    /// failed, or its reader (the client) dropped it. Until then the work of the
+    /// event has no limit, as the stream can be fed by it; after it,
+    /// `background_limit` bounds the work from that moment, as after an answer
+    /// that was buffered.
+    answer_stream: Option<tokio::sync::watch::Receiver<bool>>,
     /// The request asked for a WebSocket (`Upgrade: websocket`), which is the
     /// condition for a response to carry one. A socket on a request that did
     /// not ask is refused by the caller, so it earns no exemption.
@@ -4267,7 +4310,7 @@ impl InFlight {
             Answer::Fetch(reply) => {
                 // A value the decoder refuses is a failure in the turn like a
                 // throw is, so it carries the same positions.
-                let read = self.gate_positions().and_then(|positions| {
+                let mut read = self.gate_positions().and_then(|positions| {
                     let (write_position, observed_position) = positions;
                     read_response(tc, value)
                         .map(|mut response| {
@@ -4280,13 +4323,22 @@ impl InFlight {
                 if let Ok(response) = &read {
                     self.response_status = Some(sendable_status(response.status));
                 }
+                // While the answer's stream goes on, its event has no limit: the
+                // stream can be fed by the work. The limit starts when it is over.
+                if let Ok(response) = read.as_mut() {
+                    if let Some(stream) = response.stream.take() {
+                        let (watched, ended) = EndWatched::new(stream);
+                        response.stream = Some(watched);
+                        self.answer_stream = Some(ended);
+                    }
+                }
                 // The socket counts only when the request asked for one: the
                 // caller refuses any other, and a refused response must not
                 // leave its `waitUntil` work unbounded.
-                if read.as_ref().is_ok_and(|response| {
-                    response.stream.is_some()
-                        || (response.websocket.is_some() && self.upgrade_requested)
-                }) {
+                if read
+                    .as_ref()
+                    .is_ok_and(|response| response.websocket.is_some() && self.upgrade_requested)
+                {
                     self.background_limit = BackgroundLimit::Unbounded;
                 }
                 if let (Some(report), Err(error)) = (&mut self.tail_report, &read) {
@@ -4742,6 +4794,21 @@ impl InFlight {
         let _ = promise.then2(tc, callback, callback);
     }
 
+    /// Is the stream this event answered with still going? Its work has no
+    /// limit until it is over.
+    fn answer_streaming(&self) -> bool {
+        self.answer_stream
+            .as_ref()
+            .is_some_and(|ended| !*ended.borrow())
+    }
+
+    /// The signal that the answer's stream is over, while it is still going.
+    pub(crate) fn answer_stream_end(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.answer_streaming()
+            .then(|| self.answer_stream.clone())
+            .flatten()
+    }
+
     /// Is `waitUntil` work still outstanding? The driver keeps looking in for
     /// its settlement even when no native op of this event remains: that work
     /// can settle through another event (a promise some other request
@@ -4763,6 +4830,9 @@ impl InFlight {
     /// the event it is bounded for. `None` for an event bounded elsewhere or
     /// not at all.
     pub fn background_limit(&self, background: Duration, handler: Duration) -> Option<Duration> {
+        if self.answer_streaming() {
+            return None;
+        }
         let carries_tail_delivery = self.context.carries_tail_delivery.load(Ordering::Relaxed);
         match self.background_limit {
             BackgroundLimit::Fetch if carries_tail_delivery => {
@@ -6035,6 +6105,7 @@ fn begin<'s>(
                 ends_at_budget: false,
                 answered_at: None,
                 background_limit: BackgroundLimit::Fetch,
+                answer_stream: None,
                 upgrade_requested: crate::cell_dispatch::requests_websocket_upgrade(&headers),
             };
             drop(guard);
@@ -6139,6 +6210,7 @@ fn begin_entrypoint_rpc(
                 ends_at_budget: false,
                 answered_at: None,
                 background_limit: BackgroundLimit::Fetch,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             drop(guard);
@@ -6215,6 +6287,7 @@ fn begin_tail(
                 ends_at_budget: true,
                 answered_at: None,
                 background_limit: BackgroundLimit::Handler,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             drop(guard);
@@ -6638,6 +6711,7 @@ fn start_cell_event<'s>(
                 ends_at_budget: false,
                 answered_at: None,
                 background_limit: cell_limit,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             restore_io_context(tc, previous_io_context);
@@ -6702,6 +6776,7 @@ fn start_cell_event<'s>(
                     ends_at_budget: false,
                     answered_at: None,
                     background_limit: cell_limit,
+                    answer_stream: None,
                     upgrade_requested: false,
                 };
                 entry.ring_when_background_settles(tc);
@@ -11398,9 +11473,10 @@ pub fn sends_zero_length(method: &str) -> bool {
     !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD")
 }
 
-/// The length the headers declare for a streamed body, when they declare one.
-/// The HTTP client never writes more than this and closes the connection when
-/// the body is shorter, so it cannot leave bytes for the next request.
+/// The length the headers of a message declare for its body, when they declare
+/// one: a single run of digits. A body that is passed on with it is never written
+/// past it, and a connection with a body that falls short of it is closed, so it
+/// cannot leave bytes for the next request.
 pub fn declared_length(headers: &[(String, String)]) -> Option<u64> {
     let mut lengths = headers
         .iter()

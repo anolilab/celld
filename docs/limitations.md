@@ -213,9 +213,11 @@ and its value.
   Before, the body was read to its end first and the limit ran only from the
   send.
   An upload that is still sending when the handler returns goes on as
-  `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S`; when that ends, the
-  body fails instead of ending, so the peer does not take the part it has for the
-  whole.
+  `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S` (`CELLD_HANDLER_BUDGET_S`
+  for an object); when that ends, the body fails instead of ending, so the peer
+  does not take the part it has for the whole. An event that answered with a
+  stream has no such limit while the stream goes on, and the budget counts from
+  the moment the stream has ended or failed, or the client has left.
 
 ## Object storage credentials
 

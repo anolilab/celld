@@ -1981,7 +1981,7 @@ fn ingress_payload_parts(
                 }
             })
         });
-    let stream_id = celld::js::register_body_stream(Box::pin(chunks))?;
+    let stream_id = celld::js::register_body_stream_of_length(Box::pin(chunks), declared)?;
     Ok((
         url,
         method,

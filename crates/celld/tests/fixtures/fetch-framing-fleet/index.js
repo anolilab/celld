@@ -34,6 +34,15 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const stub = env.ECHO.get(env.ECHO.idFromName(url.searchParams.get("name") ?? "one"));
+    // A body passed on to the object, with a length that a script says.
+    if (url.pathname === "/stream") {
+      const header = url.searchParams.get("header");
+      return stub.fetch("http://object/", {
+        method: "POST",
+        body: request.body,
+        headers: header === null ? {} : { "content-length": header },
+      });
+    }
     const init = calls[url.searchParams.get("call")];
     return stub.fetch("http://object/", init);
   },

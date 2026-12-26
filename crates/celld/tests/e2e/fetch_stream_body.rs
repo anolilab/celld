@@ -82,6 +82,9 @@ impl Origin {
                 all.len() - 1
             };
             let path = parts.uri.path().to_string();
+            if path == "/stream-echo" {
+                return Response::new(Body::from_stream(body.into_data_stream()));
+            }
             if path == "/hold" {
                 hold.notified().await;
                 return Response::new(Body::from("go"));
@@ -513,4 +516,119 @@ async fn an_upload_that_stops_does_what_workerds_does() {
         );
         assert_eq!(result["locked"], true, "{path}: {result}");
     }
+}
+
+/// The work of an event that answered with a stream has no limit while the
+/// stream goes on, and the budget of its `waitUntil` work after it is over.
+/// An upload that hangs behind the answer is that work.
+#[tokio::test]
+async fn an_upload_behind_a_streamed_answer_ends_once_the_answer_has_ended() {
+    let (port, state) = eager_origin().await;
+    let server = Server::start("fetch-stream-body", &[("CELLD_BACKGROUND_BUDGET_S", "2")]).await;
+    let origin = format!("http://127.0.0.1:{port}/");
+    let path = format!(
+        "/early-return?{}",
+        query(&[("origin", &origin), ("ms", "3600000"), ("streamed", "1")])
+    );
+    for _ in 0..10 {
+        assert_eq!(server.get_text(&path).await, "ok");
+    }
+    wait_until("the uploads to end", Duration::from_secs(30), || {
+        let state = state.clone();
+        async move { (state.lock().unwrap().0 <= 1).then_some(()) }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_upload_behind_an_answer_that_is_still_going_is_not_cut() {
+    let (port, state) = eager_origin().await;
+    let server =
+        Arc::new(Server::start("fetch-stream-body", &[("CELLD_BACKGROUND_BUDGET_S", "2")]).await);
+    let origin = format!("http://127.0.0.1:{port}/");
+    let path = format!(
+        "/early-return?{}",
+        query(&[("origin", &origin), ("ms", "3600000"), ("slow", "5000")])
+    );
+    let answering = tokio::spawn({
+        let server = server.clone();
+        async move { server.get_text(&path).await }
+    });
+    // Past the budget, with the answer still being sent: the upload is open.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(
+        state.lock().unwrap().0 >= 1,
+        "the upload was cut while the answer went on"
+    );
+    assert_eq!(answering.await.unwrap(), "late");
+    // The answer is over, and the budget starts.
+    wait_until("the upload to end", Duration::from_secs(30), || {
+        let state = state.clone();
+        async move { (state.lock().unwrap().0 <= 0).then_some(()) }
+    })
+    .await;
+}
+
+/// A client that leaves in the middle of an upload ends it: the answer's stream
+/// is dropped, and the budget of the work that is left starts.
+#[tokio::test]
+async fn a_client_that_leaves_in_the_middle_of_an_upload_ends_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (port, state) = eager_origin().await;
+    let server = Server::start("fetch-stream-body", &[("CELLD_BACKGROUND_BUDGET_S", "2")]).await;
+    let origin = format!("http://127.0.0.1:{port}/");
+    let address = server
+        .url("/")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut client = tokio::net::TcpStream::connect(&address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST /duplex?{} HTTP/1.1\r\nHost: {address}\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n",
+                query(&[("origin", &origin)])
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // The origin answers at once, with the rest of the upload still to come.
+    let mut head = Vec::new();
+    let mut piece = [0_u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = client.read(&mut piece).await.unwrap();
+        assert_ne!(read, 0, "the connection closed before the answer");
+        head.extend_from_slice(&piece[..read]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    drop(client);
+    wait_until("the upload to end", Duration::from_secs(30), || {
+        let state = state.clone();
+        async move { (state.lock().unwrap().0 <= 0).then_some(()) }
+    })
+    .await;
+}
+
+/// An object's event ends its upload with the handler budget, as a Worker's
+/// ends it with the background budget.
+#[tokio::test]
+async fn an_upload_of_an_object_ends_with_its_event() {
+    let (port, state) = eager_origin().await;
+    let server = Server::start(
+        "fetch-stream-body",
+        &[("CELLD_HANDLER_BUDGET_S", "3"), ("CELLD_IDLE_EVICT_S", "1")],
+    )
+    .await;
+    let origin = format!("http://127.0.0.1:{port}/");
+    let path = format!(
+        "/object-upload?{}",
+        query(&[("origin", &origin), ("ms", "3600000")])
+    );
+    assert_eq!(server.get_text(&path).await, "returned");
+    wait_until("the upload to end", Duration::from_secs(30), || {
+        let state = state.clone();
+        async move { (state.lock().unwrap().0 <= 0).then_some(()) }
+    })
+    .await;
 }

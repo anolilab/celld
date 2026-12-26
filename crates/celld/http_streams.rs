@@ -676,6 +676,9 @@ pub(crate) struct HttpStreamEntry {
     active_writes: usize,
     active_closes: usize,
     closing: bool,
+    /// The length the message that carried this body stated, when it stated one
+    /// and the transport checked it: a body that is passed on keeps it.
+    stated_length: Option<u64>,
 }
 
 pub(crate) struct ResponseStreamWriter {
@@ -694,6 +697,7 @@ impl HttpStreamEntry {
             active_writes: 0,
             active_closes: 0,
             closing: false,
+            stated_length: None,
         }
     }
 
@@ -3218,6 +3222,36 @@ pub(crate) fn prepare_http_stream_tee(
 pub fn register_body_stream(stream: HttpChunkStream) -> Result<u64, String> {
     register_http_stream(HttpStreamSource::Stream(stream))
         .ok_or_else(|| HTTP_STREAM_REGISTRATION_CLOSED.to_string())
+}
+
+/// [`register_body_stream`] for a body whose message stated its length, which a
+/// call that passes the body on sends it with.
+pub fn register_body_stream_of_length(
+    stream: HttpChunkStream,
+    stated_length: Option<u64>,
+) -> Result<u64, String> {
+    let id = register_body_stream(stream)?;
+    if let Some(entry) = http_stream_service()
+        .state
+        .lock()
+        .unwrap()
+        .sources
+        .get_mut(&id)
+    {
+        entry.stated_length = stated_length;
+    }
+    Ok(id)
+}
+
+/// The length that the message of a registered body stated, if it did.
+pub fn stated_length_of(stream_id: u64) -> Option<u64> {
+    http_stream_service()
+        .state
+        .lock()
+        .unwrap()
+        .sources
+        .get(&stream_id)
+        .and_then(|entry| entry.stated_length)
 }
 
 #[cfg(test)]

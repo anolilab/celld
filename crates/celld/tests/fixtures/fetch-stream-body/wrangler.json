@@ -8,6 +8,10 @@
       {
         "name": "WAITER",
         "class_name": "Waiter"
+      },
+      {
+        "name": "UPLOADER",
+        "class_name": "Uploader"
       }
     ]
   },
@@ -15,7 +19,8 @@
     {
       "tag": "v1",
       "new_sqlite_classes": [
-        "Waiter"
+        "Waiter",
+        "Uploader"
       ]
     }
   ]

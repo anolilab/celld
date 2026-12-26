@@ -979,6 +979,13 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
+// The `Host` of a request to a container port, and only while the request still
+// goes to that container: a script can change the `url` of a request it is given.
+const __containerHost = (req) => {
+  const entry = __weakGet(__containerHosts, req);
+  return entry !== undefined && new URL(req.url).host === entry.address
+    ? entry.authority : undefined;
+};
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -1013,7 +1020,7 @@ globalThis.fetch = async (input, init) => {
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
       expectedLength,
-      __weakGet(__containerHosts, req),
+      __containerHost(req),
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -3532,7 +3539,7 @@ class ContainerPort {
     const authority = url.host;
     url.host = __container_address(this._scope, this._port);
     const forwarded = new Request(url.toString(), request);
-    __weakSet(__containerHosts, forwarded, authority);
+    __weakSet(__containerHosts, forwarded, { authority, address: url.host });
     try {
       return await fetch(forwarded);
     } catch (error) {

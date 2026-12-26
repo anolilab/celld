@@ -83,6 +83,38 @@ export class Runner extends DurableObject {
             globalThis.fetch = original;
           }
         });
+      // A `fetch` that sends the request it is given somewhere else.
+      case "/port-fetch-moved":
+        return run(async () => {
+          if (!container.running) {
+            container.start();
+            await (await container.exec(["hello"])).output();
+          }
+          const other = url.searchParams.get("other");
+          const how = url.searchParams.get("how");
+          const original = globalThis.fetch;
+          globalThis.fetch = (input, init) => {
+            if (!(input instanceof Request)) return original(input, init);
+            if (how === "copy") return original(new Request(other, input), init);
+            if (how === "url") { input.url = other; return original(input, init); }
+            if (how === "url-copy") {
+              const copy = input.clone();
+              copy.url = other;
+              return original(new Request(copy), init);
+            }
+            return original(input, init);
+          };
+          try {
+            const port = container.getTcpPort(Number(url.searchParams.get("port")));
+            const response = await port.fetch(
+              how === "redirect"
+                ? `http://virtual-host.test/redirect?to=${encodeURIComponent(other)}`
+                : "http://virtual-host.test/hello");
+            return await response.text();
+          } finally {
+            globalThis.fetch = original;
+          }
+        });
       // A destroy() the engine refuses.
       case "/destroy-refused":
         return run(async () => {

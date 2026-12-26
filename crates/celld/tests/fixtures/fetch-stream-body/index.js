@@ -44,6 +44,46 @@ export class Waiter extends DurableObject {
   }
 }
 
+// A producer that waits `ms` for its second piece, sent to `origin`, which
+// answers at once.
+const earlyReturn = async (q) => {
+  let sent = false;
+  const body = new ReadableStream({
+    async pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(bytes("first"));
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Number(q.get("ms"))));
+      controller.enqueue(bytes("-last"));
+      controller.close();
+    },
+  });
+  const answer = await fetch(q.get("origin"), { method: "POST", body });
+  if (q.has("slow")) {
+    await answer.text();
+    const wait = Number(q.get("slow"));
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        controller.enqueue(bytes("late"));
+        controller.close();
+      },
+    }));
+  }
+  if (q.has("streamed")) return answer;
+  await answer.text();
+  return new Response("returned");
+};
+
+// An object whose event returns while an upload of its own goes on.
+export class Uploader extends DurableObject {
+  fetch(request) {
+    return earlyReturn(new URL(request.url).searchParams);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -212,24 +252,17 @@ export default {
       return fetch(new Request(q.get("origin"), request));
 
     // The origin answers at once and the Worker returns while its producer
-    // still has `ms` to go.
-    if (url.pathname === "/early-return") {
-      let sent = false;
-      const body = new ReadableStream({
-        async pull(controller) {
-          if (!sent) {
-            sent = true;
-            controller.enqueue(bytes("first"));
-            return;
-          }
-          await new Promise((resolve) => setTimeout(resolve, Number(q.get("ms"))));
-          controller.enqueue(bytes("-last"));
-          controller.close();
-        },
-      });
-      await (await fetch(q.get("origin"), { method: "POST", body })).text();
-      return new Response("returned");
-    }
+    // still has `ms` to go. With `streamed` the Worker answers with the origin's
+    // answer, a stream, and with `slow` with a stream of its own that ends after
+    // `slow` milliseconds.
+    if (url.pathname === "/early-return") return earlyReturn(q);
+
+    // A body that arrives in pieces is passed on as it arrives.
+    if (url.pathname === "/duplex")
+      return fetch(q.get("origin"), { method: "POST", body: request.body });
+
+    if (url.pathname === "/object-upload")
+      return env.UPLOADER.get(env.UPLOADER.idFromName("one")).fetch(request);
 
     return new Response("not found", { status: 404 });
   },
