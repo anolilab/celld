@@ -2641,6 +2641,7 @@ class DurableObjectStorage {
     if (!transactionRoot) {
       this._transactionSerial = 0;
       this._heldTail = undefined;
+      this._outermostTransaction = null;
       this._activeTransaction = null;
       this._activeSyncTransaction = null;
       this._syncKvListGeneration = 0;
@@ -3028,7 +3029,6 @@ class DurableObjectStorage {
     let abandoned = null;
     const guarded = async () => {
       started = true;
-      let ownsTransaction = false;
       try {
         if (previous) await previous;
         // The block ended while this waited for the gate, or the object was
@@ -3045,16 +3045,19 @@ class DurableObjectStorage {
         // has opened nothing and leaves the open transaction alone.
         try {
           const savepoint = this._transactionStart();
-          ownsTransaction = true;
           // No other code of the object resumes until it ends.
           __transaction_hold(this._scope);
           control = this._newTransactionControl(savepoint);
+          root._outermostTransaction = control;
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
           return { error };
         }
       } finally {
-        if (ownsTransaction) root._activeTransaction = null;
+        // Not when another one has opened since: the event of this one can end
+        // before its callback does.
+        if (control !== null && root._outermostTransaction === control)
+          root._activeTransaction = root._outermostTransaction = null;
         release();
       }
     };
