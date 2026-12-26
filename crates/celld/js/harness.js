@@ -1078,8 +1078,16 @@ const __followRedirects = async (
     }
     // Workerd strips only Authorization when a redirect changes origin; the
     // other headers of the request travel to the Location unchanged.
-    if (new URL(url).origin !== new URL(nextUrl).origin)
+    if (new URL(url).origin !== new URL(nextUrl).origin) {
       headers.delete("authorization");
+      // CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS, the operator's stricter choice.
+      // A binding's target gets the hop, but it can pass the request on to the
+      // host its URL names, so this holds for a binding too.
+      if (__cell.stripRedirectCredentials) {
+        headers.delete("cookie");
+        headers.delete("proxy-authorization");
+      }
+    }
     const init = { method, headers, redirect: "manual" };
     if (body !== undefined) init.body = body;
     if (state.signal !== null) init.signal = state.signal;
