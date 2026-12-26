@@ -4967,6 +4967,19 @@ mod durable_object_binding_tests {
     }
 
     #[test]
+    fn a_class_named_like_the_cron_cells_is_refused() {
+        let config = base(
+            r#""durable_objects": { "bindings": [{ "name": "OBJ", "class_name": ".cron" }] },
+               "migrations": [{ "tag": "v1", "new_sqlite_classes": [".cron"] }]"#,
+        );
+        let error = read(&config)
+            .err()
+            .expect("the class of the cron cells is refused")
+            .to_string();
+        assert!(error.contains("`.cron` is a runtime class"), "{error}");
+    }
+
+    #[test]
     fn a_binding_whose_script_name_is_not_a_string_is_refused() {
         let error = read(&binding(r#", "script_name": 7"#))
             .err()

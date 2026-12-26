@@ -88,8 +88,13 @@ that still serves the old manifest arms a schedule that was removed again.
 
 A primary script that is renamed while its node is down leaves the cell of the old
 name armed. The node that starts again arms the cell of the new name and, once
-that has succeeded, disarms the cell of every other script in the bucket, so each
-occurrence runs once.
+that has succeeded, disarms the cell of every other script that still has an
+alarm, so each occurrence runs once. The sweep follows the manifest that the
+bucket names: it reads it before every cell, and a rollback that happens while
+it runs stops it and arms the schedule that came back. A disarm that fails is
+tried again 30 seconds later. A Durable Object class named `.cron` is refused at
+deploy, since its objects would be taken for schedules; a deployment made
+before that still starts, and its objects are left alone by the sweep.
 
 An occurrence that falls due while a deployment is being adopted is matched
 against the expressions of the new deployment, and is dropped when none of them
