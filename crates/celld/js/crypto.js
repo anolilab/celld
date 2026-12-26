@@ -175,6 +175,17 @@
     return value;
   }
 
+  // A key is never written out: a copy would be a second handle to the same
+  // material, and storage would keep an empty object in its place. The mark is
+  // on the key itself, not on its prototype, so a key whose prototype was taken
+  // away is still refused and an object that only has a key's prototype is
+  // plain data. `structuredClone` refuses a key in the same words.
+  const _KEY_NOT_CLONED =
+    'Could not serialize object of type "CryptoKey". This type does not support serialization.';
+  const _refuseKeyClone = function () {
+    throw new DOMException(_KEY_NOT_CLONED, "DataCloneError");
+  };
+
   class CryptoKey {
     constructor(token, type, algorithm, extractable, usages, material) {
       // Only `_makeKey` holds the token, so a guest cannot construct a key.
@@ -189,6 +200,8 @@
         material,
       };
       _APPLY(_KEY_SLOTS_SET, _KEY_SLOTS, [this, slots]);
+      __host_type(this, _KEY_NOT_CLONED, true);
+      __clone_host(this, _refuseKeyClone);
       Object.defineProperties(this, {
         type: { value: slots.type, enumerable: true },
         algorithm: { value: _frozenCopy(slots.algorithm), enumerable: true },
