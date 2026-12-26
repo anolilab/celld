@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! Web Crypto and node:crypto: the key formats and the primitives.
 //!
@@ -1990,13 +1991,22 @@ pub(super) fn op_webcrypto_hmac_verify(
     rv.set(v8::Boolean::new(scope, valid).into());
 }
 
-/// AES-GCM for the Web Crypto ops. The key, IV, and tag sizes are instantiated
-/// explicitly because the crate fixes all three in the type.
+/// AES-GCM for the Web Crypto ops.
 ///
-/// Web Crypto permits any IV length; 96 bits is the recommendation, not the
-/// rule, so 128-bit IVs are accepted too. For anything but 96 bits the crate
-/// derives J0 by GHASHing the IV, per NIST SP 800-38D. An empty IV is
-/// rejected in the JS layer, by name, before reaching here.
+/// Web Crypto permits any non-empty IV length; 96 bits is the recommendation,
+/// not the rule. A 96-bit IV goes through the audited `aes-gcm` AEAD: the
+/// crate's types fix the tag length, so the full 16-byte tag is truncated to
+/// the caller's prefix. For a 4- or 8-byte tag the crate cannot verify a
+/// truncated tag directly, so the plaintext is recovered with the counter and
+/// re-encrypted through the crate, whose GHASH then authenticates it.
+///
+/// Any other IV length cannot be expressed in the crate's type, so it is
+/// implemented here over the same `aes` and `ghash` crates, following NIST
+/// SP 800-38D section 7.2 for J0 and the counter. Workerd accepts every length.
+///
+/// An empty IV and an unsupported tag length are rejected in the JS layer, by
+/// name, before reaching here; the guards below keep the op safe to call
+/// directly. A key is 128, 192 or 256 bits.
 fn webcrypto_aes_gcm(
     key: &[u8],
     iv: &[u8],
@@ -2005,51 +2015,216 @@ fn webcrypto_aes_gcm(
     tag_size: usize,
     encrypting: bool,
 ) -> Option<Vec<u8>> {
+    if iv.is_empty() || !matches!(tag_size, 4 | 8 | 12 | 13 | 14 | 15 | 16) {
+        return None;
+    }
+    match key.len() {
+        16 => webcrypto_aes_gcm_with::<aes::Aes128>(
+            key,
+            iv,
+            additional_data,
+            data,
+            tag_size,
+            encrypting,
+        ),
+        24 => webcrypto_aes_gcm_with::<aes::Aes192>(
+            key,
+            iv,
+            additional_data,
+            data,
+            tag_size,
+            encrypting,
+        ),
+        32 => webcrypto_aes_gcm_with::<aes::Aes256>(
+            key,
+            iv,
+            additional_data,
+            data,
+            tag_size,
+            encrypting,
+        ),
+        _ => None,
+    }
+}
+
+/// One key size of [`webcrypto_aes_gcm`]: the block cipher is the only part
+/// the AES key length changes.
+fn webcrypto_aes_gcm_with<C>(
+    key: &[u8],
+    iv: &[u8],
+    additional_data: &[u8],
+    data: &[u8],
+    tag_size: usize,
+    encrypting: bool,
+) -> Option<Vec<u8>>
+where
+    C: aes::cipher::BlockCipherEncrypt
+        + aes::cipher::KeyInit
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
+{
+    if iv.len() == 12 {
+        return webcrypto_aes_gcm_96::<C>(key, iv, additional_data, data, tag_size, encrypting);
+    }
+
+    use aes::cipher::KeyInit;
+    use ghash::universal_hash::UniversalHash;
+    use subtle::ConstantTimeEq;
+
+    let cipher = <C as KeyInit>::new_from_slice(key).ok()?;
+
+    // H = E_K(0^128) keys GHASH; J0 is the initial counter block.
+    let mut h = ghash::Key::default();
+    cipher.encrypt_block(&mut h);
+    let ghash = ghash::GHash::new(&h);
+    let mut j0 = ghash::Block::default();
+    {
+        let mut hash = ghash.clone();
+        hash.update_padded(iv);
+        let mut length = ghash::Block::default();
+        length[8..].copy_from_slice(&((iv.len() as u64) * 8).to_be_bytes());
+        hash.update(&[length]);
+        j0.copy_from_slice(&hash.finalize());
+    }
+
+    // The tag mask is the keystream block at J0 itself.
+    let mut mask = j0;
+    cipher.encrypt_block(&mut mask);
+
+    let tag_for = |body: &[u8]| -> ghash::Tag {
+        let mut hash = ghash.clone();
+        hash.update_padded(additional_data);
+        hash.update_padded(body);
+        let mut lengths = ghash::Block::default();
+        lengths[..8].copy_from_slice(&((additional_data.len() as u64) * 8).to_be_bytes());
+        lengths[8..].copy_from_slice(&((body.len() as u64) * 8).to_be_bytes());
+        hash.update(&[lengths]);
+        let mut tag = hash.finalize();
+        for (byte, mask) in tag.iter_mut().zip(mask.iter()) {
+            *byte ^= *mask;
+        }
+        tag
+    };
+
+    if encrypting {
+        let mut out = data.to_vec();
+        ctr32_apply(&cipher, &j0, &mut out)?;
+        let tag = tag_for(&out);
+        out.extend_from_slice(&tag[..tag_size]);
+        Some(out)
+    } else {
+        let split = data.len().checked_sub(tag_size)?;
+        let (body, provided) = data.split_at(split);
+        let expected = tag_for(body);
+        // The tag comparison is constant time: no early exit on a mismatch.
+        if expected[..tag_size].ct_eq(provided).unwrap_u8() == 0 {
+            return None;
+        }
+        let mut out = body.to_vec();
+        ctr32_apply(&cipher, &j0, &mut out)?;
+        Some(out)
+    }
+}
+
+/// The 96-bit-IV arm, through the audited AEAD. The crate's tag types start at
+/// 12 bytes; a shorter tag keeps the crate for the GHASH and compares the
+/// truncated prefix in constant time.
+fn webcrypto_aes_gcm_96<C>(
+    key: &[u8],
+    iv: &[u8],
+    additional_data: &[u8],
+    data: &[u8],
+    tag_size: usize,
+    encrypting: bool,
+) -> Option<Vec<u8>>
+where
+    C: aes::cipher::BlockCipherEncrypt
+        + aes::cipher::KeyInit
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
+{
     use aes_gcm::aead::consts::{U12, U13, U14, U15, U16};
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
-    macro_rules! run {
-        ($aes:ty, $nonce_size:ty, $tag_size:ty) => {{
-            type Gcm = aes_gcm::AesGcm<$aes, $nonce_size, $tag_size>;
-            let cipher = <Gcm as KeyInit>::new_from_slice(key).ok()?;
-            let nonce = &aes_gcm::Nonce::<$nonce_size>::try_from(iv).ok()?;
-            let payload = Payload {
-                msg: data,
-                aad: additional_data,
-            };
-            if encrypting {
-                cipher.encrypt(nonce, payload)
-            } else {
-                cipher.decrypt(nonce, payload)
-            }
-            .ok()?
-        }};
+    use aes_gcm::aead::{AeadInOut, KeyInit};
+    use subtle::ConstantTimeEq;
+
+    let nonce = aes_gcm::Nonce::<U12>::try_from(iv).ok()?;
+    if encrypting {
+        let cipher = aes_gcm::AesGcm::<C, U12, U16>::new_from_slice(key).ok()?;
+        let mut out = data.to_vec();
+        let tag = cipher
+            .encrypt_inout_detached(&nonce, additional_data, out.as_mut_slice().into())
+            .ok()?;
+        out.extend_from_slice(&tag[..tag_size]);
+        return Some(out);
     }
-    macro_rules! by_tag {
-        ($aes:ty, $nonce_size:ty) => {
-            match tag_size {
-                12 => run!($aes, $nonce_size, U12),
-                13 => run!($aes, $nonce_size, U13),
-                14 => run!($aes, $nonce_size, U14),
-                15 => run!($aes, $nonce_size, U15),
-                16 => run!($aes, $nonce_size, U16),
-                _ => return None,
-            }
+
+    let split = data.len().checked_sub(tag_size)?;
+    let (body, provided) = data.split_at(split);
+    if tag_size >= 12 {
+        macro_rules! open {
+            ($tag_size:ty) => {{
+                let cipher = aes_gcm::AesGcm::<C, U12, $tag_size>::new_from_slice(key).ok()?;
+                let tag = aes_gcm::Tag::<$tag_size>::try_from(provided).ok()?;
+                let mut out = body.to_vec();
+                cipher
+                    .decrypt_inout_detached(
+                        &nonce,
+                        additional_data,
+                        out.as_mut_slice().into(),
+                        &tag,
+                    )
+                    .ok()?;
+                Some(out)
+            }};
+        }
+        return match tag_size {
+            12 => open!(U12),
+            13 => open!(U13),
+            14 => open!(U14),
+            15 => open!(U15),
+            _ => open!(U16),
         };
     }
-    macro_rules! by_iv {
-        ($aes:ty) => {
-            match iv.len() {
-                12 => by_tag!($aes, U12),
-                16 => by_tag!($aes, U16),
-                _ => return None,
-            }
-        };
+
+    // A 4- or 8-byte tag: recover the plaintext with the counter, then let the
+    // crate authenticate the ciphertext by re-encrypting it, and compare the
+    // tag's truncated prefix in constant time.
+    let cipher = <C as KeyInit>::new_from_slice(key).ok()?;
+    let mut j0 = ghash::Block::default();
+    j0[..12].copy_from_slice(iv);
+    j0[15] = 1;
+    let mut plaintext = body.to_vec();
+    ctr32_apply(&cipher, &j0, &mut plaintext)?;
+    let gcm = aes_gcm::AesGcm::<C, U12, U16>::new_from_slice(key).ok()?;
+    let mut check = plaintext.clone();
+    let tag = gcm
+        .encrypt_inout_detached(&nonce, additional_data, check.as_mut_slice().into())
+        .ok()?;
+    if tag[..tag_size].ct_eq(provided).unwrap_u8() == 0 {
+        return None;
     }
-    Some(match key.len() {
-        16 => by_iv!(aes::Aes128),
-        32 => by_iv!(aes::Aes256),
-        _ => return None,
-    })
+    Some(plaintext)
+}
+
+/// XORs `buffer` with the GCM counter-mode keystream, which starts one block
+/// past J0. The counter is the low 32 bits, big-endian; a wrap is refused
+/// rather than silently reusing a keystream (SP 800-38D caps a message far
+/// below that anyway).
+fn ctr32_apply<C>(cipher: &C, j0: &ghash::Block, buffer: &mut [u8]) -> Option<()>
+where
+    C: aes::cipher::BlockCipherEncrypt
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
+{
+    let mut counter = *j0;
+    let mut block = ghash::Block::default();
+    for chunk in buffer.chunks_mut(16) {
+        let low = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
+        counter[12..].copy_from_slice(&low.checked_add(1)?.to_be_bytes());
+        block.copy_from_slice(&counter);
+        cipher.encrypt_block(&mut block);
+        for (byte, mask) in chunk.iter_mut().zip(block.iter()) {
+            *byte ^= *mask;
+        }
+    }
+    Some(())
 }
 
 /// The AES modes the ops accept. The set is closed here, so a mode name is
@@ -2086,8 +2261,9 @@ impl AesMode {
     }
 }
 
-/// AES-CBC with PKCS#7 padding, and AES-CTR. Both take 128- or 256-bit keys,
-/// and CTR is its own inverse, so `encrypting` only matters for CBC.
+/// AES-CBC with PKCS#7 padding, and AES-CTR. Both take 128-, 192- or 256-bit
+/// keys, and CTR is its own inverse, so `encrypting` only matters for CBC.
+/// `counter_bits` is the `length` of the CTR parameters.
 ///
 /// The counter block belongs to the caller, and incrementing it in place is
 /// an easy and invisible mistake. This function cannot make it: `iv` is a
@@ -2103,30 +2279,20 @@ fn webcrypto_aes_block_mode(
     iv: &[u8],
     data: &[u8],
     encrypting: bool,
+    counter_bits: usize,
 ) -> Result<Vec<u8>> {
     if let AesBlockMode::Ctr = mode {
-        use ctr::cipher::{KeyIvInit, StreamCipher};
         if iv.len() != 16 {
             return Err(anyhow!("AES-CTR requires a 16-byte counter block"));
         }
-        let mut out = data.to_vec();
-        macro_rules! run {
-            ($aes:ty) => {{
-                let mut cipher = ctr::Ctr128BE::<$aes>::new_from_slices(key, iv)
-                    .map_err(|_| anyhow!("invalid AES-CTR key or counter"))?;
-                cipher.apply_keystream(&mut out);
-            }};
-        }
-        match key.len() {
-            16 => run!(aes::Aes128),
-            32 => run!(aes::Aes256),
-            other => {
-                return Err(anyhow!(
-                    "AES-CTR requires a 128- or 256-bit key, got {other} bytes"
-                ))
-            }
-        }
-        return Ok(out);
+        return match key.len() {
+            16 => Ok(aes_ctr::<aes::Aes128>(key, iv, counter_bits, data)),
+            24 => Ok(aes_ctr::<aes::Aes192>(key, iv, counter_bits, data)),
+            32 => Ok(aes_ctr::<aes::Aes256>(key, iv, counter_bits, data)),
+            other => Err(anyhow!(
+                "AES-CTR requires a 128-, 192- or 256-bit key, got {other} bytes"
+            )),
+        };
     }
     use cbc::cipher::block_padding::Pkcs7;
     use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
@@ -2149,11 +2315,43 @@ fn webcrypto_aes_block_mode(
     }
     match key.len() {
         16 => Ok(run!(aes::Aes128)),
+        24 => Ok(run!(aes::Aes192)),
         32 => Ok(run!(aes::Aes256)),
         other => Err(anyhow!(
-            "AES-CBC requires a 128- or 256-bit key, got {other} bytes"
+            "AES-CBC requires a 128-, 192- or 256-bit key, got {other} bytes"
         )),
     }
+}
+
+/// AES-CTR where only the low `counter_bits` bits of the counter block count:
+/// the block after the one that holds all ones in those bits starts again at
+/// zero there, and the bits above are never touched. The caller has checked
+/// that the message does not need more blocks than the counter can give.
+fn aes_ctr<C>(key: &[u8], counter: &[u8], counter_bits: usize, data: &[u8]) -> Vec<u8>
+where
+    C: aes::cipher::BlockCipherEncrypt
+        + aes::cipher::KeyInit
+        + aes::cipher::BlockSizeUser<BlockSize = aes::cipher::consts::U16>,
+{
+    use aes::cipher::KeyInit;
+    let cipher = <C as KeyInit>::new_from_slice(key).expect("a key of a length the caller checked");
+    let mut block = u128::from_be_bytes(counter.try_into().expect("a 16-byte counter block"));
+    let mask = if counter_bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << counter_bits) - 1
+    };
+    let mut out = data.to_vec();
+    let mut stream = aes::Block::default();
+    for chunk in out.chunks_mut(16) {
+        stream.copy_from_slice(&block.to_be_bytes());
+        cipher.encrypt_block(&mut stream);
+        for (byte, key_byte) in chunk.iter_mut().zip(stream.iter()) {
+            *byte ^= key_byte;
+        }
+        block = (block & !mask) | (block.wrapping_add(1) & mask);
+    }
+    out
 }
 
 /// AES Key Wrap, RFC 3394: takes a multiple of 8 bytes, at least 16, and
@@ -2244,7 +2442,8 @@ fn aes_kw(key: &[u8], data: &[u8], wrapping: bool) -> Result<Option<Vec<u8>>> {
 
 /// `$$aesEncrypt(mode, key, iv, data, additionalData, tagBytes)` and its
 /// decrypt counterpart return a Uint8Array. The last two arguments apply only
-/// to AES-GCM, so one typed-array op pair still serves every AES mode. AES-KW
+/// to AES-GCM (the last one is the number of bits of the AES-CTR counter, for
+/// that mode), so one typed-array op pair still serves every AES mode. AES-KW
 /// is wrap on the encrypt op and unwrap on the decrypt op.
 fn op_webcrypto_aes(
     scope: &mut v8::PinScope,
@@ -2298,7 +2497,7 @@ fn op_webcrypto_aes(
             }
         }
         AesMode::Block(block) => {
-            match webcrypto_aes_block_mode(block, &key, &iv, &data, encrypting) {
+            match webcrypto_aes_block_mode(block, &key, &iv, &data, encrypting, tag_size) {
                 Ok(out) => webcrypto_return_bytes(scope, rv, &out),
                 Err(error) => throw(scope, error),
             }

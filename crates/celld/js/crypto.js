@@ -32,9 +32,9 @@
     "P-521": "P-521", "secp521r1": "P-521",
   };
   const _canonicalEcCurve = (curve) => _EC_CURVES[_curveName(curve)];
-  // AES key sizes in bytes. Key Wrap also takes 192-bit keys.
+  // AES key sizes in bytes.
   const _AES_KEY_BYTES = {
-    "AES-GCM": [16, 32], "AES-CBC": [16, 32], "AES-CTR": [16, 32],
+    "AES-GCM": [16, 24, 32], "AES-CBC": [16, 24, 32], "AES-CTR": [16, 24, 32],
     "AES-KW": [16, 24, 32],
   };
   const _aesKeySizes = (name) =>
@@ -121,7 +121,7 @@
   // must be one the algorithm defines for that type, and a secret or private
   // key must keep at least one. They are kept in the algorithm's own order,
   // whatever order they were asked in. `verb` is "import" or "generate".
-  function _checkedUsages(name, type, usages, verb) {
+  function _checkedUsages(name, type, usages, verb, deferEmpty = false) {
     const reported = _ASYM_NAMES[name] ?? name;
     const allowed = (_KEY_USAGES[name] ?? {})[type] ?? [];
     for (const usage of usages) {
@@ -133,12 +133,17 @@
       }
     }
     const kept = allowed.filter((usage) => usages.includes(usage));
+    if (!deferEmpty) _requireUsage(type, kept);
+    return kept;
+  }
+
+  // A secret or private key keeps at least one usage.
+  function _requireUsage(type, kept) {
     if (type !== "public" && kept.length === 0) {
       throw new DOMException(
         "Secret/private CryptoKeys must have at least one usage.",
         "SyntaxError");
     }
-    return kept;
   }
 
   // The algorithms whose keys a JSON Web Key marks with `use: "enc"`. The
@@ -449,7 +454,7 @@
   // The AES modes the host ops accept. `encrypt` and `decrypt` both test
   // against this one set, so neither can grow a mode the other refuses.
   const _AES_MODES = new Set(["AES-GCM", "AES-CBC", "AES-CTR"]);
-  const _AES_GCM_TAG_LENGTHS = new Set([96, 104, 112, 120, 128]);
+  const _AES_GCM_TAG_LENGTHS = new Set([32, 64, 96, 104, 112, 120, 128]);
   const _RSA_OAEP_HASHES = new Set([
     "SHA-1", "SHA-256", "SHA-384", "SHA-512",
   ]);
@@ -583,32 +588,109 @@
     return length;
   }
 
+  // Whether `value` is an ArrayBuffer or a view of one.
+  function _isBufferSource(value) {
+    if (_isView(value)) return true;
+    try {
+      _apply(_bufferLength, value, []);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // The `iv` or `counter` member of the parameters of an AES mode, as bytes.
+  // The messages are workerd's, which words the missing member of the
+  // counter mode differently.
+  function _aesBlock(algorithm, member) {
+    const value = algorithm[member];
+    if (value === undefined) {
+      throw new TypeError(member === "counter"
+        ? `Missing "counter" member in "algorithm".`
+        : `Missing field "${member}" in "algorithm".`);
+    }
+    if (!_isBufferSource(value)) {
+      throw new TypeError(
+        `Incorrect type for the '${member}' field on 'EncryptAlgorithm': ` +
+          "the provided value is not of type 'BufferSource'.");
+    }
+    return _toBuf(value);
+  }
+
+  const _DECRYPT_FAILED =
+    "Decryption failed. This could be due to a ciphertext authentication " +
+    "failure, bad padding, incorrect CryptoKey, or another algorithm-specific reason.";
+
   function _aes(name, algorithm, key, data, encrypting, usage) {
     const slots = _checkKeyUse(name, key, usage, _requestedName(algorithm));
-    if (name === "AES-GCM" && _toBuf(algorithm.iv).byteLength === 0) {
-      throw new DOMException("AES-GCM IV must not be empty.", "OperationError");
+    const input = _toBuf(data);
+    let block;
+    // For AES-GCM the number of bytes of the tag, for AES-CTR the number of
+    // bits of the counter.
+    let extra = 16;
+    let additional = new _Bytes(0);
+    if (name === "AES-CTR") {
+      block = _aesBlock(algorithm, "counter");
+      if (_lengthOf(block) !== 16) {
+        throw _operationError(
+          `Counter must have length of 16 bytes (provided ${_lengthOf(block)}).`);
+      }
+      if (algorithm.length === undefined) {
+        throw new TypeError(`Missing "length" member in "algorithm".`);
+      }
+      extra = Math.trunc(Number(algorithm.length));
+      if (!(extra >= 1 && extra <= 128)) {
+        throw _operationError(`Invalid counter of ${extra} bits length provided.`);
+      }
+      // A counter of `extra` bits repeats after 2 ** extra blocks.
+      if (extra < 128 && BigInt(Math.ceil(_lengthOf(input) / 16)) > (1n << BigInt(extra))) {
+        throw _operationError("Counter block values will repeat.");
+      }
+    } else {
+      block = _aesBlock(algorithm, "iv");
+      if (name === "AES-CBC" && _lengthOf(block) !== 16) {
+        throw _operationError(
+          `AES-CBC IV must be 16 bytes long (provided ${_lengthOf(block)} bytes).`);
+      }
     }
-    const tagLength = name === "AES-GCM"
-      ? Number(algorithm.tagLength ?? 128)
-      : 128;
-    if (name === "AES-GCM" && !_AES_GCM_TAG_LENGTHS.has(tagLength)) {
-      throw _operationError("unsupported AES-GCM tagLength: " + tagLength);
+    if (name === "AES-GCM") {
+      if (_lengthOf(block) === 0) {
+        throw _operationError("AES-GCM IV must not be empty.");
+      }
+      const tagLength = algorithm.tagLength === undefined
+        ? 128
+        : Math.trunc(Number(algorithm.tagLength));
+      if (!_AES_GCM_TAG_LENGTHS.has(tagLength)) {
+        throw _operationError(`Invalid AES-GCM tag length ${tagLength}.`);
+      }
+      if (!encrypting && _lengthOf(input) * 8 < tagLength) {
+        throw _operationError(
+          `Ciphertext length of ${_lengthOf(input) * 8} bits must be greater ` +
+            `than or equal to the size of the AES-GCM tag length of ${tagLength} bits.`);
+      }
+      extra = tagLength / 8;
+      if (algorithm.additionalData !== undefined) {
+        additional = _toBuf(algorithm.additionalData);
+      }
     }
     const run = encrypting ? _aesEncrypt : _aesDecrypt;
-    const out = run(
-      name,
-      slots.material.bytes,
-      _toBuf(name === "AES-CTR" ? algorithm.counter : algorithm.iv),
-      _toBuf(data),
-      name === "AES-GCM"
-        ? _toBuf(algorithm.additionalData ?? new Uint8Array())
-        : new Uint8Array(),
-      tagLength / 8,
-    );
+    let out;
+    try {
+      out = run(name, slots.material.bytes, block, input, additional, extra);
+    } catch (error) {
+      if (encrypting) throw error;
+      out = undefined;
+    }
     if (!out) {
-      throw _operationError(
-        name + (encrypting ? " encrypt failed" : " decrypt failed"),
-      );
+      if (!encrypting) {
+        // The length of what a block-mode decryption would have produced.
+        const sized = name === "AES-GCM" ? _lengthOf(input) - extra : _lengthOf(input);
+        const expected = name === "AES-CBC" ? Math.max(sized - 16, 0) : sized;
+        throw _operationError(
+          `${_DECRYPT_FAILED} Input length was ${sized}, output length ` +
+            `expected to be ${expected} for ${name}`);
+      }
+      throw _operationError(name + " encrypt failed");
     }
     return _bufferOf(_copyBytes(out));
   }
@@ -630,9 +712,236 @@
     return _bufferOf(_copyBytes(out));
   }
 
+  // A JSON Web Key is an object. The messages are workerd's.
+  function _checkJwkData(data) {
+    if (data === undefined || data === null) {
+      throw new TypeError(
+        "Cannot initialize N7workerd3api12SubtleCrypto10JsonWebKeyE with " +
+          "required members from an undefined or null value.");
+    }
+    if (typeof data !== "object" && typeof data !== "function") {
+      throw new TypeError(
+        "Failed to execute 'importKey' on 'SubtleCrypto': parameter 2 is not " +
+          "of type 'BufferSource or JsonWebKey'.");
+    }
+  }
+
+  // The `alg` of a JSON Web Key that holds an HMAC key, by hash.
+  const _HMAC_JWK_ALG = {
+    "SHA-1": "HS1", "SHA-256": "HS256", "SHA-384": "HS384", "SHA-512": "HS512",
+  };
+  const _AES_JWK_ALG = {
+    "AES-GCM": "GCM", "AES-CBC": "CBC", "AES-CTR": "CTR", "AES-KW": "KW",
+  };
+
+  // base64url, which also takes the standard alphabet and trailing padding, as
+  // workerd does. The table and the loop touch no function a script can replace.
+  const _BASE64 = (() => {
+    const table = new Int8Array(128).fill(-1);
+    const alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for (let i = 0; i < 64; i++) table[alphabet.charCodeAt(i)] = i;
+    table["+".charCodeAt(0)] = 62;
+    table["/".charCodeAt(0)] = 63;
+    return table;
+  })();
+  const _charCodeAt = String.prototype.charCodeAt;
+  function _decodeJwkKey(text) {
+    let end = text.length;
+    for (let i = 0; i < 2 && end > 0 && _apply(_charCodeAt, text, [end - 1]) === 61; i++) end--;
+    if (end % 4 === 1) return undefined;
+    const out = new _Bytes(Math.floor((end * 6) / 8));
+    let buffer = 0;
+    let bits = 0;
+    let at = 0;
+    for (let i = 0; i < end; i++) {
+      const code = _apply(_charCodeAt, text, [i]);
+      const value = code < 128 ? _BASE64[code] : -1;
+      if (value < 0) return undefined;
+      buffer = (buffer << 6) | value;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out[at++] = (buffer >> bits) & 255;
+        buffer &= (1 << bits) - 1;
+      }
+    }
+    return out;
+  }
+  function _encodeJwkKey(bytes) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let out = "";
+    let buffer = 0;
+    let bits = 0;
+    const length = _lengthOf(bytes);
+    for (let i = 0; i < length; i++) {
+      buffer = (buffer << 8) | bytes[i];
+      bits += 8;
+      while (bits >= 6) {
+        bits -= 6;
+        out += alphabet[(buffer >> bits) & 63];
+      }
+      buffer &= (1 << bits) - 1;
+    }
+    if (bits > 0) out += alphabet[(buffer << (6 - bits)) & 63];
+    return out;
+  }
+
+  // What an HMAC key says of its hash and its length. `length` is a number of
+  // bits that is no more than the bits of the key, and less than them by at
+  // most seven.
+  function _hmacKeyAlgorithm(algorithm, bytes) {
+    const raw = _lengthOf(bytes) * 8;
+    const length = algorithm.length === undefined ? raw : Math.trunc(Number(algorithm.length));
+    if (!(length > 0 && length <= raw && raw - length < 8)) {
+      throw new DOMException(
+        `Imported HMAC key length (${length}) must be a non-zero value up to 7 ` +
+          "bits less than, and no greater than, the bit length of the raw key " +
+          `data (${raw}).`,
+        "DataError");
+    }
+    return { name: "HMAC", hash: { name: _hashName(algorithm.hash) }, length };
+  }
+  function _requireHash(algorithm) {
+    if (algorithm.hash === undefined) {
+      throw new TypeError('Missing field "hash" in "algorithm".');
+    }
+  }
+  function _aesKeyLength(bytes) {
+    const bits = _lengthOf(bytes) * 8;
+    if (bits !== 128 && bits !== 192 && bits !== 256) {
+      throw new DOMException(
+        `Imported AES key length must be 128, 192, or 256 bits but provided ${bits}.`,
+        "DataError");
+    }
+    return bits;
+  }
+
+  function _importRawSecret(name, algorithm, keyData, extractable, requested) {
+    const raw = _copyBytes(_toBuf(keyData));
+    const keyUsages = _checkedUsages(name, "secret", requested, "import");
+    if (name === "HMAC") {
+      _requireHash(algorithm);
+      return _makeKey("secret", _hmacKeyAlgorithm(algorithm, raw), extractable,
+        keyUsages, { bytes: raw });
+    }
+    return _makeKey("secret", { name, length: _aesKeyLength(raw) }, extractable,
+      keyUsages, { bytes: raw });
+  }
+
+  // A JSON Web Key of type `oct`. The checks run in workerd's order, and each
+  // has its message: `ext`, the usages asked for, `kty`, `k`, the length of the
+  // key, `alg`, then the fields that name its use. An HMAC key looks at none of
+  // `use` and `key_ops`.
+  function _importJwkSecret(name, algorithm, jwk, extractable, requested) {
+    const refuse = (message) => { throw new DOMException(message, "DataError"); };
+    const { kty, k, alg, use, ext } = jwk;
+    const keyOps = jwk.key_ops;
+    if (keyOps !== undefined && !Array.isArray(keyOps)) {
+      throw new TypeError(
+        "Incorrect type for the 'key_ops' field on 'JsonWebKey': the provided " +
+          "value is not of type 'Array'.");
+    }
+    if (ext !== undefined && !ext && extractable) {
+      refuse(`JWK ext field for "${_requestedName(algorithm)}" is set to false ` +
+        "but extractable is true");
+    }
+    const hmac = name === "HMAC";
+    const keyUsages = _checkedUsages(name, "secret", requested, "import", true);
+    if (hmac) _requireHash(algorithm);
+    if (`${kty}` !== "oct") {
+      refuse(hmac
+        ? 'HMAC "jwk" key import requires a JSON Web Key with Key Type ' +
+          `parameter ("kty") equal to "oct" (encountered "${kty}").`
+        : 'Symmetric "jwk" key import requires a JSON Web Key with Key Type ' +
+          `parameter "kty" equal to "oct" (encountered "${kty}").`);
+    }
+    const bytes = k === undefined ? undefined : _decodeJwkKey(`${k}`);
+    if (bytes === undefined) {
+      refuse(hmac
+        ? 'HMAC "jwk" key import requires a base64Url encoding of the key'
+        : 'Symmetric "jwk" key import requires a base64Url encoding of the key.');
+    }
+    const checkAlg = (expected, message) => {
+      if (alg !== undefined && `${alg}` !== expected) refuse(message(expected));
+    };
+    let reported;
+    if (hmac) {
+      const hash = _hashName(algorithm.hash);
+      checkAlg(_HMAC_JWK_ALG[hash],
+        (expected) => 'HMAC "jwk" key import specifies "alg" that is ' +
+          `incompatible with the hash name (encountered "${alg}", expected "${expected}").`);
+      reported = _hmacKeyAlgorithm(algorithm, bytes);
+    } else {
+      const bits = _aesKeyLength(bytes);
+      checkAlg(`A${bits}${_AES_JWK_ALG[name]}`,
+        (expected) => 'Symmetric "jwk" key contains invalid "alg" value ' +
+          `"${alg}", expected "${expected}".`);
+      reported = { name, length: bits };
+    }
+    _requireUsage("secret", keyUsages);
+    if (!hmac) {
+      if (use !== undefined && `${use}` !== "enc") {
+        refuse(`Symmetric "jwk" key must have a "use" of "enc", not "${use}".`);
+      }
+      if (keyOps !== undefined) {
+        const listed = keyOps.map((op) => `${op}`);
+        // The list is looked through in sorted order, as workerd does, which
+        // decides which value a list that repeats several is reported by.
+        const sorted = [...listed].sort();
+        for (let i = 1; i < sorted.length; i++) {
+          if (sorted[i] === sorted[i - 1]) {
+            refuse('Symmetric "jwk" key contains duplicate value ' +
+              `"${sorted[i]}", in "key_op".`);
+          }
+        }
+        for (const usage of keyUsages) {
+          if (!listed.includes(usage)) {
+            refuse(`"jwk" key missing usage "${usage}", in "key_ops".`);
+          }
+        }
+      }
+    }
+    return _makeKey("secret", reported, extractable, keyUsages, { bytes });
+  }
+
+  // The `jwk` form of a secret key: workerd's fields in its order. The key's
+  // usages are its `key_ops`, whatever list it was imported with.
+  function _exportJwkSecret(slots) {
+    const algorithm = slots.algorithm;
+    const alg = algorithm.name === "HMAC"
+      ? _HMAC_JWK_ALG[algorithm.hash.name]
+      : `A${algorithm.length}${_AES_JWK_ALG[algorithm.name]}`;
+    return {
+      kty: "oct",
+      key_ops: [...slots.usages],
+      alg,
+      ext: slots.extractable,
+      k: _encodeJwkKey(slots.material.bytes),
+    };
+  }
+
   function _importKey(format, keyData, algorithm, extractable, usages) {
+    if (format === "jwk") _checkJwkData(keyData);
     const name = _algorithmName(algorithm);
     const requested = _requestedUsages(usages);
+    if (_KEY_USAGES[name] === undefined) {
+      if (format === "jwk" && keyData.ext !== undefined && !keyData.ext && extractable) {
+        throw new DOMException(
+          `JWK ext field for "${_requestedName(algorithm)}" is set to false ` +
+            "but extractable is true", "DataError");
+      }
+      throw _notSupported(
+        `Unrecognized key import algorithm "${_requestedName(algorithm)}" requested.`);
+    }
+    if ((name === "HKDF" || name === "PBKDF2") && format !== "raw") {
+      throw _notSupported(
+        `${name} key must be imported in "raw" format (requested "${format}")` +
+          (name === "PBKDF2" ? "." : ""));
+    }
+    if (_SECRET_KEY_ALGS.has(name) && format !== "raw" && format !== "jwk") {
+      throw _notSupported(`Unrecognized key import format "${format}".`);
+    }
     if (format === "raw" && (name === "HKDF" || name === "PBKDF2")) {
       // The spec makes KDF secrets non-extractable, so the password
       // material cannot come back out through exportKey.
@@ -646,20 +955,10 @@
         { bytes: _copyBytes(_toBuf(keyData)) },
       );
     }
-    if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
-      const raw = _copyBytes(_toBuf(keyData));
-      const keyUsages = _checkedUsages(name, "secret", requested, "import");
-      // Only Key Wrap checks the size here; the other modes fail at use.
-      if (name === "AES-KW" && !_AES_KEY_BYTES[name].includes(_lengthOf(raw))) {
-        throw new DOMException(
-          `${name} keys must be ${_aesKeySizes(name)} bits`, "DataError");
-      }
-      const normalized = name === "HMAC"
-        ? { name, hash: { name: _hashName(algorithm?.hash) }, length: _lengthOf(raw) * 8 }
-        : { name, length: _lengthOf(raw) * 8 };
-      return _makeKey(
-        "secret", normalized, extractable, keyUsages, { bytes: raw },
-      );
+    if ((format === "raw" || format === "jwk") && _SECRET_KEY_ALGS.has(name)) {
+      return format === "raw"
+        ? _importRawSecret(name, algorithm, keyData, extractable, requested)
+        : _importJwkSecret(name, algorithm, keyData, extractable, requested);
     }
     // A Secure Curves public key has a `raw` form: the 32-byte point on
     // its own. An EC public key's is the uncompressed point
@@ -812,6 +1111,12 @@
         const raw = slots.material.bytes;
         return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
       }
+      if (format === "jwk" && slots?.type === "secret" &&
+          slots.material?.bytes !== undefined &&
+          slots.material.keyType === undefined &&
+          slots.algorithm.name !== "HKDF" && slots.algorithm.name !== "PBKDF2") {
+        return _exportJwkSecret(slots);
+      }
       if (format === "jwk" && slots?.material?.jwk) {
         if (!slots.extractable) {
           throw new DOMException(
@@ -917,11 +1222,15 @@
         if (name === "AES-KW") {
           byteLength = _kwLength(algorithm?.length) / 8;
         } else {
-          byteLength = Number(algorithm?.length || 256) / 8;
+          if (algorithm?.length === undefined) {
+            throw new TypeError('Missing field "length" in "algorithm".');
+          }
+          byteLength = Number(algorithm.length) / 8;
         }
         if (!_AES_KEY_BYTES[name].includes(byteLength)) {
-          throw new DOMException(
-            `${name} length must be ${_aesKeySizes(name)}`, "OperationError");
+          throw _operationError(
+            "Generated AES key length must be 128, 192, or 256 bits but " +
+              `requested ${Number(algorithm.length)}.`);
         }
         const raw = new _Bytes(byteLength);
         _randomValues(raw);
