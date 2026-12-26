@@ -1844,15 +1844,17 @@ impl Session {
     /// grant of the id is pending, or its claim is being settled.
     pub(crate) fn refuses_claim_read(&self, scope: &str) -> bool {
         self.own_counter_of_scope(scope).is_some_and(|counter| {
-            self.pending
+            // Settling first: a claim that fails moves its id from there to pending,
+            // so the other order can find it in neither.
+            self.settling
                 .lock()
-                .expect("pending poisoned")
-                .contains(&counter)
+                .expect("settling poisoned")
+                .contains_key(&counter)
                 || self
-                    .settling
+                    .pending
                     .lock()
-                    .expect("settling poisoned")
-                    .contains_key(&counter)
+                    .expect("pending poisoned")
+                    .contains(&counter)
         })
     }
 
@@ -3226,6 +3228,33 @@ mod tests {
         }
         grants.join().unwrap();
         settling.join().unwrap();
+    }
+
+    /// A claim that fails moves its id from settling to pending. A read that comes
+    /// in between finds the id in one of the two, whenever it looks.
+    #[test]
+    fn a_read_is_refused_while_a_failed_claim_turns_pending() {
+        let session = Session::with_tag(Mode::Read, [4; 8], &[]);
+        for counter in 0..1_000 {
+            let scope = scope_for(&session, counter);
+            let settling = session.settle_birth(&scope).unwrap();
+            let dropping = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    dropping.store(true, std::sync::atomic::Ordering::Release);
+                    drop(settling);
+                });
+                while !dropping.load(std::sync::atomic::Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..20 {
+                    assert!(
+                        session.refuses_claim_read(&scope),
+                        "id {counter} was found neither settling nor pending"
+                    );
+                }
+            });
+        }
     }
 
     /// A leave mark rides a round only to members of the format that adds it; a
