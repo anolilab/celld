@@ -10,6 +10,10 @@ const kept = [];
 
 // Resolves the request of one object that waits, from the event of another.
 let parked;
+// How many events wait for the gate that the block of another object hands out.
+let waiting = 0;
+// The gate of the concurrency block of one object, for another to wait on.
+let exposed;
 
 // Honest work: about three milliseconds a unit.
 function work(units) {
@@ -128,6 +132,28 @@ export class Cell extends DurableObject {
               },
             });
           }
+          overrun(mode);
+        });
+        return new Response("done");
+      // A block that hands its gate to another object, waits until that object
+      // waits for it, and then runs out of CPU time. The cleanup after the stop
+      // settles the gate, and the code of the other object runs in it.
+      case "gateblock":
+        await this.ctx.blockConcurrencyWhile(async () => {
+          exposed = this.ctx._gate;
+          while (waiting === 0) await scheduler.wait(5);
+          overrun("cpu");
+        });
+        return new Response("done");
+      // Waits for the gate of another object's block, and then overruns inside
+      // a transaction of its own object, in the cleanup of the other's stop.
+      case "aftergate":
+        while (exposed === undefined) await scheduler.wait(5);
+        waiting++;
+        await exposed;
+        storage.transactionSync(() => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-cleanup')");
+          if (mode === "abort") this.ctx.abort("the object aborts itself");
           overrun(mode);
         });
         return new Response("done");

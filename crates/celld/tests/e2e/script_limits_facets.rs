@@ -448,3 +448,66 @@ async fn honest_events_queued_behind_a_stopped_block_run_to_the_end() {
         assert_eq!((status, body.as_str()), (200, "busy done"));
     }
 }
+
+/// The cleanup after the stop of an event settles promises, and code of
+/// another object runs in them. Whatever that code does inside a transaction of
+/// its object, the cleanup does not leave open: the object answers its next
+/// event, and what it acknowledges then is what survives a restart.
+async fn assert_cleanup_leaves_no_open_transaction_of_another_object(mode: &str) {
+    let shared = std::sync::Arc::new(start().await);
+    for object in ["n", "a", "b"] {
+        let (status, _) = ask(&shared, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+    let stopped = {
+        let server = shared.clone();
+        tokio::spawn(async move { ask(&server, "/do/a/gateblock?cpu=1").await })
+    };
+    let other = {
+        let server = shared.clone();
+        let path = format!("/do/b/aftergate?cpu=1&mode={mode}");
+        tokio::spawn(async move { ask(&server, &path).await })
+    };
+    let (status, body) = stopped.await.unwrap();
+    assert!(status >= 500, "the stopped block answered {status}: {body}");
+    let (status, body) = other.await.unwrap();
+    assert!(
+        status >= 500,
+        "the object of the cut code answered {status}: {body}"
+    );
+    let mut server = std::sync::Arc::try_unwrap(shared)
+        .ok()
+        .expect("no request is running");
+
+    let acknowledged = super::harness::wait_until(
+        "a write the object acknowledges after the cleanup",
+        Duration::from_secs(30),
+        || async {
+            let (status, body) = ask(&server, "/do/b/insert?v=after&cpu=1").await;
+            (status == 200).then_some(body)
+        },
+    )
+    .await;
+    assert_eq!(acknowledged, "inserted");
+    assert_eq!(rows(&server, "b", "&cpu=1").await, ["base", "after"]);
+    assert_eq!(rows(&server, "n", "&cpu=1").await, ["base"]);
+
+    server.kill9();
+    server.restart().await;
+    assert_eq!(rows(&server, "b", "&cpu=1").await, ["base", "after"]);
+}
+
+#[tokio::test]
+async fn code_of_another_object_cut_off_in_a_transaction_by_the_cleanup_leaves_none_open() {
+    assert_cleanup_leaves_no_open_transaction_of_another_object("cpu").await;
+}
+
+#[tokio::test]
+async fn code_of_another_object_that_fills_the_heap_in_the_cleanup_resets_the_isolate() {
+    assert_cleanup_leaves_no_open_transaction_of_another_object("garbage").await;
+}
+
+#[tokio::test]
+async fn code_of_another_object_that_aborts_in_the_cleanup_leaves_none_open() {
+    assert_cleanup_leaves_no_open_transaction_of_another_object("abort").await;
+}

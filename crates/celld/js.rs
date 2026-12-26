@@ -2676,6 +2676,11 @@ impl std::error::Error for LimitStop {}
 /// as Workers words it.
 const OBJECT_RESET_ERROR: &str = "Durable Object's isolate exceeded its memory limit and was reset";
 
+/// What the events of an object are told when it restarts because the cleanup
+/// after another event's stop ran its code past the cleanup's budget.
+const CLEANUP_CUT_ERROR: &str =
+    "Durable Object restarted: the cleanup after the stop of an event ran its code for too long";
+
 impl HeapLimitState {
     /// Whether a condemned isolate can pay for another forced collection.
     ///
@@ -3324,15 +3329,14 @@ fn retire_input_gate_js_context_within_budget(
         call_input_gate_js_context(scope, "__retireInputGateContext", context_id)
     });
     if retired.is_none() {
-        if let Some((root, instance)) = context
-            .event_cell()
-            .and_then(|cell| storage::reset_cell(&cell))
-        {
-            if let Some(note) = note {
-                restart_notes().insert(root.clone(), note.to_string());
-            }
+        let cell = context.event_cell();
+        if let Some((root, instance)) = cell.as_deref().and_then(storage::reset_cell) {
+            restart_notes().insert(root.clone(), note.unwrap_or(CLEANUP_CUT_ERROR).to_string());
             crate::host_channels::report_runtime_broken(root, instance, true);
         }
+        // The promises the call settled can have run code of another object,
+        // and the watch can have cut that code off inside its transaction.
+        end_unowned_transactions(scope, cell.as_deref(), note.unwrap_or(CLEANUP_CUT_ERROR));
     }
 }
 
@@ -3497,6 +3501,16 @@ pub(super) fn within_cleanup_budget<T>(
     call: impl FnOnce(&mut v8::PinScope) -> Option<T>,
 ) -> Option<T> {
     let runtime_state = actor_runtime_state(scope);
+    // An isolate that was stopped for its heap runs no script again, and a
+    // cleanup whose code ends the same way as the one it cleans up after is not
+    // nested without end: the host's own path takes over.
+    let heap = scope.get_slot::<Arc<HeapLimitState>>().cloned();
+    if heap.as_ref().is_some_and(|heap| {
+        heap.stopped.load(Ordering::Relaxed) || heap.reset.load(Ordering::Relaxed)
+    }) {
+        return None;
+    }
+    let _depth = CleanupDepth::enter()?;
     let watch = CpuWatchdog::start(
         Some(STOP_CLEANUP_BUDGET),
         Some(STOP_CLEANUP_BUDGET.as_millis() as u32),
@@ -3507,19 +3521,75 @@ pub(super) fn within_cleanup_budget<T>(
     let tc = &mut tc.init();
     let answer = call(tc);
     drop(watch);
-    let fired = runtime_state
+    let record = runtime_state
         .termination
         .lock()
         .ok()
-        .and_then(|mut termination| termination.take())
-        .is_some();
-    if fired || tc.is_execution_terminating() {
+        .and_then(|mut termination| termination.take());
+    if record.is_some() || tc.is_execution_terminating() {
         tc.cancel_terminate_execution();
     }
-    if fired {
-        None
-    } else {
-        answer
+    // The call ran code of the objects, so it can have been ended by more than
+    // its own watch. A heap stop resets the isolate here, as it does wherever
+    // else it is found, and the `abort()` of another event ends that event, so
+    // neither is taken for the cleanup's own cut-off and lost.
+    if heap
+        .as_ref()
+        .is_some_and(|heap| heap.stopped.load(Ordering::Relaxed))
+    {
+        if let Some(heap) = &heap {
+            reset_isolate(&runtime_state, heap, current_context().event_cell());
+        }
+        return None;
+    }
+    if let Some(record) = record {
+        if let Some(cell) = record.actor_scope.clone() {
+            // No turn of that event is running to be told, so its object
+            // restarts, which ends every event it has with the abort's text.
+            if let Some((root, instance)) = storage::reset_cell(&cell) {
+                let reason = record
+                    .error
+                    .strip_prefix("__CELLD_ACTOR_ABORT__:")
+                    .unwrap_or(&record.error);
+                restart_notes().insert(root.clone(), reason.to_string());
+                crate::host_channels::report_runtime_broken(root, instance, true);
+            }
+            runtime_state
+                .termination
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(record);
+            let _ = take_execution_termination_in_context(tc, None);
+        }
+        return None;
+    }
+    answer
+}
+
+thread_local! {
+    /// How many cleanup calls are running inside one another on this thread.
+    static CLEANUP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The deepest the cleanup of one stop is nested in the cleanup of another.
+const MAX_CLEANUP_DEPTH: u32 = 3;
+
+struct CleanupDepth;
+
+impl CleanupDepth {
+    fn enter() -> Option<Self> {
+        CLEANUP_DEPTH.with(|depth| {
+            (depth.get() < MAX_CLEANUP_DEPTH).then(|| {
+                depth.set(depth.get() + 1);
+                Self
+            })
+        })
+    }
+}
+
+impl Drop for CleanupDepth {
+    fn drop(&mut self) {
+        CLEANUP_DEPTH.with(|depth| depth.set(depth.get() - 1));
     }
 }
 
@@ -3534,6 +3604,28 @@ fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> Op
             .call(scope, recv, &[cell.into()])
             .map(|answer| answer.is_true())
     })
+}
+
+/// End every transaction that nothing owns. A stop can fall between the start of
+/// a transaction and the harness's record of it, and the event can have run the
+/// code of another object, whose promise it resolved, or the cleanup after a
+/// stop can have been cut off inside that object's `transactionSync`. No script
+/// of the event runs now, so a transaction that no asynchronous callback waits
+/// in has lost its owner: that of the stopped object is rolled back, any other
+/// object is rolled back, latched and restarted with `note` for the events its
+/// restart ends.
+fn end_unowned_transactions(scope: &mut v8::PinScope, stopped: Option<&str>, note: &str) {
+    for open in storage::scopes_in_a_transaction() {
+        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
+            continue;
+        }
+        if stopped == Some(open.as_str()) {
+            storage::roll_back_open_transaction(&open);
+        } else if let Some((root, instance)) = storage::reset_cell(&open) {
+            restart_notes().insert(root.clone(), note.to_string());
+            crate::host_channels::report_runtime_broken(root, instance, true);
+        }
+    }
 }
 
 /// A script that was stopped for the CPU limit inside a Durable Object, or a
@@ -3576,20 +3668,7 @@ fn end_cell_after_cpu_stop(
             }
         }
     }
-    // The stop can fall between the start of a transaction and the harness's
-    // record of it, and the event can have been running the code of another
-    // object, whose promise it resolved. No script runs now, so a transaction
-    // that no asynchronous callback waits in has lost its owner.
-    for open in storage::scopes_in_a_transaction() {
-        if ask_harness_about(scope, "__transactionWaits", &open) == Some(true) {
-            continue;
-        }
-        if stopped.as_ref() == Some(&open) {
-            storage::roll_back_open_transaction(&open);
-        } else if let Some((root, instance)) = storage::reset_cell(&open) {
-            restart(root, instance);
-        }
-    }
+    end_unowned_transactions(scope, stopped.as_deref(), limit_error);
     context.force_retire_cross_entry_gates();
     let _ = abandon_context_input_gates(context);
     retire_input_gate_js_context_within_budget(scope, context, Some(limit_error));
