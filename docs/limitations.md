@@ -208,6 +208,15 @@ and its value.
   must provide confidentiality.
 - The fleet bucket controls the fleet. Give its credentials access to one fleet
   only. See [Security](security.md).
+- The host sets the framing headers of every request it sends, to an origin and
+  to a peer: a `Content-Length`, `Transfer-Encoding`, `Connection`,
+  `Keep-Alive`, `TE`, `Trailer` or `Upgrade` (other than a WebSocket handshake)
+  that a Worker sets on a request is not sent, nor is one it sets on its own
+  response. A Worker that sets `Host` on an outbound `fetch()` to reach a virtual
+  host loses it, as on workerd: the request names the host of its URL. A request
+  that a Worker makes with no body states a length of zero, unless it is a `GET`
+  or a `HEAD`. A client's request without a length that a Worker forwards goes
+  out chunked.
 
 ## Object storage credentials
 
@@ -228,6 +237,33 @@ and its value.
   `SharedArrayBuffer`s or `WebAssembly.Memory`: V8 allocates them from platform
   pages, outside the isolate allocator. `CELLD_MAX_RSS_MB` still sheds a node
   that grows through them.
+- A script that reaches its V8 heap limit (`CELLD_V8_HEAP_LIMIT_MB`) is ended
+  with "Worker exceeded memory limit", and its isolate is reset: it runs no
+  script again, and it is replaced (a Worker Loader's Worker is built again for
+  the next call). Every Durable Object that shared the isolate restarts on a
+  fresh one with what it had committed, not only the one that overran. What a
+  neighbour had open in a transaction rolls back whole, and the events that were
+  running in the isolate end with "Durable Object's isolate exceeded its memory
+  limit and was reset". The object that overran waits for the restart back-off
+  of five seconds if it overruns again within it; its neighbours do not wait.
+  An object is not placed apart from the ones it shares an isolate with because
+  it overran before.
+- A script that is ended for its CPU limit inside a Durable Object, or a facet,
+  has the object's open transaction rolled back and its instance discarded, and
+  so has any other transaction that no asynchronous callback is waiting in, such
+  as one of another object whose code the stopped event was running. The
+  isolate and the other objects in it go on, and so do the concurrency blocks
+  and transactions that neighbours hold. An object whose script is stopped while
+  it is being constructed has no instance to discard, so it restarts.
+- The caller of a script that was stopped is told which limit it was: "Worker
+  exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
+  objects of an isolate that was reset for its heap, "Durable Object's isolate
+  exceeded its memory limit and was reset". A Durable Object that overruns the
+  heap limit is not catchable by the script, as in Workers; a caller that
+  reaches it through a stub sees it as an `Error`.
+- The heap limit is raised by about one more limit while the script is ended. A
+  single heap allocation larger than that room is not covered: V8 refuses it
+  itself, and the node process stops.
 
 ## WebSockets
 

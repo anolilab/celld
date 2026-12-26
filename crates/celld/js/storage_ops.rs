@@ -8,6 +8,7 @@
 //! calls into `storage`, and converts the answer back — so the storage
 //! semantics live in that module and the serialization format lives here,
 //! because it is what JS can see.
+use super::v8_strings::{message_string, return_string, string_or_throw};
 use super::*;
 
 pub(super) fn op_storage_get(
@@ -371,7 +372,7 @@ pub(super) fn op_sql_ingest(
         }),
         Err(error) => serde_json::json!({ "error": error }),
     };
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 /// `__sql_cursor_start(cell, query, bindsJson, byteBinds)` — open a native SQL
 /// cursor and hand back its first row.
@@ -512,14 +513,16 @@ pub(super) fn op_sql_cursor_start(
             };
             let result = v8::Object::new(scope);
             let set = |scope: &mut v8::PinScope, name: &str, value: v8::Local<v8::Value>| {
-                let key = v8::String::new(scope, name).unwrap();
+                let key = message_string(scope, name);
                 result.set(scope, key.into(), value);
             };
             let cursor_id = v8::Number::new(scope, cursor as f64).into();
             set(scope, "cursorId", cursor_id);
             let names = v8::Array::new(scope, columns.len() as i32);
             for (index, name) in columns.iter().enumerate() {
-                let name = v8::String::new(scope, name).unwrap();
+                let Some(name) = string_or_throw(scope, name) else {
+                    return;
+                };
                 names.set_index(scope, index as u32, name.into());
             }
             set(scope, "columns", names.into());
@@ -580,9 +583,32 @@ pub(super) fn op_sql_cursor_next(
 /// `SqlCursor` built in JS from the in-band `{"error": ...}` field that both
 /// ops used to answer with, and a Worker already matches on it.
 fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
-    let message = v8::String::new(scope, &format!("SQL error: {error}")).unwrap();
+    let message = message_string(scope, &format!("SQL error: {error}"));
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
+}
+
+/// Why a result row could not be built.
+pub(super) enum RowRefusal {
+    /// The isolate's backing-store budget refused a BLOB.
+    Store(super::array_buffer_budget::HostStoreRefusal),
+    /// A TEXT value is longer than V8 holds in one string.
+    TextTooLong,
+}
+
+impl From<super::array_buffer_budget::HostStoreRefusal> for RowRefusal {
+    fn from(refusal: super::array_buffer_budget::HostStoreRefusal) -> Self {
+        Self::Store(refusal)
+    }
+}
+
+impl std::fmt::Display for RowRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(refusal) => refusal.fmt(formatter),
+            Self::TextTooLong => formatter.write_str("Invalid string length"),
+        }
+    }
 }
 
 /// One SQL result row as a `v8::Array` of column values.
@@ -594,7 +620,7 @@ fn throw_sql_error(scope: &mut v8::PinScope, error: impl std::fmt::Display) {
 fn sql_row_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     row: Vec<storage::SqlValue>,
-) -> Result<v8::Local<'s, v8::Array>, super::array_buffer_budget::HostStoreRefusal> {
+) -> Result<v8::Local<'s, v8::Array>, RowRefusal> {
     let array = v8::Array::new(scope, row.len() as i32);
     for (index, value) in row.into_iter().enumerate() {
         let value = sql_value_to_v8(scope, value)?;
@@ -609,7 +635,7 @@ fn sql_row_to_v8<'s>(
 fn sql_value_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: storage::SqlValue,
-) -> Result<v8::Local<'s, v8::Value>, super::array_buffer_budget::HostStoreRefusal> {
+) -> Result<v8::Local<'s, v8::Value>, RowRefusal> {
     Ok(match value {
         storage::SqlValue::Null => v8::null(scope).into(),
         // A SQLite integer is an i64 and a JS number is a double, so an
@@ -626,7 +652,9 @@ fn sql_value_to_v8<'s>(
         // value SQLite had stored. Both cursor ops read this arm, so row 1 and
         // row 2 of one result set report the same value.
         storage::SqlValue::Real(f) => v8::Number::new(scope, f).into(),
-        storage::SqlValue::Text(text) => v8::String::new(scope, &text).unwrap().into(),
+        storage::SqlValue::Text(text) => v8::String::new(scope, &text)
+            .ok_or(RowRefusal::TextTooLong)?
+            .into(),
         // An ArrayBuffer, because that is what the `_decode` closure produced
         // from `{__celld_bytes: [...]}`. The bytes move into the backing store
         // without a copy, as `bytes_value` in `js.rs` does.
@@ -704,7 +732,7 @@ pub(super) fn op_d1_run(
     let cell = args.get(0).to_rust_string_lossy(scope);
     let request = args.get(1).to_rust_string_lossy(scope);
     let out = storage::d1_run_json(&cell, &request);
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    return_string(scope, &mut rv, &out);
 }
 /// `__d1_export(cell, request)` returns the dump as one string, not inside a
 /// JSON envelope: it can be 32 MiB, and an envelope would hold it in memory
@@ -897,7 +925,9 @@ pub(super) fn op_storage_sync_list_next(
                 return;
             };
             let pair = v8::Array::new(scope, 2);
-            let key = v8::String::new(scope, &key).unwrap();
+            let Some(key) = string_or_throw(scope, &key) else {
+                return;
+            };
             pair.set_index(scope, 0, key.into());
             pair.set_index(scope, 1, decoded);
             rv.set(pair.into());
@@ -1060,7 +1090,7 @@ pub(super) fn deserialize_storage_value<'s>(
 ) -> Option<v8::Local<'s, v8::Value>> {
     match value {
         storage::StoredValue::LegacyJson(json) => {
-            let json = v8::String::new(scope, &json)?;
+            let json = string_or_throw(scope, &json)?;
             v8::json::parse(scope, json)
         }
         storage::StoredValue::V8(bytes) => {
@@ -1245,7 +1275,7 @@ fn storage_entries_map<'s>(
     let map = v8::Map::new(scope);
     let mut any_tagged = false;
     for (key, value) in entries {
-        let key = v8::String::new(scope, &key)?;
+        let key = string_or_throw(scope, &key)?;
         let (value, tagged) = deserialize_stored(scope, value, sentinel)?;
         any_tagged |= tagged;
         map.set(scope, key.into(), value)?;
@@ -1258,7 +1288,7 @@ pub(super) fn throw_storage_error(
     operation: &str,
     error: impl std::fmt::Display,
 ) {
-    let message = v8::String::new(scope, &format!("storage.{operation}: {error}")).unwrap();
+    let message = message_string(scope, &format!("storage.{operation}: {error}"));
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
@@ -1270,7 +1300,7 @@ pub(super) fn op_storage_delete_all(
     let cell = args.get(0).to_rust_string_lossy(scope);
     let delete_alarm = args.get(1).boolean_value(scope);
     if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
-        let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
+        let message = message_string(scope, &format!("deleteAll: {error}"));
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     }
