@@ -11122,6 +11122,12 @@ fn op_fetch(
     let cancellable = args.get(6).boolean_value(scope);
     // `encodeResponseBody: "manual"`: the Worker gets the encoded bytes.
     let manual_encoding = args.get(7).boolean_value(scope);
+    // Only the harness passes this, for a request to a container port: the
+    // authority of the URL the Worker gave, which is not the address dialled.
+    let container_host = args
+        .get(8)
+        .is_string()
+        .then(|| args.get(8).to_rust_string_lossy(scope));
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
@@ -11284,19 +11290,35 @@ fn op_fetch(
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
         let mut rb = client.request(m.clone(), &url).timeout(fetch_timeout());
-        // reqwest omits Content-Length for an empty Vec, which collapses the
-        // wire representation of `Some([])` into the representation of
-        // `None`. Install the zero length here unless the Worker supplied a
-        // framing header, so the body distinction survives the HTTP client.
-        let empty_body_needs_length = body
-            .as_ref()
-            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()))
-            && !headers.iter().any(|(name, _)| {
-                name.eq_ignore_ascii_case("content-length")
-                    || name.eq_ignore_ascii_case("transfer-encoding")
-            });
+        // The length of a request with no body, or an empty one, is zero unless
+        // the method says it has no body at all. reqwest leaves it out for an
+        // empty Vec and for some methods, which would collapse the wire
+        // representation of `Some([])` into the representation of `None`.
+        let zero_length = match &body {
+            None => sends_zero_length(&method),
+            Some(RequestBody::Bytes(bytes)) => bytes.is_empty(),
+            Some(RequestBody::Stream(_)) => false,
+        };
+        // The host alone frames the request and names the peer, as workerd does:
+        // a Content-Length or Transfer-Encoding a script sets describes a body
+        // it had somewhere else (a forwarded request's headers, say), and Host,
+        // Connection and the other headers of the connection belong to the
+        // connection. None of them is sent.
+        let streamed_length = match &body {
+            Some(RequestBody::Stream(_)) => declared_length(&headers),
+            _ => None,
+        };
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host") || is_connection_header(&name) {
+                continue;
+            }
             rb = rb.header(name, value);
+        }
+        if let Some(host) = container_host {
+            rb = rb.header(reqwest::header::HOST, host);
+        }
+        if let Some(length) = streamed_length {
+            rb = rb.header(reqwest::header::CONTENT_LENGTH, length);
         }
         if let Some(body) = body {
             rb = match body {
@@ -11310,7 +11332,7 @@ fn op_fetch(
                 },
             };
         }
-        if empty_body_needs_length {
+        if zero_length {
             rb = rb.header(reqwest::header::CONTENT_LENGTH, 0);
         }
         // The cancellable window is the request itself: connect, send, and wait
@@ -11392,6 +11414,44 @@ fn op_fetch(
         attach_cancel_id(scope, p, request_id);
     }
     rv.set(p);
+}
+
+/// The headers of a message that belong to its connection or frame its body:
+/// the host sets them, and none that a script sets is sent, whether the
+/// message is a request to an origin or to a peer, or a response.
+pub fn is_connection_header(name: &str) -> bool {
+    [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+    ]
+    .iter()
+    .any(|own| name.eq_ignore_ascii_case(own))
+}
+
+/// Whether a request with no body states a length of zero: every method that
+/// can carry a body does, as workerd's requests do.
+pub fn sends_zero_length(method: &str) -> bool {
+    !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD")
+}
+
+/// The length the headers declare for a streamed body, when they declare one.
+/// The HTTP client never writes more than this and closes the connection when
+/// the body is shorter, so it cannot leave bytes for the next request.
+pub fn declared_length(headers: &[(String, String)]) -> Option<u64> {
+    let mut lengths = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value);
+    let length = lengths.next()?;
+    if lengths.next().is_some() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    length.parse().ok()
 }
 
 fn op_asset_fetch(
