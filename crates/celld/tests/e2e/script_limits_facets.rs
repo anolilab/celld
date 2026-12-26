@@ -725,3 +725,93 @@ async fn a_request_in_flight_is_told_when_another_in_a_loaded_worker_is_stopped_
 async fn a_request_in_flight_is_told_when_another_in_a_loaded_worker_is_stopped_before_an_await() {
     assert_requests_in_flight_are_told("spin").await;
 }
+
+/// The release of a facet that its root aborts rejects what that facet had
+/// queued, and the code of another object that waits for it runs in the same
+/// call. Whatever that code does, the object answers its next request, and a
+/// write it acknowledges survives a kill of the node. `rows_after_first` is
+/// what the code itself committed.
+async fn assert_release_of_a_facet_leaves_nothing(
+    second: &'static str,
+    answer: Option<&str>,
+    committed: &[&str],
+) {
+    let shared = std::sync::Arc::new(start().await);
+    for object in ["n", "a", "b"] {
+        let (status, _) = ask(&shared, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+    let queued = {
+        let server = shared.clone();
+        tokio::spawn(async move { ask(&server, "/do/a/queuetx?cpu=1").await })
+    };
+    let waiting = {
+        let server = shared.clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(15), ask(&server, second)).await
+        })
+    };
+    loop {
+        let (_, count) = ask(&shared, "/do/n/waiting?cpu=1").await;
+        if count != "0" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A release that its watch cuts off resets the isolate, and the request
+    // that asked for it is told, so its status is not asserted.
+    let _ = ask(&shared, "/do/a/abortfacet?cpu=1").await;
+    let (status, body) = waiting
+        .await
+        .unwrap()
+        .expect("the object whose code ran in the release was never answered");
+    match answer {
+        Some(expected) => assert_eq!((status, body.as_str()), (200, expected)),
+        None => assert!(status >= 500, "answered {status}: {body}"),
+    }
+    let _ = queued.await;
+    let mut server = std::sync::Arc::try_unwrap(shared)
+        .ok()
+        .expect("no request is running");
+    let acknowledged = super::harness::wait_until(
+        "a write the object acknowledges after the release",
+        Duration::from_secs(30),
+        || async {
+            let (status, body) = ask(&server, "/do/b/insert?v=after&cpu=1").await;
+            (status == 200).then_some(body)
+        },
+    )
+    .await;
+    assert_eq!(acknowledged, "inserted");
+    let expected: Vec<&str> = std::iter::once("base")
+        .chain(committed.iter().copied())
+        .chain(["after"])
+        .collect();
+    assert_eq!(rows(&server, "b", "&cpu=1").await, expected);
+    assert_eq!(rows(&server, "n", "&cpu=1").await, ["base"]);
+    server.kill9();
+    server.restart().await;
+    assert_eq!(rows(&server, "b", "&cpu=1").await, expected);
+}
+
+#[tokio::test]
+async fn code_cut_off_in_a_transaction_by_the_release_of_a_facet_loses_no_acknowledged_write() {
+    assert_release_of_a_facet_leaves_nothing("/do/b/aftergate?cpu=1&mode=cpu", None, &[]).await;
+}
+
+#[tokio::test]
+async fn code_cut_off_in_an_async_transaction_by_the_release_of_a_facet_loses_no_acknowledged_write(
+) {
+    assert_release_of_a_facet_leaves_nothing("/do/b/aftergateasync?cpu=1", None, &[]).await;
+}
+
+#[tokio::test]
+async fn an_object_that_runs_a_transaction_in_the_release_of_a_facet_is_answered() {
+    assert_release_of_a_facet_leaves_nothing(
+        "/do/b/aftergatetx?cpu=1",
+        Some("honest done"),
+        &["honest"],
+    )
+    .await;
+}

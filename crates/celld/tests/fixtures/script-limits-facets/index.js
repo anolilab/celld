@@ -208,6 +208,42 @@ export class Cell extends DurableObject {
         setTimeout(() => overrun("cpu"), 5);
         await scheduler.wait(200);
         return new Response("late");
+      // Public API: a transaction that waits, and a second one queued behind
+      // it whose outcome another object waits for. Aborting this object's facet
+      // rejects the queued one.
+      case "queuetx": {
+        const first = storage.transaction(async () => {
+          await scheduler.wait(20000);
+        });
+        first.catch(() => {});
+        exposed = storage.transaction(async () => {}).then(
+          () => {},
+          () => {},
+        );
+        await first;
+        return new Response("done");
+      }
+      case "waiting":
+        return new Response(String(waiting));
+      // Waits for that outcome, and then runs an ordinary transaction.
+      case "aftergatetx":
+        while (exposed === undefined) await scheduler.wait(5);
+        waiting++;
+        await exposed;
+        await storage.transaction(async () => {
+          storage.sql.exec("INSERT INTO t VALUES ('honest')");
+        });
+        return new Response("honest done");
+      // The same, and the transaction overruns.
+      case "aftergateasync":
+        while (exposed === undefined) await scheduler.wait(5);
+        waiting++;
+        await exposed;
+        await storage.transaction(async () => {
+          storage.sql.exec("INSERT INTO t VALUES ('in-cleanup')");
+          overrun("cpu");
+        });
+        return new Response("done");
       case "busy":
         work(Number(q.get("units") ?? 40));
         return new Response("busy done");

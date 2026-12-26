@@ -2661,6 +2661,37 @@ fn isolate_is_reset(scope: &v8::Isolate) -> bool {
         .is_some_and(|state| state.reset.load(Ordering::Relaxed))
 }
 
+/// How long the facets of a root wait once one of them has had its isolate reset
+/// twice within that time, as the restart back-off of the root itself.
+const OVERRUN_HOLD: Duration = Duration::from_secs(5);
+
+/// The last reset that a facet of each root caused, and until when the facets of
+/// the root stay closed. The root runs in another isolate and is healthy, so its
+/// own back-off does not keep it from opening the facet in the next one.
+static OVERRUNS: OnceLock<Mutex<HashMap<String, (Instant, Option<Instant>)>>> = OnceLock::new();
+
+fn overruns() -> std::sync::MutexGuard<'static, HashMap<String, (Instant, Option<Instant>)>> {
+    OVERRUNS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn note_overrun(root: &str) {
+    let now = Instant::now();
+    let mut overruns = overruns();
+    overruns.retain(|_, (last, _)| now.duration_since(*last) < OVERRUN_HOLD);
+    let again = overruns.contains_key(root);
+    overruns.insert(root.to_string(), (now, again.then(|| now + OVERRUN_HOLD)));
+}
+
+fn held_after_overruns(root: &str) -> bool {
+    overruns()
+        .get(root)
+        .and_then(|(_, until)| *until)
+        .is_some_and(|until| Instant::now() < until)
+}
+
 /// The reason a Durable Object was restarted for, until its new instance opens.
 /// The events of the object that the restart ends are told it, in place of the
 /// text of a restart for a storage error: a reset isolate is not one.
@@ -3725,6 +3756,9 @@ fn reset_isolate(
         slot.reset_events();
     }
     let culprit = culprit.map(|cell| storage::root_of(&cell));
+    if let Some(root) = &culprit {
+        note_overrun(root);
+    }
     for (cell, instance) in roots {
         let backoff = culprit.as_deref() == Some(cell.as_str());
         restart_notes().insert(cell.clone(), reason.text(true).to_string());
@@ -5447,17 +5481,35 @@ const MICROTASKS_STARTED: u8 = 2;
 /// nobody can say whose continuations it held. A termination before the probe
 /// ran fell in synchronous code, and the queue is as it was.
 fn arm_microtask_probe(scope: &mut v8::PinScope) {
+    debug_assert_eq!(
+        asyncrt::spawn_count(),
+        0,
+        "operations that script started outside a turn were left for the next one"
+    );
     let state = actor_runtime_state(scope);
-    state.microtasks.store(MICROTASKS_ARMED, Ordering::Relaxed);
-    let Some(probe) = v8::Function::new(scope, microtask_probe_ran) else {
+    // One function for the isolate: a turn queues the same one again.
+    let cached = scope.get_slot::<MicrotaskProbe>().map(|probe| probe.0.clone());
+    let probe = match cached {
+        Some(probe) => Some(v8::Local::new(scope, &probe)),
+        None => v8::Function::new(scope, microtask_probe_ran).map(|function| {
+            scope.set_slot(MicrotaskProbe(v8::Global::new(scope, function)));
+            function
+        }),
+    };
+    let Some(probe) = probe else {
         // Unarmed, so that a termination is taken for one inside the jobs.
         state
             .microtasks
             .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
         return;
     };
+    state.microtasks.store(MICROTASKS_ARMED, Ordering::Relaxed);
     scope.enqueue_microtask(probe);
 }
+
+/// The function a turn queues to mark the start of the promise jobs, kept in the
+/// isolate so that no turn makes a new one.
+struct MicrotaskProbe(v8::Global<v8::Function>);
 
 fn microtask_probe_ran(
     scope: &mut v8::PinScope,
@@ -5544,9 +5596,14 @@ fn tmp_token_id(scope: &mut v8::PinScope) -> Option<u64> {
 }
 
 fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
-    actor_runtime_state(scope)
+    let state = actor_runtime_state(scope);
+    state
         .microtasks
         .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
+    // A turn that ended early, or failed, adopted nothing: what it left in the
+    // thread's queue is handed to the events that started it, not to whichever
+    // turn comes next on the thread.
+    hand_over_left_ops(scope, &state);
     if let Some(previous) = previous {
         scope.set_continuation_preserved_embedder_data(previous);
     }
@@ -5845,6 +5902,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        hand_over_left_ops(tc, &inner.runtime_state);
         restore_trace(tc, previous);
         tc.set_continuation_preserved_embedder_data(slot);
         out
@@ -5966,6 +6024,7 @@ impl Worker {
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         retire_input_gate_js_context_within_budget(cs, &entry.context, None);
+        hand_over_left_ops(cs, &inner.runtime_state);
     }
 
     /// Run a later turn: resolve one of this request's ops, drain the
@@ -6104,6 +6163,42 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         entry.context.close_sockets();
     }
     ops
+}
+
+/// Hand every op that a call outside an event's turn left on this thread to the
+/// event that started it. The queue is the thread's, not the isolate's: what
+/// stays in it is taken by the next turn on the thread, of any isolate, which
+/// does not know the event, and the promise never settles. A release and the
+/// retirement of an event settle promises that code of other events waits for,
+/// so that code can start ops in them.
+fn hand_over_left_ops(scope: &mut v8::PinScope, runtime_state: &Arc<ActorRuntimeState>) {
+    let spawns = asyncrt::drain_spawns();
+    if spawns.is_empty() || isolate_is_reset(scope) {
+        return;
+    }
+    let mut refused = Vec::new();
+    for (id, future, lifetime, owner) in spawns {
+        let delivered = owner
+            .and_then(|owner| runtime_state.io_context(owner))
+            .is_some_and(|context| context.hand_op(id, future, lifetime));
+        if delivered {
+            continue;
+        }
+        if lifetime.dropped_with_event() {
+            runtime_state.hand_back_rehomed_timer_ops(std::iter::once(id));
+            runtime_state.promises.lock().unwrap().remove(&id);
+        } else {
+            refused.push(id);
+        }
+    }
+    if !refused.is_empty() {
+        within_cleanup_budget(scope, |scope| {
+            for id in refused {
+                resolve_res(scope, id, Err(ENDED_EVENT_OP.to_string()));
+            }
+            Some(())
+        });
+    }
 }
 
 /// An op the JS enqueued, and the id whose promise it resolves.
@@ -8173,7 +8268,10 @@ impl Worker {
         let context = realm.context;
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
-        let alarm = adopt_cell(&mut tc.init(), cell, storage, compat)?;
+        let tc = &mut tc.init();
+        let adopted = adopt_cell(tc, cell, storage, compat);
+        hand_over_left_ops(tc, &self.runtime_state);
+        let alarm = adopted?;
         // The source identity belongs to this installed SQLite turn. Reading
         // it from the pool after this guard drops reaches no cell connection.
         Ok(observe_alarm(cell, alarm))
@@ -8388,6 +8486,7 @@ impl Worker {
                 outcome = outcome.and(Err(error));
             }
         }
+        hand_over_left_ops(tc, &self.runtime_state);
         (closed, outcome)
     }
 
@@ -8480,6 +8579,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        hand_over_left_ops(tc, &inner.runtime_state);
         restore_trace(tc, previous);
         out
     }
@@ -10372,6 +10472,12 @@ struct PendingFacet {
 
 impl PendingFacet {
     fn begin(root: &str, epoch: u64) -> Result<Self, String> {
+        if held_after_overruns(root) {
+            return Err(
+                "the Durable Object facet exceeded its limits again and waits before it runs"
+                    .to_string(),
+            );
+        }
         let key = (root.to_string(), epoch);
         let mut roots = root_facets();
         let entry = roots.entry(key.clone()).or_default();
