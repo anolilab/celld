@@ -90,7 +90,11 @@ async fn a_tee_cancels_its_source_with_the_reason_of_the_last_branch() {
 async fn a_second_cancel_on_an_ended_stream_leaves_the_source_alone() {
     agrees(
         "stream-states",
-        &["readable-cancel-states", "disturbed-body"],
+        &[
+            "readable-cancel-states",
+            "disturbed-body",
+            "cancel-errored-kinds",
+        ],
     )
     .await;
 }
@@ -129,7 +133,11 @@ async fn a_write_beside_a_cancel_or_an_abort_settles_in_workerds_order() {
         ],
     )
     .await;
-    agrees("stream-states", &["parked-write-cancel"]).await;
+    agrees(
+        "stream-states",
+        &["parked-write-cancel", "cancel-then-close"],
+    )
+    .await;
 }
 
 /// A chunk that is not a BufferSource rejects only its own write on the
@@ -146,4 +154,88 @@ async fn an_invalid_chunk_rejects_only_its_own_write_on_a_byte_stream() {
         ],
     )
     .await;
+}
+
+/// A pipe takes a string as its UTF-8 bytes, and ends with an error on a chunk
+/// that is not bytes, instead of losing it.
+#[tokio::test]
+async fn a_pipe_into_a_byte_stream_fails_on_an_object_and_takes_a_string() {
+    agrees(
+        "stream-internal",
+        &[
+            "identity-pipe-string",
+            "identity-pipe-object",
+            "compression-pipe-string",
+            "compression-pipe-object",
+            "fixed-pipe-string",
+            "fixed-pipe-object",
+        ],
+    )
+    .await;
+}
+
+/// How each operation of a sequence settled, by operation, with the ones still
+/// pending marked as such.
+fn outcomes(result: &Value) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in result["log"].as_array().into_iter().flatten() {
+        let line = line.as_str().unwrap_or_default();
+        let Some((key, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let numbered = key
+            .split_once(':')
+            .is_some_and(|(number, _)| number.parse::<u32>().is_ok());
+        if numbered {
+            map.insert(key.to_string(), rest.to_string());
+        }
+    }
+    for key in result["pending"].as_array().into_iter().flatten() {
+        map.insert(
+            key.as_str().unwrap_or_default().to_string(),
+            "PENDING".to_string(),
+        );
+    }
+    map
+}
+
+/// Random sequences of operations, a fixed list of seeds, each with the
+/// operations whose outcome the pinned workerd gave and an earlier runtime did
+/// not: a write, a cancel and a close in one turn, a cancel after an abort, a
+/// write that a failing start held back.
+#[tokio::test]
+async fn sequences_of_operations_settle_as_they_do_on_workerd() {
+    let golden = std::fs::read_to_string(fixture_dir("stream-golden").join("sequences.json"))
+        .expect("read the recorded sequences");
+    let golden: Vec<Value> = serde_json::from_str(&golden).expect("parse the recorded sequences");
+    let server = Server::start("stream-sequences", &[]).await;
+    let client = super::harness::client();
+    let mut wrong = Vec::new();
+    for entries in golden.chunks(20) {
+        let cases: Vec<&Value> = entries.iter().map(|entry| &entry["case"]).collect();
+        let results: Vec<Value> = client
+            .post(server.url("/"))
+            .body(serde_json::to_string(&cases).unwrap())
+            .send()
+            .await
+            .expect("post the sequences")
+            .json()
+            .await
+            .expect("read the results");
+        for (result, entry) in results.iter().zip(entries) {
+            let got = outcomes(result);
+            for (key, want) in entry["keys"].as_object().unwrap() {
+                let want = want.as_str().unwrap();
+                if got.get(key).map(String::as_str) != Some(want) {
+                    wrong.push(format!(
+                        "seed {} {}: {key} expected `{want}`, got `{}`",
+                        entry["seed"],
+                        entry["case"]["ops"],
+                        got.get(key).map_or("nothing", String::as_str)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

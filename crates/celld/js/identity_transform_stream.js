@@ -30,6 +30,8 @@ function bytes(chunk) {
     return new Uint8Array(chunk.buffer, chunk.byteOffset,
                           chunk.byteLength);
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  // Workerd takes a string as its UTF-8 bytes.
+  if (typeof chunk === 'string') return new TextEncoder().encode(chunk);
   throw new TypeError(NOT_BYTES);
 }
 
@@ -216,7 +218,10 @@ class InternalController {
   _cancel(reason) {
     const s = this._stream;
     s._disturbed = true;
-    if (s._errored) return Promise.reject(s._error);
+    // Workerd resolves a cancel on a stream its writable side aborted, and
+    // rejects one a bad write or a length violation errored.
+    if (s._errored)
+      return s._erroredByAbort ? Promise.resolve() : Promise.reject(s._error);
     if (!s._closed) {
       const e = toError(reason);
       s._finishClose();
@@ -372,7 +377,11 @@ class IdentityTransformStream {
         }
         ctl._close();
       },
-      abort(reason) { ctl._errorRd(toError(reason)); },
+      abort(reason) {
+        const live = !readable._errored && !readable._closed;
+        ctl._errorRd(toError(reason));
+        if (live) readable._erroredByAbort = true;
+      },
     });
     ctl._writable = writable;
     // An invalid chunk rejects only its own write, and does not count toward

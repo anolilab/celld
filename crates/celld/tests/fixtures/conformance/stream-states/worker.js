@@ -4,6 +4,8 @@ import { once } from "node:events";
 
 const info = (error) => ({ name: error?.name ?? String(error), message: error?.message ?? String(error) });
 const settle = (promise) => promise.then((value) => (value === undefined ? "ok" : { value }), info);
+// A promise that does not settle shows as "pending" instead of hanging the route.
+const orPending = (promise) => Promise.race([promise, flip().then(() => "pending")]);
 const flip = async () => {
   for (let i = 0; i < 16; i++) await null;
 };
@@ -423,6 +425,83 @@ const routes = {
     await errored.cancel("done").catch(() => {});
     out.errored = await attemptSend(errored);
     out.fresh = await attemptSend(new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode("x")), c.close()) }));
+    return report(out);
+  },
+
+  // write(), cancel() of the readable and close() in one turn, and what a start
+  // that fails does to the writes it held back.
+  async "/cancel-then-close"() {
+    const out = {};
+    const shapes = {
+      plain: () => new TransformStream(),
+      textEncoder: () => new TextEncoderStream(),
+      startThrows: () => new TransformStream({ start() { throw new Error("start-boom"); } }),
+      startRejects: () => new TransformStream({ start: () => Promise.reject(new Error("start-boom")) }),
+      startPending: () => new TransformStream({ start: () => new Promise(() => {}) }),
+    };
+    for (const [name, make] of Object.entries(shapes)) {
+      const { readable, writable } = make();
+      const writer = writable.getWriter();
+      const write = settle(writer.write("a"));
+      const cancel = settle(readable.cancel(new Error("reason")));
+      const close = settle(writer.close());
+      await flip();
+      const later = settle(writer.write("b"));
+      const results = { cancel: await orPending(cancel), write: await orPending(write), close: await orPending(close) };
+      results.closed = await orPending(settle(writer.closed));
+      results.later = await orPending(later);
+      out[name] = results;
+    }
+    return report(out);
+  },
+
+  // cancel() on the readable of a stream that errored: a stream a script
+  // builds rejects with the stored error, the streams the runtime builds
+  // resolve.
+  async "/cancel-errored-kinds"() {
+    const out = {};
+    const cancelled = async (name, readable) => {
+      out[name] = await settle(readable.cancel("late"));
+    };
+    {
+      let controller;
+      const rs = new ReadableStream({ start: (c) => (controller = c) });
+      controller.error(new Error("boom"));
+      await cancelled("readable", rs);
+    }
+    {
+      let controller;
+      const ts = new TransformStream({ start: (c) => (controller = c) });
+      controller.error(new Error("boom"));
+      await cancelled("transformControllerError", ts.readable);
+    }
+    {
+      const ts = new TransformStream({ start() { throw new Error("start-boom"); } });
+      await flip();
+      await cancelled("transformStartThrows", ts.readable);
+    }
+    {
+      const ts = new TransformStream({ transform() { throw new Error("transform-boom"); } });
+      const writer = ts.writable.getWriter();
+      writer.write("a").catch(() => {});
+      const reader = ts.readable.getReader();
+      reader.read().catch(() => {});
+      await flip();
+      writer.releaseLock();
+      reader.releaseLock();
+      await cancelled("transformThrows", ts.readable);
+    }
+    for (const [name, make] of Object.entries({
+      transformAbort: () => new TransformStream(),
+      identityAbort: () => new IdentityTransformStream(),
+      fixedAbort: () => new FixedLengthStream(4),
+      gzipAbort: () => new CompressionStream("gzip"),
+      textEncoderAbort: () => new TextEncoderStream(),
+    })) {
+      const { readable, writable } = make();
+      await writable.getWriter().abort(new Error("abort-boom"));
+      await cancelled(name, readable);
+    }
     return report(out);
   },
 

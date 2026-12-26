@@ -1,0 +1,747 @@
+[
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "write",
+    "closedp",
+    "flip",
+    "cancel",
+    "read",
+    "cancel"
+   ],
+   "opts": {
+    "start": "never",
+    "transform": "throw"
+   }
+  },
+  "keys": {
+   "3:write": "PENDING",
+   "4:write": "PENDING"
+  },
+  "seed": 75
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "close",
+    "cancel",
+    "macro",
+    "flip",
+    "read"
+   ],
+   "opts": {
+    "flush": "gate",
+    "start": "gate"
+   }
+  },
+  "keys": {
+   "3:write": "PENDING"
+  },
+  "seed": 77
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "abort",
+    "size",
+    "cancel"
+   ],
+   "opts": {
+    "length": 4
+   }
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 204
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "ready",
+    "write",
+    "cancel",
+    "close"
+   ],
+   "opts": {
+    "transform": "void"
+   }
+  },
+  "keys": {
+   "7:close": "rej Error: C4"
+  },
+  "seed": 396
+ },
+ {
+  "case": {
+   "kind": "tenc",
+   "ops": [
+    "write",
+    "close",
+    "cancel",
+    "tick",
+    "read",
+    "gate",
+    "close"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "7:close": "rej Error: C3"
+  },
+  "seed": 471
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "close",
+    "cancel",
+    "tick",
+    "close",
+    "gate",
+    "read"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 486
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "ready",
+    "write",
+    "abort",
+    "flip",
+    "cancel",
+    "gate"
+   ],
+   "opts": {
+    "length": 4
+   }
+  },
+  "keys": {
+   "6:cancel": "ok"
+  },
+  "seed": 568
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "closedp",
+    "write",
+    "flip",
+    "cancel",
+    "abort",
+    "closedp"
+   ],
+   "opts": {
+    "flush": "gate",
+    "start": "gate"
+   }
+  },
+  "keys": {
+   "4:write": "PENDING",
+   "6:abort": "ok"
+  },
+  "seed": 598
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "gate",
+    "bad",
+    "read",
+    "flip",
+    "cancel",
+    "read"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "6:cancel": "ok"
+  },
+  "seed": 658
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 741
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "size",
+    "bad",
+    "macro",
+    "abort",
+    "cancel",
+    "write",
+    "closedp"
+   ],
+   "opts": {
+    "length": 6
+   }
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 877
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "abort",
+    "cancel"
+   ],
+   "opts": {
+    "length": 4
+   }
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 1092
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "cancel",
+    "tick",
+    "tick",
+    "gate"
+   ],
+   "opts": {
+    "start": "throw"
+   }
+  },
+  "keys": {
+   "3:write": "rej Error: start-threw"
+  },
+  "seed": 1156
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "read",
+    "cancel",
+    "write",
+    "abort",
+    "read"
+   ],
+   "opts": {
+    "start": "throw",
+    "transform": "gate"
+   }
+  },
+  "keys": {
+   "3:write": "rej Error: start-threw",
+   "6:write": "rej Error: C3"
+  },
+  "seed": 1272
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "tick",
+    "write",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 1372
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "write",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 1395
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "abort",
+    "read",
+    "cancel"
+   ],
+   "opts": {
+    "length": 2
+   }
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 1406
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 1411
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "ready",
+    "cancel",
+    "read"
+   ],
+   "opts": {
+    "start": "never",
+    "transform": "never"
+   }
+  },
+  "keys": {
+   "3:write": "PENDING"
+  },
+  "seed": 1478
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "read",
+    "write",
+    "cancel",
+    "cancel",
+    "read",
+    "close",
+    "write"
+   ],
+   "opts": {
+    "transform": "never"
+   }
+  },
+  "keys": {
+   "8:close": "rej Error: C3",
+   "9:write": "rej Error: C3"
+  },
+  "seed": 1657
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "read",
+    "error",
+    "write",
+    "cancel",
+    "abort",
+    "write"
+   ],
+   "opts": {
+    "flush": "reject"
+   }
+  },
+  "keys": {
+   "8:write": "rej Error: C5"
+  },
+  "seed": 1679
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "bad",
+    "write",
+    "flip",
+    "write",
+    "abort",
+    "flip",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "7:cancel": "ok"
+  },
+  "seed": 1746
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "abort",
+    "bad",
+    "write",
+    "cancel",
+    "read",
+    "ready"
+   ],
+   "opts": {
+    "length": 2
+   }
+  },
+  "keys": {
+   "6:cancel": "ok"
+  },
+  "seed": 1764
+ },
+ {
+  "case": {
+   "kind": "ts",
+   "ops": [
+    "write",
+    "gate",
+    "cancel",
+    "read",
+    "flip",
+    "read",
+    "size"
+   ],
+   "opts": {
+    "flush": "async",
+    "start": "reject",
+    "transform": "throw"
+   }
+  },
+  "keys": {
+   "3:write": "rej Error: start-rejected"
+  },
+  "seed": 1835
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "abort",
+    "cancel",
+    "flip",
+    "closedp"
+   ],
+   "opts": {
+    "length": 2
+   }
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 1912
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "abort",
+    "write",
+    "flip",
+    "tick",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 1935
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "closedp",
+    "abort",
+    "abort",
+    "write",
+    "tick",
+    "cancel"
+   ],
+   "opts": {
+    "length": 4
+   }
+  },
+  "keys": {
+   "7:cancel": "ok"
+  },
+  "seed": 2081
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "tick",
+    "flip",
+    "abort",
+    "closedp",
+    "cancel",
+    "bad"
+   ],
+   "opts": {
+    "length": 6
+   }
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 2164
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "abort",
+    "write",
+    "cancel",
+    "write",
+    "closedp",
+    "read"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "6:cancel": "ok"
+  },
+  "seed": 2183
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "gate",
+    "gate",
+    "cancel",
+    "bad"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 2192
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "read",
+    "write",
+    "cancel",
+    "flip",
+    "tick",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "6:cancel": "ok"
+  },
+  "seed": 2218
+ },
+ {
+  "case": {
+   "kind": "tenc",
+   "ops": [
+    "read",
+    "ready",
+    "write",
+    "read",
+    "cancel",
+    "close",
+    "flip"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "8:close": "rej Error: C5"
+  },
+  "seed": 2233
+ },
+ {
+  "case": {
+   "kind": "fixed",
+   "ops": [
+    "abort",
+    "cancel"
+   ],
+   "opts": {
+    "length": 6
+   }
+  },
+  "keys": {
+   "4:cancel": "ok"
+  },
+  "seed": 2332
+ },
+ {
+  "case": {
+   "kind": "id",
+   "ops": [
+    "abort",
+    "read",
+    "cancel",
+    "gate",
+    "gate"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 3162
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "bad",
+    "abort",
+    "flip",
+    "cancel",
+    "size"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 3194
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "abort",
+    "flip",
+    "closedp",
+    "cancel",
+    "abort"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:cancel": "ok"
+  },
+  "seed": 3236
+ },
+ {
+  "case": {
+   "kind": "gzip",
+   "ops": [
+    "abort",
+    "write",
+    "tick",
+    "write",
+    "flip",
+    "cancel"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "6:cancel": "ok"
+  },
+  "seed": 3423
+ },
+ {
+  "case": {
+   "kind": "tenc",
+   "ops": [
+    "write",
+    "read",
+    "read",
+    "cancel",
+    "read",
+    "close"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "8:close": "rej Error: C4"
+  },
+  "seed": 6509
+ },
+ {
+  "case": {
+   "kind": "tenc",
+   "ops": [
+    "write",
+    "cancel",
+    "gate",
+    "write",
+    "abort"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "5:write": "rej Error: C2"
+  },
+  "seed": 7355
+ },
+ {
+  "case": {
+   "kind": "tenc",
+   "ops": [
+    "write",
+    "read",
+    "gate",
+    "ready",
+    "cancel",
+    "abort",
+    "write"
+   ],
+   "opts": {}
+  },
+  "keys": {
+   "8:write": "rej Error: C5"
+  },
+  "seed": 7659
+ }
+]

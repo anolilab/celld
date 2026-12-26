@@ -22,6 +22,12 @@ const make = async (kind) => {
   return { stream: new FixedLengthStream(3), valid: new Uint8Array([9, 9, 9]) };
 };
 
+const build = async (kind) => {
+  if (kind === "gzip") return { stream: new CompressionStream("gzip") };
+  if (kind === "identity") return { stream: new IdentityTransformStream() };
+  return { stream: new FixedLengthStream(Number(kind.slice("fixed".length)) || 4) };
+};
+
 const routes = {
   // A chunk that is not a BufferSource rejects only that write; both sides stay
   // usable and a valid write after it goes through. `readFirst` starts the
@@ -61,6 +67,41 @@ const routes = {
       out[readFirst ? "readFirst" : "invalidFirst"] = result;
     }
     return report(out);
+  },
+
+  // A source pipes chunks of the given types into the stream. A string is
+  // taken as its UTF-8 bytes, and a chunk that is neither bytes nor a string
+  // ends the pipe with an error, where a lone write() only refuses that chunk.
+  async "/pipe-chunks"(url) {
+    const kind = url.searchParams.get("kind");
+    const types = url.searchParams.get("chunks").split(",");
+    const make = { bytes: () => new Uint8Array([1, 2]), str: () => "text", num: () => 42, obj: () => ({ a: 1 }) };
+    let at = 0;
+    const log = [];
+    const source = new ReadableStream({
+      pull(controller) {
+        if (at >= types.length) controller.close();
+        else controller.enqueue(make[types[at++]]());
+      },
+      cancel: (reason) => log.push(`cancel:${info(reason).message}`),
+    });
+    const { readable, writable } = (await build(kind)).stream;
+    const out = [];
+    let read = "pending";
+    (async () => {
+      const reader = readable.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) { read = "done"; return; }
+          out.push(kind === "gzip" ? "chunk" : value.byteLength);
+        }
+      } catch (error) { read = info(error); }
+    })();
+    const result = await source.pipeTo(writable).then(() => "ok", info);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return report({ result, read, out: kind === "gzip" ? out.length > 0 : out, log });
   },
 
   // A write and a cancel of the readable in the same turn, on a plain

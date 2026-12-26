@@ -262,6 +262,9 @@ class WritableStream {
   // side of a plain TransformStream; every other stream settles the abort
   // first.
   _closedFirst = false;
+  // The writes, and the close behind them, that a cancel of the readable side
+  // found waiting for the start gate. They settle with the gate.
+  _dropped = null;
 
   constructor(underlyingSink, queuingStrategy) {
     // Per spec: extract strategy fields first. Size is
@@ -306,8 +309,16 @@ class WritableStream {
         result = this._startFn.call(sink, this._controller);
       } catch (e) { result = Promise.reject(e); }
       Promise.resolve(result).then(
-        () => { this._started = true; this._advanceQueue(); },
-        (e) => { this._started = true; this._dealWithRejection(e); },
+        () => {
+          this._started = true;
+          this._settleDropped((entry) => entry.resolve(undefined));
+          this._advanceQueue();
+        },
+        (e) => {
+          this._started = true;
+          this._settleDropped((entry) => entry.reject(e));
+          this._dealWithRejection(e);
+        },
       );
     } else {
       // Workerd starts a sink with no start() synchronously:
@@ -528,9 +539,10 @@ class WritableStream {
   }
 
   // A cancel of the readable side of a TransformStream that lands before the
-  // writable's start gate opened: no write was dispatched yet, and workerd
-  // resolves the queued writes and the pending ready where it would fail
-  // them, while closed rejects with the cancel reason.
+  // writable's start gate opened: no write was dispatched yet. As workerd
+  // does, the stream is errored with the reason at once, so a later write or
+  // close rejects, and what was queued settles as start() does: it resolves
+  // when start succeeds and rejects with its error when it fails.
   _settleQueueForCancel(reason) {
     if (this._state !== 'writable' || this._started ||
         this._queue.length === 0)
@@ -540,12 +552,21 @@ class WritableStream {
       writer._rejectClosed(reason);
       writer._resolveReady();
     }
-    for (const entry of this._queue) {
-      this._queueSize -= entry.size;
-      entry.resolve(undefined);
+    this._dropped = this._queue;
+    if (this._closeRequest) {
+      this._dropped.push(this._closeRequest);
+      this._closeRequest = null;
     }
     this._queue = [];
-    if (this._queueSize < 0) this._queueSize = 0;
+    this._storedError = reason;
+    if (writer) writer._rejectReady(reason);
+    this._finishErroring();
+  }
+
+  _settleDropped(settle) {
+    if (this._dropped === null) return;
+    for (const entry of this._dropped) settle(entry);
+    this._dropped = null;
   }
 
   _rejectCloseAndClosed() {
@@ -936,7 +957,10 @@ class TransformStream {
       async abort(reason) {
         try {
           await runCancel(reason);
+          const live = !readableRef._errored && !readableRef._closed;
           rsc.error(reason);
+          if (live && readableRef._cancelRejectsReads)
+            readableRef._erroredByAbort = true;
         } catch (e) {
           rsc.error(e);
           throw e;
