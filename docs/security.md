@@ -759,10 +759,16 @@ that holds a binding:
   instance or an object with a borrowed prototype that carries such a key is
   data too.
 - A message from another Worker (a service binding, a dynamic Worker, a facet of
-  one) never revives a Durable Object stub or a disposer, whatever it lists.
+  one) never revives anything that is live, whatever it lists: no stub, service,
+  stream, Durable Object stub or disposer.
 - A stub names the isolate that made it by sixteen random bytes that the node
-  drew from the operating system once, and a count. A script cannot work the
-  name out, so it cannot write a marker for a stub it was not given.
+  draws from the operating system for that isolate alone. A script can learn the
+  name of its own isolate, which says nothing about another one, and no name lets
+  it make a stub that works in another Worker.
+- The runtime's own scripts run in strict mode, so code that a script puts in the
+  place of a builtin cannot read the arguments of the functions that call it, or
+  the functions themselves. The objects that hold them have no prototype that a script could
+  put an accessor on.
 - A Queue's dead-letter hand-off (`__queueDlqAcceptBatch`) is a call between
   Queues. A Worker that holds a Queue's stub and calls it is answered as if the
   method did not exist.
