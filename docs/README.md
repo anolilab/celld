@@ -727,6 +727,10 @@ release, so keep operator tooling and celld releases together.
   writes, so it serves the selection once it adopts the pointer, but it
   adopts a selection that changes only a component at its next primary change
   or `POST /reload`. Upgrade every node before you use `celld activate`.
+- **Framing headers: rolling.** The sending node sets the framing headers of a
+  call between two nodes, so the rule in [Limitations](limitations.md) holds
+  for every call only when each node runs this version. Finish the upgrade
+  before you run Workers that you do not trust.
 
 ## Diagnose a fleet
 

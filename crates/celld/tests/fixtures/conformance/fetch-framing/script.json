@@ -1,0 +1,148 @@
+{
+  "description": "A Content-Length, Transfer-Encoding, Host, Connection, Keep-Alive, TE, Trailer or Upgrade that a script sets on an outbound request or on its own response is not sent: the host frames the message and owns the connection.",
+  "requests": [
+    {
+      "name": "false-length",
+      "method": "GET",
+      "path": "/false-length"
+    },
+    {
+      "name": "upper-case-length",
+      "method": "GET",
+      "path": "/upper-case-length"
+    },
+    {
+      "name": "chunked",
+      "method": "GET",
+      "path": "/chunked"
+    },
+    {
+      "name": "length-twice",
+      "method": "GET",
+      "path": "/length-twice"
+    },
+    {
+      "name": "get-with-length",
+      "method": "GET",
+      "path": "/get-with-length"
+    },
+    {
+      "name": "empty-body",
+      "method": "GET",
+      "path": "/empty-body"
+    },
+    {
+      "name": "no-body",
+      "method": "GET",
+      "path": "/no-body"
+    },
+    {
+      "name": "host",
+      "method": "GET",
+      "path": "/host"
+    },
+    {
+      "name": "connection",
+      "method": "GET",
+      "path": "/connection"
+    },
+    {
+      "name": "keep-alive",
+      "method": "GET",
+      "path": "/keep-alive"
+    },
+    {
+      "name": "te",
+      "method": "GET",
+      "path": "/te"
+    },
+    {
+      "name": "trailer",
+      "method": "GET",
+      "path": "/trailer"
+    },
+    {
+      "name": "upgrade-other",
+      "method": "GET",
+      "path": "/upgrade-other"
+    },
+    {
+      "name": "proxy-connection",
+      "method": "GET",
+      "path": "/proxy-connection"
+    },
+    {
+      "name": "delete-no-body",
+      "method": "GET",
+      "path": "/delete-no-body"
+    },
+    {
+      "name": "put-no-body",
+      "method": "GET",
+      "path": "/put-no-body"
+    },
+    {
+      "name": "patch-no-body",
+      "method": "GET",
+      "path": "/patch-no-body"
+    },
+    {
+      "name": "options-no-body",
+      "method": "GET",
+      "path": "/options-no-body"
+    },
+    {
+      "name": "answer-keep-alive",
+      "method": "GET",
+      "path": "/answer-keep-alive"
+    },
+    {
+      "name": "answer-te",
+      "method": "GET",
+      "path": "/answer-te"
+    },
+    {
+      "name": "answer-trailer",
+      "method": "GET",
+      "path": "/answer-trailer"
+    },
+    {
+      "name": "answer-upgrade",
+      "method": "GET",
+      "path": "/answer-upgrade"
+    },
+    {
+      "name": "answer-connection",
+      "method": "GET",
+      "path": "/answer-connection"
+    },
+    {
+      "name": "answer-length",
+      "method": "GET",
+      "path": "/answer-length"
+    },
+    {
+      "name": "answer-chunked",
+      "method": "GET",
+      "path": "/answer-chunked"
+    }
+  ],
+  "normalise": {
+    "regexes": [
+      {
+        "pattern": "127\\.0\\.0\\.1:\\d+",
+        "replace": "<peer>"
+      }
+    ]
+  },
+  "compare_headers": [
+    "x-kept",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "connection",
+    "content-length",
+    "transfer-encoding"
+  ]
+}

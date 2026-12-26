@@ -1,0 +1,9 @@
+{
+  "name": "script-limits-facet-cpu",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "SUP", "class_name": "Sup" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Sup"] }]
+}

@@ -407,7 +407,9 @@ fn text(value: &str) -> String {
 
 /// The workerd config for a module Worker described by a wrangler config: its
 /// compatibility settings, vars, and Durable Object classes on in-memory
-/// storage, behind one HTTP socket on `port`.
+/// storage, behind one HTTP socket on `port`. Its outbound `fetch()` may reach
+/// local addresses, as `celld dev` lets it, so a fixture can call its own
+/// server.
 fn capnp_config(wrangler: &Value, port: u16) -> Result<String, String> {
     check_wrangler(wrangler)?;
     let main = wrangler["main"]
@@ -477,7 +479,10 @@ fn capnp_config(wrangler: &Value, port: u16) -> Result<String, String> {
         r#"using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
-  services = [(name = "main", worker = .worker)],
+  services = [
+    (name = "main", worker = .worker),
+    (name = "net", network = (allow = ["public", "private", "local"])),
+  ],
   sockets = [(name = "http", address = "127.0.0.1:{port}", http = (), service = "main")],
 );
 
@@ -485,6 +490,7 @@ const worker :Workerd.Worker = (
   modules = [(name = {main}, esModule = embed {main})],
   compatibilityDate = {date},
   compatibilityFlags = [{flags}],
+  globalOutbound = "net",
   bindings = [{bindings}],
   durableObjectNamespaces = [{classes}],
   {storage}

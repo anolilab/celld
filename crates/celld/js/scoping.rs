@@ -838,10 +838,11 @@ mod tests {
         fn a_loaded_worker_id_belongs_to_the_isolate_that_loaded_it() {
             on_engine_thread(|| {
                 let mut worker = load();
-                let (_, state) = tokio::sync::watch::channel(crate::js::LoaderState::Loading);
+                let (sender, state) = tokio::sync::watch::channel(crate::js::LoaderState::Loading);
                 let id = crate::js::admit_loaded_worker(
                     crate::js::LoaderOwner::fresh("another-script", 0),
                     state,
+                    crate::js::LoadedRebuild::without_config(sender),
                 )
                 .expect("room for one more loaded worker");
                 let out = worker.eval_internal_for_test(&format!(
@@ -901,10 +902,11 @@ mod tests {
         fn a_facet_runs_only_in_a_worker_the_isolate_loaded() {
             on_engine_thread(|| {
                 let mut worker = load();
-                let (_, state) = tokio::sync::watch::channel(crate::js::LoaderState::Loading);
+                let (sender, state) = tokio::sync::watch::channel(crate::js::LoaderState::Loading);
                 let id = crate::js::admit_loaded_worker(
                     crate::js::LoaderOwner::fresh("another-script", 0),
                     state,
+                    crate::js::LoadedRebuild::without_config(sender),
                 )
                 .expect("room for one more loaded worker");
                 let host = worker.with_scope_for_test(|scope| crate::js::FacetHost::of(scope, id));
