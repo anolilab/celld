@@ -1,0 +1,113 @@
+{
+  "idle": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "idleSink": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "sink-abort",
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "idleVoid": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "sink-abort",
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": "none"
+  },
+  "started": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "closed-rejected"
+    ]
+  },
+  "startedSink": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "sink-abort",
+      "abort-ok",
+      "closed-rejected"
+    ]
+  },
+  "write": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "abort-ok",
+      "write-rejected",
+      "closed-rejected"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  },
+  "writeSink": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "sink-abort",
+      "write-rejected",
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  },
+  "writeVoid": {
+    "abort": "aborted",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "order": [
+      "sink-abort",
+      "write-rejected",
+      "abort-ok",
+      "closed-rejected"
+    ],
+    "write": {
+      "message": "abort-boom",
+      "name": "Error"
+    }
+  }
+}

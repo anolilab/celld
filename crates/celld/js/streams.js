@@ -510,6 +510,14 @@ class ReadableStream {
   get locked() { return this._locked; }
 
   _cancel(reason) {
+    // Spec ReadableStreamCancel marks the stream disturbed before it looks at
+    // the state, so a stream that already ended is no longer usable as a body
+    // either. It then leaves such a stream alone: a closed one resolves
+    // without running the source's cancel again, an errored one rejects with
+    // its stored error.
+    this._disturbed = true;
+    if (this._closed) return Promise.resolve(undefined);
+    if (this._errored) return Promise.reject(this._error);
     // Spec section 4.2.6: cancel discards queued chunks and
     // transitions to closed. Without this, read() hits
     // the `_queue.length > 0` branch before the `_closed`
@@ -517,7 +525,6 @@ class ReadableStream {
     this._queue = [];
     this._queueSizes = [];
     this._queueTotalSize = 0;
-    this._disturbed = true;
     // Workerd's internal (native) streams reject a pending
     // read() when the stream is cancelled; spec JS streams
     // resolve it {done: true}. Compression streams opt in
@@ -561,7 +568,8 @@ class ReadableStream {
     // reject with the budget error, the other branch keeps flowing, and
     // the source is not cancelled while that one is live.
     let failed1 = false, failed2 = false;
-    let reason1, reason2;
+    // What the source is cancelled with: the last branch to cancel or fail.
+    let lastReason;
     let reading = false;
     // The budget is checked from the first read of a branch on, not while
     // the branches are still being built.
@@ -576,22 +584,24 @@ class ReadableStream {
     const live2 = () => !canceled2 && !failed2;
 
     // Both branches are gone (cancelled or failed), so nothing can read
-    // this tee again: cancel the source with both reasons, as the spec's
-    // joined `[reason1, reason2]` array, instead of holding its reader
-    // forever. A branch's cancel settles at once rather than waiting for the
-    // other, and the source is cancelled only once both are gone.
+    // this tee again: cancel the source instead of holding its reader
+    // forever, with the reason of the branch that went last, as workerd does
+    // (the spec joins both into one array). A branch's cancel settles at once
+    // rather than waiting for the other, and the source is cancelled only
+    // once both are gone.
     function release() {
       if (closed || live1() || live2()) return;
       closed = true;
-      return reader.cancel([reason1, reason2]);
+      return reader.cancel(lastReason);
     }
 
     const makeBranch = (first) => {
       const src = {
         pull: pullAlgorithm,
         cancel: (reason) => {
-          if (first) { canceled1 = true; reason1 = reason; }
-          else { canceled2 = true; reason2 = reason; }
+          if (first) canceled1 = true;
+          else canceled2 = true;
+          lastReason = reason;
           return release();
         },
       };
@@ -625,8 +635,9 @@ class ReadableStream {
     };
 
     function failBranch(first) {
-      if (first) { failed1 = true; reason1 = _TEE_SKEW_MESSAGE; }
-      else { failed2 = true; reason2 = _TEE_SKEW_MESSAGE; }
+      if (first) failed1 = true;
+      else failed2 = true;
+      lastReason = _TEE_SKEW_MESSAGE;
       // The read that fails is the branch nobody drained, not the code
       // that teed, so the message names the fix.
       (first ? controllers[0] : controllers[1])
@@ -787,8 +798,10 @@ class ReadableStream {
     if (signal && signal.aborted) {
       const err = signal.reason || new DOMException(
         "The operation was aborted", "AbortError");
-      if (!preventCancel) this._cancel(err);
-      if (!preventAbort) destination.abort(err);
+      // A source that already errored rejects its cancel with the stored
+      // error; the pipe reports the signal's reason, not that.
+      if (!preventCancel) this._cancel(err).catch(() => {});
+      if (!preventAbort) destination.abort(err).catch(() => {});
       return Promise.reject(err);
     }
     // Per spec, pipeTo immediately marks the source as

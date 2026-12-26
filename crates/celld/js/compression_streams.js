@@ -21,8 +21,9 @@ function bytes(chunk) {
                           chunk.byteLength);
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
   throw new TypeError(
-    'The provided value is not of type (ArrayBuffer or ' +
-    'ArrayBufferView).');
+    'This TransformStream is being used as a byte stream, but ' +
+    'received an object of non-ArrayBuffer/ArrayBufferView type on ' +
+    'its writable side.');
 }
 
 // Releases the native stream of a collected transformer. Ids are never
@@ -60,6 +61,9 @@ function make(format, decompress) {
   // pending read() rejects with the cancel reason instead
   // of resolving {done: true}.
   ts.readable._cancelRejectsReads = true;
+  // An invalid chunk rejects only its own write, when the write is accepted,
+  // and leaves both sides usable.
+  ts.writable._validateChunk = bytes;
   // Last, so nothing after it can throw and strand the native stream.
   // Throws a RangeError when the isolate holds too many.
   id = __zlib_stream_new(format, decompress);

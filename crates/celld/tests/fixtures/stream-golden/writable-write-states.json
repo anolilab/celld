@@ -1,0 +1,22 @@
+{
+  "closeQueued": {
+    "message": "This ReadableStream is closed.",
+    "name": "TypeError"
+  },
+  "closed": {
+    "message": "This WritableStream has been closed.",
+    "name": "TypeError"
+  },
+  "closing": {
+    "message": "This ReadableStream is closed.",
+    "name": "TypeError"
+  },
+  "errored": {
+    "message": "sink",
+    "name": "Error"
+  },
+  "erroring": {
+    "message": "boom",
+    "name": "Error"
+  }
+}

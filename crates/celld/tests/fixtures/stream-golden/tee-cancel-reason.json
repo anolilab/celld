@@ -1,0 +1,18 @@
+{
+  "after": {
+    "cancelled": "second",
+    "cancels": 1,
+    "isArray": false
+  },
+  "beforeSecond": {
+    "cancelled": "never",
+    "cancels": 0
+  },
+  "errors": {
+    "message": "f",
+    "name": "Error"
+  },
+  "first": "ok",
+  "reversed": "c",
+  "second": "ok"
+}

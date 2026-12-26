@@ -215,10 +215,10 @@ class InternalController {
   // reason, and reject the writer's pending write and close with it.
   _cancel(reason) {
     const s = this._stream;
+    s._disturbed = true;
     if (s._errored) return Promise.reject(s._error);
     if (!s._closed) {
       const e = toError(reason);
-      s._disturbed = true;
       s._finishClose();
       const r = this._readReq;
       if (r !== null) {
@@ -375,6 +375,10 @@ class IdentityTransformStream {
       abort(reason) { ctl._errorRd(toError(reason)); },
     });
     ctl._writable = writable;
+    // An invalid chunk rejects only its own write, and does not count toward
+    // a FixedLengthStream's length: it is refused before any delivery.
+    writable._validateChunk = bytes;
+    writable._closedShape = true;
     // abort() must not deadlock behind a write parked in _deliver: the
     // writable machinery waits for the in-flight write before running
     // the sink abort, so unpark it with the abort reason.

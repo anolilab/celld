@@ -12261,7 +12261,7 @@ if (!globalThis.AbortSignal) {
       this.__celldHost = __rpcNoClone;
     }
     throwIfAborted() { if (this.aborted) throw this.reason; }
-    static abort(reason = new DOMException("This operation was aborted", "AbortError")) {
+    static abort(reason = new DOMException("The operation was aborted", "AbortError")) {
       const c = new AbortController(); c.abort(reason); return c.signal;
     }
     static timeout(ms) {
@@ -12295,7 +12295,7 @@ if (!globalThis.AbortSignal) {
   });
   globalThis.AbortController = class AbortController {
     constructor() { this.signal = new AbortSignal(__abortBrand); }
-    abort(reason = new DOMException("This operation was aborted", "AbortError")) {
+    abort(reason = new DOMException("The operation was aborted", "AbortError")) {
       __abortSignal(this.signal, reason);
     }
   };

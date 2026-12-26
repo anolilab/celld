@@ -80,6 +80,7 @@ mod e2e {
     pub mod sockets;
     pub mod static_dir_index;
     pub mod stream_ownership;
+    pub mod stream_states;
     pub mod stub_tables;
     pub mod telemetry_http;
     pub mod timer_lifecycle;
