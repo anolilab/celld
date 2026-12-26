@@ -793,26 +793,37 @@ where
     }
 }
 
-/// Whether a failed request was on a connection the peer closed while it sat
-/// idle: the failure came with no answer, from the connection and not from the
-/// connect, so nothing of an answer was read and the request can go again on a
-/// new connection.
-fn peer_closed_a_reused_connection(
+/// How much of a request a closed connection took.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosedConnection {
+    /// Nothing of the request reached the connection.
+    NotSent,
+    /// Some of it did, and no answer came: the peer may have acted on it.
+    MaybeSent,
+}
+
+/// What a failed request says of the connection it was on, when it was on one
+/// that was already open and the failure came from that connection and not from
+/// a connect: the peer had closed it, or was closing it.
+fn closed_reused_connection(
     error: &reqwest::Error,
     connects: &std::sync::atomic::AtomicU64,
     connects_before: u64,
-) -> bool {
+) -> Option<ClosedConnection> {
     if error.is_connect() || error.is_timeout() || error.is_builder() {
-        return false;
+        return None;
     }
     if connects.load(std::sync::atomic::Ordering::Relaxed) != connects_before {
-        return false;
+        return None;
     }
     let mut source: &(dyn std::error::Error + 'static) = error;
     loop {
         if let Some(hyper) = source.downcast_ref::<hyper::Error>() {
-            if hyper.is_incomplete_message() || hyper.is_canceled() || hyper.is_closed() {
-                return true;
+            if hyper.is_canceled() {
+                return Some(ClosedConnection::NotSent);
+            }
+            if hyper.is_incomplete_message() {
+                return Some(ClosedConnection::MaybeSent);
             }
         }
         if let Some(io) = source.downcast_ref::<std::io::Error>() {
@@ -823,14 +834,20 @@ fn peer_closed_a_reused_connection(
                 io.kind(),
                 BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
             ) {
-                return true;
+                return Some(ClosedConnection::MaybeSent);
             }
         }
-        match source.source() {
-            Some(next) => source = next,
-            None => return false,
-        }
+        source = source.source()?;
     }
+}
+
+/// Whether a request that a closed connection took may be sent again. One that
+/// never reached the connection may, whatever its method. One that did may only
+/// if sending it twice is the same as sending it once: a peer that acted on a
+/// `POST` and closed without an answer must not see it again, and the Worker
+/// that gets the error can decide for itself.
+fn may_be_sent_again(closed: ClosedConnection, method: &reqwest::Method) -> bool {
+    closed == ClosedConnection::NotSent || method.is_idempotent()
 }
 
 /// Starts the text of a failure that workerd types by a compatibility flag, so
@@ -11662,15 +11679,23 @@ fn op_fetch(
             std::time::Duration::from_millis(deadline_ms.saturating_sub(fetch_clock_ms()));
         // A request that can be sent again is kept for the case that it was
         // sent on a connection the peer had already closed: it goes once more
-        // on a new one, which is what an idle connection that closes in the
-        // middle of a send needs. A streamed body cannot be sent again.
+        // on a new one when none of it was sent, or when sending it twice
+        // changes nothing. A streamed body cannot be sent again.
         let again = rb.try_clone();
+        let idempotent_method = m.clone();
         let connects_before = connects.load(std::sync::atomic::Ordering::Relaxed);
         let send = tokio::time::timeout(remaining, async move {
+            // Lets the tasks of the pooled connections read a close that has
+            // already arrived, so the pool does not hand out a connection the
+            // peer has just closed.
+            tokio::task::yield_now().await;
             match rb.send().await {
                 Err(error)
                     if again.is_some()
-                        && peer_closed_a_reused_connection(&error, &connects, connects_before) =>
+                        && closed_reused_connection(&error, &connects, connects_before)
+                            .is_some_and(|closed| {
+                                may_be_sent_again(closed, &idempotent_method)
+                            }) =>
                 {
                     again.expect("checked above").send().await
                 }

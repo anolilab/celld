@@ -223,11 +223,13 @@ and its value.
   workerd. A body that can be read once (a stream) is not sent again: a 303
   drops it, any other redirect that needs it is a `TypeError`.
   `redirect: "error"` needs the `fetch_redirect_error` flag (on from
-  2026-12-22). A request that was sent on a connection the peer had closed, and
-  got no answer, is sent again once on a new connection when its body is a
-  buffer or none, whatever its method: the host cannot tell a peer that never
-  read the request from one that acted on it and then closed. A streamed body
-  is never sent again.
+  2026-12-22). A request on a connection the peer had already
+  closed, which got no answer, is sent again once on a new connection when
+  nothing of it reached the connection, whatever its method, or when it is
+  idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and its body
+  is a buffer or none. A `POST` or a `PATCH` of which some was sent fails with
+  `Network connection lost.`, since the peer may have acted on it; the Worker
+  decides what to do. A streamed body is never sent again.
 - `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
   head of the response has arrived, which includes sending a request body that
   is a stream: a producer that is slow past it fails the fetch. A chain of

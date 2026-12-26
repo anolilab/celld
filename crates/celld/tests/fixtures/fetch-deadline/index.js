@@ -15,6 +15,8 @@ export default {
     if (url.pathname === "/twice") {
       try {
         const first = await (await fetch(target)).text();
+        const pause = Number(url.searchParams.get("pause") ?? 0);
+        if (pause > 0) await new Promise((resolve) => setTimeout(resolve, pause));
         const body = url.searchParams.get("method") === "GET" ? undefined : "payload";
         const second = await fetch(target, { method: url.searchParams.get("method"), body });
         return Response.json({ ok: true, first, second: await second.text() });

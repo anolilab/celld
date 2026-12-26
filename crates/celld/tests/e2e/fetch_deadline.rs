@@ -379,20 +379,33 @@ async fn the_credentials_in_an_address_are_not_sent() {
     }
 }
 
-/// An origin that answers the first request of its first connection, says
-/// nothing of closing it, and closes it a moment later without reading what came
-/// after: the request that arrives in between was sent on a connection that is
-/// going. Every other connection answers each request with what it was sent.
-async fn closing_origin() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// What an origin saw: the method of each request and the connection it came on.
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(usize, String)>>>;
+
+/// An origin that answers the first request of its first connection and keeps
+/// it open. Then it does what `then` says with that connection; every other
+/// connection answers each request with what it was sent.
+#[derive(Clone, Copy)]
+enum Then {
+    /// Read the next request whole, act on it, and close without an answer.
+    ReadAndClose,
+    /// Close the connection a moment later, with nothing read.
+    CloseWhenIdle,
+}
+
+async fn closing_origin(then: Then) -> (u16, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let connections = std::sync::Arc::new(AtomicUsize::new(0));
-    let counted = connections.clone();
+    let seen: Seen = Seen::default();
+    let record = seen.clone();
     tokio::spawn(async move {
+        let mut connections = 0;
         while let Ok((mut stream, _)) = listener.accept().await {
-            let number = counted.fetch_add(1, Ordering::SeqCst);
+            let number = connections;
+            connections += 1;
+            let record = record.clone();
             tokio::spawn(async move {
+                let mut requests = 0;
                 let mut buffered = Vec::new();
                 let mut chunk = [0_u8; 4096];
                 loop {
@@ -418,6 +431,11 @@ async fn closing_origin() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize
                             Ok(read) => buffered.extend_from_slice(&chunk[..read]),
                         }
                     };
+                    requests += 1;
+                    record.lock().unwrap().push((number, method.clone()));
+                    if number == 0 && requests == 2 {
+                        return;
+                    }
                     let text = if number == 0 {
                         "first".to_string()
                     } else {
@@ -430,31 +448,58 @@ async fn closing_origin() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize
                     if stream.write_all(reply.as_bytes()).await.is_err() {
                         return;
                     }
-                    if number == 0 {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    if number == 0 && matches!(then, Then::CloseWhenIdle) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         return;
                     }
                 }
             });
         }
     });
-    (port, connections)
+    (port, seen)
 }
 
-/// A request that was sent on a connection the peer closed without answering is
-/// sent again on a new connection, when its body is still whole.
-#[tokio::test]
-async fn a_request_on_a_connection_the_peer_closed_goes_again_on_a_new_one() {
-    let server = Server::start("fetch-deadline", &[]).await;
-    for method in ["GET", "POST", "PUT"] {
-        let (port, connections) = closing_origin().await;
+/// Asks a fresh origin twice, until the second request went out on the
+/// connection of the first: each thread has its own client and pool, so a
+/// second fetch may land on a client that has no connection to reuse.
+async fn twice_on_one_connection(
+    server: &Server,
+    then: Then,
+    method: &str,
+    pause: u64,
+) -> (Value, Vec<(usize, String)>) {
+    for _ in 0..20 {
+        let (port, seen) = closing_origin(then).await;
         let target = format!("http://127.0.0.1:{port}/");
         let result: Value = server
             .get_json(&format!(
-                "/twice?method={method}&url={}",
+                "/twice?method={method}&pause={pause}&url={}",
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
             ))
             .await;
+        let seen = seen.lock().unwrap().clone();
+        let reused = match then {
+            Then::ReadAndClose => seen.get(1).is_some_and(|(connection, _)| *connection == 0),
+            // The second request found the connection closed, or it would have
+            // gone to it: either way it is on the second connection.
+            Then::CloseWhenIdle => seen.len() == 2,
+        };
+        if reused {
+            return (result, seen);
+        }
+    }
+    panic!("no second request went out on the first connection");
+}
+
+/// A request that a peer may have read and acted on, on a connection it closed
+/// without an answer, is sent again only when sending it twice is the same as
+/// sending it once. A `POST` fails, and the Worker decides what to do.
+#[tokio::test]
+async fn a_request_the_peer_may_have_acted_on_is_sent_again_only_if_it_is_idempotent() {
+    let server = Server::start("fetch-deadline", &[]).await;
+    for method in ["GET", "PUT", "DELETE"] {
+        let (result, seen) =
+            twice_on_one_connection(&server, Then::ReadAndClose, method, 100).await;
         let body = if method == "GET" { "" } else { "payload" };
         assert_eq!(result["first"], "first", "{method}: {result}");
         assert_eq!(
@@ -462,10 +507,37 @@ async fn a_request_on_a_connection_the_peer_closed_goes_again_on_a_new_one() {
             format!("again:{}:{body}", method.to_ascii_lowercase()),
             "{method}: {result}"
         );
+        // Read on the first connection, and again on a new one.
+        assert_eq!(seen.len(), 3, "{method}: {seen:?}");
+        assert_eq!(seen[2], (1, method.to_ascii_lowercase()), "{seen:?}");
+    }
+    for method in ["POST", "PATCH"] {
+        let (result, seen) =
+            twice_on_one_connection(&server, Then::ReadAndClose, method, 100).await;
+        assert_eq!(result["ok"], false, "{method}: {result}");
         assert_eq!(
-            connections.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "{method}"
+            result["message"], "Network connection lost.",
+            "{method}: {result}"
         );
+        // The origin saw it once, and nothing was sent after it.
+        assert_eq!(seen.len(), 2, "{method}: {seen:?}");
+    }
+}
+
+/// A connection the peer closed while it sat idle is not taken for a request:
+/// a `POST` after it goes out on a new connection and succeeds.
+#[tokio::test]
+async fn a_request_after_the_peer_closed_an_idle_connection_goes_out_on_a_new_one() {
+    let server = Server::start("fetch-deadline", &[]).await;
+    for method in ["GET", "POST"] {
+        let (result, seen) =
+            twice_on_one_connection(&server, Then::CloseWhenIdle, method, 500).await;
+        let body = if method == "GET" { "" } else { "payload" };
+        assert_eq!(
+            result["second"],
+            format!("again:{}:{body}", method.to_ascii_lowercase()),
+            "{method}: {result}"
+        );
+        assert_eq!(seen[1].0, 1, "{method}: {seen:?}");
     }
 }
