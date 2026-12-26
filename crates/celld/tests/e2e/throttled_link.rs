@@ -25,12 +25,18 @@ struct Pacer {
     free_at: Mutex<Instant>,
 }
 
+/// How far behind its rate a direction may catch up. A timer that fires late
+/// otherwise costs the link the time it was late, for every chunk, and a link of
+/// 4 Mbit/s carried 2.6 on macOS.
+const CATCH_UP: Duration = Duration::from_millis(200);
+
 impl Pacer {
     /// Wait until `bytes` more may cross.
     async fn pass(&self, bytes: usize) {
         let until = {
             let mut free_at = self.free_at.lock().unwrap();
-            let start = (*free_at).max(Instant::now());
+            let now = Instant::now();
+            let start = (*free_at).max(now.checked_sub(CATCH_UP).unwrap_or(now));
             *free_at = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_second);
             *free_at
         };
