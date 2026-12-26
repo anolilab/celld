@@ -8547,7 +8547,11 @@ impl<'s> InternalArguments<'s> {
 /// Build the ops, hold them on the internals object, and return them as the
 /// arguments of the bootstrap scripts. Nothing here touches the global.
 fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
-    let internals = v8::Object::new(scope);
+    // No prototype: a lazy module is looked up on this object, and written to it,
+    // after the application's code has run. An accessor of that name on
+    // `Object.prototype` would be called with this object as `this`.
+    let null = v8::null(scope).into();
+    let internals = v8::Object::with_prototype_and_properties(scope, null, &[], &[]);
     let mut functions = Vec::new();
     install_op_functions(scope, &mut functions);
     let mut functions = functions.into_iter();
@@ -8643,7 +8647,7 @@ pub(super) fn run_internal_snippet<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &str,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let code = v8::String::new(scope, source)?;
+    let code = v8::String::new(scope, &format!("\"use strict\";{source}"))?;
     let arguments = InternalArguments {
         names: vec![v8_strings::key(scope, &v8_strings::INTERNALS)],
         values: vec![internals(scope).into()],
