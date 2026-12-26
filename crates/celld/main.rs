@@ -1076,17 +1076,22 @@ impl CronArmer {
                 return swept_again(Some(CRON_SWEEP_RETRY));
             }
         }
-        let cells =
-            match celld::wake::cells_with_entries(&bucket, celld_logic::cron::RESERVED_CLASS).await
-            {
-                Ok(cells) => cells,
-                Err(error) => {
-                    tracing::warn!(cell = own, %error, "cron cells of other scripts not listed");
-                    return swept_again(Some(CRON_SWEEP_RETRY));
-                }
-            };
+        let cells = match celld::fleet::cron_cells_to_sweep(&bucket, &own).await {
+            Ok((cells, lists)) => {
+                tracing::info!(
+                    cells = cells.len(),
+                    lists,
+                    "cron cells of other scripts to sweep"
+                );
+                cells
+            }
+            Err(error) => {
+                tracing::warn!(cell = own, %error, "cron cells of other scripts not listed");
+                return swept_again(Some(CRON_SWEEP_RETRY));
+            }
+        };
         let mut failed = false;
-        for cell in cells.into_iter().filter(|cell| *cell != own) {
+        for cell in cells {
             match owns_the_pointer().await {
                 Ok(true) => {}
                 Ok(false) => return swept_again(None),

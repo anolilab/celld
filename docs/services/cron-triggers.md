@@ -92,7 +92,12 @@ that has succeeded, disarms the cell of every other script that still has an
 alarm, so each occurrence runs once. The sweep follows the manifest that the
 bucket names: it reads it before every cell, and a rollback that happens while
 it runs stops it and arms the schedule that came back. A disarm that fails is
-tried again 30 seconds later. A Durable Object class named `.cron` is refused at
+tried again 30 seconds later. A start in a fleet where no other script ever had a
+schedule lists the cron cells in one call and reads no wake entry. Where a cell
+of another script is still listed, the start walks the wake entries once, one
+LIST call for each 256 entries of the whole fleet, because the entries are keyed
+by the minute and not by the cell; a bucket that holds a million alarms and an
+old cell that was never deleted pays for that walk at every start. A Durable Object class named `.cron` is refused at
 deploy, since its objects would be taken for schedules; a deployment made
 before that still starts, and its objects are left alone by the sweep.
 
