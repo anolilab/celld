@@ -260,11 +260,52 @@ pub(super) fn install_harness<'s>(
     for source in POST_HARNESS {
         run_bootstrap_static_script(scope, source, arguments)?;
     }
+    install_performance_observer_property(scope)?;
     // Resolving the event hooks belongs to installing the harness, not to the
     // first event: the harness is what defines them, and a caller that
     // installed the harness without them would silently fall back to nothing
     // at all. `harness.js` has just run, so all four globals exist here.
     install_event_hooks(scope)
+}
+
+/// Workerd exposes `PerformanceObserver.supportedEntryTypes` as a static
+/// property that is read-only, enumerable, and a fresh `["mark", "measure"]`
+/// array on every read. A native accessor gives that shape without a wrapper
+/// a script could detect, and survives `Object.freeze`.
+fn performance_observer_supported_entry_types(
+    scope: &mut v8::PinScope,
+    _name: v8::Local<v8::Name>,
+    _args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let mark = v8::String::new(scope, "mark").unwrap();
+    let measure = v8::String::new(scope, "measure").unwrap();
+    let types = v8::Array::new_with_elements(scope, &[mark.into(), measure.into()]);
+    rv.set(types.into());
+}
+
+fn install_performance_observer_property(scope: &mut v8::PinScope) -> Result<()> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "PerformanceObserver").unwrap();
+    let constructor = global
+        .get(scope, key.into())
+        .and_then(|value| value.to_object(scope))
+        .ok_or_else(|| anyhow!("PerformanceObserver global is missing"))?;
+    let name = v8::String::new(scope, "supportedEntryTypes").unwrap();
+    let installed = constructor
+        .set_accessor_with_configuration(
+            scope,
+            name.into(),
+            v8::AccessorConfiguration::new(performance_observer_supported_entry_types)
+                .property_attribute(v8::PropertyAttribute::READ_ONLY),
+        )
+        .unwrap_or(false);
+    if !installed {
+        return Err(anyhow!(
+            "failed to install PerformanceObserver.supportedEntryTypes"
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve the per-event harness hooks once and hold them for the isolate.
@@ -620,6 +661,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         scope,
         "fetch_invalid_response_type_error",
         compat.fetch_invalid_response_type_error,
+    );
+    set_flag(
+        scope,
+        "pipe_to_backward_propagation",
+        compat.pipe_to_backward_propagation,
     );
     let cloudflare = v8::Object::new(scope);
     let key = v8::String::new(scope, "compatibilityFlags").unwrap();
@@ -1202,6 +1248,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.fetchRedirectError = {};\n\
          c.compat.fetchInvalidResponseTypeError = {};\n\
          c.stripRedirectCredentials = {};\n\
+         c.compat.pipeToBackwardPropagation = {};\n\
          c.handlerBudgetMs = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
@@ -1212,6 +1259,7 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.fetch_redirect_error,
         compat.fetch_invalid_response_type_error,
         crate::env_vars::flag("CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS", false)?,
+        compat.pipe_to_backward_propagation,
         super::handler_budget().as_millis(),
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;

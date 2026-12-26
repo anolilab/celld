@@ -278,6 +278,7 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         cache_option: on("cache_option_enabled"),
         fetch_redirect_error: on("fetch_redirect_error"),
         fetch_invalid_response_type_error: on("fetch_invalid_response_type_error"),
+        pipe_to_backward_propagation: on("pipe_to_backward_propagation"),
     }
 }
 
