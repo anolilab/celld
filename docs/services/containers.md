@@ -176,9 +176,40 @@ stream again.
 with the `docker` CLI on `PATH` or the CLI that `CELLD_DOCKER` names. A Podman
 CLI works. It saves the image to `deploy/images/<key>.tar` in the fleet bucket,
 where the key hashes the image layers and config, so a redeploy of an unchanged
-image uploads nothing. A node loads the image into its own engine the first time
-a cell of the class starts, and never contacts a registry. The `celld-fence`
-image rides with every deployment that has a container.
+image uploads nothing. The tar goes up in parts of 5 MiB, so a multi-gigabyte
+image does not have to cross in one request. A request to the bucket ends after
+15 seconds, so a part needs an uplink of about 3 Mbit/s, and that is the least
+a deploy works on: the stores take no part under 5 MiB. The deploy sends one
+part at a time, and sends more at once, up to four, while each ends well inside
+that time; it goes back to fewer when one takes more than half of it. A link
+that gets slower while parts share it can fail one of them: the upload is then
+aborted and started again with one part at a time, once. An image over 50,000
+MiB gets larger parts, because an upload has at most 10,000. A failed upload
+waits for its parts in flight and then aborts. Ctrl-C and TERM do the same from
+the first image on: the command ends with an error and a status other than 0,
+and selects nothing, whether the signal came during a part, while the store
+completed the upload, or between two images. A second signal during an upload
+ends the command at once. A signal while the pointers are being written ends
+the command at once too, and says so: the fleet pointer may or may not name the
+new version, and deploying again settles it. A deploy that is killed with KILL,
+or whose abort itself fails (the bucket is out of reach, or the store refuses
+it), leaves its parts in the bucket, where they are billed and nothing of celld
+lists them. Set a lifecycle rule on the bucket that aborts incomplete multipart
+uploads after a few days (`AbortIncompleteMultipartUpload` on S3 and the stores
+that follow it) and they are removed. The command holds the whole saved tar in memory
+while it uploads it, so a 1 GB image needs a little over 1 GB. A node loads the
+image into its own engine the first time a cell of the class starts, and never
+contacts a registry. It reads the tar in ranges of 5 MiB, one request each and
+under the same limit, all of the object that was there when the first range
+was asked for (an image replaced in between is an error and not a mixture), and
+hands each to the engine as it arrives, so the tar is never held whole. An
+engine that takes nothing of it for 120 seconds while a write to it waits ends
+the load with an error that says so, and the cell's start fails with it; the
+time that an engine spends on unpacking after it has read all of the tar does not
+count. A node of a version before ranges reads the tar with one request that
+ends after 15 seconds, so upgrade every node before an image that a slow link
+cannot carry in that time is deployed. The `celld-fence` image rides with
+every deployment that has a container.
 
 `celld deploy` builds and pulls for `linux/amd64`, as Wrangler does.
 `CELLD_CONTAINER_PLATFORM` selects another platform. `celld dev` builds for the

@@ -98,6 +98,7 @@ mod e2e {
     pub mod stream_states;
     pub mod stub_tables;
     pub mod telemetry_http;
+    pub mod throttled_link;
     pub mod timer_lifecycle;
     pub mod transaction_overlap;
     pub mod transaction_resume;
