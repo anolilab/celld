@@ -799,7 +799,6 @@ pub async fn cron_cells_to_sweep(
                 Some(celld_logic::cron::RESERVED_CLASS),
                 None,
             )
-            .into_iter()
             .filter(|cell| cell != own),
         );
         match page.page_token {
