@@ -5662,15 +5662,41 @@ const MICROTASKS_STARTED: u8 = 2;
 /// landed inside them. V8 drops the queue of promise jobs when that happens, and
 /// nobody can say whose continuations it held. A termination before the probe
 /// ran fell in synchronous code, and the queue is as it was.
-fn arm_microtask_probe(scope: &mut v8::PinScope) {
-    debug_assert_eq!(
-        asyncrt::spawn_count(),
-        0,
+fn arm_microtask_probe(scope: &mut v8::PinScope, again: bool) {
+    debug_assert!(
+        again || asyncrt::spawn_count() == 0,
         "operations that script started outside a turn were left for the next one"
     );
     let state = actor_runtime_state(scope);
+    // A turn is armed once: a second install in the same turn (a begin that
+    // goes on into the turn proper) must not take back that the jobs began.
+    if !again && state.microtasks.load(Ordering::Relaxed) != MICROTASKS_NOT_ARMED {
+        return;
+    }
+    // The queue is run first. A job that stays in front of the probe would run
+    // the handler before it, and a stop inside that job would be taken for one in
+    // synchronous code. A stop that this very run meets leaves the probe unarmed,
+    // which is taken for one inside the jobs, as it was.
+    let stopped = |scope: &v8::Isolate| {
+        scope.is_execution_terminating()
+            || state
+                .termination
+                .lock()
+                .map_or(true, |termination| termination.is_some())
+    };
+    if stopped(scope) {
+        return;
+    }
+    scope.perform_microtask_checkpoint();
+    // V8 has cleared its own flag once a termination has unwound out of the
+    // jobs; the record the stop left is what tells.
+    if stopped(scope) {
+        return;
+    }
     // One function for the isolate: a turn queues the same one again.
-    let cached = scope.get_slot::<MicrotaskProbe>().map(|probe| probe.0.clone());
+    let cached = scope
+        .get_slot::<MicrotaskProbe>()
+        .map(|probe| probe.0.clone());
     let probe = match cached {
         Some(probe) => Some(v8::Local::new(scope, &probe)),
         None => v8::Function::new(scope, microtask_probe_ran).map(|function| {
@@ -5723,7 +5749,7 @@ fn install_io_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     context: &Arc<IoContext>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    arm_microtask_probe(scope);
+    arm_microtask_probe(scope, false);
     let Some((id, _)) = context.continuation.as_ref() else {
         return install_tmp_token(scope, context);
     };
@@ -6212,6 +6238,10 @@ impl Worker {
             Begun::Nothing => (None, Vec::new()),
         };
         hand_over_left_ops(tc, &inner.runtime_state);
+        inner
+            .runtime_state
+            .microtasks
+            .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
         restore_trace(tc, previous);
         tc.set_continuation_preserved_embedder_data(slot);
         out
@@ -8929,6 +8959,10 @@ impl Worker {
             Begun::Nothing => (None, Vec::new()),
         };
         hand_over_left_ops(tc, &inner.runtime_state);
+        inner
+            .runtime_state
+            .microtasks
+            .store(MICROTASKS_NOT_ARMED, Ordering::Relaxed);
         restore_trace(tc, previous);
         out
     }

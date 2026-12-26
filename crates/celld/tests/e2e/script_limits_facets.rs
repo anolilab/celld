@@ -1,7 +1,8 @@
 //! Durable Objects that run as facets of a loaded Worker share its isolate. A
-//! script of one that is stopped for a limit does not harm the others: the CPU
-//! limit leaves their isolate alone, and the heap limit resets it and restarts
-//! all of them, with nothing half done.
+//! script of one that is stopped for a limit does not harm the others when the
+//! stop fell in synchronous code, where the queue of promise jobs is as it was.
+//! A stop for the heap, or for the CPU limit inside the promise jobs, resets the
+//! isolate and restarts all of them, with nothing half done.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -12,20 +13,30 @@ use super::script_limits::{ask, rows_of, wait_for_text};
 
 const SMALL_HEAP: &[(&str, &str)] = &[("CELLD_V8_HEAP_LIMIT_MB", "32")];
 
-/// Which limit stops the script, as the fixture's `mode` and `cpu` say it.
+/// Which limit stops the script, and where.
 #[derive(Clone, Copy)]
 enum Stop {
     Heap,
+    /// The CPU limit, in the constructor of an object that was aborted: nothing
+    /// runs before it, so the stop is in synchronous code, the queue of promise
+    /// jobs is as it was, and the neighbours go on.
     Cpu,
+    /// The CPU limit, in the code of a handler, which V8 runs inside its loop of
+    /// promise jobs: it drops its queue, so the isolate is reset.
+    CpuInHandler,
 }
 
 impl Stop {
-    /// The mode of the overrun and the flag that loads the Worker with a CPU
-    /// limit when that is the one that should stop it.
-    fn query(self) -> &'static str {
+    /// Make the object `a` overrun, and answer what the request that did got.
+    async fn trigger(self, server: &Server) -> (u16, String) {
         match self {
-            Stop::Heap => "mode=garbage",
-            Stop::Cpu => "mode=cpu&cpu=1",
+            Stop::Heap => ask(server, "/do/a/over?mode=garbage").await,
+            Stop::CpuInHandler => ask(server, "/do/a/bcw?mode=cpu&cpu=1").await,
+            Stop::Cpu => {
+                assert_eq!(ask(server, "/do/a/armctor?cpu=1").await.0, 200);
+                assert_eq!(ask(server, "/do/a/abortfacet?cpu=1").await.0, 200);
+                ask(server, "/do/a/rows?cpu=1").await
+            }
         }
     }
 
@@ -33,16 +44,26 @@ impl Stop {
     fn error_text(self) -> &'static str {
         match self {
             Stop::Heap => "memory limit",
-            Stop::Cpu => "CPU limit",
+            Stop::Cpu | Stop::CpuInHandler => "CPU limit",
         }
     }
 
     fn cpu(self) -> &'static str {
         match self {
             Stop::Heap => "",
-            Stop::Cpu => "&cpu=1",
+            Stop::Cpu | Stop::CpuInHandler => "&cpu=1",
         }
     }
+
+    /// Whether the isolate is reset.
+    fn resets(self) -> bool {
+        !matches!(self, Stop::Cpu)
+    }
+}
+
+/// Whether the node logged a reset of an isolate.
+fn logged_a_reset(server: &Server) -> bool {
+    server.log_text().contains("isolate_reset")
 }
 
 async fn start() -> Server {
@@ -54,9 +75,9 @@ async fn rows(server: &Server, object: &str, cpu: &str) -> Vec<String> {
 }
 
 /// A neighbour holds a transaction open while another object of its isolate is
-/// stopped. A stop for the CPU limit, like one for the heap, resets the isolate,
-/// and the transaction rolls back whole: never the half that was written, not
-/// before and not after the node is killed.
+/// stopped. After a stop in synchronous code (a constructor) it commits as if
+/// nothing had happened. After a stop that resets the isolate it rolls back whole: never the
+/// half that was written, not before and not after the node is killed.
 async fn assert_neighbour_transaction(stop: Stop) {
     let mut server = start().await;
     let cpu = stop.cpu();
@@ -79,19 +100,25 @@ async fn assert_neighbour_transaction(stop: Stop) {
         })
     };
     tokio::time::sleep(Duration::from_millis(700)).await;
-    let (status, body) = ask(&server, &format!("/do/a/over?{}", stop.query())).await;
+    let (status, body) = stop.trigger(&server).await;
     assert!(status >= 500, "the overrun answered {status}: {body}");
     assert!(
         body.contains(stop.error_text()),
         "the overrun answered {status}: {body}"
     );
     let (answered, answer) = neighbour.await.expect("the neighbour's request");
+    assert_eq!(logged_a_reset(&server), stop.resets());
 
-    assert!(
-        answered >= 500,
-        "the transaction was answered {answered}: {answer}"
-    );
-    let expected = vec!["base"];
+    let expected: Vec<&str> = if stop.resets() {
+        assert!(
+            answered >= 500,
+            "the transaction was answered {answered}: {answer}"
+        );
+        vec!["base"]
+    } else {
+        assert_eq!((answered, answer.as_str()), (200, "committed T"));
+        vec!["base", "T-1", "T-2"]
+    };
     assert_eq!(rows(&server, "t", cpu).await, expected);
     server.kill9();
     server.restart().await;
@@ -99,8 +126,13 @@ async fn assert_neighbour_transaction(stop: Stop) {
 }
 
 #[tokio::test]
-async fn a_cpu_stop_never_commits_half_of_the_transaction_of_a_neighbour() {
+async fn a_cpu_stop_in_a_constructor_leaves_the_transaction_of_a_neighbour_alone() {
     assert_neighbour_transaction(Stop::Cpu).await;
+}
+
+#[tokio::test]
+async fn a_cpu_stop_in_a_handler_never_commits_half_of_the_transaction_of_a_neighbour() {
+    assert_neighbour_transaction(Stop::CpuInHandler).await;
 }
 
 #[tokio::test]
@@ -177,13 +209,12 @@ async fn a_cpu_stop_in_the_code_of_another_object_leaves_no_open_transaction() {
     assert_eq!(rows(&server, "b", "&cpu=1").await, ["base", "after"]);
 }
 
-/// The concurrency blocks that neighbours hold are theirs: a CPU stop of
-/// another object does not end them, nor the events that wait behind them.
-/// The blocks that neighbours hold, and the events that wait behind them, end at
-/// once when a stop for the CPU limit resets the isolate: told why, not left to
-/// wait for the 30 s limit of a block. The objects serve again with their data.
-#[tokio::test]
-async fn a_cpu_stop_ends_the_blocks_of_neighbours_at_once() {
+/// Neighbours each hold a concurrency block, with an event waiting behind it.
+/// After a stop in synchronous code the blocks are theirs, and they and the
+/// events behind them end as they would have. After a stop that resets the
+/// isolate they end at once, told why, not left to wait for the 30 s limit of a
+/// block; and the objects serve again with their data.
+async fn assert_blocks_of_neighbours(stop: Stop) {
     let server = start().await;
     let request = |path: String| {
         let url = server.url(&path);
@@ -208,7 +239,7 @@ async fn a_cpu_stop_ends_the_blocks_of_neighbours_at_once() {
         );
     }
     let blocks: Vec<_> = (0..10)
-        .map(|n| request(format!("/do/n{n}/bcwslow?ms=20000&cpu=1")))
+        .map(|n| request(format!("/do/n{n}/bcwslow?ms=2000&cpu=1")))
         .collect();
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Each of these waits for its object's block to end.
@@ -216,31 +247,52 @@ async fn a_cpu_stop_ends_the_blocks_of_neighbours_at_once() {
         .map(|n| request(format!("/do/n{n}/mem?cpu=1")))
         .collect();
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let (status, _) = ask(&server, "/do/a/over?mode=cpu&cpu=1").await;
+    let (status, _) = stop.trigger(&server).await;
     assert!(status >= 500);
     let stopped = Instant::now();
     for (n, block) in blocks.into_iter().enumerate() {
         let (status, body) = block.await.expect("a block");
-        assert!(
-            status >= 500 && body.contains("isolate was reset"),
-            "block {n} answered {status}: {body}"
-        );
+        if stop.resets() {
+            assert!(
+                status >= 500 && body.contains("isolate was reset"),
+                "block {n} answered {status}: {body}"
+            );
+        } else {
+            assert_eq!((status, body.as_str()), (200, "block ok"), "block {n}");
+        }
     }
     for (n, wait) in waiting.into_iter().enumerate() {
         let (status, body) = wait.await.expect("an event behind a block");
+        if stop.resets() {
+            assert!(
+                status >= 500,
+                "event {n} behind a block answered {status}: {body}"
+            );
+        } else {
+            assert_eq!(status, 200, "event {n} behind a block: {body}");
+        }
+    }
+    assert_eq!(logged_a_reset(&server), stop.resets());
+    if stop.resets() {
         assert!(
-            status >= 500,
-            "event {n} behind a block answered {status}: {body}"
+            stopped.elapsed() < Duration::from_secs(2),
+            "the events waited {:?}",
+            stopped.elapsed()
         );
     }
-    assert!(
-        stopped.elapsed() < Duration::from_secs(5),
-        "the events waited {:?}",
-        stopped.elapsed()
-    );
     for n in 0..10 {
         assert_eq!(rows(&server, &format!("n{n}"), "&cpu=1").await, ["base"]);
     }
+}
+
+#[tokio::test]
+async fn a_cpu_stop_in_a_constructor_does_not_end_the_blocks_of_neighbours() {
+    assert_blocks_of_neighbours(Stop::Cpu).await;
+}
+
+#[tokio::test]
+async fn a_cpu_stop_in_a_handler_ends_the_blocks_of_neighbours_at_once() {
+    assert_blocks_of_neighbours(Stop::CpuInHandler).await;
 }
 
 /// An object overruns every second for twenty seconds while its neighbours
@@ -533,22 +585,32 @@ async fn code_of_another_object_that_aborts_in_the_cleanup_leaves_none_open() {
 
 /// Every object of the isolate answers its next event and keeps what it
 /// committed, and what it acknowledges after the stop survives a restart of the
-/// node. `idle` holds a promise chain in a field, which a stop that dropped the
-/// queue of promise jobs can have cut.
-async fn assert_every_object_serves_again(server: &mut Server, objects: &[&str], idle: &str) {
+/// node. `idle` holds a promise chain in a field: when the stop reset the
+/// isolate the chain is gone and the object starts a new one; when it did not,
+/// the chain went on and is settled.
+async fn assert_every_object_serves_again(
+    server: &mut Server,
+    objects: &[&str],
+    idle: &str,
+    resets: bool,
+) {
     let stopped = Instant::now();
     let ready = wait_for_text(server, &format!("/do/{idle}/useready?cpu=1")).await;
-    assert!(
-        ready == "fresh" || ready == "resolved",
-        "the idle object answered {ready:?}"
-    );
+    assert_eq!(ready, if resets { "fresh" } else { "resolved" });
     assert!(
         stopped.elapsed() < Duration::from_secs(5),
         "the idle object waited {:?}",
         stopped.elapsed()
     );
+    assert_eq!(logged_a_reset(server), resets);
     for object in objects {
-        assert_eq!(rows(server, object, "&cpu=1").await, ["base"], "{object}");
+        // The waiter that went on committed its row.
+        let kept: Vec<&str> = if !resets && *object == "x" {
+            vec!["base", "waiter"]
+        } else {
+            vec!["base"]
+        };
+        assert_eq!(rows(server, object, "&cpu=1").await, kept, "{object}");
         let acknowledged = super::harness::wait_until(
             "a write the object acknowledges after the stop",
             Duration::from_secs(30),
@@ -564,26 +626,32 @@ async fn assert_every_object_serves_again(server: &mut Server, objects: &[&str],
     server.kill9();
     server.restart().await;
     for object in objects {
-        assert_eq!(
-            rows(server, object, "&cpu=1").await,
-            ["base", "after"],
-            "{object}"
-        );
+        let mut expected: Vec<&str> = if !resets && *object == "x" {
+            vec!["base", "waiter"]
+        } else {
+            vec!["base"]
+        };
+        expected.push("after");
+        assert_eq!(rows(server, object, "&cpu=1").await, expected, "{object}");
     }
 }
 
 /// A stop for the CPU limit, in the code of one object, while another waits for
 /// a promise it settles and an idle one keeps a chain on that promise. V8 drops
-/// the queue of promise jobs when a termination lands in them, and nobody can
-/// say whose continuations it held, so the waiter must be told or served within
-/// seconds, never left to wait for its budget.
-async fn assert_stop_leaves_nobody_waiting(stopper: &str) {
+/// the queue of promise jobs when a termination lands in them and keeps it when
+/// one lands in synchronous code. After the first the isolate is reset, and the
+/// waiter is told within seconds, never left to wait for its budget; a neighbour
+/// loses its memory state but not what it committed. After the second the
+/// waiter's continuation runs, and the neighbours are as they were. `stoppers`
+/// are the requests to the object that overruns, the last of which does.
+async fn assert_stop_leaves_nobody_waiting(stoppers: &[&str], resets: bool) {
     let shared = std::sync::Arc::new(start().await);
     for object in ["n", "a", "x", "f"] {
         let (status, _) = ask(&shared, &format!("/do/{object}/insert?v=base&cpu=1")).await;
         assert_eq!(status, 200);
     }
     assert_eq!(ask(&shared, "/do/f/armfield?cpu=1").await.0, 200);
+    assert_eq!(ask(&shared, "/do/n/mem?cpu=1").await.1, "{\"mem\":1}");
     let waiter = {
         let server = shared.clone();
         tokio::spawn(async move { ask(&server, "/do/x/waitshared?cpu=1").await })
@@ -595,44 +663,80 @@ async fn assert_stop_leaves_nobody_waiting(stopper: &str) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let (status, body) = ask(&shared, &format!("/do/a/{stopper}&cpu=1")).await;
+    let (last, before) = stoppers.split_last().expect("a request that overruns");
+    for request in before {
+        assert_eq!(ask(&shared, &format!("/do/a/{request}")).await.0, 200);
+    }
+    let (status, body) = ask(&shared, &format!("/do/a/{last}")).await;
     assert!(
         status >= 500 && body.contains("CPU limit"),
         "the stopped event answered {status}: {body}"
     );
     let stopped = Instant::now();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(6), waiter)
-        .await
+    let waited = tokio::time::timeout(Duration::from_secs(6), waiter).await;
+    for line in shared
+        .log_text()
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        eprintln!("LOGLINE {}", line.chars().take(220).collect::<String>());
+    }
+    let (status, body) = waited
         .expect("the event that waited for the promise was never answered")
         .unwrap();
-    assert!(
-        (status, body.as_str()) == (200, "waiter done")
-            || (status >= 500 && body.contains("was reset")),
-        "the event that waited answered {status}: {body}"
-    );
+    if resets {
+        assert!(
+            status >= 500 && body.contains("was reset"),
+            "the event that waited answered {status}: {body}"
+        );
+    } else {
+        assert_eq!((status, body.as_str()), (200, "waiter done"));
+    }
     assert!(
         stopped.elapsed() < Duration::from_secs(3),
         "the event that waited was answered after {:?}",
         stopped.elapsed()
     );
+    let expected = if resets { "{\"mem\":1}" } else { "{\"mem\":2}" };
+    assert_eq!(wait_for_text(&shared, "/do/n/mem?cpu=1").await, expected);
     let mut server = std::sync::Arc::try_unwrap(shared)
         .ok()
         .expect("no request is running");
-    assert_every_object_serves_again(&mut server, &["n", "a", "x", "f"], "f").await;
+    assert_every_object_serves_again(&mut server, &["n", "a", "x", "f"], "f", resets).await;
 }
 
 #[tokio::test]
-async fn a_cpu_stop_after_an_await_leaves_no_event_and_no_object_waiting_for_lost_work() {
-    assert_stop_leaves_nobody_waiting("resolveloop?after=1").await;
+async fn a_cpu_stop_after_an_await_resets_the_isolate_and_leaves_nobody_waiting() {
+    assert_stop_leaves_nobody_waiting(&["resolveloop?cpu=1&after=1"], true).await;
 }
 
 #[tokio::test]
-async fn a_cpu_stop_before_the_first_await_leaves_no_event_and_no_object_waiting_for_lost_work() {
-    assert_stop_leaves_nobody_waiting("resolveloop?").await;
+async fn a_cpu_stop_after_a_timer_resets_the_isolate_and_leaves_nobody_waiting() {
+    assert_stop_leaves_nobody_waiting(&["laterloop?cpu=1"], true).await;
+}
+
+/// The code of a handler is run by V8 inside its loop of promise jobs, so a stop
+/// at the start of one is not a stop in synchronous code.
+#[tokio::test]
+async fn a_cpu_stop_at_the_start_of_a_handler_resets_the_isolate_and_leaves_nobody_waiting() {
+    assert_stop_leaves_nobody_waiting(&["resolveloop?cpu=1"], true).await;
+}
+
+/// The constructor of an object that was aborted overruns: nothing has run
+/// before it, so the stop is in synchronous code.
+#[tokio::test]
+async fn a_cpu_stop_in_a_constructor_leaves_the_neighbours_as_they_are() {
+    assert_stop_leaves_nobody_waiting(&["armctor?cpu=1", "abortfacet?cpu=1", "rows?cpu=1"], false)
+        .await;
 }
 
 /// The code that overruns is the continuation of a promise that another object
-/// settled; the object that settled it, and the others, serve again.
+/// settled: the isolate is reset, and the object that settled it, and the others,
+/// serve again.
 #[tokio::test]
 async fn a_cpu_stop_in_the_continuation_of_another_objects_promise_leaves_nobody_waiting() {
     let shared = std::sync::Arc::new(start().await);
@@ -667,7 +771,7 @@ async fn a_cpu_stop_in_the_continuation_of_another_objects_promise_leaves_nobody
     let mut server = std::sync::Arc::try_unwrap(shared)
         .ok()
         .expect("no request is running");
-    assert_every_object_serves_again(&mut server, &["n", "a", "x", "f"], "f").await;
+    assert_every_object_serves_again(&mut server, &["n", "a", "x", "f"], "f", true).await;
 }
 
 /// The code that overruns is the callback of a timer.
@@ -681,7 +785,7 @@ async fn a_cpu_stop_in_a_timer_callback_leaves_nobody_waiting() {
     assert_eq!(ask(&server, "/do/f/armfield?cpu=1").await.0, 200);
     let (status, body) = ask(&server, "/do/a/timerloop?cpu=1").await;
     assert!(status >= 500, "answered {status}: {body}");
-    assert_every_object_serves_again(&mut server, &["n", "a", "x", "f"], "f").await;
+    assert_every_object_serves_again(&mut server, &["n", "a", "x", "f"], "f", true).await;
 }
 
 /// Requests that share the isolate of one loaded Worker: when one of them is
@@ -814,4 +918,51 @@ async fn an_object_that_runs_a_transaction_in_the_release_of_a_facet_is_answered
         &["honest"],
     )
     .await;
+}
+
+/// What an object that overruns again and again costs its neighbour. Every
+/// overrun after an await resets the isolate, so without a hold the object would
+/// reset it as fast as its requests come, and the neighbour would answer little
+/// but errors. The facets of a root stay closed for five seconds after a second
+/// overrun within five, as the root of a Durable Object does for its own restart.
+/// Returns what the neighbour was answered, the resets, and the overruns tried.
+async fn storm(seconds: u64) -> (u32, u32, usize, u32) {
+    let shared = std::sync::Arc::new(start().await);
+    for object in ["n", "a"] {
+        let (status, _) = ask(&shared, &format!("/do/{object}/insert?v=base&cpu=1")).await;
+        assert_eq!(status, 200);
+    }
+    let end = Instant::now() + Duration::from_secs(seconds);
+    let looping = {
+        let server = shared.clone();
+        tokio::spawn(async move {
+            let mut tried = 0;
+            while Instant::now() < end {
+                let _ = ask(&server, "/do/a/bcw?mode=cpu&cpu=1").await;
+                tried += 1;
+            }
+            tried
+        })
+    };
+    let (mut good, mut bad) = (0, 0);
+    while Instant::now() < end {
+        if ask(&shared, "/do/n/rows?cpu=1").await.0 == 200 {
+            good += 1;
+        } else {
+            bad += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let tried = looping.await.unwrap();
+    let resets = shared.log_text().matches("isolate_reset").count();
+    eprintln!("STORM overruns tried={tried} neighbour good={good} bad={bad} resets={resets}");
+    (good, bad, resets, tried)
+}
+
+#[tokio::test]
+async fn an_object_that_overruns_for_twenty_seconds_resets_the_isolate_a_bounded_number_of_times() {
+    let (good, bad, resets, _) = storm(20).await;
+    assert!(resets <= 14, "the isolate was reset {resets} times");
+    assert!(bad <= 14, "the neighbour got {bad} errors");
+    assert!(good >= 100, "the neighbour got {good} answers");
 }

@@ -43,6 +43,13 @@ export class Cell extends DurableObject {
     super(ctx, env);
     this.mem = 0;
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS t (v TEXT)");
+    // A constructor that overruns, with a promise settled first.
+    if (ctx.storage.kv.get("ctor")) {
+      ctx.storage.kv.put("ctor", 0);
+      sharedPromise();
+      sharedResolve();
+      overrun("cpu");
+    }
     if (ctx.storage.kv.get("arm")) {
       ctx.storage.kv.put("arm", 0);
       ctx.blockConcurrencyWhile(async () => {
@@ -187,6 +194,16 @@ export class Cell extends DurableObject {
         overrun("cpu");
         return new Response("done");
       // The continuation of a promise another object settles runs out of CPU time.
+      case "armctor":
+        storage.kv.put("ctor", 1);
+        return new Response("armed");
+      // Settles it after a timer, and then runs out of CPU time, in a later turn.
+      case "laterloop":
+        sharedPromise();
+        await scheduler.wait(20);
+        sharedResolve();
+        overrun("cpu");
+        return new Response("done");
       case "overrunafter":
         waiters++;
         await sharedPromise();

@@ -279,13 +279,22 @@ and its value.
   "Worker's isolate was reset: ..."). The object that overran waits for the
   restart back-off if it overruns again within five seconds; its neighbours do
   not. The same happens when the cleanup after a stop is cut off by its budget of
-  100 ms. A stop that the host can place in synchronous code, before V8 ran a
-  promise job in the turn, leaves the queue as it was: the open transaction of the
+  100 ms. A stop that falls in synchronous code, where no promise job of the
+  turn has run yet, leaves the queue as it was: the open transaction of the
   object is rolled back and its instance discarded, and so is any other
   transaction that no asynchronous callback waits in, but the isolate and the
-  other objects go on. `ctx.abort()` ends its object only and does not reset the
-  isolate; an event that waits on a promise the aborting event settled can be
-  left waiting.
+  other objects go on. That is the case for the constructor of an object, not for
+  a handler: V8 runs the code of a handler inside its loop of promise jobs, so a
+  handler that overruns, even before its first `await`, resets the isolate.
+- An object that overruns twice within five seconds keeps the facets of its root
+  closed for the next five: a request to one is refused at once, with "the
+  Durable Object facet exceeded its limits again and waits before it runs",
+  instead of resetting the isolate once more. A neighbour that loops for 20
+  seconds sees about 7 resets in them, not 35. A Worker that a Worker Loader
+  built has no such hold: each of its stops resets its isolate, which the Worker
+  Loader builds again, and the requests in flight in it end with the reset.
+  `ctx.abort()` ends its object only and does not reset the isolate; an event
+  that waits on a promise the aborting event settled can be left waiting.
 - The caller of a script that was stopped is told which limit it was: "Worker
   exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
   objects of an isolate that was reset for its heap, "Durable Object's isolate
