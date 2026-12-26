@@ -8406,6 +8406,22 @@ impl Worker {
         }
     }
 
+    /// How many entries of the process-wide timer cancel table this isolate
+    /// holds, for a test: all of them, and those of live ops. It takes nothing
+    /// out, because the sweep that does is what the test checks.
+    #[cfg(test)]
+    pub(crate) fn timer_cancels_for_test(&self) -> (usize, usize) {
+        let Some(inner) = self.inner.as_ref() else {
+            return (0, 0);
+        };
+        let (locker, _cells) = inner.lock();
+        let owner = locker.get_slot::<LoaderOwner>().map_or(0, |owner| owner.id);
+        let timers = timer_cancels().lock().unwrap();
+        let own = || timers.values().filter(|(by, _)| *by == owner);
+        let live = own().filter(|(_, cancel)| !cancel.is_closed()).count();
+        (own().count(), live)
+    }
+
     /// How many timer ops armed again the host still tracks, for a test.
     #[cfg(test)]
     pub(crate) fn rehomed_timer_ops_for_test(&self) -> usize {

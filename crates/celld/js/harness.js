@@ -7958,7 +7958,18 @@ class CelldCronSchedule {
   // cell has no client to wake it. Arming is idempotent -- the same schedule
   // and the same clock give the same answer -- so it does not matter which
   // node wins the cell.
-  async fetch() {
+  async fetch(request) {
+    // A deployment that removes `triggers.crons` removes this class, so the
+    // alarm it last armed has to go while the cell still runs the old script.
+    // The route drops the alarm and any owed retry whatever `__cell.crons`
+    // says: both belong to the schedule being removed.
+    if (request !== undefined &&
+        new URL(request.url).pathname === "/disarm") {
+      this._owed = null;
+      this._retry = 0;
+      await this._state.storage.deleteAlarm();
+      return new Response(null, { status: 204 });
+    }
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
@@ -7966,7 +7977,7 @@ class CelldCronSchedule {
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
     // occurrence once, instead of skipping it by re-arming into the future.
-    if (armed === null || armed > Date.now()) await this._arm(null, [], false);
+    if (armed === null || armed > Date.now()) await this._arm(null, [], false, armed);
     return new Response(null, { status: 204 });
   }
   async alarm(info) {
@@ -8022,7 +8033,7 @@ class CelldCronSchedule {
   // `occurrence` is the tick just handled, or null when the cell is only
   // arming, `failed` holds the expressions of it still owed, and `retried`
   // says the deadline just handled was a backoff rather than an occurrence.
-  async _arm(occurrence, failed, retried) {
+  async _arm(occurrence, failed, retried, armed = null) {
     const crons = __cell.crons || [];
     // The count is failures within one occurrence, so a fresh occurrence
     // starts at one however the last one ended. Carrying it across would
@@ -8041,6 +8052,8 @@ class CelldCronSchedule {
     // No expression matches again and nothing is owed: the deployment dropped
     // its crons, so the cell retires rather than waking forever.
     if (plan.armAt === null) await this._state.storage.deleteAlarm();
+    // Arming what is armed already would write and publish it again.
+    else if (plan.armAt === armed) return;
     else await this._state.storage.setAlarm(plan.armAt);
   }
 }

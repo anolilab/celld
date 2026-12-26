@@ -722,6 +722,34 @@ async fn publish_retirement(
     anyhow::bail!("wake retirement CAS remained contended")
 }
 
+/// Delete every wake entry naming `cell`.
+///
+/// Only for a reserved cell whose class the serving generation no longer
+/// exports: no node can restore or start it, so the alarm it names can never
+/// fire, and every entry left behind wakes a class that cannot run on every
+/// scan. One walk of the entry space.
+pub async fn retire_cell(bucket: &Bucket, cell: &str) -> anyhow::Result<usize> {
+    const PAGE_SIZE: usize = 256;
+    let mut cursor = None;
+    let mut deleted = 0;
+    loop {
+        let page = bucket
+            .objects_page(ENTRY_PREFIX, cursor.clone(), PAGE_SIZE)
+            .await?;
+        for object in &page.objects {
+            let key = object.location.to_string();
+            if parse_entry_key(&key).is_some_and(|entry| entry.cell == cell) {
+                bucket.delete(&key).await?;
+                deleted += 1;
+            }
+        }
+        match page.page_token {
+            Some(token) => cursor = Some(token),
+            None => return Ok(deleted),
+        }
+    }
+}
+
 /// One bounded pass through the provider's opaque LIST continuation token.
 /// Keep the next token only on success, and wrap after the last page: a late
 /// PUT can appear behind any cursor, even after a successful DELETE.

@@ -18,6 +18,8 @@ mod e2e {
     pub mod container_images;
     pub mod container_runs;
     pub mod continuation_resume;
+    pub mod cron_fleet;
+    pub mod cron_schedule;
     pub mod crypto_key_slots;
     pub mod d1_batch;
     pub mod d1_export;
