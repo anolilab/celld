@@ -39,8 +39,22 @@ celld enforces the
 [Cloudflare KV limits](https://developers.cloudflare.com/kv/platform/limits/): a
 key of at most 512 bytes, a value of at most 25 MiB, metadata of at most 1024
 bytes, and at most 100 keys in one bulk `get()`. A call that crosses a limit
-fails, and celld never truncates data. The minimum expiration is 60 seconds. An
-expired key becomes invisible at the moment it expires.
+fails, and celld never truncates data. The minimum expiration is 60 seconds, for
+`expiration` as for `expirationTtl`. An expired key becomes invisible at the
+moment it expires.
+
+A name that cannot be a key (empty, `.` or `..`) and a response type that is not
+`text`, `json`, `arrayBuffer` or `stream` are a `TypeError`, as in workerd. What
+the namespace itself refuses, such as a key over 512 bytes, a `list()` `limit`
+over 1000, an `expiration` less than 60 seconds ahead, or a cursor that is not
+one, fails with `KV <OPERATION> failed: <status> <text>`, in the words of
+Cloudflare's service. A bulk `getWithMetadata()` answers `null` for a key that is
+not there.
+
+An entry that an earlier release stored under the name `.` or `..` is out of
+reach of a binding now, which refuses the name on every call. It stays in the
+namespace and `list()` still names it. Read it with `celld kv get` and remove it
+with `celld kv delete`, which take the name as it is.
 
 Every call goes to the node that owns the namespace cell, so a read costs one
 cell dispatch. Hold a value in a local variable when one request reads it many
