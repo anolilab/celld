@@ -388,8 +388,14 @@ async fn a_client_that_leaves_ends_a_waiting_event_at_once() {
 /// The callback of the timer that an ended event left ran once, after the
 /// transaction, and what it wrote is there.
 async fn the_timer_ran_outside(server: &Server) {
+    // A request that waits for the transaction past the budget is refused.
     wait_until("the timer", Duration::from_secs(15), || async {
-        let log: Value = server.get_json("/log").await;
+        let log: Value = reqwest::get(server.url("/log"))
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
         (log != json!([])).then_some(())
     })
     .await;
