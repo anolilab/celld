@@ -4089,6 +4089,12 @@ class DurableObjectState {
           if (place.initial) throw new Error(RETIRED_INITIALISATION);
           return;
         }
+        // The object was reset, or its constructor threw, before the block had
+        // its turn: it does not start, and the gate opens for the next instance.
+        if (this._aborted) {
+          __gate_release(this._scope, event, owner, null);
+          throw new Error(RESET_BEFORE_START);
+        }
         block.holder = event;
         // A critical section that fails resets the actor, so whatever queued
         // behind its gate must be refused rather than handed to the reset
@@ -4421,8 +4427,11 @@ function _instance(scope) {
     try {
       inst = __withOwner(record, () => new cls(state, __cell.env));
     } catch (error) {
-      // What the constructor armed before it threw belongs to no instance.
-      __dropCellTimers(scope, false);
+      // What the constructor started before it threw belongs to no instance: its
+      // timers, its queued puts, and the blocks and transactions it put in line,
+      // none of which has started yet.
+      __primReflectApply(__primEndStorage, state, [error]);
+      __primReflectApply(__primRejectResetWaiters, state, []);
       throw error;
     } finally {
       state._constructing = false;
