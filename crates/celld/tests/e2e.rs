@@ -64,6 +64,7 @@ mod e2e {
     pub mod ownership;
     pub mod process_hardening;
     pub mod queue_entries;
+    pub mod queue_refusal;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod reserved_keys;

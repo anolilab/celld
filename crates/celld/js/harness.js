@@ -9383,7 +9383,98 @@ class __QueueCell {
     return matches ? rows : null;
   }
 
-  async _settle(body) {
+  _refusalPolicy(now, kind, unfittable) {
+    const count = Number(this._meta("refusal_count") ?? "0");
+    const startedAt = Number(this._meta("refusal_started_at") ?? "0");
+    const at = Number(this._meta("refusal_at") ?? "0");
+    const priorKind = this._meta("refusal_kind");
+    const known = Number.isSafeInteger(count) && count > 0 &&
+      Number.isSafeInteger(startedAt) && startedAt > 0 &&
+      Number.isSafeInteger(at) && at > 0 &&
+      (priorKind === "budget" || priorKind === "pressure");
+    return __queuePolicy({
+      op: "refusal",
+      now,
+      kind,
+      unfittable,
+      priorCount: known ? count : null,
+      priorKind: known ? priorKind : null,
+      priorStartedAt: known ? startedAt : null,
+      priorAt: known ? at : null,
+    });
+  }
+
+  // A batch the consumer isolate could not take never ran a line of the
+  // handler, so the delivery attempt is not the consumer's to spend. The policy
+  // decides between two outcomes:
+  //
+  //   release: clear the lease and make the rows visible after a backoff, so a
+  //     full isolate is not dispatched to in a loop;
+  //   charge: spend the attempt, as a settlement that retries the whole batch
+  //     after that backoff does. The lease must end here: a row that keeps an
+  //     expired lease and a later visibility arms the alarm for now, every
+  //     time, until the backoff is over.
+  //
+  // The fence is the settlement's own, so a report that lost a race with a new
+  // lease clears nothing. A settlement clears the streak, so refusals that
+  // come and go never push a healthy queue into charging.
+  async _refuse(body) {
+    const rows = this._matchingLease(body);
+    if (rows === null) return null;
+    const now = Date.now();
+    const kind = body.kind === "pressure" ? "pressure" : "budget";
+    const refusal = this._refusalPolicy(now, kind, body.unfittable === true);
+    const consumer = __cell.queueConsumers?.[this.queue];
+    const charge = refusal.action === "charge" && consumer !== undefined;
+    const sql = this._open();
+    this.ctx.storage.transactionSync(() => {
+      this._setMeta("refusal_count", refusal.count);
+      this._setMeta("refusal_kind", refusal.kind);
+      this._setMeta("refusal_started_at", refusal.startedAt);
+      this._setMeta("refusal_at", refusal.at);
+      if (charge) return;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        // A purge marked the row while it was leased. No alarm is armed for
+        // such a row without a lease, so it goes now.
+        if (row.purge_on_settle !== 0) {
+          sql.exec(
+            `DELETE FROM ${__QUEUE_MESSAGES}
+              WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+            row.seq,
+            body.leaseId,
+            row.lease_generation,
+          );
+          continue;
+        }
+        sql.exec(
+          `UPDATE ${__QUEUE_MESSAGES}
+              SET lease_id = NULL, leased_until = NULL, visible_at = ?
+            WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
+          now + refusal.delayMs,
+          row.seq,
+          body.leaseId,
+          row.lease_generation,
+        );
+      }
+    });
+    if (!charge) {
+      await this._rearm(now);
+      return "release";
+    }
+    const delaySeconds = Math.max(
+      Math.ceil(refusal.delayMs / 1000),
+      consumer.retryDelaySeconds ?? 0,
+    );
+    const settled = await this._settle({
+      leaseId: body.leaseId,
+      leases: body.leases,
+      retryBatch: { retry: true, delaySeconds },
+    }, true);
+    return settled ? "charge" : null;
+  }
+
+  async _settle(body, refused = false) {
     const rows = this._matchingLease(body);
     if (rows === null) return false;
     const consumer = __cell.queueConsumers?.[this.queue];
@@ -9471,6 +9562,14 @@ class __QueueCell {
         );
       }
     });
+    // A consumer ran, so whatever refused the isolate is over: the next refusal
+    // starts free instead of resuming the old streak.
+    if (!refused && this._meta("refusal_count") !== undefined) {
+      this._setMeta("refusal_count", null);
+      this._setMeta("refusal_kind", null);
+      this._setMeta("refusal_started_at", null);
+      this._setMeta("refusal_at", null);
+    }
     try {
       await this._driveDlq();
     } catch (error) {
@@ -9668,6 +9767,14 @@ class __QueueCell {
         return await this._settle(body)
           ? new Response(null, { status: 204 })
           : new Response("stale Queue settlement", { status: 409 });
+      }
+      // The host reports a batch its consumer isolate could not take. The cell
+      // releases the lease or charges the attempt, and answers which.
+      if (path === "/__qRefuse") {
+        const action = await this._refuse(body);
+        return action === null
+          ? new Response("stale Queue lease", { status: 409 })
+          : Response.json({ action });
       }
       if (body.op === "info") {
         const metrics = this._metrics();
