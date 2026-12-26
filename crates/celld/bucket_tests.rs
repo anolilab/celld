@@ -283,6 +283,7 @@ fn bucket_on(store: &Arc<CheckThenWrite>) -> Bucket {
         store: store.clone(),
         paginated: store.clone(),
         cas_store: store.clone(),
+        upload_store: store.clone(),
         backend: StorageBackend::S3,
         name: "probe-test".to_string(),
         prefix: String::new(),
