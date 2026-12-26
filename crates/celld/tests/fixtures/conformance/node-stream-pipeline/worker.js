@@ -3,7 +3,7 @@
 // the source, and what each does when it fails. Each route reports the outcome
 // of the pipeline and what the destination saw, as JSON; a pipeline that does
 // not settle shows as `hang`.
-import { pipeline, Readable, Writable, Transform, PassThrough } from "node:stream";
+import { pipeline, Readable, Writable, PassThrough } from "node:stream";
 import { pipeline as pipelineP } from "node:stream/promises";
 
 const info = (e) => (e instanceof Error || (e && typeof e === "object" && "message" in e) ? `${e.name}${e.code ? "[" + e.code + "]" : ""}: ${e.message}` : String(e));
