@@ -1,0 +1,25 @@
+{
+  "functionAfterTransform": {
+    "log": [
+      "saw:ab"
+    ],
+    "ok": "undef"
+  },
+  "functionBetweenTransforms": {
+    "log": [
+      "nw:bytes(2)",
+      "nfinal"
+    ],
+    "ok": "undef"
+  },
+  "lockedDestination node source": {
+    "err": "TypeError: This WritableStream is currently locked to a writer.",
+    "log": []
+  },
+  "lockedDestination web source": {
+    "err": "TypeError: This WritableStream is currently locked to a writer.",
+    "log": [
+      "src cancel undefined"
+    ]
+  }
+}

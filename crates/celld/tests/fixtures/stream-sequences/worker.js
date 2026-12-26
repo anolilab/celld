@@ -7,7 +7,7 @@ const enc = new TextEncoder();
 const show = (v) => {
   if (v === undefined) return "undef";
   if (v instanceof Error || (v && typeof v === "object" && "message" in v)) return `${v.name}: ${v.message}`;
-  if (ArrayBuffer.isView(v)) return `bytes(${v.byteLength})`;
+  if (ArrayBuffer.isView(v)) return v.byteLength === 2 && v[1] === 1 ? `bytes(2)<c${v[0]}>` : `bytes(${v.byteLength})`;
   if (Array.isArray(v)) return "[" + v.map(show).join(",") + "]";
   if (v && typeof v === "object") return JSON.stringify(v);
   return String(v);
@@ -79,7 +79,7 @@ async function run({ kind, opts = {}, ops }) {
   for (const op of ops) {
     k++;
     switch (op) {
-      case "write": track("write", () => w.write(new Uint8Array([k, 1]))); break;
+      case "write": track(`write<c${k}>`, () => w.write(new Uint8Array([k, 1]))); break;
       case "bad": track("bad", () => w.write(42)); break;
       case "close": track("close", () => w.close()); break;
       case "abort": track("abort", () => w.abort(new Error("A" + k))); break;

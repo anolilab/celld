@@ -83,7 +83,8 @@ class WritableStreamDefaultWriter {
         "WritableStreamDefaultWriter requires a " +
         "WritableStream argument");
     if (stream._locked)
-      throw new TypeError("WritableStream is locked");
+      throw new TypeError(
+        "This WritableStream is currently locked to a writer.");
     this.#stream = stream;
     stream._locked = true;
     stream._writer = this;
@@ -697,14 +698,14 @@ class WritableStream {
   close() {
     if (this._locked)
       return Promise.reject(new TypeError(
-        "Cannot close a locked stream"));
+        "This WritableStream is currently locked to a writer."));
     return this._close();
   }
 
   abort(reason) {
     if (this._locked)
       return Promise.reject(new TypeError(
-        "Cannot abort a locked stream"));
+        "This WritableStream is currently locked to a writer."));
     return this._abort(reason);
   }
 }
