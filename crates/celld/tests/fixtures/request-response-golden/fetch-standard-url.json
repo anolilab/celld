@@ -1,0 +1,150 @@
+{
+ "after": {
+  "answers": {
+   "fetch-bad-url": [
+    200,
+    {
+     "message": "Invalid URL: http://",
+     "threw": true,
+     "type": "TypeError"
+    }
+   ],
+   "fetch-relative": [
+    200,
+    {
+     "message": "Invalid URL: /relative",
+     "threw": true,
+     "type": "TypeError"
+    }
+   ],
+   "request-bad-url": [
+    200,
+    {
+     "message": "Invalid URL: http://",
+     "threw": true,
+     "type": "TypeError"
+    }
+   ],
+   "request-relative-url": [
+    200,
+    {
+     "message": "Invalid URL: /relative",
+     "threw": true,
+     "type": "TypeError"
+    }
+   ],
+   "request-url-normalised": [
+    200,
+    {
+     "value": "http://a.test/x%20y?q=1#f"
+    }
+   ],
+   "request-url-of-a-copy": [
+    200,
+    {
+     "value": "http://a.test/x%20y"
+    }
+   ]
+  },
+  "date": "2024-06-03",
+  "flags": []
+ },
+ "before": {
+  "answers": {
+   "fetch-bad-url": [
+    200,
+    {
+     "message": "internal error; reference = X",
+     "threw": true,
+     "type": "Error"
+    }
+   ],
+   "fetch-relative": [
+    200,
+    {
+     "message": "Fetch API cannot load: /relative",
+     "threw": true,
+     "type": "TypeError"
+    }
+   ],
+   "request-bad-url": [
+    200,
+    {
+     "value": "http://"
+    }
+   ],
+   "request-relative-url": [
+    200,
+    {
+     "value": "/relative"
+    }
+   ],
+   "request-url-normalised": [
+    200,
+    {
+     "value": "HTTP://A.test:80/x y?q=1#f"
+    }
+   ],
+   "request-url-of-a-copy": [
+    200,
+    {
+     "value": "HTTP://A.test:80/x y"
+    }
+   ]
+  },
+  "date": "2024-06-02",
+  "flags": []
+ },
+ "fixture": "conformance/request-response",
+ "flag": "fetch_standard_url",
+ "opt_out": "fetch_legacy_url",
+ "opted_out": {
+  "answers": {
+   "fetch-bad-url": [
+    200,
+    {
+     "message": "internal error; reference = X",
+     "threw": true,
+     "type": "Error"
+    }
+   ],
+   "fetch-relative": [
+    200,
+    {
+     "message": "Fetch API cannot load: /relative",
+     "threw": true,
+     "type": "TypeError"
+    }
+   ],
+   "request-bad-url": [
+    200,
+    {
+     "value": "http://"
+    }
+   ],
+   "request-relative-url": [
+    200,
+    {
+     "value": "/relative"
+    }
+   ],
+   "request-url-normalised": [
+    200,
+    {
+     "value": "HTTP://A.test:80/x y?q=1#f"
+    }
+   ],
+   "request-url-of-a-copy": [
+    200,
+    {
+     "value": "HTTP://A.test:80/x y"
+    }
+   ]
+  },
+  "date": "2026-12-20",
+  "flags": [
+   "fetch_legacy_url"
+  ]
+ },
+ "workerd": "1.20261211.1"
+}

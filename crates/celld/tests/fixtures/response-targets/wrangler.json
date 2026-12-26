@@ -1,0 +1,15 @@
+{
+  "name": "response-targets",
+  "main": "index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": true },
+  "services": [
+    { "binding": "SELF", "service": "response-targets" },
+    { "binding": "NAMED", "service": "response-targets", "entrypoint": "Named" }
+  ],
+  "durable_objects": { "bindings": [{ "name": "OBJ", "class_name": "Obj" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Obj"] }]
+}
