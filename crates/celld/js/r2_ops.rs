@@ -255,11 +255,11 @@ pub(super) fn op_r2_put_begin(
         let owner = bucket_name.clone();
         let put = open_put(bucket_name, key, &request_json)?;
         reap_puts();
-        let put_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // The owner and the entry go in under one hold of the owners lock, so
         // a sweep of closed owners cannot run between them.
         let mut owners = owners().lock().unwrap();
         forget_closed_owners(&mut owners);
+        let put_id = mint_id(&owners);
         owners.insert(put_id, owner);
         puts()
             .lock()
@@ -387,12 +387,22 @@ impl UploadEntry {
 
 static UPLOADS: OnceLock<Open<UploadEntry>> = OnceLock::new();
 
-/// celld runs one deployment per node, so open writes deliberately share
-/// one deployment-global id space across that node's isolates.
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// A host id for an open write or upload: random like a stream's, and not one
+/// that is open. celld runs one deployment per node, so open writes
+/// deliberately share one deployment-global id space across that node's
+/// isolates; the ids are not a count, so the one a script holds says nothing
+/// about the id of another's.
+fn mint_id(open: &HashMap<u64, String>) -> u64 {
+    loop {
+        let id = crate::http_streams::mint_stream_id();
+        if !open.contains_key(&id) {
+            return id;
+        }
+    }
+}
 
 /// The bucket each open streaming write and multipart upload belongs to, by
-/// host id. The ids count up and one registry serves every script on the node,
+/// host id. The ids are random and one registry serves every script on the node,
 /// so an op that continues one checks its bucket against what the caller
 /// declared before it touches the entry.
 fn owners() -> &'static std::sync::Mutex<HashMap<u64, String>> {
@@ -530,9 +540,9 @@ pub(super) fn op_r2_mp_begin(
             .begin_multipart(&blob_key(&bucket_name, &key), &envelope.write())
             .await
             .map_err(|error| error.to_string())?;
-        let upload_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut owners = owners().lock().unwrap();
         forget_closed_owners(&mut owners);
+        let upload_id = mint_id(&owners);
         owners.insert(upload_id, bucket_name.clone());
         uploads().lock().unwrap().insert(
             upload_id,

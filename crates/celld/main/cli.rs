@@ -434,7 +434,10 @@ TUNING:
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
   CELLD_V8_EXTERNAL_LIMIT_MB      Per-isolate ArrayBuffer memory limit
                                   (default: 4 x the heap limit)
-  CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
+  CELLD_FETCH_TIMEOUT_S           How long an outbound fetch may take to connect, send its
+                                  body and get the response head (default: 120)
+  CELLD_FETCH_BODY_IDLE_S         How long a fetched response body may send nothing
+                                  before it ends (default: 120)
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_BACKGROUND_BUDGET_S       How long waitUntil work may run after a Worker
                                   fetch or entrypoint RPC reply was released

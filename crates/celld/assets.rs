@@ -16,7 +16,9 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{
+    percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS, NON_ALPHANUMERIC,
+};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -199,8 +201,14 @@ impl AssetResolver {
     }
 
     pub fn should_run_worker_first(&self, encoded_path: &str) -> bool {
-        let Some(path) = decode_request_path(encoded_path) else {
+        let Some(request) = request_path(encoded_path) else {
             return false;
+        };
+        // A rule is written decoded (`/café/*`) or, as wrangler matches it,
+        // encoded (`/caf%C3%A9/*`). Either guards the path.
+        let route_pattern_matches = |rule: &str| {
+            route_pattern_matches(rule, &request.decoded)
+                || route_pattern_matches(rule, &request.pathname)
         };
         match &self.inner.index.config.run_worker_first {
             RunWorkerFirst::Bool(value) => *value,
@@ -208,12 +216,12 @@ impl AssetResolver {
                 let excluded = rules
                     .iter()
                     .filter_map(|rule| rule.strip_prefix('!'))
-                    .any(|rule| route_pattern_matches(rule, &path));
+                    .any(&route_pattern_matches);
                 !excluded
                     && rules
                         .iter()
                         .filter(|rule| !rule.starts_with('!'))
-                        .any(|rule| route_pattern_matches(rule, &path))
+                        .any(|rule| route_pattern_matches(rule))
             }
         }
     }
@@ -251,9 +259,10 @@ impl AssetResolver {
         request_headers: &HeaderMap,
         include_not_found: bool,
     ) -> anyhow::Result<Option<Response>> {
-        let Some(path) = decode_request_path(encoded_path) else {
+        let Some(request) = request_path(encoded_path) else {
             return Ok(None);
         };
+        let path = request.decoded.clone();
         let mut selected = None;
         for rule in &self.inner.redirect_rules {
             let Some(captures) = rule.pattern.matches(host, &path) else {
@@ -273,6 +282,9 @@ impl AssetResolver {
             } else {
                 let status = StatusCode::from_u16(rule.status)
                     .context("invalid static asset redirect status")?;
+                // A capture is one part of a URL: a `?` or an `&` in it is a
+                // character of the path and does not start or split a query.
+                let destination = substitute(&rule.destination, &encode_captures(&captures));
                 return Ok(Some(
                     Response::builder()
                         .status(status)
@@ -282,6 +294,7 @@ impl AssetResolver {
             }
             break;
         }
+        let proxied = selected.is_some();
         let routed = match selected {
             Some(routed) => routed,
             None => {
@@ -297,12 +310,29 @@ impl AssetResolver {
                 routed
             }
         };
+        // The canonical path of an asset is the decoded one, encoded again. A
+        // request that spells it another way (`//`, `/caf%c3%a9`, `/[a]`) is
+        // sent to it, as the asset worker does.
+        let canonical = encode_path(&path);
+        if !proxied && canonical != request.pathname {
+            if let Route::Asset { .. } = routed {
+                let mut location = canonical;
+                if let Some(query) = query.filter(|value| !value.is_empty()) {
+                    location.push('?');
+                    location.push_str(query);
+                }
+                return Ok(Some(
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header("location", location)
+                        .body(Body::empty())?,
+                ));
+            }
+        }
         match routed {
             Route::Missing => Ok(None),
-            Route::Redirect {
-                mut location,
-                status,
-            } => {
+            Route::Redirect { location, status } => {
+                let mut location = encode_path(&location);
                 if let Some(query) = query.filter(|value| !value.is_empty()) {
                     location.push('?');
                     location.push_str(query);
@@ -1433,15 +1463,146 @@ fn decode_path(path: &str) -> Option<String> {
     Some(decoded)
 }
 
-/// The path of a request: [`decode_path`], and no ASCII control byte. A
-/// control byte never names an asset, and a capture that carried one into a
-/// redirect's `Location` could turn it into a redirect off the origin: browsers
-/// delete tab, CR and LF before they parse a URL.
+/// A request path as wrangler's asset worker reads it.
+struct RequestPath {
+    /// What the client asked for, with the dot segments resolved as a URL does
+    /// before a Worker sees it, and still encoded.
+    pathname: String,
+    /// What assets are looked up by: each segment decoded, and a run of slashes
+    /// one. A run of slashes could otherwise read as `//host` in a redirect.
+    decoded: String,
+}
+
+/// The path of a request, or `None` for one that names no asset: a backslash, a
+/// NUL or another ASCII control byte, which could turn a capture into a
+/// redirect off the origin (browsers delete tab, CR and LF before they parse a
+/// URL), and a dot segment that only decoding would make.
 ///
-/// Stored paths go through [`decode_path`] alone, so an index that is already
+/// Stored paths go through [`decode_path`], so an index that is already
 /// deployed still loads on every node.
+fn request_path(path: &str) -> Option<RequestPath> {
+    if !path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return None;
+    }
+    // A client may send a character that a URL parser encodes: that is the same
+    // path to a Worker, and no other spelling of it.
+    let pathname = utf8_percent_encode(&resolve_dot_segments(path), URL_PATH).to_string();
+    let decoded = pathname
+        .split('/')
+        .map(|segment| match percent_decode_str(segment).decode_utf8() {
+            Ok(decoded) if escapes_are_whole(segment) => decoded.into_owned(),
+            // `decodeURIComponent` throws on a sequence that is not UTF-8 or a
+            // `%` that starts none, and the asset worker keeps the segment as
+            // it came.
+            _ => segment.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut collapsed = String::with_capacity(decoded.len());
+    for character in decoded.chars() {
+        if character == '/' && collapsed.ends_with('/') {
+            continue;
+        }
+        collapsed.push(character);
+    }
+    let refused = collapsed.contains('\\')
+        || collapsed.chars().any(|c| c.is_ascii_control())
+        || collapsed
+            .split('/')
+            .any(|segment| segment == "." || segment == "..");
+    (!refused).then_some(RequestPath {
+        pathname,
+        decoded: collapsed,
+    })
+}
+
+/// Whether every `%` of `segment` starts an escape.
+fn escapes_are_whole(segment: &str) -> bool {
+    segment.split('%').skip(1).all(|rest| {
+        let hex = rest.as_bytes().get(..2);
+        hex.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+/// The request path, decoded, for what only needs that.
+#[cfg(test)]
 fn decode_request_path(path: &str) -> Option<String> {
-    decode_path(path).filter(|decoded| !decoded.chars().any(|c| c.is_ascii_control()))
+    request_path(path).map(|request| request.decoded)
+}
+
+/// `path` with its `.` and `..` segments resolved as the URL parser of a
+/// Worker does, `%2e` for a dot included, so `/sub/./` is `/sub/` and `/sub/..`
+/// is `/`.
+fn resolve_dot_segments(path: &str) -> String {
+    let dots = |segment: &str| -> usize {
+        match segment.to_ascii_lowercase().as_str() {
+            "." | "%2e" => 1,
+            ".." | ".%2e" | "%2e." | "%2e%2e" => 2,
+            _ => 0,
+        }
+    };
+    let mut resolved: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    for (index, segment) in segments.iter().enumerate() {
+        let last = index + 1 == segments.len();
+        match dots(segment) {
+            0 => resolved.push(segment),
+            1 => {
+                if last {
+                    resolved.push("");
+                }
+            }
+            _ => {
+                resolved.pop();
+                if last {
+                    resolved.push("");
+                }
+            }
+        }
+    }
+    format!("/{}", resolved.join("/"))
+}
+
+/// The characters a URL parser percent-encodes in a path.
+const URL_PATH: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+/// The captures of a rule, encoded for a `Location`.
+fn encode_captures(captures: &HashMap<String, String>) -> HashMap<String, String> {
+    captures
+        .iter()
+        .map(|(name, value)| (name.clone(), encode_path(value)))
+        .collect()
+}
+
+/// The characters `encodeURIComponent` leaves as they are.
+const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+
+/// A decoded path as a `Location` and as the canonical form of a request: each
+/// segment as `encodeURIComponent` writes it, so `/café/` is `/caf%C3%A9/`.
+fn encode_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| utf8_percent_encode(segment, URI_COMPONENT).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Whether `destination`, a rule's destination with its captures put in, leaves
@@ -1637,5 +1798,67 @@ mod directory_index_tests {
     fn an_asset_entry_never_ends_in_a_slash() {
         assert!(!is_canonical_asset_path("/sub/"));
         assert!(is_canonical_asset_path("/sub/index.html"));
+    }
+}
+
+#[cfg(test)]
+mod request_path_tests {
+    use super::*;
+
+    #[test]
+    fn dot_segments_resolve_as_a_url_resolves_them() {
+        for (path, resolved) in [
+            ("/sub/./", "/sub/"),
+            ("/sub/..", "/"),
+            ("/sub/../", "/"),
+            ("/sub/%2E%2e/", "/"),
+            ("/a/b/../c", "/a/c"),
+            ("/../x", "/x"),
+            ("//", "//"),
+            ("/sub//", "/sub//"),
+        ] {
+            assert_eq!(resolve_dot_segments(path), resolved, "{path}");
+        }
+    }
+
+    #[test]
+    fn repeated_slashes_are_one_and_each_segment_is_decoded() {
+        let request = request_path("//sub//caf%c3%a9/").unwrap();
+        assert_eq!(request.pathname, "//sub//caf%c3%a9/");
+        assert_eq!(request.decoded, "/sub/café/");
+        // A sequence that is not UTF-8 stays as it came.
+        assert_eq!(request_path("/%ff").unwrap().decoded, "/%ff");
+        assert_eq!(request_path("/%%68/%68").unwrap().decoded, "/%%68/h");
+        assert_eq!(request_path("/a%2Fb").unwrap().decoded, "/a/b");
+        // What a URL parser encodes is not another spelling.
+        for (path, pathname) in [("/café/", "/caf%C3%A9/"), ("/b{c}^d", "/b%7Bc%7D%5Ed")] {
+            let request = request_path(path).unwrap();
+            assert_eq!(request.pathname, pathname);
+            assert_eq!(encode_path(&request.decoded), pathname);
+        }
+    }
+
+    #[test]
+    fn a_path_that_names_no_asset_is_refused() {
+        for path in [
+            "/a\\b",
+            "/a%5Cb",
+            "/a%09b",
+            "/a%00b",
+            "/a%0d%0a",
+            "/a%2f..%2fb",
+            "/a%2f.%2fb",
+            "x",
+        ] {
+            assert!(request_path(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_encoded_as_encode_uri_component_writes_it() {
+        assert_eq!(encode_path("/café/"), "/caf%C3%A9/");
+        assert_eq!(encode_path("/[a] b/"), "/%5Ba%5D%20b/");
+        assert_eq!(encode_path("/a-b_c.d!~*'()/"), "/a-b_c.d!~*'()/");
+        assert_eq!(encode_path("/"), "/");
     }
 }

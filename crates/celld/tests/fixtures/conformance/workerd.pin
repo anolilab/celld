@@ -5,6 +5,6 @@
 # `shasum -a 256` of the tarball at
 # https://registry.npmjs.org/@cloudflare/workerd-<platform>/-/workerd-<platform>-<version>.tgz
 # checked against the `dist.shasum` (SHA-1) the registry lists for it.
-WORKERD_VERSION=1.20261117.1
-WORKERD_SHA256_DARWIN_ARM64=287a6aa5d9a93e79f374cbe9a532cf7102d62c4cb8a119729bc1a5f42838c124
-WORKERD_SHA256_LINUX_64=b7fa7bcbde8fc42e97cab6e6e72967b518e71f787e74d1599ee36c0f1c019bb9
+WORKERD_VERSION=1.20261211.1
+WORKERD_SHA256_DARWIN_ARM64=55131c20d5baede575a3054e6aae3f9b8f3c1232bccf4d438581006b5598bec0
+WORKERD_SHA256_LINUX_64=16b7a2ae6c863e8ecf5b25d2bea07593e565309aea6cbe4d2cc27f552cf3e742

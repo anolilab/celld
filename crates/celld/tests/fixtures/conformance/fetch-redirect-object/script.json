@@ -1,0 +1,13 @@
+{
+  "description": "A redirect that an object answers is followed back at the object, whatever host it names.",
+  "requests": [
+    { "name": "same-origin", "method": "GET", "path": "/?to=http%3A%2F%2Fobject%2Fecho" },
+    { "name": "other-host", "method": "GET", "path": "/" },
+    { "name": "other-port", "method": "GET", "path": "/?to=http%3A%2F%2Fobject%3A8080%2Fecho" },
+    { "name": "manual", "method": "GET", "path": "/?redirect=manual" },
+    { "name": "error-mode", "method": "GET", "path": "/?redirect=error" },
+    { "name": "post-302", "method": "GET", "path": "/?body=payload&status=302" },
+    { "name": "post-307", "method": "GET", "path": "/?body=payload&status=307" },
+    { "name": "post-303", "method": "GET", "path": "/?body=payload&status=303" }
+  ]
+}

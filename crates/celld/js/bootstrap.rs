@@ -656,6 +656,12 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
         !compat.fetcher_get_put_delete,
     );
     set_flag(scope, "cache_option_enabled", compat.cache_option);
+    set_flag(scope, "fetch_redirect_error", compat.fetch_redirect_error);
+    set_flag(
+        scope,
+        "fetch_invalid_response_type_error",
+        compat.fetch_invalid_response_type_error,
+    );
     set_flag(
         scope,
         "pipe_to_backward_propagation",
@@ -1239,6 +1245,8 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.websocketStandardBinaryType = {};\n\
          c.compat.queueJsonMessages = {};\n\
          c.compat.cacheOption = {};\n\
+         c.compat.fetchRedirectError = {};\n\
+         c.compat.fetchInvalidResponseTypeError = {};\n\
          c.compat.pipeToBackwardPropagation = {};\n\
          c.handlerBudgetMs = {};",
         compat.delete_all_deletes_alarm,
@@ -1247,6 +1255,8 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
         compat.websocket_standard_binary_type,
         compat.queue_json_messages,
         compat.cache_option,
+        compat.fetch_redirect_error,
+        compat.fetch_invalid_response_type_error,
         compat.pipe_to_backward_propagation,
         super::handler_budget().as_millis(),
     );
