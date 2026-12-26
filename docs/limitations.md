@@ -133,6 +133,23 @@ APIs, and Wrangler configuration.
   hold isolates, and the age in milliseconds of the oldest. A cell that has not
   yet moved to the new deployment keeps its isolate until it does.
 
+## Durable Object events
+
+- While an event holds the input gate by a `blockConcurrencyWhile()` block with
+  no transaction open, an event that is already inside the object still resumes
+  from a timer, a call, or a fetch. In workerd it waits for the end of the block.
+- While an event has a transaction open, a write of another event that a shared
+  JavaScript promise resumed is refused with an error, and a read is not. In
+  workerd that write is part of the transaction.
+  So a loop that one event started cannot write for the transaction of another.
+- Other work of the event that opened the transaction is part of it, even when it
+  started outside the callback, and ends with its rollback. In workerd that work
+  waits for the end of the transaction. Await the transaction before you start
+  other writes in the same event.
+- A transaction that awaits a call of a stub which was already running when it
+  began cannot end, since that call waits for it. It fails at the 30-second
+  limit, as in workerd.
+
 ## Storage limits
 
 Each cell and each D1 database has its own SQLite file. Two limits bound it,
@@ -207,11 +224,42 @@ and its value.
   that a Worker makes with no body states a length of zero, unless it is a `GET`
   or a `HEAD`. A client's request with a chunked body that a Worker forwards goes
   out chunked, as on workerd.
-- A `fetch()` whose request body is a stream sends the body as the Worker's
-  stream produces it, and the 120 s limit of `CELLD_FETCH_TIMEOUT_S` runs from
-  the start of the request, so a producer that is slow past it fails the fetch.
-  Before, the body was read to its end first and the limit ran only from the
-  send.
+- A redirect that a `fetch()` follows goes through one follower: up to 20 hops,
+  a relative `Location`, and the `Authorization` header removed on a change of
+  origin and no other header, as on workerd. The first hop goes where the
+  request went, and so does every hop after it: a request to a service binding,
+  an object's stub or a loaded Worker comes back to that service, object or
+  Worker, whatever host the `Location` names, so a header never leaves for the
+  network that way. A redirect from an object's stub or a loaded Worker was
+  returned unfollowed before; it is followed now, as on workerd, and a Worker
+  that handled the `302` itself gets the answer of its target instead (use
+  `redirect: "manual"` to keep the `302`). `Authorization` is removed on every
+  change of origin; workerd does that from 2025-09-01 under
+  `strip_authorization_on_cross_origin_redirect`, and celld does it without the
+  date. As on workerd, every other header of the request goes with a redirect to
+  another origin, `Cookie` and `Proxy-Authorization` included, where celld
+  removed those two before;
+  `CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS=1` removes them again (see
+  [Credentials on a redirect](security.md#credentials-on-a-redirect)).
+  The credentials in an address (`user:password@`) are not sent, as on
+  workerd. A body that can be read once (a stream) is not sent again: a 303
+  drops it, any other redirect that needs it is a `TypeError`.
+  `redirect: "error"` needs the `fetch_redirect_error` flag (on from
+  2026-12-22). A request on a connection the peer had already
+  closed, which got no answer, is sent again once on a new connection when
+  nothing of it reached the connection, whatever its method, or when it is
+  idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and its body
+  is a buffer or none. A `POST` or a `PATCH` of which some was sent fails with
+  `Network connection lost.`, since the peer may have acted on it; the Worker
+  decides what to do. A streamed body is never sent again.
+- `CELLD_FETCH_TIMEOUT_S` (120 s) bounds a `fetch()` from its start until the
+  head of the response has arrived, which includes sending a request body that
+  is a stream: a producer that is slow past it fails the fetch. A chain of
+  redirects shares that one budget. The body of the response is bounded by
+  `CELLD_FETCH_BODY_IDLE_S` (120 s without a chunk while the script waits
+  for one, which is what the whole request had before) and by nothing else, so a
+  long stream is not cut at a fixed time. The time in which the script does not
+  read is not counted.
   An upload that is still sending when the handler returns goes on as
   `waitUntil` work, bounded by `CELLD_BACKGROUND_BUDGET_S` (`CELLD_HANDLER_BUDGET_S`
   for an object); when that ends, the body fails instead of ending, so the peer
@@ -249,22 +297,57 @@ and its value.
   of five seconds if it overruns again within it; its neighbours do not wait.
   An object is not placed apart from the ones it shares an isolate with because
   it overran before.
-- A script that is ended for its CPU limit inside a Durable Object, or a facet,
-  has the object's open transaction rolled back and its instance discarded, and
-  so has any other transaction that no asynchronous callback is waiting in, such
-  as one of another object whose code the stopped event was running. The
-  isolate and the other objects in it go on, and so do the concurrency blocks
-  and transactions that neighbours hold. An object whose script is stopped while
-  it is being constructed has no instance to discard, so it restarts.
+- A script that is ended for its CPU limit has its isolate reset, as it is for
+  the heap, when the stop fell inside V8's loop of promise jobs, which is where
+  the code of a handler runs after the handler starts. A stop there makes V8 drop
+  the queue of jobs, and nobody can say whose continuations it held: another
+  event's, or a promise that an idle object keeps in a field. So the isolate
+  runs no script again and is replaced; every Durable Object that shared it
+  restarts on a fresh one with what it had committed, a transaction that a
+  neighbour had open rolls back whole, and the events that were running in it end
+  at once with "Durable Object's isolate was reset: an event exceeded its CPU
+  limit, and the work that waited in the isolate was lost" (a Worker's events:
+  "Worker's isolate was reset: ..."). The object that overran waits for the
+  restart back-off if it overruns again within five seconds; its neighbours do
+  not. The same happens when the cleanup after a stop is cut off by its budget of
+  100 ms. A stop that falls in synchronous code, where no promise job of the
+  turn has run yet, leaves the queue as it was, and only the stopped event ends:
+  the open transaction of its object is rolled back and its instance discarded,
+  and so is any other transaction that no asynchronous callback waits in. Where
+  that is depends on who calls the code:
+  - A stateless Worker (an entrypoint of a Worker Loader's Worker) is called
+    straight from the host: a loop before its first `await` leaves the requests
+    in flight in its isolate alone, and one after an `await` resets it.
+  - A facet's handler is called from the harness inside the promise jobs, so
+    any stop in a handler, even before its first `await`, resets the isolate.
+    Telling that stop apart would need the host to call the handler directly.
+  - The constructor of a facet runs before any job: a stop there leaves the
+    isolate and the other objects alone.
+  - An object of the main script has no CPU limit; it is its heap limit that
+    resets the isolate.
+- An object that overruns twice within five seconds keeps the facets of its root
+  closed for the next five: a request to one is refused at once, with "the
+  Durable Object facet exceeded its limits again and waits before it runs",
+  instead of resetting the isolate once more. A neighbour that loops for 20
+  seconds sees about 7 resets in them, not 35. A Worker that a Worker Loader
+  built has no such hold: each of its stops resets its isolate, which the Worker
+  Loader builds again, and the requests in flight in it end with the reset.
+  `ctx.abort()` ends its object only and does not reset the isolate; an event
+  that waits on a promise the aborting event settled can be left waiting.
 - The caller of a script that was stopped is told which limit it was: "Worker
   exceeded CPU limit of N ms", "Worker exceeded memory limit", or, for the
   objects of an isolate that was reset for its heap, "Durable Object's isolate
-  exceeded its memory limit and was reset". A Durable Object that overruns the
+  exceeded its memory limit and was reset"; the events of the other objects of an
+  isolate that was reset for a CPU stop are told that instead. A Durable Object that overruns the
   heap limit is not catchable by the script, as in Workers; a caller that
   reaches it through a stub sees it as an `Error`.
 - The heap limit is raised by about one more limit while the script is ended. A
   single heap allocation larger than that room is not covered: V8 refuses it
-  itself, and the node process stops.
+  itself, and the node process stops. Keep `CELLD_V8_HEAP_LIMIT_MB` (128 by
+  default) and the memory of the node well above the largest single value that
+  your Workers build.
+- `Atomics.wait` throws a `TypeError`, as on Workers: it would block the isolate
+  without spending CPU, so the CPU limit could not end it.
 - A Queue batch whose message bodies do not fit the consumer isolate's budget,
   or that finds no stateless slot to run in, is refused before the handler runs.
   That is not a delivery, so the broker releases the lease without spending an

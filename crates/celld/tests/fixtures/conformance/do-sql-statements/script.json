@@ -1,0 +1,20 @@
+{
+  "description": "SQL in a Durable Object: what a statement that holds nothing says, and how booleans are bound.",
+  "requests": [
+    {
+      "name": "empty",
+      "method": "GET",
+      "path": "/empty"
+    },
+    {
+      "name": "booleans",
+      "method": "GET",
+      "path": "/booleans"
+    },
+    {
+      "name": "affinities",
+      "method": "GET",
+      "path": "/affinities"
+    }
+  ]
+}

@@ -25,7 +25,12 @@ separate counter. A name that the caller already has is the case for
   `getByName(name)` performs both steps.
 - `ctx.storage.get()`, `put()`, `delete()`, `list()`, and `deleteAll()` are
   the key-value methods.
-- `ctx.storage.sql.exec()` runs SQL on the database of the object.
+- `ctx.storage.sql.exec()` runs SQL on the database of the object. An input that
+  holds no statement (empty, blank, or only semicolons and comments) fails with
+  workerd's sentence, `SQL code did not contain a statement.`, with no
+  `SQL error:` before it. A `true` or `false` that is bound is stored as the text
+  `'true'` or `'false'`, as in workerd (see
+  [Upgrading: booleans bound in SQL](#upgrading-booleans-bound-in-sql)).
 - `transaction()` and `transactionSync()` group several writes.
 - `storage.setAlarm()`, `getAlarm()`, and `deleteAlarm()` manage one alarm per
   object, and celld calls the `alarm(alarmInfo)` handler.
@@ -104,7 +109,10 @@ lost the cell writes only into a superseded prefix. The
 each stub call to the owner node.
 
 Inside the cell, one synchronous turn runs at a time. An event that awaits can
-overlap another event unless `blockConcurrencyWhile()` closes the input gate.
+overlap another event. While `blockConcurrencyWhile()` closes the input gate, no
+new event starts. While an event has a `transaction()` open, no other event runs
+at all: one that resumes from a timer, a call, or a fetch waits until the
+transaction ends.
 celld holds a response until a durability proof covers every write that the
 response can reveal, as the Cloudflare
 [output gate](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)
@@ -181,6 +189,16 @@ stopped.
   waits for its turn, so a block that awaits a transaction another event starts
   after the block began never sees it run. The block ends at the 30-second limit
   and the object resets.
+- An event that resumes while another event's transaction is open waits for its
+  end, as in workerd, and the events resume in the order in which their
+  operations finished. The handler budget of a waiting event still runs, and a
+  client that goes still ends it. A transaction does not wait for its own work:
+  the operations of its event, nested transactions, and the calls of a stub that
+  it created. A transaction that awaits something only a waiting event can give
+  ends at the 30-second limit. The error then says how many operations the
+  transaction held back, and the node logs `transaction_limit`. The object is
+  reset, so an event that waited gets that error as the result of its operation,
+  or, after a timer, an error from its next storage call.
 - A call that waits for its turn is refused when its event is aborted or
   retired, or when its client has gone before the event answered, so a client
   that retries does not run it twice. The exception for `waitUntil` is per event,
@@ -197,6 +215,10 @@ stopped.
   the transaction that is open, before the next event can read through it, and
   a callback of the old object that settles later neither commits nor rolls
   back anything.
+- When a constructor throws, the blocks and transactions it asked for never
+  start, and its `storage.put()` calls that are still queued are dropped. What it
+  wrote with `sql.exec()` or `transactionSync()` before it threw is stored, where
+  workerd discards it.
 - A failed handler still waits for the durability of any value or write that it
   can expose. A celld-generated failure that exposes no object value returns
   immediately.
@@ -207,3 +229,58 @@ stopped.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page
 lists the runtime APIs and the unsupported services.
+
+## Upgrading: booleans bound in SQL
+
+**This is a breaking change.** `ctx.storage.sql.exec()` of a Durable Object, of
+a facet and of every other path to that API now binds `true` as the text `'true'`
+and `false` as the text `'false'`, on every compatibility date, as workerd does.
+Before, it bound the integers 1 and 0. D1 is not changed: there `true` is 1 and
+`false` is 0, as in Cloudflare's D1, and so are the tables that celld keeps for
+KV, Queues, Workflows and the rest of its own.
+
+What an existing application sees: the rows it wrote earlier hold 1 and 0, and a
+bound boolean does not find them. `WHERE done = ?` with `true` finds a row that
+holds `'true'` and misses one that holds `1`. A new row is found by `= 'true'`
+and no longer by `= 1`, and `typeof(done)` is `'text'` for it. A column with
+`INTEGER` or `REAL` affinity keeps the text a boolean binds (SQLite cannot turn
+`'true'` into a number), and a `STRICT` column of type `INTEGER` or `REAL` refuses
+it, as in workerd.
+
+How to go on, either way:
+
+- Bind the number: `sql.exec("... WHERE done = ?", Number(flag))` finds the old
+  rows and stores 1 and 0, as before.
+- Or rewrite the stored rows once, then bind booleans. For a table `todos` with a
+  column `done`, run this once, from a migration that is guarded by a version of
+  its own:
+
+  ```sql
+  UPDATE todos
+  SET done = CASE WHEN done = 1 THEN 'true' ELSE 'false' END
+  WHERE done IN (1, 0);
+  ```
+
+  It finds the old values as the column kept them: 1 in most columns, `1.0` in a
+  `REAL` one and the text `'1'` in a `TEXT` one. `NULL` and other values stay, and
+  a second run changes nothing. A `STRICT` column of a number type cannot take
+  the text, so bind `Number(flag)` there.
+  Run it for every column that was ever bound as a boolean, and read the values
+  back as text afterwards (`row.done === "true"`): workerd returns them as text
+  too, so a Worker that runs on both sees the same.
+
+Statements that worked with 1 and 0 and now fail or answer otherwise, as in
+workerd:
+
+- A `STRICT` table refuses a boolean in a column of type `INT`, `INTEGER`, `REAL`
+  or `BLOB` (`TEXT` and `ANY` store it). An `INTEGER PRIMARY KEY` refuses it.
+- A `CHECK (c IN (0, 1))` refuses it. Write `CHECK (c IN ('true', 'false'))`, or
+  bind `Number(flag)`.
+- `CASE WHEN ? THEN ...` and `WHERE ?` with `true` are false, since `'true'` is
+  not a number; a number is what they test. Arithmetic on it (`? + 1`) treats the
+  text as 0.
+
+A column that holds both kinds at once is matched by `= 1` for one and by
+`= 'true'` for the other, so do not leave one in that state. A bare `WHERE done`
+finds neither `'true'` nor `'false'`, since neither is a number: write
+`WHERE done = 'true'`.

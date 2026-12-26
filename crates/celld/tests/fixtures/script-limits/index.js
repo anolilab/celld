@@ -16,6 +16,38 @@ const growth = {
     for (;;) kept.push({});
   },
   buffer: (n) => new ArrayBuffer(n).byteLength,
+  fill() {
+    for (const a = []; ; ) a.push(new Array(2000).fill(1.5));
+  },
+  fillobj() {
+    for (const a = []; ; ) a.push(new Array(2000).fill({}));
+  },
+  typed() {
+    for (const a = []; ; ) a.push(new Float64Array(2000));
+  },
+  str() {
+    for (const a = []; ; ) a.push("x".repeat(5000) + a.length);
+  },
+  map() {
+    const m = new Map();
+    for (let i = 0; ; i++) m.set(i, { i });
+  },
+  warm() {
+    // The loop runs in a function that was optimised before the long call.
+    const grow = (n, a) => {
+      for (let i = 0; i < n; i++) a.push(new Array(2000).fill(1.5));
+    };
+    for (let k = 0; k < 20000; k++) grow(2, []);
+    grow(Infinity, []);
+  },
+  inner() {
+    // The loop calls a function that is optimised after a while.
+    const make = () => new Array(2000).fill(1.5);
+    for (const a = []; ; ) a.push(make());
+  },
+  arr() {
+    for (const a = []; ; ) a.push(new Array(2000));
+  },
 };
 
 function describe(error) {
@@ -134,6 +166,40 @@ const LOADED = `
   };
 `;
 
+// A loaded Worker with a CPU limit: one loop per kind, each of which runs until
+// something ends it.
+const LOOPS = `
+  export default {
+    async fetch(request) {
+      const kind = new URL(request.url).searchParams.get("kind");
+      let x = 1;
+      if (kind === "spin") for (;;) ;
+      if (kind === "sum") for (;;) x = x * 1.0000001 + 1;
+      if (kind === "call") { const f = (v) => v + 1; for (;;) x = f(x); }
+      if (kind === "random") for (;;) x = Math.random();
+      if (kind === "fillcpu") for (;;) new Array(2000).fill(1.5);
+      if (kind === "warmcpu") {
+        const g = (n) => { for (let i = 0; i < n; i++) new Array(2000).fill(1.5); };
+        for (let k = 0; k < 30000; k++) g(2);
+        g(1e9);
+      }
+      if (kind === "newarr") for (;;) new Array(2000);
+      if (kind === "obj") for (;;) ({ a: x++ });
+      if (kind === "json") for (;;) JSON.parse("[1,2]");
+      if (kind === "fillstore") for (let a; ; ) a = new Array(2000).fill(1.5);
+      if (kind === "str") for (;;) "x".repeat(2000);
+      if (kind === "wasm") {
+        const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,5,1,1,102,0,0,10,9,1,7,0,3,64,12,0,11,11]);
+        new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f();
+      }
+      if (kind === "regex") /(a+)+b/.test("a".repeat(60));
+      if (kind === "sort") for (;;) Array.from({ length: 3000 }, (_, i) => (i * 7919) % 3001).sort((a, b) => a - b);
+      if (kind === "gen") { function* g() { for (;;) yield new Array(2000).fill(1.5); } for (const v of g()); }
+      return new Response("done");
+    },
+  };
+`;
+
 // Reports whether a call threw, and what.
 function attempt(call) {
   try {
@@ -144,6 +210,10 @@ function attempt(call) {
 }
 
 const probes = {
+  atomicsWait: () => {
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    return Atomics.wait(cell, 0, 0, 1000);
+  },
   decoder: (q) => {
     const decoder = new TextDecoder(q.get("label"));
     return [decoder.encoding, decoder.decode(new Uint8Array([97]))];
@@ -193,6 +263,20 @@ export default {
     if (url.pathname === "/probe") {
       const probe = probes[q.get("name")];
       return probe ? Response.json(attempt(() => probe(q))) : new Response("no such probe", { status: 404 });
+    }
+    if (url.pathname === "/cpu") {
+      const stub = env.LOADER.get("loops", () => ({
+        compatibilityDate: "2025-01-01",
+        mainModule: "loops.js",
+        modules: { "loops.js": LOOPS },
+        limits: { cpuMs: 300 },
+      })).getEntrypoint();
+      try {
+        const response = await stub.fetch(`http://loops/?kind=${q.get("kind")}`);
+        return new Response(await response.text(), { status: response.status });
+      } catch (error) {
+        return Response.json({ error: describe(error) }, { status: 500 });
+      }
     }
     if (url.pathname.startsWith("/loaded/")) {
       const stub = env.LOADER.get("grower", () => ({

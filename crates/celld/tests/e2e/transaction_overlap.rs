@@ -823,10 +823,16 @@ async fn a_failed_block_with_a_transaction_in_it_leaves_nothing_to_its_replaceme
 /// Another object calls back into the object, and that callback leaves a
 /// transaction open past the 30 s limit. The event that drives the reset is not
 /// the object's own, and the transaction is rolled back all the same.
+///
+/// The callback has answered, but the event that waits for its answer belongs to
+/// the object and not to the transaction, so it does not resume while the
+/// transaction is open. The reset at the limit ends it.
 #[tokio::test]
 async fn a_transaction_a_callback_left_open_leaves_nothing_to_its_replacement() {
     let server = start_reset("120").await;
-    assert_eq!(server.get_text("/reset/callback").await, "opened");
+    let caller = fetch_text(&server, "/reset/callback");
+    let answer = within(60, "the caller", async { caller.await.expect("caller") }).await;
+    assert!(answer.contains("waited for too long"), "{answer}");
     assert_the_replacement_is_clean(&server, &["opened"]).await;
 }
 
@@ -837,4 +843,37 @@ async fn process_exit_in_a_transaction_leaves_nothing_to_its_replacement() {
     let server = start_reset("120").await;
     let _ = fetch_text(&server, "/reset/exit").await;
     assert_the_replacement_is_clean(&server, &["exit"]).await;
+}
+
+/// A constructor throws after it asked for a put and two transactions. The object
+/// it was building is gone: the put is dropped and neither transaction starts, so
+/// the instance that replaces it finds none of them.
+#[tokio::test]
+async fn a_constructor_that_threw_leaves_no_transaction_to_its_replacement() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    let first = reqwest::get(server.url("/thrown")).await.expect("request");
+    assert_eq!(first.status(), 500);
+    let state = within(30, "the replacement", server.get_text("/thrown")).await;
+    let state: Value = serde_json::from_str(&state).expect("json body");
+    assert_eq!(
+        state,
+        serde_json::json!({
+            "values": { "next": 1 },
+            "log": ["built", "built"],
+        }),
+        "{state}"
+    );
+}
+
+/// A constructor throws after it asked for a block that takes long. The block
+/// never starts, so the next event does not wait for its gate.
+#[tokio::test]
+async fn a_block_of_a_constructor_that_threw_never_runs_and_holds_nothing() {
+    let server = Server::start("transaction-overlap", &[]).await;
+    let first = reqwest::get(server.url("/thrown-block"))
+        .await
+        .expect("request");
+    assert_eq!(first.status(), 500);
+    let log = within(10, "the replacement", server.get_text("/thrown-block")).await;
+    assert_eq!(log, r#"["built","built"]"#);
 }

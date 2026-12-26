@@ -68,7 +68,11 @@ const checks = {
     const writer = writable.getWriter();
     const write = writer.write("a");
     void readable.cancel(new Error("gone"));
-    equal(await state(write), "rejected:gone", "parked write after cancel");
+    // Workerd resolves a write that was issued in the same turn as the cancel
+    // of a plain transform: its start gate has not opened, so the write was
+    // never dispatched. closed carries the reason.
+    equal(await state(write), "resolved", "write issued in the turn of the cancel");
+    equal(await state(writer.closed), "rejected:gone", "closed after cancel");
   },
   async an_abort_releases_a_parked_write() {
     const { writable } = new TransformStream();

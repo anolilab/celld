@@ -9,6 +9,7 @@ mod e2e {
     pub mod boot_recovery_kill;
     pub mod boot_stack;
     pub mod burst_lease;
+    pub mod cache_options;
     pub mod capture_workload;
     pub mod claim_provenance;
     pub mod client_streams;
@@ -18,10 +19,13 @@ mod e2e {
     pub mod container_images;
     pub mod container_runs;
     pub mod continuation_resume;
+    pub mod cron_fleet;
+    pub mod cron_schedule;
     pub mod crypto_key_slots;
     pub mod d1_batch;
     pub mod d1_export;
     pub mod d1_local;
+    pub mod d1_meta;
     pub mod damaged_cached_copy;
     pub mod damaged_log;
     pub mod deploy_compat_flags;
@@ -40,8 +44,10 @@ mod e2e {
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;
+    pub mod fetch_deadline;
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
+    pub mod fetch_redirects;
     pub mod fetch_stream_body;
     pub mod forged_markers;
     pub mod harness;
@@ -53,6 +59,7 @@ mod e2e {
     pub mod invoke;
     pub mod isolates;
     pub mod js_tee_budget;
+    pub mod kv_validation;
     pub mod lazy_birth;
     pub mod lazy_birth_fleet;
     pub mod loader_abort_env;
@@ -68,6 +75,8 @@ mod e2e {
     pub mod process_hardening;
     pub mod queue_entries;
     pub mod queue_refusal;
+    pub mod r2_upload_ids;
+    pub mod r2_validation;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod reserved_keys;
@@ -81,13 +90,18 @@ mod e2e {
     pub mod secrets;
     pub mod secrets_store;
     pub mod send_email;
+    pub mod shutdown_release;
     pub mod sockets;
+    pub mod spilled_rollback;
+    pub mod sql_booleans;
     pub mod static_dir_index;
     pub mod stream_ownership;
+    pub mod stream_states;
     pub mod stub_tables;
     pub mod telemetry_http;
     pub mod timer_lifecycle;
     pub mod transaction_overlap;
+    pub mod transaction_resume;
     pub mod transform_backpressure;
     pub mod unread_commit;
     pub mod version;

@@ -2814,11 +2814,14 @@ impl Db {
         if wal_commit > 0 {
             commit = wal_commit;
         }
-        let wal_offset = rd.offset();
-        let sz = if max_offset > 0 {
-            max_offset - wal_offset
+        // The position is the last committed frame, or the header of a log that
+        // holds no commit. Frames that no commit follows (a transaction that
+        // spilled into the log) are not part of the snapshot.
+        let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
+        let (wal_offset, sz) = if max_offset > 0 {
+            (max_offset - frame_size, frame_size)
         } else {
-            0
+            (WAL_HEADER_SIZE as i64, 0)
         };
         let (salt1, salt2) = rd.salt();
 

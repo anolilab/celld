@@ -43,8 +43,8 @@ opt-level = 2
 [workspace.dependencies]
 aes = "0.9"
 aes-gcm = "0.11"
+ghash = "0.6"
 cbc = { version = "0.2", features = ["alloc"] }
-ctr = "0.10"
 anyhow = "1"
 # Decodes a gzip or brotli fetch() response body as it streams. The reqwest
 # decompression features are off: they cannot be switched per request, and
@@ -132,6 +132,8 @@ rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
+tower-layer = "0.3"
+tower-service = "0.3"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 # Already in the tree through elliptic-curve; named directly to write a SEC1
 # key with its curve, which elliptic-curve leaves out.

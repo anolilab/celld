@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Adapted from Cello (https://github.com/ryuzcorp/cello), Copyright 2026 Ryuz Corp., Apache-2.0.
 
 //! The object-store side of an `r2_buckets` binding: the R2 object record,
 //! the request shapes, and the reads and writes that `celld r2` and the cell
@@ -26,6 +27,26 @@ use std::time::Instant;
 
 /// A page of an R2 listing. R2's own default and maximum is 1,000.
 const LIST_LIMIT: usize = 1000;
+
+/// The start of a cursor that is a token: the rest is the last key of the page,
+/// base64url without padding. This release reads such a cursor and does not
+/// answer one: a node of an earlier release takes any cursor as a key, so while
+/// a fleet upgrades it would skip every key before the token and the listing
+/// would end early and look complete. A later release can answer tokens.
+const CURSOR_V1: &str = "celld-r2-cursor-v1.";
+
+/// The key a cursor names: the one in a token, or the cursor itself.
+fn cursor_key(cursor: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let Some(encoded) = cursor.strip_prefix(CURSOR_V1) else {
+        return Ok(cursor);
+    };
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| "list: the cursor is not one that a listing answered".to_string())
+}
 
 /// How many of a listing page's heads are in flight at once when the
 /// caller asked for `include`. A page can hold a thousand objects, and
@@ -409,7 +430,15 @@ pub(crate) async fn read(
     store()?
         .get_blob(&blob_key(bucket_name, key), range, conditions)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(
+            |error| match crate::bucket::is_range_not_satisfiable(&error) {
+                // R2's own answer for a range past the end of the object. The
+                // store's context string names the node's state path and says
+                // nothing a Worker can act on.
+                true => "get: The requested range is not satisfiable (10039)".to_string(),
+                false => error.to_string(),
+            },
+        )
 }
 
 /// Remove every named key. Shared with `celld r2 delete`.
@@ -452,12 +481,12 @@ pub(crate) async fn list(
     let scoped = blob_key(bucket_name, &request.prefix);
     // R2 resumes from the cursor when it has one and ignores
     // `startAfter`, which is the same knob for a first page.
-    let after = request
-        .cursor
-        .filter(|cursor| !cursor.is_empty())
-        .or(request.start_after)
-        .filter(|after| !after.is_empty())
-        .map(|after| blob_key(bucket_name, &after));
+    let after = match request.cursor.filter(|cursor| !cursor.is_empty()) {
+        Some(cursor) => Some(cursor_key(cursor)?),
+        None => request.start_after,
+    }
+    .filter(|after| !after.is_empty())
+    .map(|after| blob_key(bucket_name, &after));
     let page = store
         .list_page(
             &scoped,
@@ -747,4 +776,19 @@ static PUTS: OnceLock<Open<PutStream>> = OnceLock::new();
 
 pub(crate) fn puts() -> &'static Open<PutStream> {
     PUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::cursor_key;
+
+    #[test]
+    fn a_cursor_of_either_release_names_its_key() {
+        assert_eq!(cursor_key("a/o".into()).as_deref(), Ok("a/o"));
+        assert_eq!(
+            cursor_key("celld-r2-cursor-v1.YS9v".into()).as_deref(),
+            Ok("a/o")
+        );
+        assert!(cursor_key("celld-r2-cursor-v1.!!!".into()).is_err());
+    }
 }

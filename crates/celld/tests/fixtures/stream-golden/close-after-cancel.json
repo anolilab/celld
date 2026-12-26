@@ -1,0 +1,26 @@
+{
+  "direct": {
+    "message": "direct",
+    "name": "direct"
+  },
+  "identity": {
+    "close": {
+      "message": "bye",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "bye",
+      "name": "Error"
+    }
+  },
+  "plain": {
+    "close": {
+      "message": "bye",
+      "name": "bye"
+    },
+    "closed": {
+      "message": "bye",
+      "name": "bye"
+    }
+  }
+}

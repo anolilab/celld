@@ -1,0 +1,20 @@
+{
+  "description": "Without the fetch_redirect_error flag a request refuses redirect modes other than follow and manual, naming the flag.",
+  "requests": [
+    {
+      "name": "error",
+      "method": "GET",
+      "path": "/error"
+    },
+    {
+      "name": "bogus",
+      "method": "GET",
+      "path": "/bogus"
+    },
+    {
+      "name": "manual",
+      "method": "GET",
+      "path": "/manual"
+    }
+  ]
+}

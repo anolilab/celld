@@ -509,3 +509,87 @@ async fn an_isolate_whose_garbage_a_collection_frees_is_not_reset() {
         tail(&log)
     );
 }
+
+/// The answer to `path`, or `None` when the script was not ended in time. Each
+/// loop gets a server of its own, so one that is not ended cannot hide another.
+async fn answer_within_seconds(path: &str, seconds: u64) -> Option<(u16, String)> {
+    let server = start(SMALL_HEAP).await;
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), ask(&server, path))
+        .await
+        .ok()
+}
+
+/// A loop is ended by the limits however it spends its time: the one that keeps
+/// what it allocates by the memory limit, the others by the CPU limit. The
+/// optimised code of a loop checks for the end as the interpreter does.
+async fn assert_loops_are_ended(route: &str, kinds: &[&str], text: &str) {
+    let mut escaped = Vec::new();
+    for kind in kinds {
+        match answer_within_seconds(&format!("/{route}?kind={kind}&n=1"), 15).await {
+            Some((status, body)) if status >= 500 && body.contains(text) => {}
+            other => escaped.push(format!("{kind}: {other:?}")),
+        }
+    }
+    assert!(
+        escaped.is_empty(),
+        "loops the limit did not end with {text:?}:\n{}",
+        escaped.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn a_loop_that_fills_arrays_is_ended_by_the_memory_limit() {
+    assert_loops_are_ended(
+        "grow",
+        &["fill", "fillobj", "arr", "str", "map", "warm", "inner"],
+        "memory limit",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_loop_that_allocates_what_it_drops_is_ended_by_the_cpu_limit() {
+    assert_loops_are_ended(
+        "cpu",
+        &[
+            "spin",
+            "sum",
+            "call",
+            "random",
+            "fillcpu",
+            "fillstore",
+            "warmcpu",
+            "newarr",
+            "obj",
+            "json",
+            "str",
+            "wasm",
+            "regex",
+            "sort",
+            "gen",
+        ],
+        "CPU limit",
+    )
+    .await;
+}
+
+/// `Atomics.wait` would block the isolate with no CPU for any limit to see, so
+/// it is disabled and throws, as on workerd's main thread.
+#[tokio::test]
+async fn atomics_wait_is_disabled() {
+    let server = start(&[]).await;
+    let answer = probe(&server, "name=atomicsWait").await;
+    assert_eq!(error_of(&answer).0, "TypeError", "{answer}");
+    assert_serving(&server, "Atomics.wait").await;
+}
+
+/// A script that asks for more typed-array memory than it may is refused the
+/// allocation, and the loop that asked ends with the error.
+#[tokio::test]
+async fn a_loop_of_typed_arrays_is_refused_at_the_budget() {
+    let (status, body) = answer_within_seconds("/grow?kind=typed&n=1", 15)
+        .await
+        .expect("the loop of typed arrays was not ended");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("RangeError"), "{body}");
+}

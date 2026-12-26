@@ -282,6 +282,25 @@ The public policy also stops a Worker's `fetch()` from using an `HTTP_PROXY` or
 `ALL_PROXY` proxy. A proxy receives the name and resolves it where the filter
 cannot see the address.
 
+### Credentials on a redirect
+
+When a server on the network redirects a `fetch()` to another origin (another
+scheme, host or port), celld removes `Authorization` and sends every other
+header of the request on, as Workers do. A `Cookie`, a `Proxy-Authorization` or
+a header of your own, such as `X-Api-Key`, therefore reaches the server that the
+`Location` names, and the server that answers the redirect chooses that name.
+
+`CELLD_FETCH_STRIP_REDIRECT_CREDENTIALS=1` on a node removes `Cookie` and
+`Proxy-Authorization` there too, for every Worker on the node. A header of your
+own is still sent, because celld cannot know that it holds a secret. A Worker
+that sends one to a server it does not trust uses `redirect: "manual"` and
+checks the `Location` itself.
+
+A redirect that a service binding, an object's stub or a loaded Worker answers
+goes back to that same target, whatever host the `Location` names. The target can
+pass the request on to that host, as a proxy does, so the setting removes the two
+headers there too.
+
 ### Upgrade note
 
 `CELLD_EGRESS` now defaults to `public`; before, an unset value meant `open`.
@@ -634,7 +653,8 @@ number. The number says nothing about who may use it:
 - A stream changes hands only where the host moves it: an incoming body when
   the request starts, the copies of a tee, and a body that a call carries to its
   callee, which the calling request must own.
-- The ids of streams, signals and processes are random and not a count. An RPC
+- The ids of streams, signals, processes, and of R2 streaming writes and multipart
+  uploads are random and not a count. An RPC
   signal can be watched by whoever it was sent to, and aborted or released only
   by the isolate that made it. A process answers only the isolate that started
   it. The live signals of an isolate end with it; its streams end at their idle
@@ -769,6 +789,20 @@ that holds a binding:
   place of a builtin cannot read the arguments of the functions that call it, or
   the functions themselves. The objects that hold them have no prototype that a script could
   put an accessor on.
+- The ops that flush or drop the puts a cell has queued, and the one that closes
+  an SQL cursor, act only for the cell whose event runs, or for one whose
+  capability the event holds, like the ops that read and write storage. The
+  harness says whose puts or cursor it means when it drops them while another
+  cell's event is running (a reset of an object, the collector).
+- What the harness keeps in tables of its own (the stubs, the markers it builds,
+  the facets a cell holds, the processes a signal watches, the sockets of the
+  isolate) is read, written and walked through functions captured before any
+  script runs, and arrays it hands back are built with their elements, so a
+  method or an index setter that a script put on a prototype never receives
+  them. The call of a method of an object that an RPC reached goes through a
+  captured `Reflect.apply`, and the object and its method are passed as an object
+  and not as an array, so neither `Function.prototype.apply`, `Reflect.apply`,
+  the array iterator nor `Symbol.species` of `Array` is handed the instance.
 - A Queue's dead-letter hand-off (`__queueDlqAcceptBatch`) is a call between
   Queues. A Worker that holds a Queue's stub and calls it is answered as if the
   method did not exist.
