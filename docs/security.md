@@ -634,7 +634,8 @@ number. The number says nothing about who may use it:
 - A stream changes hands only where the host moves it: an incoming body when
   the request starts, the copies of a tee, and a body that a call carries to its
   callee, which the calling request must own.
-- The ids of streams, signals and processes are random and not a count. An RPC
+- The ids of streams, signals, processes, and of R2 streaming writes and multipart
+  uploads are random and not a count. An RPC
   signal can be watched by whoever it was sent to, and aborted or released only
   by the isolate that made it. A process answers only the isolate that started
   it. The live signals of an isolate end with it; its streams end at their idle
@@ -759,10 +760,30 @@ that holds a binding:
   instance or an object with a borrowed prototype that carries such a key is
   data too.
 - A message from another Worker (a service binding, a dynamic Worker, a facet of
-  one) never revives a Durable Object stub or a disposer, whatever it lists.
+  one) never revives anything that is live, whatever it lists: no stub, service,
+  stream, Durable Object stub or disposer.
 - A stub names the isolate that made it by sixteen random bytes that the node
-  drew from the operating system once, and a count. A script cannot work the
-  name out, so it cannot write a marker for a stub it was not given.
+  draws from the operating system for that isolate alone. A script can learn the
+  name of its own isolate, which says nothing about another one, and no name lets
+  it make a stub that works in another Worker.
+- The runtime's own scripts run in strict mode, so code that a script puts in the
+  place of a builtin cannot read the arguments of the functions that call it, or
+  the functions themselves. The objects that hold them have no prototype that a script could
+  put an accessor on.
+- The ops that flush or drop the puts a cell has queued, and the one that closes
+  an SQL cursor, act only for the cell whose event runs, or for one whose
+  capability the event holds, like the ops that read and write storage. The
+  harness says whose puts or cursor it means when it drops them while another
+  cell's event is running (a reset of an object, the collector).
+- What the harness keeps in tables of its own (the stubs, the markers it builds,
+  the facets a cell holds, the processes a signal watches, the sockets of the
+  isolate) is read, written and walked through functions captured before any
+  script runs, and arrays it hands back are built with their elements, so a
+  method or an index setter that a script put on a prototype never receives
+  them. The call of a method of an object that an RPC reached goes through a
+  captured `Reflect.apply`, and the object and its method are passed as an object
+  and not as an array, so neither `Function.prototype.apply`, `Reflect.apply`,
+  the array iterator nor `Symbol.species` of `Array` is handed the instance.
 - A Queue's dead-letter hand-off (`__queueDlqAcceptBatch`) is a call between
   Queues. A Worker that holds a Queue's stub and calls it is answered as if the
   method did not exist.

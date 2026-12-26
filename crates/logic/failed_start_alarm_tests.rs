@@ -414,3 +414,33 @@ fn an_uncovered_alarm_outlives_a_stop_that_is_still_running() {
         "the alarm was lost while the stop was running: {after:?}"
     );
 }
+
+/// A cron cell whose class the deployment removed can never start, so the
+/// alarm its failed start re-arms at the backoff would wake it again and again.
+/// Once the shell confirms the class is gone, the armed alarm is dropped.
+#[test]
+fn a_removed_cron_class_drops_the_alarm_a_failed_start_rearmed() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(false);
+    run.fail_start(&held);
+    assert_eq!(run.timers.len(), 2, "the failed start re-armed it");
+
+    run.feed(Event::RetireRemovedCron { cell: CELL.into() });
+
+    let effects = run.fire(run.timers[1].0.clone());
+    assert!(
+        !reactivates(&effects),
+        "a retired cron cell must not be woken again: {effects:?}"
+    );
+}
+
+/// Only a confirmed removal drops the alarm: the same events without it leave
+/// the re-armed timer waking the cell.
+#[test]
+fn without_the_retirement_the_rearmed_alarm_wakes_the_cell() {
+    let mut run = Run::new();
+    let held = run.restore_with_overdue_alarm(false);
+    run.fail_start(&held);
+    let effects = run.fire(run.timers[1].0.clone());
+    assert!(reactivates(&effects), "{effects:?}");
+}

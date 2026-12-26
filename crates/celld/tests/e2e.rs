@@ -18,6 +18,8 @@ mod e2e {
     pub mod container_images;
     pub mod container_runs;
     pub mod continuation_resume;
+    pub mod cron_fleet;
+    pub mod cron_schedule;
     pub mod crypto_key_slots;
     pub mod d1_batch;
     pub mod d1_export;
@@ -40,8 +42,10 @@ mod e2e {
     pub mod facets;
     pub mod fake_engine;
     pub mod fetch_compat;
+    pub mod fetch_deadline;
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
+    pub mod fetch_redirects;
     pub mod fetch_stream_body;
     pub mod forged_markers;
     pub mod harness;
@@ -64,8 +68,11 @@ mod e2e {
     pub mod operator_branches;
     pub mod operator_token;
     pub mod ownership;
+    pub mod private_names;
     pub mod process_hardening;
     pub mod queue_entries;
+    pub mod queue_refusal;
+    pub mod r2_upload_ids;
     pub mod ratelimit;
     pub mod ratelimit_fleet;
     pub mod reserved_keys;
@@ -84,10 +91,12 @@ mod e2e {
     pub mod spilled_rollback;
     pub mod static_dir_index;
     pub mod stream_ownership;
+    pub mod stream_states;
     pub mod stub_tables;
     pub mod telemetry_http;
     pub mod timer_lifecycle;
     pub mod transaction_overlap;
+    pub mod transaction_resume;
     pub mod transform_backpressure;
     pub mod version;
     pub mod version_metadata;

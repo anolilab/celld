@@ -1,0 +1,8 @@
+{
+  "cancel": "ok",
+  "closed": {
+    "message": "reason",
+    "name": "Error"
+  },
+  "write": "ok"
+}

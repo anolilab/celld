@@ -57,6 +57,14 @@ URL.
 `force-trailing-slash`, `drop-trailing-slash`, and `none`. A non-canonical
 spelling gets a `307` to the canonical path with the query string.
 
+The canonical path is the request path with each segment decoded and written
+again as `encodeURIComponent` writes it, and a run of slashes made one, as in
+wrangler. `/caf%c3%a9` is redirected to `/caf%C3%A9/`, and `//` and `/sub//` to
+`/` and `/sub/`, and the `Location` is always encoded. A URL parser resolves `.`
+and `..` before a Worker sees the path, so `/sub/./` is served as `/sub/`. A
+backslash, a control byte, or a dot segment that only decoding makes names no
+asset, and the request goes to the Worker.
+
 After a miss, a node re-reads the deployment pointer at most once in five
 seconds. During a rolling restart, a newer index can then serve a file that an
 upgraded node references.

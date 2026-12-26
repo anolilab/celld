@@ -43,8 +43,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
 // glibc's malloc serializes its arenas behind futexes, and under load the
@@ -753,10 +753,10 @@ async fn send_peer_abort(
     Ok(())
 }
 
-/// Call the reserved cron cell's arm endpoint, through the ordinary Durable
-/// Object routing path so ownership resolution and remote forwarding are the
-/// ones every other call gets.
-async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+/// Call the reserved cron cell, through the ordinary Durable Object routing
+/// path so ownership resolution and remote forwarding are the ones every other
+/// call gets. `route` selects the cell's own arm or disarm endpoint.
+async fn call_cron_cell(app: AppHandle, cell: String, route: &str) -> anyhow::Result<()> {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let body = celld::js::RequestBody::Bytes(Bytes::new());
     dispatch_do_call(
@@ -767,7 +767,7 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
             deliver_abort_to_handler: false,
             scope: cell,
             name: None,
-            url: "https://cron.celld.internal/arm".to_string(),
+            url: format!("https://cron.celld.internal{route}"),
             method: "POST".to_string(),
             body_guard: celld::js::RequestBodyGuard::of(&body),
             body,
@@ -779,52 +779,316 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
         },
     )
     .await;
-    let response = receive.await.context("cron arm dispatch dropped")??;
+    let response = receive.await.context("cron dispatch dropped")??;
     if !(200..300).contains(&response.status) {
-        anyhow::bail!("cron arm returned status {}", response.status);
+        anyhow::bail!("cron {route} returned status {}", response.status);
     }
     Ok(())
 }
 
-/// Arm the current deployment's cron schedule, if it declares one.
+/// Ask the reserved cell to compute the next occurrence and arm it.
+async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+    call_cron_cell(app, cell, "/arm").await
+}
+
+/// Ask the reserved cell to drop its alarm and any owed retry.
+///
+/// A deployment that removes `triggers.crons` leaves the previous schedule's
+/// alarm behind: the class it belongs to is gone from the new generation, so
+/// nothing can re-arm or fire it, and the resident cell keeps running the old
+/// script until it moves. Disarm reaches that cell while it is still resident.
+async fn disarm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
+    call_cron_cell(app, cell, "/disarm").await
+}
+
+/// Arm the current deployment's cron schedule, if it declares one, and disarm
+/// the one a deployment removed.
 ///
 /// A cron cell has no client to wake it, so somebody has to make the first
 /// call; every node makes it, and ownership CAS decides which one keeps the
 /// cell while the others route to that owner. No new election, no reserved
 /// node -- the same arbiter that makes an alarm fire once per fleet makes a
-/// cron trigger fire once too. Boot and adoption both come through here, so
-/// a schedule change arrives with the deployment that carries it.
-fn spawn_cron_arm(app: AppHandle) {
-    let Some(cell) = app.runtime.as_ref().and_then(|runtime| runtime.cron_cell()) else {
-        return;
-    };
-    tokio::spawn(async move {
+/// cron trigger fire once too.
+///
+/// Arming is idempotent for one generation, but it routes a request to the
+/// reserved cell and it can fail: the cell may not activate, or the node may
+/// hold no authority yet. A failed arm leaves the schedule silent, so every
+/// round of the pointer watcher asks again, including a round that finds the
+/// deployment unchanged, which is the only round a steady node runs. Without
+/// it a deploy whose arm lost one race with a busy cell would never run
+/// `scheduled()` at all.
+///
+/// A deployment that drops `triggers.crons` removes the reserved class but not
+/// the alarm the previous schedule armed, so the armer remembers the cell it
+/// armed and asks it to disarm before the flip.
+#[derive(Clone, Default)]
+struct CronArmer {
+    state: Arc<Mutex<CronArmState>>,
+}
+
+#[derive(Default)]
+struct CronArmState {
+    /// The generation fully reconciled: armed, or cron-less and disarmed.
+    armed: Option<u64>,
+    /// When it was. Another node can disarm the shared cell, or retire its wake
+    /// entries, without this node seeing a deployment, so an arm expires.
+    armed_at: Option<Instant>,
+    /// The reserved cell this process armed last, which keeps its alarm until
+    /// a later generation without `triggers.crons` disarms it.
+    armed_cell: Option<String>,
+    /// An armer task is running, and it notices a newer generation itself.
+    running: bool,
+    /// Another arm was asked for while a round was running, or after that
+    /// round had already recorded its generation.
+    stale: bool,
+}
+
+impl CronArmer {
+    fn state(&self) -> std::sync::MutexGuard<'_, CronArmState> {
+        // A few options: a panic elsewhere must not stop the node from ever
+        // arming again.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ask for the current generation's schedule to be reconciled. One armer
+    /// runs at a time, and a generation settles once.
+    fn ensure(&self, app: AppHandle) {
+        let Some(generation) = app
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.generation().id())
+        else {
+            return;
+        };
+        {
+            let mut state = self.state();
+            if state.running {
+                return;
+            }
+            let fresh = state.armed_cell.is_none()
+                || state
+                    .armed_at
+                    .is_some_and(|at| at.elapsed() < cron_arm_refresh());
+            if state.armed == Some(generation) && fresh && !std::mem::take(&mut state.stale) {
+                return;
+            }
+            state.running = true;
+        }
+        let armer = self.clone();
+        tokio::spawn(async move { armer.run(app).await });
+    }
+
+    /// How long the last arm is still trusted. An arm that is due and has not
+    /// been acknowledged is asked for again after a tenth of the refresh.
+    fn until_refresh(&self) -> Duration {
+        let refresh = cron_arm_refresh();
+        self.state()
+            .armed_at
+            .map_or(refresh, |at| refresh.saturating_sub(at.elapsed()))
+            .max(refresh / 10)
+    }
+
+    /// Reconcile the current generation, then any generation adopted meanwhile.
+    async fn run(&self, app: AppHandle) {
+        let _running = Arming(self);
+        loop {
+            // One snapshot per round: the cell and the generation it belongs
+            // to must be read together.
+            let Some(generation) = app.runtime.as_ref().map(|runtime| runtime.generation()) else {
+                return;
+            };
+            let id = generation.id();
+            let cell = generation.cron_cell();
+            if let Some(cell) = cell.clone() {
+                if !self.arm(app.clone(), cell).await {
+                    // The next watcher round asks again.
+                    return;
+                }
+            }
+            {
+                let mut state = self.state();
+                state.armed = Some(id);
+                state.armed_at = Some(Instant::now());
+                state.armed_cell = cell;
+            }
+            // An adoption that landed during the arm must not wait a whole
+            // poll interval for its own, and a forced arm is covered by
+            // another round rather than dropped.
+            let repeat = {
+                let stale = std::mem::take(&mut self.state().stale);
+                stale
+                    || app
+                        .runtime
+                        .as_ref()
+                        .map(|runtime| runtime.generation().id())
+                        != Some(id)
+            };
+            if !repeat {
+                return;
+            }
+        }
+    }
+
+    /// Arm the current generation again though it was already reconciled: a
+    /// retirement walk can delete the wake entry a fresh arm published, and
+    /// only the shell can ask for the arm.
+    fn rearm(&self, app: AppHandle) {
+        {
+            let mut state = self.state();
+            state.armed = None;
+            state.stale = true;
+        }
+        self.ensure(app);
+    }
+
+    /// Dispose a schedule the next generation removes, before the flip. After
+    /// the flip the class is gone and no request can reach the old cell, so
+    /// this is the last moment it is still the current runtime.
+    async fn disarm_removed(
+        &self,
+        app: AppHandle,
+        bucket: &Bucket,
+        next: &celld::generation::Generation,
+    ) {
+        let Some(armed) = self.state().armed_cell.clone() else {
+            return;
+        };
+        if next.cron_cell().as_deref() == Some(armed.as_str()) {
+            return;
+        }
+        // The cell is the fleet's, and the deployment this node adopts may be one
+        // that the bucket no longer names: another node's rollback has put the
+        // schedule back. Only the manifest the bucket names now removes it, and
+        // one that cannot be read removes nothing.
+        match celld::fleet::current_cron_cell(bucket).await {
+            Ok(current) if current.as_deref() != Some(armed.as_str()) => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(cell = armed, %error, "cron removal not confirmed; the schedule stays armed");
+                return;
+            }
+        }
+        let disarmed = self
+            .call(
+                app,
+                armed.clone(),
+                disarm_cron_schedule,
+                "disarm",
+                Duration::from_secs(5),
+                Some(CRON_DISARM_BUDGET),
+            )
+            .await;
+        if !disarmed {
+            return;
+        }
+        tracing::info!(cell = armed, "cron schedule disarmed");
+        let mut state = self.state();
+        if state.armed_cell.as_deref() == Some(armed.as_str()) {
+            state.armed_cell = None;
+        }
+    }
+
+    /// Arm one generation's reserved cell. `true` means it acknowledged.
+    async fn arm(&self, app: AppHandle, cell: String) -> bool {
+        // Boot waits as long as it always has for the first lease.
+        self.call(
+            app,
+            cell,
+            arm_cron_schedule,
+            "arm",
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+    }
+
+    /// One bounded call round: at most two attempts, one error line per round.
+    /// A cell that cannot activate is the next round's problem, so it must not
+    /// hold this one, and with it the watcher, for the whole deadline.
+    async fn call<F, Fut>(
+        &self,
+        app: AppHandle,
+        cell: String,
+        call: F,
+        action: &'static str,
+        authority_wait: Duration,
+        attempt_budget: Option<Duration>,
+    ) -> bool
+    where
+        F: Fn(AppHandle, String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
         // Routing needs node authority, exactly as the wake scan does.
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = Instant::now() + authority_wait;
         while !app.healthy().await {
             if Instant::now() >= deadline {
-                tracing::warn!(cell, "cron schedule not armed: no node authority");
-                return;
+                tracing::warn!(
+                    cell,
+                    action,
+                    "cron schedule not reconciled: no node authority"
+                );
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        // A failed arm leaves the schedule silent until the next adoption,
-        // so retry rather than log once. The backoff is bounded because a
-        // fleet that cannot route for a minute has a larger problem.
-        for attempt in 0..5 {
-            match arm_cron_schedule(app.clone(), cell.clone()).await {
-                Ok(()) => return,
-                Err(error) if attempt == 4 => {
-                    tracing::error!(cell, %error, "cron schedule not armed");
-                }
-                Err(error) => {
-                    tracing::warn!(cell, %error, attempt, "cron arm failed, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(5)))
-                        .await;
+        let mut error = None;
+        for attempt in 0..2 {
+            let call = call(app.clone(), cell.clone());
+            let result = match attempt_budget {
+                Some(budget) => match celld::asyncrt::timeout(budget, call).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "cron {action} did not answer within {} ms",
+                        budget.as_millis()
+                    )),
+                },
+                None => call.await,
+            };
+            match result {
+                Ok(()) => return true,
+                Err(failure) => {
+                    tracing::debug!(cell, action, attempt, %failure, "cron cell call failed");
+                    error = Some(failure);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
                 }
             }
         }
-    });
+        tracing::error!(
+            cell,
+            action,
+            error = %error.map(|error| format!("{error:#}")).unwrap_or_default(),
+            "cron schedule not reconciled"
+        );
+        false
+    }
+}
+
+/// How long an acknowledged arm is trusted before it is repeated,
+/// `CELLD_CRON_REFRESH_S`, default 300. Repeating costs one call to the cell of a
+/// node that already holds it, so the interval is only the longest a schedule
+/// that another node disarmed stays silent when nothing else notices.
+fn cron_arm_refresh() -> Duration {
+    let seconds = celld::env_vars::positive_or("CELLD_CRON_REFRESH_S", 300u64)
+        .expect("validated CELLD_CRON_REFRESH_S");
+    Duration::from_secs(seconds)
+}
+
+/// One disarm attempt's budget, so a removal adoption cannot stall for the
+/// core's operation deadline twice over.
+const CRON_DISARM_BUDGET: Duration = Duration::from_secs(5);
+
+/// Clears the armer's running flag however the task ends, so a panic cannot
+/// leave the schedule permanently unreconciled.
+struct Arming<'a>(&'a CronArmer);
+
+impl Drop for Arming<'_> {
+    fn drop(&mut self) {
+        self.0.state().running = false;
+    }
 }
 
 /// Adopt the deployment `pointer` names.
@@ -837,6 +1101,7 @@ async fn adopt_deployment(
     bucket: &Bucket,
     node: &str,
     region: &str,
+    cron: &CronArmer,
     pointer: DeployPointer,
     force: bool,
 ) -> ReloadOutcome {
@@ -876,6 +1141,10 @@ async fn adopt_deployment(
         Ok(Err(error)) => return failed(format!("{error:#}")),
         Err(error) => return failed(format!("generation build panicked: {error}")),
     };
+    // A deployment can remove `triggers.crons`, which removes the reserved
+    // class but not the alarm the last schedule armed. Dispose it now: the old
+    // cell is the current runtime only until the flip below.
+    cron.disarm_removed(app.clone(), bucket, &generation).await;
     let adopted = runtime.adopt(generation);
     // Tell the core, so resident cells move to the new generation at their
     // safe points. The reserved cells move at once, ahead of the cron arm
@@ -885,7 +1154,7 @@ async fn adopt_deployment(
         max_age_ms: celld::generation::max_age().as_millis() as u64,
         eager_classes: adopted.reserved_classes(),
     });
-    spawn_cron_arm(app.clone());
+    cron.ensure(app.clone());
     ReloadOutcome::Adopted {
         generation: adopted.id(),
         version: adopted.version().to_string(),
@@ -908,6 +1177,7 @@ fn start_pointer_watcher(
     node: String,
     region: String,
     mut requests: celld::generation::ReloadReceiver,
+    cron: CronArmer,
 ) {
     tokio::spawn(async move {
         let period = celld::generation::poll_interval();
@@ -948,8 +1218,16 @@ fn start_pointer_watcher(
                             remembered.clone()
                         }
                         _ => {
-                            adopt_deployment(&app, &bucket, &node, &region, pointer, request.force)
-                                .await
+                            adopt_deployment(
+                                &app,
+                                &bucket,
+                                &node,
+                                &region,
+                                &cron,
+                                pointer,
+                                request.force,
+                            )
+                            .await
                         }
                     }
                 }
@@ -991,6 +1269,10 @@ fn start_pointer_watcher(
                     }
                 }
             }
+            // Every round is another chance to arm: a failed arm left the
+            // schedule silent, and an unchanged pointer is the steady state, so
+            // this round is the only retry it gets.
+            cron.ensure(app.clone());
             if let Some(reply) = request.reply {
                 let _ = reply.send(outcome);
             }
@@ -2724,7 +3006,21 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
     let result = match result {
         Ok(result) => result,
         Err(error) => {
-            tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
+            let Some(refusal) = celld::js::queue_refusal(&error) else {
+                tracing::warn!(%scope, %queue, %script, %error, "Queue dispatch failed; its lease will expire");
+                return;
+            };
+            let action =
+                release_refused_batch(app, &scope, &queue, &lease_id, &leases, refusal).await;
+            tracing::warn!(
+                %scope,
+                %queue,
+                %script,
+                %error,
+                ?refusal,
+                ?action,
+                "Queue batch refused for want of capacity; the action says whether its lease was released or its attempt charged"
+            );
             return;
         }
     };
@@ -2793,6 +3089,93 @@ async fn dispatch_queue_batch(app: AppHandle, call: QueueDispatchReq) {
             %error,
             "Queue settlement dispatcher dropped; its lease will expire"
         ),
+    }
+}
+
+/// Report a refused batch to the queue cell, which decides whether the lease is
+/// released without spending an attempt or the attempt is charged.
+///
+/// The request carries the settlement's own fence, the lease id and every
+/// member's identity, sequence and generation, so a report that lost a race
+/// with a newer lease clears nothing. A report that fails is logged and the
+/// lease is left to expire, which costs the attempt this path exists to save;
+/// the message is never dropped.
+async fn release_refused_batch(
+    app: AppHandle,
+    scope: &str,
+    queue: &str,
+    lease_id: &str,
+    leases: &[celld::host_channels::QueueLeaseRef],
+    refusal: celld::js::QueueRefusal,
+) -> Option<String> {
+    let (kind, unfittable) = match refusal {
+        celld::js::QueueRefusal::Budget { unfittable } => ("budget", unfittable),
+        celld::js::QueueRefusal::Pressure => ("pressure", false),
+    };
+    let body = serde_json::json!({
+        "leaseId": lease_id,
+        "leases": leases,
+        "kind": kind,
+        "unfittable": unfittable,
+    });
+    let body = celld::js::RequestBody::Bytes(body.to_string().into_bytes().into());
+    let (reply, receive) = oneshot::channel();
+    dispatch_do_call(
+        app,
+        DoCallReq {
+            request_id: None,
+            cancel: None,
+            deliver_abort_to_handler: false,
+            scope: scope.to_string(),
+            name: None,
+            url: "https://queue.celld.internal/__qRefuse".to_string(),
+            method: "POST".to_string(),
+            body_guard: celld::js::RequestBodyGuard::of(&body),
+            body,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            reply,
+            order: None,
+            parent: None,
+            // The host's own call, like the settlement: the queue cell answers
+            // only calls the host marks.
+            operator_ingress: true,
+        },
+    )
+    .await;
+    match receive.await {
+        Ok(Ok(response)) if (200..300).contains(&response.status) => Some(
+            serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|body| body.get("action")?.as_str().map(str::to_string))
+                .unwrap_or_else(|| "release".to_string()),
+        ),
+        Ok(Ok(response)) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                status = response.status,
+                "Queue refusal report was refused; its lease will expire"
+            );
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                %error,
+                "Queue refusal report routing failed; its lease will expire"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                %scope,
+                %queue,
+                %error,
+                "Queue refusal report dispatcher dropped; its lease will expire"
+            );
+            None
+        }
     }
 }
 
@@ -4263,6 +4646,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         });
     });
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
+    let (rearm_tx, mut rearm_rx) = mpsc::unbounded_channel::<()>();
     let node = std::env::var("CELLD_NODE").unwrap_or_else(|_| random_node_session_id());
     let clean_reload_node = node.clone();
     celld::control_plane::install_reexec_node_session_id(&node)?;
@@ -4725,6 +5109,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             ownership,
             peer_http: peer_http.clone(),
             peer_auth: peer_auth.clone(),
+            rearm: Some(rearm_tx),
         },
         ActorIdentity {
             node: node.clone(),
@@ -5384,9 +5769,32 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .detach();
     }
 
-    // Arm the schedule, then watch the pointer. Adoption arms it again, so
-    // a cron change travels with the deployment that carries it.
-    spawn_cron_arm(app.clone());
+    // Arm the schedule, then watch the pointer. Adoption arms it again, and
+    // the watcher retries an arm that failed, so a cron change travels with
+    // the deployment that carries it.
+    let cron = CronArmer::default();
+    cron.ensure(app.clone());
+    {
+        let cron = cron.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            while rearm_rx.recv().await.is_some() {
+                cron.rearm(app.clone());
+            }
+        });
+    }
+    {
+        // An arm is trusted for a while, and then repeated, whatever the poll
+        // interval of the pointer watcher is.
+        let cron = cron.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(cron.until_refresh()).await;
+                cron.ensure(app.clone());
+            }
+        });
+    }
     if let Some(bucket) = deploy_bucket {
         celld::invoke::set_context(bucket.clone(), node.clone(), settings.region.clone());
         start_pointer_watcher(
@@ -5395,6 +5803,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             node.clone(),
             settings.region.clone(),
             reload_rx,
+            cron,
         );
     }
     if let Some(client) = deploy_agent {
