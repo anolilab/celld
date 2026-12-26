@@ -830,6 +830,9 @@ struct CronArmer {
 struct CronArmState {
     /// The generation fully reconciled: armed, or cron-less and disarmed.
     armed: Option<u64>,
+    /// When it was. Another node can disarm the shared cell, or retire its wake
+    /// entries, without this node seeing a deployment, so an arm expires.
+    armed_at: Option<Instant>,
     /// The reserved cell this process armed last, which keeps its alarm until
     /// a later generation without `triggers.crons` disarms it.
     armed_cell: Option<String>,
@@ -864,7 +867,11 @@ impl CronArmer {
             if state.running {
                 return;
             }
-            if state.armed == Some(generation) && !std::mem::take(&mut state.stale) {
+            let fresh = state.armed_cell.is_none()
+                || state
+                    .armed_at
+                    .is_some_and(|at| at.elapsed() < cron_arm_refresh());
+            if state.armed == Some(generation) && fresh && !std::mem::take(&mut state.stale) {
                 return;
             }
             state.running = true;
@@ -893,6 +900,7 @@ impl CronArmer {
             {
                 let mut state = self.state();
                 state.armed = Some(id);
+                state.armed_at = Some(Instant::now());
                 state.armed_cell = cell;
             }
             // An adoption that landed during the arm must not wait a whole
@@ -928,12 +936,29 @@ impl CronArmer {
     /// Dispose a schedule the next generation removes, before the flip. After
     /// the flip the class is gone and no request can reach the old cell, so
     /// this is the last moment it is still the current runtime.
-    async fn disarm_removed(&self, app: AppHandle, next: &celld::generation::Generation) {
+    async fn disarm_removed(
+        &self,
+        app: AppHandle,
+        bucket: &Bucket,
+        next: &celld::generation::Generation,
+    ) {
         let Some(armed) = self.state().armed_cell.clone() else {
             return;
         };
         if next.cron_cell().as_deref() == Some(armed.as_str()) {
             return;
+        }
+        // The cell is the fleet's, and the deployment this node adopts may be one
+        // that the bucket no longer names: another node's rollback has put the
+        // schedule back. Only the manifest the bucket names now removes it, and
+        // one that cannot be read removes nothing.
+        match celld::fleet::current_cron_cell(bucket).await {
+            Ok(current) if current.as_deref() != Some(armed.as_str()) => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(cell = armed, %error, "cron removal not confirmed; the schedule stays armed");
+                return;
+            }
         }
         let disarmed = self
             .call(
@@ -1032,6 +1057,16 @@ impl CronArmer {
     }
 }
 
+/// How long an acknowledged arm is trusted before it is repeated,
+/// `CELLD_CRON_REFRESH_S`, default 300. Repeating costs one call to the cell of a
+/// node that already holds it, so the interval is only the longest a schedule
+/// that another node disarmed stays silent when nothing else notices.
+fn cron_arm_refresh() -> Duration {
+    let seconds = celld::env_vars::positive_or("CELLD_CRON_REFRESH_S", 300u64)
+        .expect("validated CELLD_CRON_REFRESH_S");
+    Duration::from_secs(seconds)
+}
+
 /// One disarm attempt's budget, so a removal adoption cannot stall for the
 /// core's operation deadline twice over.
 const CRON_DISARM_BUDGET: Duration = Duration::from_secs(5);
@@ -1099,7 +1134,7 @@ async fn adopt_deployment(
     // A deployment can remove `triggers.crons`, which removes the reserved
     // class but not the alarm the last schedule armed. Dispose it now: the old
     // cell is the current runtime only until the flip below.
-    cron.disarm_removed(app.clone(), &generation).await;
+    cron.disarm_removed(app.clone(), bucket, &generation).await;
     let adopted = runtime.adopt(generation);
     // Tell the core, so resident cells move to the new generation at their
     // safe points. The reserved cells move at once, ahead of the cron arm
@@ -5617,6 +5652,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         tokio::spawn(async move {
             while rearm_rx.recv().await.is_some() {
                 cron.rearm(app.clone());
+            }
+        });
+    }
+    {
+        // An arm is trusted for a while, and then repeated, whatever the poll
+        // interval of the pointer watcher is.
+        let cron = cron.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(cron_arm_refresh()).await;
+                cron.ensure(app.clone());
             }
         });
     }

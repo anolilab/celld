@@ -122,6 +122,13 @@ posts to the node's [inbound route](services/email.md#receiving-mail); there is
 no Email Routing. A Worker can also send mail with the
 [`send_email` binding](services/email.md).
 
+The `scheduled` handler runs for each `triggers.crons` expression of the primary
+script. A deployment that leaves `triggers.crons` out removes the schedule;
+Cloudflare removes it only for an empty array. A tick that falls due while a
+deployment is being adopted is matched against the new expressions, so it is
+dropped when none of them matches it. See
+[Cron Triggers](services/cron-triggers.md).
+
 The `tail` handler receives the trace items of the Workers that name it in
 `tail_consumers`, for `fetch` and `queue` invocations. Cron triggers, alarms and
 RPC calls are not traced. See

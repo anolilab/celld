@@ -455,7 +455,10 @@ fn the_timers_that_ended_events_leave_stay_bounded() {
         assert!(orphaned <= 16, "{orphaned} timers wait; the cell keeps 16");
         // The table is shared with every test of this process, so only what
         // this isolate's timers hold is the bound's business.
-        let held = worker.live_timer_cancels_for_test();
+        let (all, held) = worker.timer_cancels_for_test();
+        // The sweep's threshold follows what the whole process has live, so
+        // the margin is wide; without a sweep all 10 000 stay.
+        assert!(all < 5_000, "{all} of 10000 ended timers stay in the table");
         assert!(
             held <= 16,
             "the isolate holds {held} entries of the cancel table for 16 waiting timers"

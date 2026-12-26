@@ -73,8 +73,22 @@ manifest in the bucket, because the schedules are not part of the version. A
 node that already serves the version does not read the manifest again, so it
 keeps the old schedule until it reloads the version or restarts.
 
+A deployment that leaves `triggers.crons` out removes the schedule: the node
+that adopts it disarms the shared cell, and Cloudflare removes a schedule only
+for an empty array. The cell belongs to the whole fleet, so a node that serves
+an older deployment does not take the schedule away from the nodes that serve
+the current one. A node that has armed the schedule repeats the arm every
+`CELLD_CRON_REFRESH_S` seconds (default 300), so a schedule that another node
+disarmed and a rollback then put back is armed again within that time.
+
+An occurrence that falls due while a deployment is being adopted is matched
+against the expressions of the new deployment, and is dropped when none of them
+matches it.
+
 ## Differences from Cloudflare
 
+- A deployment that leaves `triggers.crons` out removes the schedule. Cloudflare
+  removes it only for an empty array.
 - celld rejects a descending range such as `SAT-SUN` and a list that contains
   `*`.
 - celld runs one handler for each occurrence across the fleet. After downtime,

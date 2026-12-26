@@ -756,6 +756,20 @@ pub async fn read_current_pointer(bucket: &Bucket) -> anyhow::Result<DeployPoint
         .with_context(|| format!("decode {CURRENT_POINTER_KEY}"))
 }
 
+/// The reserved cron cell of the deployment the bucket serves now, or `None`
+/// when that deployment declares no `triggers.crons`. A node can serve an older
+/// deployment, or an older manifest of the same version, so its own generation
+/// does not answer this for the fleet.
+pub async fn current_cron_cell(bucket: &Bucket) -> anyhow::Result<Option<String>> {
+    let pointer = read_current_pointer(bucket).await?;
+    let manifest: Manifest = serde_json::from_str(
+        &get_string(bucket, &format!("{}/manifest.json", pointer.prefix)).await?,
+    )
+    .with_context(|| format!("decode the manifest of {}", pointer.prefix))?;
+    Ok((!manifest.crons.is_empty())
+        .then(|| celld_logic::cron::reserved_cell(&manifest.script_name)))
+}
+
 /// Load a service-binding target. The fleet pointer's component map names
 /// its deployment when it lists the script; otherwise the script's own
 /// pointer does, which is how every deployment resolved before the map.

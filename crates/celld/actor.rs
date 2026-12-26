@@ -25,7 +25,7 @@ use futures_util::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::time::{delay_queue, DelayQueue};
@@ -2337,6 +2337,8 @@ pub struct Actor {
     /// cell)`. A failed start repeats while the entry is hinted, and only the
     /// first needs the walk.
     removed_cron_retired: Arc<std::sync::Mutex<BTreeSet<(u64, String)>>>,
+    /// The generation whose missing `.cron` class the bucket confirmed.
+    removed_cron_confirmed: Arc<AtomicU64>,
     /// Asks the shell to arm the current cron schedule again, for a deployment
     /// that re-adds one while a retirement walk is running.
     rearm: Option<mpsc::UnboundedSender<()>>,
@@ -2662,12 +2664,6 @@ impl Actor {
             }
             generation.id()
         };
-        self.drive(
-            Event::RetireRemovedCron {
-                cell: cell.to_string(),
-            },
-            out,
-        );
         let Ownership::Bucket(ownership) = &self.ownership else {
             return;
         };
@@ -2679,8 +2675,18 @@ impl Actor {
             .expect("removed cron lock")
             .insert(key.clone())
         {
+            // The walk confirmed the removal, or is confirming it.
+            if self.removed_cron_confirmed.load(Ordering::Acquire) == generation_id {
+                self.drive(
+                    Event::RetireRemovedCron {
+                        cell: cell.to_string(),
+                    },
+                    out,
+                );
+            }
             return;
         }
+        let confirmed = Arc::clone(&self.removed_cron_confirmed);
         let retired = Arc::clone(&self.removed_cron_retired);
         let rearm = self.rearm.clone();
         let host = self.host.clone();
@@ -2694,6 +2700,20 @@ impl Actor {
                     return;
                 }
             }
+            // This node can be the one that is behind: another node may serve a
+            // deployment that still has the schedule, and these entries are the
+            // only way back to it once the cell has no live owner.
+            match crate::fleet::current_cron_cell(&bucket).await {
+                Ok(current) if current.as_deref() != Some(cell.as_str()) => {}
+                other => {
+                    retired.lock().expect("removed cron lock").remove(&key);
+                    if let Err(error) = other {
+                        tracing::warn!(%cell, %error, "cron removal not confirmed");
+                    }
+                    return;
+                }
+            }
+            confirmed.store(generation_id, Ordering::Release);
             match crate::wake::retire_cell(&bucket, &cell).await {
                 Ok(deleted) => tracing::info!(
                     %cell,
@@ -2883,6 +2903,7 @@ impl Actor {
         Ok(Self {
             node_log: Arc::new(std::sync::Mutex::new(None)),
             removed_cron_retired: Arc::default(),
+            removed_cron_confirmed: Arc::default(),
             rearm,
             state: ActorState::from(with_session(State::new(
                 node,
