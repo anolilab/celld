@@ -421,7 +421,9 @@ execution.
 
 celld provides an always-miss cache because it has no shared edge cache.
 `put()` validates and consumes a response but stores nothing, `match()` returns
-`undefined`, and `delete()` returns `false`.
+`undefined`, and `delete()` returns `false`. `match()` and `delete()` refuse the
+`ignoreSearch` and `ignoreVary` options with the error that workerd throws, since
+ignoring one would answer another question than the one asked.
 
 ### [TCP sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
 
