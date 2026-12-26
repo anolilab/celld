@@ -827,8 +827,7 @@ pub(super) fn op_hr_cmd(
         .recv_timeout(Duration::from_secs(10));
     match reply {
         Ok(reply) => {
-            let value = v8::String::new(scope, &reply).unwrap();
-            rv.set(value.into());
+            return_string(scope, &mut rv, &reply);
         }
         Err(_) => loader_throw(scope, "HTMLRewriter command timed out"),
     }

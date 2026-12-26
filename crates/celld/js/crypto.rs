@@ -6,6 +6,7 @@
 //! so what arrives here is already well formed. This module holds the key
 //! formats — SPKI, PKCS#8, JWK, raw — and the operations that use them. It
 //! touches V8 only in its ops.
+use super::v8_strings::return_string;
 use super::*;
 
 fn crypto_bytes(value: &serde_json::Value, name: &str) -> Result<Vec<u8>> {
@@ -1602,10 +1603,10 @@ pub(super) fn op_crypto_operation(
     match crypto_operation(&operation, &input) {
         Ok(value) => {
             let json = value.to_string();
-            rv.set(v8::String::new(scope, &json).unwrap().into());
+            return_string(scope, &mut rv, &json);
         }
         Err(error) => {
-            let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+            let message = super::v8_strings::message_string(scope, &format!("crypto: {error}"));
             let exception = v8::Exception::error(scope, message);
             scope.throw_exception(exception);
         }
@@ -2262,7 +2263,7 @@ fn op_webcrypto_aes(
     };
     let tag_size = args.get(5).uint32_value(scope).unwrap_or(16) as usize;
     let throw = |scope: &mut v8::PinScope, error: anyhow::Error| {
-        let message = v8::String::new(scope, &format!("crypto: {error}")).unwrap();
+        let message = super::v8_strings::message_string(scope, &format!("crypto: {error}"));
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
     };

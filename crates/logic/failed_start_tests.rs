@@ -98,6 +98,7 @@ fn after_a_swap_whose_restart_fails() -> Shell {
     shell.send(Event::RuntimeBroken {
         cell: "a".into(),
         now_mono_ms,
+        backoff: true,
     });
     let stop = shell.expect("the swap's stop", |effect| match effect {
         Effect::StopRuntime {
