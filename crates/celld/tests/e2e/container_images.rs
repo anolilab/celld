@@ -347,6 +347,15 @@ async fn a_deploy_terminated_while_its_upload_completes_publishes_nothing() {
     }
 }
 
+/// `celld dev` writes its deployment through the code that `celld deploy` uses.
+/// It keeps its own shutdown: a TERM ends it cleanly.
+#[tokio::test]
+async fn a_celld_dev_that_is_terminated_exits_cleanly() {
+    let mut server = Server::start("bench-hello", &[]).await;
+    let status = server.stop_status().expect("the supervisor ended");
+    assert!(status.success(), "celld dev ended with {status:?}");
+}
+
 /// A node reads the tar of an image in ranges. All of it in one request must end
 /// in 15 seconds, and 30 MiB over a link of 1 MB/s takes 31; a range of 5 MiB
 /// takes five.

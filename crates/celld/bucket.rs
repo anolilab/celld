@@ -1153,16 +1153,19 @@ impl Bucket {
         };
         // One part at a time until the link shows it carries more.
         let mut limit = 1;
+        // Whether a part on the wire has shared the link with another.
+        let mut shared = false;
         let mut failed = None;
         'parts: for chunk in body.chunks(part_bytes) {
             parts.start(chunk.to_vec().into());
+            shared = parts.in_flight() > 1;
             while parts.in_flight() >= limit {
                 match parts.next(stop.as_mut(), part_failed).await {
                     Next::Done(took) => {
                         limit = parts_in_flight_after(limit, took).min(most_in_flight);
                     }
                     Next::Failed(error) => {
-                        failed = Some((error, limit > 1));
+                        failed = Some((error, shared));
                         break 'parts;
                     }
                     Next::Stopped(error) => {
@@ -1175,7 +1178,7 @@ impl Bucket {
         while failed.is_none() && parts.in_flight() > 0 {
             match parts.next(stop.as_mut(), part_failed).await {
                 Next::Done(_) => {}
-                Next::Failed(error) => failed = Some((error, limit > 1)),
+                Next::Failed(error) => failed = Some((error, shared)),
                 Next::Stopped(error) => failed = Some((error, false)),
             }
         }

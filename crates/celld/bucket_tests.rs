@@ -43,6 +43,8 @@ struct PartScript {
     /// A part fails when another is on the wire as it starts: a link that
     /// does not carry two.
     fail_when_shared: bool,
+    /// The parts of the first upload that end after this long, and whether well.
+    ends: Vec<(usize, Duration, bool)>,
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +62,7 @@ struct ScriptedUpload {
     fail_part: Option<usize>,
     delay: Duration,
     fail_when_shared: bool,
+    ends: Vec<(usize, Duration, bool)>,
     next: usize,
 }
 
@@ -75,12 +78,16 @@ impl MultipartUpload for ScriptedUpload {
         let part = self.inner.put_part(data);
         let shared =
             self.log.started.load(Ordering::SeqCst) > self.log.finished.load(Ordering::SeqCst);
-        let fails = self.fail_part == Some(self.next) || (self.fail_when_shared && shared);
+        let end = self.ends.iter().find(|(part, ..)| *part == self.next);
+        let fails = self.fail_part == Some(self.next)
+            || (self.fail_when_shared && shared)
+            || end.is_some_and(|(_, _, well)| !well);
+        let end = end.map(|(_, after, _)| *after);
         self.next += 1;
         self.log.started.fetch_add(1, Ordering::SeqCst);
-        let (log, delay) = (self.log.clone(), self.delay);
+        let (log, delay) = (self.log.clone(), end.unwrap_or(self.delay));
         Box::pin(async move {
-            if !fails {
+            if !fails || end.is_some() {
                 crate::asyncrt::sleep(delay).await;
             }
             log.finished.fetch_add(1, Ordering::SeqCst);
@@ -211,6 +218,11 @@ impl ObjectStore for CheckThenWrite {
                 fail_part: script.fail_part,
                 delay: script.delay,
                 fail_when_shared: script.fail_when_shared,
+                ends: if script.log.started.load(Ordering::SeqCst) == 0 {
+                    script.ends.clone()
+                } else {
+                    Vec::new()
+                },
                 next: 0,
             }),
             None => upload,
@@ -891,4 +903,30 @@ async fn an_object_replaced_between_two_ranges_is_not_read_as_a_mixture() {
     bucket.put("image", vec![2_u8; size]).await.unwrap();
     let second = ranges.next().await.unwrap();
     assert!(second.is_err(), "the second range came from another object");
+}
+
+/// Two parts share the link, the first ends slowly, and the second fails: it
+/// shared the link too, though it was alone on it at the end.
+#[tokio::test]
+async fn a_part_that_shared_the_link_and_fails_alone_restarts_the_upload() {
+    crate::asyncrt::install_test_host_runtime();
+    let log = Arc::new(PartLog::default());
+    let store = Arc::new(CheckThenWrite {
+        parts: Some(PartScript {
+            log: log.clone(),
+            ends: vec![
+                (1, Duration::from_millis(7_700), true),
+                (2, Duration::from_millis(7_900), false),
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let bucket = bucket_on(&store);
+    let body: Vec<u8> = (0..32).collect();
+    bucket
+        .put_multipart_in_parts("image", &body, 4, std::future::pending())
+        .await
+        .unwrap();
+    assert_eq!(log.completed.load(Ordering::SeqCst), 1);
 }

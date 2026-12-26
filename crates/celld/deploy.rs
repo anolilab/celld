@@ -1089,16 +1089,18 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim_end()
         );
     }
-    let _uploading = UploadInterrupts::begin();
-    bucket
+    UploadInterrupts::begin();
+    let uploaded = bucket
         .put_multipart_bytes(&key, &output.stdout, UploadInterrupts::received())
-        .await?;
+        .await;
     // A signal that came while the store completed the upload stops the deploy
-    // here: nothing of the version is selected yet.
-    if *INTERRUPTED.0.borrow() {
+    // here: nothing of the version is selected yet. The phase ends before the
+    // look, so a signal is either seen here or ends the command itself.
+    UploadInterrupts::enter(Phase::Idle);
+    if uploaded.is_ok() && *INTERRUPTED.0.borrow() {
         bail!("the deploy was interrupted");
     }
-    Ok(())
+    uploaded
 }
 
 /// Where a deploy is when a signal comes, and whether one came during an upload.
@@ -1116,6 +1118,8 @@ enum Phase {
     Uploading,
     /// The pointers are being written: a signal ends the command in the middle.
     Publishing,
+    /// The pointers name the version.
+    Published,
 }
 
 impl From<Phase> for std::sync::atomic::AtomicU8 {
@@ -1134,16 +1138,10 @@ impl From<Phase> for std::sync::atomic::AtomicU8 {
 struct UploadInterrupts;
 
 impl UploadInterrupts {
-    fn begin() -> Self {
-        Self::enter(Phase::Uploading)
-    }
-
-    /// The pointers are about to move.
-    fn publishing() -> Self {
-        Self::enter(Phase::Publishing)
-    }
-
-    fn enter(phase: Phase) -> Self {
+    /// The only phase that starts to listen: a command that uploads no image
+    /// keeps the default action of a signal, and `celld dev`, which writes its
+    /// deployments through the same code, keeps its own shutdown.
+    fn begin() {
         use std::sync::atomic::Ordering;
         use tokio::signal::unix::{signal, SignalKind};
         static LISTENER: std::sync::Once = std::sync::Once::new();
@@ -1162,26 +1160,20 @@ impl UploadInterrupts {
                         if first && now == Phase::Uploading as u8 {
                             continue;
                         }
-                        if now == Phase::Publishing as u8 {
-                            eprintln!(
-                                "interrupted while the deployment was being published: the \
-                                 fleet pointer may or may not name the new version; deploy \
-                                 again to settle it"
-                            );
-                        } else {
-                            eprintln!(
-                                "interrupted before the deployment was published: nothing is \
-                                 selected and the fleet keeps serving what it served"
-                            );
-                        }
+                        eprintln!("{}", interruption_note(now));
                         std::process::exit(code);
                     }
                 })
                 .detach();
             }
         });
-        INTERRUPTED.1.store(phase as u8, Ordering::SeqCst);
-        Self
+        Self::enter(Phase::Uploading);
+    }
+
+    fn enter(phase: Phase) {
+        INTERRUPTED
+            .1
+            .store(phase as u8, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn received() {
@@ -1192,13 +1184,16 @@ impl UploadInterrupts {
     }
 }
 
-impl Drop for UploadInterrupts {
-    fn drop(&mut self) {
-        // The publish ends the command, and a signal after it is not one to
-        // report on.
-        INTERRUPTED
-            .1
-            .store(Phase::Idle as u8, std::sync::atomic::Ordering::SeqCst);
+/// What a deploy tells of the fleet when a signal ends it in `phase`.
+fn interruption_note(phase: u8) -> &'static str {
+    if phase == Phase::Publishing as u8 {
+        "interrupted while the deployment was being published: the fleet pointer may or may \
+         not name the new version; deploy again to settle it"
+    } else if phase == Phase::Published as u8 {
+        "interrupted after the deployment was published: the fleet pointer names the new version"
+    } else {
+        "interrupted before the deployment was published: nothing is selected and the fleet \
+         keeps serving what it served"
     }
 }
 
@@ -1397,7 +1392,7 @@ pub async fn write(
     // the prefix is complete, so a node can never resolve a consumer to a
     // half-uploaded deployment. The named and fleet pointers can move later
     // without tearing this queue-to-consumer relationship.
-    let _publishing = UploadInterrupts::publishing();
+    UploadInterrupts::enter(Phase::Publishing);
     publish_queue_attachments(bucket, &built.manifest, &built.prefix, queue_attachments).await?;
 
     // The named pointer resolves service-binding components; the fleet-wide
@@ -1413,6 +1408,7 @@ pub async fn write(
     )
     .await?;
     write_fleet_pointer(bucket, current.map(|(_, token)| token), &pointer).await?;
+    UploadInterrupts::enter(Phase::Published);
     Ok(manifest)
 }
 
@@ -4329,6 +4325,23 @@ fn strip_jsonc(source: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_says_what_state_the_fleet_is_in_by_the_phase_it_came_in() {
+        let before = interruption_note(Phase::Idle as u8);
+        assert_eq!(before, interruption_note(Phase::Uploading as u8));
+        assert!(before.contains("nothing is selected"), "{before}");
+        let during = interruption_note(Phase::Publishing as u8);
+        assert!(during.contains("may or may not"), "{during}");
+        let after = interruption_note(Phase::Published as u8);
+        assert!(after.contains("names the new version"), "{after}");
+        assert!(!after.contains("nothing is selected"), "{after}");
+    }
 }
 
 #[cfg(test)]

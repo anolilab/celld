@@ -314,10 +314,10 @@ impl Docker {
     /// reads each as it comes, so a tar is never held whole. `length` is the sum
     /// of the pieces, which the request announces.
     ///
-    /// An engine that stops reading holds a piece it was handed for good, and
-    /// no timeout covers a request that is still being sent. It is given up on
-    /// after `load_idle` without a piece taken, which waiting for the next piece
-    /// from `pieces` does not count against.
+    /// An engine that stops reading holds a write to it for good, and no timeout
+    /// covers a request that is still being sent. It is given up on after
+    /// `load_idle` in which a write waited and nothing was read. Neither the wait
+    /// for the next piece nor the engine's work after the last one counts.
     pub async fn post_octets_stream(
         &self,
         path: &str,
@@ -328,12 +328,9 @@ impl Docker {
         use futures_util::TryStreamExt;
         let progress = Arc::new(EngineReads::default());
         let body = http_body_util::StreamBody::new(
-            Watched {
-                inner: Box::pin(pieces),
-                progress: progress.clone(),
-            }
-            .map_ok(hyper::body::Frame::data)
-            .map_err(|error| std::io::Error::other(format!("{error:#}"))),
+            pieces
+                .map_ok(hyper::body::Frame::data)
+                .map_err(|error| std::io::Error::other(format!("{error:#}"))),
         );
         let request = Request::builder()
             .method("POST")
@@ -343,7 +340,10 @@ impl Docker {
             .header(hyper::header::CONTENT_LENGTH, length)
             .body(body)
             .context("build Docker request")?;
-        let stream = self.connect().await?;
+        let stream = Watched {
+            inner: self.connect().await?,
+            progress: progress.clone(),
+        };
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .context("HTTP handshake with the container engine")?;
@@ -442,7 +442,7 @@ fn drive(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>,
 
 /// [`drive`] for a request whose body streams.
 #[allow(clippy::disallowed_methods)]
-fn drive_streaming<B>(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>, B>)
+fn drive_streaming<B>(connection: hyper::client::conn::http1::Connection<TokioIo<Watched>, B>)
 where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
@@ -453,48 +453,88 @@ where
     });
 }
 
-/// What the engine has taken of a body that is sent in pieces.
+/// What the engine takes of the bytes that are written to it.
 #[derive(Default)]
 struct EngineReads {
-    /// A piece was handed to the engine and it has not asked for another.
-    holding: std::sync::atomic::AtomicBool,
-    /// When that piece was handed over, in the clock of the node.
-    handed_ms: std::sync::atomic::AtomicU64,
+    /// When the write that waits now began to wait, in the clock of the node
+    /// plus one; 0 when no write waits.
+    waiting_since_ms: std::sync::atomic::AtomicU64,
 }
 
 impl EngineReads {
     fn stalled(&self, idle: Duration) -> bool {
+        let since = self
+            .waiting_since_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        since != 0
+            && (crate::asyncrt::mono_ms() + 1).saturating_sub(since) >= idle.as_millis() as u64
+    }
+
+    fn note(&self, waits: bool) {
         use std::sync::atomic::Ordering::SeqCst;
-        self.holding.load(SeqCst)
-            && crate::asyncrt::mono_ms().saturating_sub(self.handed_ms.load(SeqCst))
-                >= idle.as_millis() as u64
+        if !waits {
+            self.waiting_since_ms.store(0, SeqCst);
+        } else if self.waiting_since_ms.load(SeqCst) == 0 {
+            self.waiting_since_ms
+                .store(crate::asyncrt::mono_ms() + 1, SeqCst);
+        }
     }
 }
 
-/// The pieces of a body, noting when the engine takes one and asks for the
-/// next: the body is polled only when the engine can take more.
+/// The connection to the engine, noting when a write waits for the engine to
+/// read. An engine that has read everything and unpacks it leaves none waiting.
 struct Watched {
-    inner: futures_util::stream::BoxStream<'static, anyhow::Result<Bytes>>,
+    inner: UnixStream,
     progress: Arc<EngineReads>,
 }
 
-impl futures_util::Stream for Watched {
-    type Item = anyhow::Result<Bytes>;
-
-    fn poll_next(
+impl AsyncRead for Watched {
+    fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.progress.holding.store(false, SeqCst);
-        let next = self.inner.as_mut().poll_next(cx);
-        if matches!(next, std::task::Poll::Ready(Some(Ok(_)))) {
-            self.progress
-                .handed_ms
-                .store(crate::asyncrt::mono_ms(), SeqCst);
-            self.progress.holding.store(true, SeqCst);
-        }
-        next
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes);
+        self.progress.note(written.is_pending());
+        written
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bytes);
+        self.progress.note(written.is_pending());
+        written
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -583,18 +623,58 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    /// An engine reads the whole tar first and unpacks it afterwards, which can
+    /// take longer than the idle time and is not idling.
+    #[test]
+    fn an_engine_that_unpacks_after_it_read_the_image_is_waited_for() {
+        use futures_util::StreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const PIECES: usize = 12;
+        let runtime = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("busy.sock");
+        let idle = Duration::from_millis(400);
+        let _guard = runtime.enter();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut left = PIECES << 20;
+            let mut buffer = vec![0_u8; 1 << 16];
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            while left > 0 {
+                left -= stream.read(&mut buffer).await.unwrap();
+            }
+            tokio::time::sleep(idle * 3).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let docker = Docker::new(&socket).with_load_idle(idle);
+        let piece = Bytes::from(vec![0_u8; 1 << 20]);
+        let pieces = futures_util::stream::iter((0..PIECES).map(move |_| Ok(piece.clone())));
+        let reply = runtime
+            .block_on(docker.post_octets_stream(
+                "/images/load",
+                (PIECES << 20) as u64,
+                pieces.boxed(),
+                "load image",
+            ))
+            .unwrap();
+        assert!(reply.status.is_success());
+    }
+
     #[test]
     fn a_wait_for_the_next_piece_is_not_the_engine_idling() {
         let reads = EngineReads::default();
-        assert!(!reads.stalled(Duration::ZERO), "no piece was handed over");
-        reads
-            .holding
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!reads.stalled(Duration::ZERO), "no write waits");
+        reads.note(true);
         assert!(reads.stalled(Duration::ZERO));
-        reads
-            .holding
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(!reads.stalled(Duration::ZERO), "the engine asked for more");
+        reads.note(false);
+        assert!(!reads.stalled(Duration::ZERO), "the engine read");
     }
 
     #[test]
