@@ -189,6 +189,9 @@ pub(crate) enum ShellMutant {
     /// The capture refused inside the stop of an eviction is not reported to
     /// the core: the stop only gives up.
     StopRefusalNotReported,
+    /// A capture that could not read the frame of a write still proves it: the
+    /// proof is given, and the row is not in what the capture uploaded.
+    AckUnreadRow,
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +218,9 @@ pub(crate) struct ModelConfig {
     /// A refusal lands inside the stop of an eviction, and the host gives up on
     /// that stop with the database still open.
     pub refuse_in_stop: bool,
+    /// How many times the frame of a row that was committed and not yet proven
+    /// is damaged, so that no capture can read it.
+    pub damages: u8,
     /// The report of that refusal reaches the core after the stop's failure.
     pub report_late: bool,
     /// Nodes may renew their leases, and a renewal that finds its lease
@@ -247,6 +253,7 @@ impl ModelConfig {
             start_failures: 0,
             refusals: 0,
             refuse_in_stop: false,
+            damages: 0,
             report_late: false,
             renew: false,
             token: TokenKind::PerWrite,
@@ -446,6 +453,9 @@ struct Local {
     /// captured position, so no proof of it may succeed and nothing may be
     /// uploaded from it.
     refused: bool,
+    /// Rows whose frame no capture can read. A proof that covers one has read
+    /// nothing of it.
+    damaged: BTreeSet<WriteId>,
 }
 
 #[derive(Clone, Debug)]
@@ -507,6 +517,7 @@ struct Budget {
     flushes: u8,
     start_failures: u8,
     refusals: u8,
+    damages: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -563,6 +574,8 @@ pub(crate) enum Action {
     Evict(Node),
     /// A capture of the resident cell is refused for its log.
     Refuse(Node),
+    /// The frame of a row that was committed and not proven is damaged.
+    Damage(Node),
     Drain(Node),
     /// A planned replacement of the process that keeps its cells.
     PreservedRestart(Node),
@@ -1170,6 +1183,23 @@ impl Ownership {
             }
             Effect::EnsureDurable { op, epoch, .. } => {
                 // An eviction's proof: everything committed is in the bucket.
+                let unread = Self::unread(world.procs[node].as_ref().expect("proc"))
+                    && self.cfg.mutant != ShellMutant::AckUnreadRow;
+                if unread {
+                    labels.push("proof_unread");
+                    if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                        local.refused = true;
+                    }
+                    queue.push(Event::CaptureRefused {
+                        cell: CELL.into(),
+                        epoch,
+                    });
+                    queue.push(Event::DurabilityChecked {
+                        op,
+                        result: Err(Failure::Definite),
+                    });
+                    return;
+                }
                 if self.cfg.mutant != ShellMutant::ReleaseWithoutFlush {
                     self.upload_local(world, node, epoch);
                 }
@@ -1249,7 +1279,12 @@ impl Ownership {
         if local.epoch != epoch {
             return;
         }
-        let rows: Vec<_> = local.rows.iter().copied().collect();
+        let rows: Vec<_> = local
+            .rows
+            .iter()
+            .copied()
+            .filter(|row| !local.damaged.contains(row))
+            .collect();
         local.unproven.clear();
         if local.refused {
             world.ghost.violations.push(Violation::new(
@@ -1438,6 +1473,7 @@ impl Ownership {
                         open: true,
                         unopened: false,
                         refused: false,
+                        damaged: BTreeSet::new(),
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1485,6 +1521,7 @@ impl Ownership {
                         open: true,
                         unopened: false,
                         refused: false,
+                        damaged: BTreeSet::new(),
                     });
                     Event::RestoreCompleted {
                         now_mono_ms: 0,
@@ -1560,10 +1597,21 @@ impl Ownership {
         let generation = proc.generation;
         let refused = proc.local.as_ref().is_some_and(|local| local.refused)
             && self.cfg.mutant != ShellMutant::ProveAfterRefusal;
+        let unread =
+            source.is_some() && Self::unread(proc) && self.cfg.mutant != ShellMutant::AckUnreadRow;
         let mut labels = Vec::new();
         let result = match source {
             _ if refused => {
                 labels.push("proof_refused");
+                Err(Failure::Definite)
+            }
+            // The capture did not read the rows of the write it is to prove:
+            // the proof fails, and the capture is refused.
+            _ if unread => {
+                labels.push("proof_unread");
+                if let Some(local) = world.procs[node].as_mut().and_then(|p| p.local.as_mut()) {
+                    local.refused = true;
+                }
                 Err(Failure::Definite)
             }
             None => {
@@ -1579,7 +1627,12 @@ impl Ownership {
                 let local = world.procs[node].as_mut().and_then(|p| p.local.as_mut());
                 let rows: Vec<_> = local
                     .map(|l| {
-                        let rows = l.unproven.iter().copied().collect::<Vec<_>>();
+                        let rows = l
+                            .unproven
+                            .iter()
+                            .copied()
+                            .filter(|row| !l.damaged.contains(row))
+                            .collect::<Vec<_>>();
                         l.unproven.clear();
                         rows
                     })
@@ -1602,7 +1655,25 @@ impl Ownership {
             source: source.unwrap_or(ProofSource::Fleet),
         };
         labels.extend(self.send(world, node, event));
+        if unread {
+            labels.extend(self.send(
+                world,
+                node,
+                Event::CaptureRefused {
+                    cell: CELL.into(),
+                    epoch,
+                },
+            ));
+        }
         labels
+    }
+
+    /// Whether the cell holds a row that was committed, is not proven, and
+    /// whose frame no capture can read.
+    fn unread(proc: &Proc) -> bool {
+        proc.local
+            .as_ref()
+            .is_some_and(|local| local.unproven.iter().any(|row| local.damaged.contains(row)))
     }
 
     fn fleet_possible(&self, world: &World, node: Node, proc: &Proc) -> bool {
@@ -2023,6 +2094,7 @@ impl Model for Ownership {
                 flushes: self.cfg.flushes,
                 start_failures: self.cfg.start_failures,
                 refusals: self.cfg.refusals,
+                damages: self.cfg.damages,
             },
             ghost: Ghost::default(),
         };
@@ -2076,6 +2148,13 @@ impl Model for Ownership {
                 }
                 if world.budget.refusals > 0 && proc.local.as_ref().is_some_and(|l| !l.refused) {
                     actions.push(Action::Refuse(node));
+                }
+                if world.budget.damages > 0
+                    && proc.local.as_ref().is_some_and(|l| {
+                        !l.refused && l.unproven.iter().any(|row| !l.damaged.contains(row))
+                    })
+                {
+                    actions.push(Action::Damage(node));
                 }
             }
             for (request, req) in &proc.reqs {
@@ -2214,6 +2293,20 @@ impl Model for Ownership {
                     *node,
                     Event::ActivityFinished { request: *request },
                 ));
+            }
+            Action::Damage(node) => {
+                world.budget.damages -= 1;
+                labels.push("row_damaged");
+                let local = world.procs[*node]
+                    .as_mut()
+                    .and_then(|proc| proc.local.as_mut())
+                    .expect("a local with a row to damage");
+                let row = *local
+                    .unproven
+                    .iter()
+                    .find(|row| !local.damaged.contains(row))
+                    .expect("a row to damage");
+                local.damaged.insert(row);
             }
             Action::Refuse(node) => {
                 world.budget.refusals -= 1;

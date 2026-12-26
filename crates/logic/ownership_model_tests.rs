@@ -180,6 +180,17 @@ fn pass_configs() -> Vec<(&'static str, ModelConfig)> {
             },
         ),
         (
+            "the frame of a row is damaged, mixed proofs",
+            ModelConfig {
+                damages: 1,
+                durability: Durability::Mixed,
+                crashes: 0,
+                ambiguous: 0,
+                evicts: 1,
+                ..config(2, 2)
+            },
+        ),
+        (
             "a runtime start fails, a lost record, bucket proofs",
             ModelConfig {
                 start_failures: 1,
@@ -215,6 +226,8 @@ const REQUIRED_LABELS: &[&str] = &[
     "resumed",
     "capture_refused",
     "capture_refused_in_stop",
+    "row_damaged",
+    "proof_unread",
     "proof_refused",
     "start_failed",
     "takeover_applied",
@@ -450,6 +463,14 @@ fn mutant_config(mutant: ShellMutant) -> ModelConfig {
             durability: Durability::Bucket,
             ..base
         },
+        ShellMutant::AckUnreadRow => ModelConfig {
+            damages: 1,
+            durability: Durability::Mixed,
+            crashes: 0,
+            ambiguous: 0,
+            evicts: 1,
+            ..base
+        },
         ShellMutant::StopRefusalNotReported => ModelConfig {
             refusals: 1,
             refuse_in_stop: true,
@@ -481,6 +502,7 @@ fn each_shell_mutant_breaks_an_invariant_its_control_keeps() {
         (ShellMutant::SkipBackfill, "record_without_trace"),
         (ShellMutant::LegacyIgnoresMarker, STALLED_CREATE),
         (ShellMutant::ProveAfterRefusal, "uploaded_after_refusal"),
+        (ShellMutant::AckUnreadRow, "lost_ack"),
         (
             ShellMutant::StopRefusalNotReported,
             "served_from_refused_database",

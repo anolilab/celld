@@ -197,6 +197,17 @@ struct ChainStamp {
 /// whole in memory.
 const CHAIN_CHECK_FRAMES: usize = 256;
 
+/// What SQLite has published of the log (see `Db::published_log`).
+struct PublishedLog {
+    /// The index of the last committed frame, 0 for a log without one.
+    committed_frames: u32,
+    /// The salts of the log, as the header of the log holds them.
+    salt: [u8; 8],
+}
+
+/// The bytes of one copy of the header of the wal-index.
+const WAL_INDEX_HEADER_SIZE: usize = 48;
+
 #[derive(Clone, Debug)]
 struct LastL0Header {
     wal_offset: i64,
@@ -206,6 +217,16 @@ struct LastL0Header {
     commit: u32,
     final_pgno: u32,
     final_page: Vec<u8>,
+}
+
+impl LastL0Header {
+    /// The salts as the header of the log holds them.
+    fn salt_bytes(&self) -> [u8; 8] {
+        let mut salt = [0; 8];
+        salt[..4].copy_from_slice(&self.wal_salt1.to_be_bytes());
+        salt[4..].copy_from_slice(&self.wal_salt2.to_be_bytes());
+        salt
+    }
 }
 
 /// Per-phase wall time of one `Db::sync` call, in microseconds.
@@ -1143,23 +1164,28 @@ impl Db {
     }
 
     /// `check_log_chain` for a log that was already read: its chain ends at
-    /// `valid_end` under `salt`.
+    /// `valid_end` under `salt`, and must reach `required`, which was asked of
+    /// SQLite before the log was read: a commit that lands later is not owed.
     fn require_chain_to_captured_offset(
         &mut self,
         captured: TXID,
         valid_end: i64,
         salt: (u32, u32),
+        required: i64,
     ) -> Result<()> {
         if captured == TXID(0) {
             return Ok(());
         }
         let (last, _) = self.last_l0_header(captured)?;
         if salt == (last.wal_salt1, last.wal_salt2)
-            && valid_end.max(WAL_HEADER_SIZE as i64) < last.wal_offset + last.wal_size
+            && valid_end.max(WAL_HEADER_SIZE as i64) < required
         {
             let wal_size = self.wal_file_size()?;
             return Err(self.continuity_break(
-                "the log is damaged below the captured offset",
+                &format!(
+                    "the log is damaged below the captured offset (it reads to {valid_end}, \
+                     and must read to {required})"
+                ),
                 captured,
                 &last,
                 wal_size,
@@ -1190,7 +1216,7 @@ impl Db {
             return Ok(());
         }
         let (last, _) = self.last_l0_header(pos.txid)?;
-        let captured_end = last.wal_offset + last.wal_size;
+        let captured_end = self.required_log_end(&last);
         let Some((valid_end, salt)) = self.read_log_chain(captured_end, from)? else {
             let wal_size = self.wal_file_size()?;
             return Err(self.continuity_break(
@@ -1200,9 +1226,22 @@ impl Db {
                 wal_size,
             ));
         };
-        self.require_chain_to_captured_offset(pos.txid, valid_end, salt)?;
+        self.require_chain_to_captured_offset(pos.txid, valid_end, salt, captured_end)?;
         self.chain_checked = stamp;
         Ok(())
+    }
+
+    /// Where the log must read to: the end of the capture, or the end of the
+    /// last commit that SQLite has published under the salts of the capture,
+    /// if that is further.
+    fn required_log_end(&self, last: &LastL0Header) -> i64 {
+        let captured_end = last.wal_offset + last.wal_size;
+        match self.published_log() {
+            Some(published) if published.salt == last.salt_bytes() => {
+                captured_end.max(self.published_end(&published))
+            }
+            _ => captured_end,
+        }
     }
 
     /// What identifies the log for `check_log_chain`, or `None` while the log
@@ -1404,7 +1443,112 @@ impl Db {
     /// Ported from `DB.verifyAndSync` (db.go:1058-1090). Returns
     /// `(orig_wal_size, new_wal_size, synced)` where the sizes are the **logical**
     /// WAL offset (`WALOffset+WALSize` of the last LTX), not file size (#997).
+    ///
+    /// A capture that began after a commit must have read that commit's frame.
+    /// SQLite publishes the index of the last committed frame, with the salts of
+    /// the log, in the header of its wal-index only after the frame is written,
+    /// so a frame at or below that index is complete. The index is sampled
+    /// before the log is read, and a capture that ends short of it under the
+    /// same salts read a frame that does not read: damaged, not half written.
+    /// It is read once more, since the frame may be a moment from the disk, and
+    /// then it is a continuity break, which no write is acknowledged on.
     fn verify_and_sync(
+        &mut self,
+        between: Option<Box<dyn FnOnce()>>,
+        continuing: bool,
+    ) -> Result<(i64, i64, bool)> {
+        let mut between = between;
+        let mut again = true;
+        loop {
+            let published = self.published_log();
+            let result = self.verify_and_sync_once(between.take(), continuing)?;
+            let Some(published) = published else {
+                return Ok(result);
+            };
+            let Some(captured_end) = self.unread_commit(&published)? else {
+                return Ok(result);
+            };
+            if again {
+                again = false;
+                continue;
+            }
+            let pos = self.pos()?;
+            let (last, _) = self.last_l0_header(pos.txid)?;
+            let wal_size = self.wal_file_size()?;
+            return Err(self.continuity_break(
+                &format!(
+                    "SQLite committed through frame {} of the log, and the capture read to {}",
+                    published.committed_frames,
+                    (captured_end - WAL_HEADER_SIZE as i64) / self.frame_size()
+                ),
+                pos.txid,
+                &last,
+                wal_size,
+            ));
+        }
+    }
+
+    /// The size of one frame of the log: its header and a page.
+    fn frame_size(&self) -> i64 {
+        self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64
+    }
+
+    /// What SQLite has published of the log, from the header of the wal-index:
+    /// two copies that are written one after the other and must agree, under a
+    /// checksum, in the byte order of this machine. `None` when there is none
+    /// to read: no wal-index, one that is not initialised, or copies that
+    /// disagree for as long as the read waits for a commit to finish.
+    fn published_log(&self) -> Option<PublishedLog> {
+        let [_, shm] = Self::sidecar_paths_for_path(&self.path);
+        let mut index = self.host.open(&shm).ok()?;
+        for _ in 0..8 {
+            let bytes = index.read_exact_at(0, 2 * WAL_INDEX_HEADER_SIZE).ok()?;
+            let (first, second) = bytes.split_at(WAL_INDEX_HEADER_SIZE);
+            if first != second {
+                continue;
+            }
+            let word = |at: usize| u32::from_ne_bytes(first[at..at + 4].try_into().expect("4"));
+            let (mut s1, mut s2) = (0u32, 0u32);
+            for at in (0..40).step_by(8) {
+                s1 = s1.wrapping_add(word(at)).wrapping_add(s2);
+                s2 = s2.wrapping_add(word(at + 4)).wrapping_add(s1);
+            }
+            if (s1, s2) != (word(40), word(44)) {
+                continue;
+            }
+            // Byte 12 is `isInit`.
+            if first[12] != 1 {
+                return None;
+            }
+            return Some(PublishedLog {
+                committed_frames: word(16),
+                salt: first[32..40].try_into().expect("8"),
+            });
+        }
+        None
+    }
+
+    /// Where the log ends if the last capture ended short of the commits that
+    /// `published` names under the salts that capture read, `None` otherwise.
+    fn unread_commit(&mut self, published: &PublishedLog) -> Result<Option<i64>> {
+        let pos = self.pos()?;
+        if pos.txid == TXID(0) || published.committed_frames == 0 {
+            return Ok(None);
+        }
+        let (last, _) = self.last_l0_header(pos.txid)?;
+        let captured_end = last.wal_offset + last.wal_size;
+        Ok(
+            (last.salt_bytes() == published.salt && captured_end < self.published_end(published))
+                .then_some(captured_end),
+        )
+    }
+
+    /// The end of the last committed frame that `published` names.
+    fn published_end(&self, published: &PublishedLog) -> i64 {
+        WAL_HEADER_SIZE as i64 + i64::from(published.committed_frames) * self.frame_size()
+    }
+
+    fn verify_and_sync_once(
         &mut self,
         between: Option<Box<dyn FnOnce()>>,
         continuing: bool,
@@ -1673,6 +1817,13 @@ impl Db {
             be_u32(&wal_hdr[16..]) == hdr.wal_salt1 && be_u32(&wal_hdr[20..]) == hdr.wal_salt2;
         if !salt_match {
             // New generation (or a foreign overwrite) with unknown content.
+            return Ok(true);
+        }
+        // A commit that SQLite published past the capture is uncaptured, whether
+        // or not the frames of it read.
+        if self.published_log().is_some_and(|published| {
+            published.salt == hdr.salt_bytes() && offset < self.published_end(&published)
+        }) {
             return Ok(true);
         }
         if wal_size == offset {
@@ -2650,10 +2801,16 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
+        let required = if pos.txid == TXID(0) {
+            0
+        } else {
+            let (last, _) = self.last_l0_header(pos.txid)?;
+            self.required_log_end(&last)
+        };
         let wal = WalImage::whole(self.host.read(&self.wal_path())?);
         let mut rd = WalReader::new(&wal.bytes).map_err(Error::from)?;
         let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
-        self.require_chain_to_captured_offset(pos.txid, max_offset, rd.salt())?;
+        self.require_chain_to_captured_offset(pos.txid, max_offset, rd.salt(), required)?;
         if wal_commit > 0 {
             commit = wal_commit;
         }
@@ -3159,6 +3316,13 @@ pub mod internal {
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
         db.checkpoint_with_passive_hooks(mode, None, None, Some(hook))
+    }
+
+    /// The index of the last committed frame of the log and the salts of the
+    /// log, as SQLite publishes them in the header of its wal-index.
+    pub fn published_log(db: &Db) -> Option<(u32, [u8; 8])> {
+        db.published_log()
+            .map(|published| (published.committed_frames, published.salt))
     }
 
     pub fn be_u32(bytes: &[u8]) -> u32 {
