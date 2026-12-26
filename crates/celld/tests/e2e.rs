@@ -41,6 +41,7 @@ mod e2e {
     pub mod fetch_framing;
     pub mod fetch_framing_fleet;
     pub mod fetch_stream_body;
+    pub mod forged_markers;
     pub mod harness;
     pub mod header_bytes;
     pub mod host_tee;
