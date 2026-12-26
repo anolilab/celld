@@ -1183,7 +1183,9 @@ mod tests {
         assert!(compat(date, &[]).pipe_to_backward_propagation);
         assert!(!compat(&day_before(date), &[]).pipe_to_backward_propagation);
         assert!(!compat(date, &["no_pipe_to_backward_propagation"]).pipe_to_backward_propagation);
-        assert!(compat("2020-01-01", &["pipe_to_backward_propagation"]).pipe_to_backward_propagation);
+        assert!(
+            compat("2020-01-01", &["pipe_to_backward_propagation"]).pipe_to_backward_propagation
+        );
     }
 
     #[test]

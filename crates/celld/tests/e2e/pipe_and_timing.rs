@@ -13,10 +13,9 @@ use super::harness::{fixture_dir, Server};
 
 /// The request path of a fixture's script, by request name.
 fn path_of(corpus: &str, fixture: &str, request: &str) -> String {
-    let script = std::fs::read_to_string(
-        fixture_dir(&format!("{corpus}/{fixture}")).join("script.json"),
-    )
-    .expect("read the request script");
+    let script =
+        std::fs::read_to_string(fixture_dir(&format!("{corpus}/{fixture}")).join("script.json"))
+            .expect("read the request script");
     let script: Value = serde_json::from_str(&script).expect("parse the request script");
     script["requests"]
         .as_array()
@@ -87,7 +86,12 @@ async fn a_destination_failure_resolves_the_pipe_before_the_flag_date() {
 /// cancelled fail with workerd's own message, and closed with the reason.
 #[tokio::test]
 async fn a_write_parked_on_a_cancelled_readable_fails_with_workerds_message() {
-    agrees("conformance", "stream-states", &["parked-write-cancel-shapes"]).await;
+    agrees(
+        "conformance",
+        "stream-states",
+        &["parked-write-cancel-shapes"],
+    )
+    .await;
 }
 
 /// The entry list, what a clear removes, and what an observer does.
