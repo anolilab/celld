@@ -9,6 +9,7 @@
 // through a prototype would pass the table itself to that code. The host
 // checks each route it receives as well (see `scoping.rs`).
 const __primReflectApply = Reflect.apply;
+const __primFreeze = Object.freeze;
 const __primWeakMapGet = WeakMap.prototype.get;
 const __primWeakMapHas = WeakMap.prototype.has;
 const __primWeakMapSet = WeakMap.prototype.set;
@@ -32,6 +33,18 @@ const __primSetForEach = Set.prototype.forEach;
 const __primSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
 const __primWeakSetAdd = WeakSet.prototype.add;
 const __primWeakSetHas = WeakSet.prototype.has;
+// Appending to an array with `array[array.length] = value` or `push` looks the
+// index or the method up on the prototype chain, which a script can have given
+// an accessor or a replacement, so a value that carries a stub, a record or a
+// route is added by defining the element on the array itself, with a
+// descriptor that has no prototype to inherit a getter or a setter from.
+const __primDefineProperty = Reflect.defineProperty;
+const __append = (array, value) => {
+  __primDefineProperty(array, array.length, {
+    __proto__: null, value, writable: true, enumerable: true, configurable: true,
+  });
+  return array;
+};
 const __mapGet = (map, key) => __primReflectApply(__primMapGet, map, [key]);
 const __mapSet = (map, key, value) => {
   __primReflectApply(__primMapSet, map, [key, value]);
@@ -43,13 +56,13 @@ const __mapSize = (map) => __primReflectApply(__primMapSize, map, []);
 const __mapEntries = (map) => {
   const out = [];
   __primReflectApply(__primMapForEach, map, [(value, key) => {
-    out[out.length] = [key, value];
+    __append(out, [key, value]);
   }]);
   return out;
 };
 const __mapValues = (map) => {
   const out = [];
-  __primReflectApply(__primMapForEach, map, [(value) => { out[out.length] = value; }]);
+  __primReflectApply(__primMapForEach, map, [(value) => { __append(out, value); }]);
   return out;
 };
 const __setAdd = (set, value) => {
@@ -61,7 +74,7 @@ const __setDelete = (set, value) => __primReflectApply(__primSetDelete, set, [va
 const __setSize = (set) => __primReflectApply(__primSetSize, set, []);
 const __setValues = (set) => {
   const out = [];
-  __primReflectApply(__primSetForEach, set, [(value) => { out[out.length] = value; }]);
+  __primReflectApply(__primSetForEach, set, [(value) => { __append(out, value); }]);
   return out;
 };
 const __wsetAdd = (set, value) => {
@@ -277,6 +290,12 @@ class CelldBodyStream extends ReadableStream {
     return super._cancel(reason);
   }
 }
+// The host stream behind a body stream, kept where no script can write it: a
+// property of the stream would be one a script could set to name another
+// stream. Only a stream this constructor made has an entry.
+const __hostStreamIds = new WeakMap();
+const __hostStreamId = (stream) => __weakGet(__hostStreamIds, stream);
+__celld.__hostStreamId = __hostStreamId;
 class CelldHttpBodyStream extends ReadableStream {
   constructor(streamId) {
     const id = Number(streamId);
@@ -290,14 +309,14 @@ class CelldHttpBodyStream extends ReadableStream {
       },
       cancel() { __http_stream_cancel(id); },
     }, { highWaterMark: 0 });
-    this.__celldStreamId = id;
+    __weakSet(__hostStreamIds, this, id);
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
     this._locked = true;
     this._disturbed = true;
     const [left, right] = JSON.parse(
-      __http_stream_tee(this.__celldStreamId),
+      __http_stream_tee(__hostStreamId(this)),
     );
     return [
       new CelldHttpBodyStream(left),
@@ -695,7 +714,7 @@ const __subrequestBody = async (req, absent = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
-  const streamId = req.body?.__celldStreamId;
+  const streamId = __hostStreamId(req.body);
   if (streamId === undefined) {
     req.bodyUsed = true;
     return { body: await req._consume(), streamId: undefined };
@@ -750,6 +769,9 @@ const __dataUrlResponse = (url) => {
     headers: { "content-type": meta || "text/plain;charset=US-ASCII" },
   });
 };
+// The host that a request to a container port names, which only the harness sets:
+// the `Host` a script gives an outbound request is not sent.
+const __containerHosts = new WeakMap();
 globalThis.fetch = async (input, init) => {
   const rawUrl = typeof input === "string" ? input : input?.url;
   if (typeof rawUrl === "string" && rawUrl.startsWith("data:")) {
@@ -783,6 +805,7 @@ globalThis.fetch = async (input, init) => {
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
       streamId, signal != null, req.encodeResponseBody === "manual",
+      __weakGet(__containerHosts, input),
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -1360,27 +1383,552 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
+// Timers of a Durable Object whose event ended before their deadline, by the
+// cell and the id the caller holds. A timer op belongs to the event that armed
+// it and is rejected, or dropped, when that event ends, but its callback must
+// not run before its deadline, and a promise built on it must not wait for
+// ever. The record stays until the timer fires or is cleared, and the object
+// runs it: from the first turn of a live event of the same cell
+// (`__rehomeTimers`) its timer is armed again for the time it has left, and
+// again if that event ends first. If no event takes it, the object runs it at
+// its deadline in an event of its own (`__timerWake`). A cell keeps at most
+// `__orphanCaps.cell` of them; past that the oldest is dropped and its callback
+// never runs. A stateless Worker keeps none: its timer ends with its request.
+// These tables are read and written through the captured primitives too.
+const __orphanCaps = { cell: 1024, total: 16384 };
+// Lowers the caps; reachable only from the host, which a test uses.
+__celld.__setOrphanCaps = (cell, total) => {
+  __orphanCaps.cell = cell;
+  __orphanCaps.total = total;
+};
+// The timers that wait for a live event to run them, per cell and across cells,
+// each oldest first. Entering, leaving and dropping the oldest are O(1).
+const __waiting = new Map();
+const __waitingAll = new Map();
+// The timers of cells that a host op is sleeping for, by that op: the ones armed
+// again for a live event, which hold no place against the caps while that event
+// runs them, and the first arming of every other. The host names the ops that
+// were lost with their event, and those wait again.
+const __armedAgain = new Map();
+__celld.__orphanedTimerCount = () => __mapSize(__waitingAll);
+__celld.__armedAgainCount = () => __mapSize(__armedAgain);
+// Resets `n` other objects, for the host's test that one's timers stay.
+__celld.__dropTimersOfOthersForTest = (n) => {
+  for (let i = 0; i < n; i++) __dropCellTimers("Other:" + i, false);
+  return 0;
+};
+__celld.__waitingAbortCount = () => {
+  let count = 0;
+  for (let __i1 = 0, __l1 = __mapValues(__waitingAll); __i1 < __l1.length; __i1++) {
+    const timer = __l1[__i1];
+    if (timer.abort) count++;
+  }
+  return count;
+};
+const __addWaiting = (timer) => {
+  let timers = __mapGet(__waiting, timer.origin);
+  if (timers === undefined) __mapSet(__waiting, timer.origin, timers = new Map());
+  __mapDelete(timers, timer.id);
+  __mapSet(timers, timer.id, timer);
+  __mapDelete(__waitingAll, timer.id);
+  __mapSet(__waitingAll, timer.id, timer);
+};
+const __removeWaiting = (timer) => {
+  const timers = __mapGet(__waiting, timer.origin);
+  if (timers !== undefined) {
+    __mapDelete(timers, timer.id);
+    if (__mapSize(timers) === 0) __mapDelete(__waiting, timer.origin);
+  }
+  __mapDelete(__waitingAll, timer.id);
+};
+// A timer that fired, or was cleared, leaves nothing behind.
+const __forgetTimer = (id) => {
+  const waiting = __mapGet(__waitingAll, id);
+  if (waiting !== undefined) __removeWaiting(waiting);
+  const op = __mapGet(__timers, id);
+  if (op !== undefined) __mapDelete(__armedAgain, op);
+};
+let __droppedTimers = 0;
+const __dropTimer = (timer) => {
+  __removeWaiting(timer);
+  __mapDelete(__armedAgain, timer.op);
+  // A waiting timer's op died with its event, so there is nothing to cancel.
+  __mapDelete(__timers, timer.id);
+  __droppedTimers++;
+};
+// Past a cap the oldest waiting timer is dropped, and its callback never runs.
+// A timeout signal's timer goes before a timer the code set itself: one that
+// nothing waits on is the cheapest to lose, and a loop that makes a signal per
+// request must not push a real `setTimeout` out.
+// One pass over the timers drops all that are over the cap, not one pass for
+// each. A timer that is due already is not what makes room: it runs at the next
+// wake, so a timer that is not due goes first, a timeout signal's before one the
+// code set, and a due one only when nothing else is left. The work is counted,
+// for a test: it stays a few visits for each timer that was added.
+let __capWork = 0;
+__celld.__capWork = () => __capWork;
+const __dropPast = (timers, cap, slack) => {
+  if (timers === undefined || __mapSize(timers) <= cap + slack) return;
+  let over = __mapSize(timers) - cap;
+  const all = __mapValues(timers);
+  __capWork += all.length;
+  const now = __timer_now();
+  for (let turn = 0; turn < 4 && over > 0; turn++) {
+    const due = turn >= 2;
+    const abort = turn % 2 === 0;
+    for (let i = 0; i < all.length && over > 0; i++) {
+      const timer = all[i];
+      if ((timer.deadline <= now) !== due || (timer.abort === true) !== abort)
+        continue;
+      __dropTimer(timer);
+      over--;
+    }
+  }
+};
+// The caps hold exactly where the timers are taken stock of. Where one is added,
+// a large cap has a quarter to spare, so that a cell at its cap pays one pass
+// for a quarter of its cap in additions, and not one for each.
+const __capSlack = (cap, exact) => (exact || cap < 256 ? 0 : cap >> 2);
+const __enforceOrphanCaps = (origin, exact = true) => {
+  const cell = __orphanCaps.cell;
+  const total = __orphanCaps.total;
+  __dropPast(__mapGet(__waiting, origin), cell, __capSlack(cell, exact));
+  __dropPast(__waitingAll, total, __capSlack(total, exact));
+};
+// How long until the first waiting timer of a cell is due, or -1 for none.
+const __earliestLeft = (origin) => {
+  const timers = __mapGet(__waiting, origin);
+  if (timers === undefined) return -1;
+  let earliest = Infinity;
+  for (let __i2 = 0, __l2 = __mapValues(timers); __i2 < __l2.length; __i2++) {
+    const timer = __l2[__i2];
+    if (timer.deadline < earliest) earliest = timer.deadline;
+  }
+  return Math.max(0, earliest - __timer_now());
+};
+// One call to the host for all the timers an event orphans, not one each.
+let __orphanedOrigins = new Map();
+let __orphanReportQueued = false;
+const __reportOrphans = (origin) => {
+  __mapSet(__orphanedOrigins, origin, true);
+  if (__orphanReportQueued) return;
+  __orphanReportQueued = true;
+  Promise.resolve().then(() => {
+    __orphanReportQueued = false;
+    // The drop count goes with the first cell only, so it is logged once. A
+    // cell with nothing left waiting needs no entry on the host.
+    let dropped = __droppedTimers;
+    __droppedTimers = 0;
+    const reported = __orphanedOrigins;
+    __orphanedOrigins = new Map();
+    for (let __i3 = 0, __l3 = __mapEntries(reported); __i3 < __l3.length; __i3++) {
+      const origin = __l3[__i3][0];
+      __timers_orphaned(
+        origin,
+        dropped,
+        __mapSize(__mapGet(__waiting, origin) ?? new Map()),
+        __earliestLeft(origin),
+      );
+      dropped = 0;
+    }
+  });
+};
+// The object a timer was made for: the instance of its cell that was running
+// then, or being built, by its record in `__stateCells`. A timer of an object
+// that was replaced since is stale, and never runs for the next one, whose state
+// it would overwrite. The record names the instance and does not refer to it, so
+// neither a timer nor an event that ended keeps an object that left alive.
+const __constructing = new Map();
+const __timerOwner = (origin) =>
+  __mapGet(__constructing, origin) ??
+  __weakGet(__stateCells, __cell.instances[origin]?.__celldState);
+// The record of the instance an event was given rides on the async context
+// frame its code runs in. Every continuation of the event carries that frame:
+// what its handler arms after the object is reset, and what its `waitUntil` work
+// arms after the handler answered, is that instance's, not the next one's. The
+// record goes with the last continuation, and names the instance without
+// referring to it.
+const __ownerKey = Symbol("celld.owner");
+const __armingOwner = (origin) => {
+  const constructing = __mapGet(__constructing, origin);
+  if (constructing !== undefined) return constructing;
+  const frame = __als_get();
+  const given = frame === undefined ? undefined : __mapGet(frame, __ownerKey);
+  return given?.cell === origin ? given : __timerOwner(origin);
+};
+// Gives the event whose frame this is the instance it runs for.
+const __giveOwner = (record) => {
+  const frame = __als_get();
+  if (frame !== undefined) __mapSet(frame, __ownerKey, record);
+};
+// Runs `fn` on a frame that names `record`, for an event that has none yet.
+const __withOwner = (record, fn) => {
+  const prior = __als_get();
+  const frame = new Map(prior);
+  __mapSet(frame, __ownerKey, record);
+  __als_set(frame);
+  try {
+    return fn();
+  } finally {
+    __als_set(prior);
+  }
+};
+const __stale = (timer) => timer.owner !== __timerOwner(timer.origin);
+// Runs a timer callback in the async context it was made in, with the I/O
+// context of the event that runs it: a callback armed again by the host is
+// called from that event, and its `AsyncLocalStorage` stores are its own.
+const __runInTimerFrame = (captured, fn) => {
+  const current = __als_get();
+  if (captured === undefined && current === undefined) return fn();
+  const frame = new Map(captured);
+  const ctx = current === undefined ? undefined : current.get(__ctxKey);
+  if (ctx === undefined) frame.delete(__ctxKey);
+  else frame.set(__ctxKey, ctx);
+  __als_set(frame);
+  try {
+    return fn();
+  } finally {
+    __als_set(current);
+  }
+};
+const __orphanTimer = (timer) => {
+  __mapDelete(__armedAgain, timer.op);
+  // A stateless Worker's timer ends with its request, and so does a timer of
+  // an object that was replaced.
+  if (timer.origin === "" || __stale(timer)) {
+    __mapDelete(__timers, timer.id);
+    return;
+  }
+  __addWaiting(timer);
+  __enforceOrphanCaps(timer.origin, false);
+  __reportOrphans(timer.origin);
+};
+// The ops the host says were lost with their event wait again.
+const __absorbLostTimers = (lostOps) => {
+  for (let __i4 = 0, __l4 = lostOps; __i4 < __l4.length; __i4++) {
+    const op = __l4[__i4];
+    const timer = __mapGet(__armedAgain, op);
+    if (timer === undefined || __mapGet(__timers, timer.id) !== op) continue;
+    __mapDelete(__armedAgain, op);
+    if (__stale(timer)) {
+      __mapDelete(__timers, timer.id);
+      continue;
+    }
+    __addWaiting(timer);
+  }
+};
+// Takes the ops the host has seen lost, so that what an event that ends in its
+// first turn leaves is counted and capped as it is left, and not at the next
+// wake.
+const __SWEEP_EVERY = 256;
+let __armSequence = 0;
+// The cells that armed a timer since the last sweep: each is swept, not only the
+// one that made the arm that came due.
+let __armedOrigins = new Map();
+const __noteArmed = (origin) => {
+  if (origin === "") return;
+  __mapSet(__armedOrigins, origin, true);
+  if (++__armSequence % __SWEEP_EVERY !== 0) return;
+  const armed = __mapEntries(__armedOrigins);
+  __armedOrigins = new Map();
+  for (let i = 0; i < armed.length; i++) __sweepLost(armed[i][0]);
+};
+const __sweepLost = (origin) => {
+  __absorbLostTimers(__timers_lost(origin));
+  __enforceOrphanCaps(origin);
+  if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
+    __reportOrphans(origin);
+};
+// The timers of an object that is gone, or reset. Those whose event has ended
+// go: they wait for the object, which would run them for the next instance. A
+// timer that a live event still holds goes on, as on a cell that was not reset,
+// and is dropped when that event ends, since it is stale then. `released` says
+// that the cell itself has left the isolate, and then nothing of it goes on.
+const __dropCellTimers = (scope, released) => {
+  __absorbLostTimers(__timers_lost(scope));
+  for (let __i5 = 0, __l5 = __mapValues(__mapGet(__waiting, scope) ?? new Map()); __i5 < __l5.length; __i5++) {
+    const timer = __l5[__i5];
+    __removeWaiting(timer);
+    __mapDelete(__timers, timer.id);
+  }
+  if (released) {
+    for (let __i6 = 0, __l6 = __mapEntries(__armedAgain); __i6 < __l6.length; __i6++) {
+      const op = __l6[__i6][0];
+      const timer = __l6[__i6][1];
+      if (timer.origin !== scope) continue;
+      __mapDelete(__armedAgain, op);
+      __mapDelete(__timers, timer.id);
+      __timer_cancel(op);
+    }
+  }
+  __timers_forget(scope, released);
+};
 const __clearTimer = (id) => {
+  __forgetTimer(id);
   const armed = __mapGet(__timers, id);
   if (armed === undefined) return;
   __mapDelete(__timers, id);
   __timer_cancel(armed);
 };
-globalThis.setTimeout = (cb, ms, ...a) => {
+// Orders timers by when they are due, and by when they were made when due
+// together, without a method that code can replace: a sort through the array
+// prototype would hand the timer records to it.
+const __byDue = (a, b) =>
+  a.deadline < b.deadline || (a.deadline === b.deadline && a.id <= b.id);
+const __sortTimers = (items) => {
+  const n = items.length;
+  let from = items;
+  for (let width = 1; width < n; width *= 2) {
+    const into = [];
+    for (let left = 0; left < n; left += 2 * width) {
+      const mid = left + width < n ? left + width : n;
+      const right = left + 2 * width < n ? left + 2 * width : n;
+      let i = left;
+      let j = mid;
+      while (i < mid && j < right)
+        __append(into, __byDue(from[i], from[j]) ? from[i++] : from[j++]);
+      while (i < mid) __append(into, from[i++]);
+      while (j < right) __append(into, from[j++]);
+    }
+    from = into;
+  }
+  return from;
+};
+// The timers of a cell that wait, those due by `by` first, in the order they
+// are due, and in the order they were made when due together.
+const __dueTimers = (origin, by) => {
+  const due = [];
+  for (let __i7 = 0, __l7 = __mapValues(__mapGet(__waiting, origin) ?? new Map()); __i7 < __l7.length; __i7++) {
+    const timer = __l7[__i7];
+    if (timer.deadline <= by) __append(due, timer);
+  }
+  return __sortTimers(due);
+};
+// A live event takes the timers that are due within `__REARM_WINDOW` ms. The
+// rest wait for the cell's own wake, which the host sets from what is
+// reported here.
+const __REARM_WINDOW = 1000;
+// Does the code running now hold the gate of `scope`, or wait in its line for
+// it? An event that does runs alone, and a callback armed for it would join its
+// transaction, or its block, and be rolled back or nested with it.
+const __holdsOrWaitsForGate = (scope) => {
+  if (__belongsToBlock(scope) || __carriesSection(scope)) return true;
+  const context = String(__io_context_id());
+  const driver = String(__io_context_id(true));
+  const waits = __mapGet(__cellWaits, scope);
+  if (waits === undefined) return false;
+  const waiting = __setValues(waits);
+  for (let i = 0; i < waiting.length; i++) {
+    if (waiting[i].reaction === context || waiting[i].owner === driver) return true;
+  }
+  return false;
+};
+__celld.__rehomeTimers = (origin, lostOps) => {
+  __absorbLostTimers(lostOps);
+  // Such an event leaves the timers to the cell's own wake, which takes its
+  // place in the line like any other event. The due ones go first: the caps
+  // are enforced after, so a timer that is due is not what makes room.
+  const taken = __holdsOrWaitsForGate(origin)
+    ? []
+    : __dueTimers(origin, __timer_now() + __REARM_WINDOW);
+  let armed = 0;
+  for (let __i8 = 0, __l8 = taken; __i8 < __l8.length; __i8++) {
+    const timer = __l8[__i8];
+    __removeWaiting(timer);
+    // One that waited while its object was replaced is not armed for the next.
+    if (__stale(timer)) {
+      __mapDelete(__timers, timer.id);
+      continue;
+    }
+    timer.rearm(origin);
+    armed++;
+  }
+  __enforceOrphanCaps(origin);
+  if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
+    __reportOrphans(origin);
+  return armed > 0;
+};
+// Makes a cell resident for the host's test of `__timerWake`, which no
+// Durable Object class stands behind there.
+__celld.__residentForTest = (origin) => {
+  __cell.instances[origin] = {};
+};
+// The object runs the waiting timers of its own that are due, in an event of
+// its own, when no live event took them first. The rest keep waiting, and the
+// host is told when the next one is due.
+__celld.__timerWake = (origin, lostOps) => {
+  // The cell may have left this isolate while the host slept.
+  if (__cell.instances[origin] === undefined) return;
+  __absorbLostTimers(lostOps);
+  for (let __i9 = 0, __l9 = __dueTimers(origin, __timer_now()); __i9 < __l9.length; __i9++) {
+    const timer = __l9[__i9];
+    // A callback that ran just now may have cleared this one.
+    if (__mapGet(__waitingAll, timer.id) !== timer) continue;
+    __removeWaiting(timer);
+    if (__stale(timer)) {
+      __mapDelete(__timers, timer.id);
+      continue;
+    }
+    try {
+      timer.fire();
+    } catch (error) {
+      __reportHandlerError("timer callback", error);
+    }
+  }
+  __enforceOrphanCaps(origin);
+  if (__mapGet(__waiting, origin) !== undefined || __droppedTimers > 0)
+    __reportOrphans(origin);
+};
+// The signals `AbortSignal.timeout` made, here and over RPC. A call that waits
+// for one is not hung: it fires without anyone's action.
+const __timeoutSignals = new WeakSet();
+// A timer that cannot keep its event alive, for `AbortSignal.timeout`. A
+// Durable Object keeps it past its event: the object runs it at its deadline,
+// and a call it makes later can wait on its signal. A stateless Worker's ends
+// with its request, which no other request can wait on.
+const __abortAfter = (controller, ms) => {
+  const abort = () => {
+    try {
+      controller.abort(new DOMException(
+        "The operation was aborted due to timeout", "TimeoutError",
+      ));
+    } catch (error) {
+      // The signal is aborted already; the listener's error is not dropped.
+      __reportHandlerError("AbortSignal.timeout abort listener", error);
+    }
+  };
+  if (__timer_origin() === "") {
+    __op_timer(__timer_alloc(), ms | 0, true, "").then(abort, () => {});
+    return;
+  }
+  __startTimeout(abort, ms, [], true);
+};
+// The ops of timers armed again for an event end in no order of their own, so
+// the first to end runs every timer of the cell that is due with it, in the
+// order they are due. The others' ops end later, and find nothing left to run.
+const __fireDueRearmed = (first) => {
+  const now = __timer_now();
+  const due = [first];
+  for (let __i10 = 0, __l10 = __mapValues(__armedAgain); __i10 < __l10.length; __i10++) {
+    const timer = __l10[__i10];
+    if (timer !== first && timer.origin === first.origin && timer.rearmed &&
+        timer.deadline <= now) __append(due, timer);
+  }
+  const ordered = __sortTimers(due);
+  for (let i = 0; i < ordered.length; i++) {
+    const timer = ordered[i];
+    if (__mapGet(__timers, timer.id) !== timer.op) continue;
+    try {
+      timer.fire();
+    } catch (error) {
+      if (timer === first) throw error;
+      __reportHandlerError("timer callback", error);
+    }
+  }
+};
+const __startTimeout = (cb, ms, a, unrefed) => {
   const id = __timer_alloc();
-  __mapSet(__timers, id, id);
-  __op_timer(id, ms | 0).then(() => {
-    if (!__mapDelete(__timers, id)) return;
-    cb(...a);
-  });
+  const origin = __timer_origin();
+  const delay = ms | 0;
+  const frame = __als_get();
+  const timer = {
+    id,
+    origin,
+    owner: __armingOwner(origin),
+    op: id,
+    deadline: __timer_now() + delay,
+    // A timeout signal's timer, which nothing waits on.
+    abort: unrefed,
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at, true),
+    // The callback, once the sleep ended or the object ran the timer itself.
+    fire: () => {
+      __forgetTimer(id);
+      __mapDelete(__timers, id);
+      __runInTimerFrame(frame, () => cb(...a));
+    },
+  };
+  // `at` is set when the timer runs unreferenced, so that it cannot keep its
+  // event open, and is undefined for a referenced timer.
+  const arm = (op, left, at, rearmed) => {
+    timer.op = op;
+    __mapSet(__timers, id, op);
+    // The host says which ops of a cell it dropped before their deadline,
+    // whether or not their event told this side.
+    if (origin !== "") __mapSet(__armedAgain, op, timer);
+    timer.rearmed = rearmed === true;
+    __op_timer(op, left, at !== undefined, origin, rearmed === true).then(() => {
+      if (__mapGet(__timers, id) !== op) return;
+      if (timer.rearmed) __fireDueRearmed(timer);
+      else timer.fire();
+    }, () => {
+      // The op died with its event, not at its deadline.
+      if (__mapGet(__timers, id) !== op) return;
+      __orphanTimer(timer);
+    });
+  };
+  arm(id, delay, unrefed ? origin : undefined);
+  __noteArmed(origin);
   return id;
 };
+globalThis.setTimeout = (cb, ms, ...a) => __startTimeout(cb, ms, a, false);
+// How many rounds of one interval may be running at once. A callback that
+// outlasts its period would otherwise start one more on every round for as
+// long as the object lives. The object skips a round of its own that finds the
+// limit, and says so. A callback that never settles stops its own interval, and
+// nothing else.
+const __MAX_RUNNING_ROUNDS = 8;
 globalThis.setInterval = (cb, ms, ...a) => {
   const id = __timer_alloc();
+  const origin = __timer_origin();
   const delay = ms | 0;
-  const arm = (armed) => {
+  const frame = __als_get();
+  const timer = {
+    id,
+    origin,
+    owner: __armingOwner(origin),
+    op: id,
+    deadline: __timer_now() + delay,
+    // Whether the rounds are armed again for a live event, and for which cell.
+    at: undefined,
+    // How many rounds are still running.
+    running: 0,
+    rearm: (at) => arm(__timer_alloc(), Math.max(0, timer.deadline - __timer_now()), at, true),
+    // One round the object runs itself, as no live event took the timer: the
+    // next round waits as this one did.
+    fire: () => {
+      timer.deadline = __timer_now() + delay;
+      __addWaiting(timer);
+      round(true);
+    },
+  };
+  // One run of the callback. A round the object runs while the rounds before it
+  // are at the limit is skipped.
+  const round = (byObject) => {
+    if (byObject && timer.running >= __MAX_RUNNING_ROUNDS) {
+      // Said once for each run of skipped rounds, not for each.
+      if (!timer.skipping) {
+        timer.skipping = true;
+        __log("warn",
+          "an interval round was skipped: " + __MAX_RUNNING_ROUNDS +
+          " rounds of this interval are still running");
+      }
+      return;
+    }
+    timer.skipping = false;
+    const result = __runInTimerFrame(frame, () => cb(...a));
+    if (typeof result?.then === "function") {
+      timer.running++;
+      const done = () => { timer.running--; };
+      result.then(done, done);
+    }
+  };
+  const arm = (armed, left, at, rearmed) => {
+    __mapDelete(__armedAgain, timer.op);
+    timer.op = armed;
+    timer.at = at;
     __mapSet(__timers, id, armed);
-    __op_timer(armed, delay).then(() => {
+    if (origin !== "") __mapSet(__armedAgain, armed, timer);
+    __op_timer(armed, left, at !== undefined, origin, rearmed === true).then(() => {
       // Cancelling drops the entry and cancelling then re-arming replaces
       // it, so a round whose op is no longer the armed one is dead and
       // stops here. A cancelled op still resolves, which is why this test
@@ -1388,12 +1936,21 @@ globalThis.setInterval = (cb, ms, ...a) => {
       if (__mapGet(__timers, id) !== armed) return;
       // Arm the next round before the callback runs. A `clearInterval`
       // inside the callback must end the interval, and arming after the
-      // callback would undo it.
-      arm(__timer_alloc());
-      cb(...a);
+      // callback would undo it. A round armed again for a live event keeps
+      // every later round unreferenced, or the interval would hold that
+      // event open; its deadline is this round's, not the first.
+      timer.deadline = __timer_now() + delay;
+      arm(__timer_alloc(), delay, timer.at, timer.at !== undefined);
+      round(timer.at !== undefined);
+    }, () => {
+      // The op died with its event: a live one arms the round again for the
+      // time it has left.
+      if (__mapGet(__timers, id) !== armed) return;
+      __orphanTimer(timer);
     });
   };
-  arm(id);
+  arm(id, delay);
+  __noteArmed(origin);
   return id;
 };
 // One id space and one cancel, because a caller can cross the two.
@@ -2220,6 +2777,7 @@ const __blockEnter = (scope, event, owner) => {
     rejectReady = reject;
   });
   const record = {
+    __proto__: null,
     owner,
     reaction: String(__io_context_id()),
     actorEvent: __currentActorEvent(),
@@ -2234,6 +2792,7 @@ const __blockEnter = (scope, event, owner) => {
     return { block, record };
   }
   const fresh = {
+    __proto__: null,
     holder: null,
     events: new Map([[event, record]]),
   };
@@ -2743,7 +3302,7 @@ class ContainerPort {
     const authority = url.host;
     url.host = __container_address(this._scope, this._port);
     const forwarded = new Request(url.toString(), request);
-    forwarded.headers.set("host", authority);
+    __weakSet(__containerHosts, forwarded, authority);
     try {
       return await fetch(forwarded);
     } catch (error) {
@@ -2984,9 +3543,9 @@ class Container {
     return Promise.reject(new Error("interceptOutboundTcp() is not implemented in celld"));
   }
 }
-// The cell of each state that the harness made for an instance. `_scope` is a
-// property that application code can write, so it cannot say for which cell a
-// reset may act.
+// The record of each state that the harness made for an instance, with its cell.
+// `_scope` is a property that application code can write, so it cannot say for
+// which cell a reset may act.
 const __stateCells = new WeakMap();
 // Rolls back whatever transaction is open on the connection of the state's cell.
 // The event that drives a reset can be another cell's, whose stub call the reset
@@ -2994,7 +3553,7 @@ const __stateCells = new WeakMap();
 // op is called directly with plain values, because no application code may run
 // while that holds.
 const __rollBackCell = (state) => {
-  const cell = __weakGet(__stateCells, state);
+  const cell = __weakGet(__stateCells, state)?.cell;
   if (cell === undefined) throw new Error("this object has no storage to end");
   __cell_delegate(cell, true);
   try {
@@ -3002,6 +3561,25 @@ const __rollBackCell = (state) => {
   } finally {
     __cell_delegate(cell, false);
   }
+};
+// For the host, when the script of an event of `scope` was stopped for its CPU
+// limit: the stop skipped every `catch` and `finally`, so what the object had
+// open is ended here as a reset does, and its next event builds the instance
+// afresh. Answers whether there was an instance to discard.
+__celld.__discardAfterStop = (scope) => {
+  const state = __cell.instances[scope]?.__celldState;
+  if (state === undefined) return false;
+  state._discard();
+  return true;
+};
+// For the host, after a script was stopped and with none running: whether an
+// asynchronous transaction of `scope` still waits, so that the open transaction
+// on its connection has an owner. A synchronous one that is still published was
+// cut off, and so was one that was opened and not published yet.
+__celld.__transactionWaits = (scope) => {
+  const storage = __cell.instances[scope]?.__celldState?.storage;
+  return storage !== undefined && storage._activeSyncTransaction === null &&
+    storage._activeTransaction !== null;
 };
 class DurableObjectState {
   constructor(scope) {
@@ -3097,6 +3675,7 @@ class DurableObjectState {
     this._gate.catch(() => {});
     // What the end of the call's event finds, while the call waits.
     const wait = {
+      __proto__: null,
       owner: String(__io_context_id(true)),
       reaction: String(__io_context_id()),
       initial: place.initial,
@@ -3328,6 +3907,15 @@ class DurableObjectState {
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
   }
+  // The timers this object made never run for the next one. A replacement that
+  // is already built keeps its own.
+  _dropTimers() {
+    const cell = __weakGet(__stateCells, this)?.cell;
+    if (cell === undefined) return;
+    const instance = __cell.instances[cell];
+    if (instance === undefined || instance.__celldState === this)
+      __dropCellTimers(cell, false);
+  }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
     let result;
@@ -3416,13 +4004,16 @@ class DurableObjectState {
   // fails is logged: the reset goes on, since it is what ends the object.
   _endStorage(cause) {
     this._aborted = true;
+    // The timers go first: nothing of the object runs after this, not even a
+    // callback a step below lets in. A call that is still running keeps its own.
+    this._dropTimers();
     __storage_cancel_pending_puts(this._scope);
     try {
       const root = this.storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
         ?._transactionControl;
       const layers = [];
-      for (; control; control = control.parent) layers.push(control);
+      for (; control; control = control.parent) __append(layers, control);
       const outermost = layers.at(-1);
       if (outermost === undefined || outermost.committed ||
           outermost.rollbackPerformed)
@@ -3538,12 +4129,21 @@ function _instance(scope) {
     const cls = __cell.classes[className];
     if (!cls) throw new Error("no DO class " + className);
     const state = new DurableObjectState(scope);
-    __weakSet(__stateCells, state, scope);
+    // Frozen: the record rides on async frames that code can reach through the
+    // methods of the collections, and a reset acts on the cell it names.
+    const record = __primFreeze({ cell: scope });
+    __weakSet(__stateCells, state, record);
     state._constructing = true;
+    __mapSet(__constructing, scope, record);
     try {
-      inst = new cls(state, __cell.env);
+      inst = __withOwner(record, () => new cls(state, __cell.env));
+    } catch (error) {
+      // What the constructor armed before it threw belongs to no instance.
+      __dropCellTimers(scope, false);
+      throw error;
     } finally {
       state._constructing = false;
+      __mapDelete(__constructing, scope);
     }
     Object.defineProperty(inst, "__celldState", { value: state });
     // Workerd worker-rpc.c++ getTargetInfo(): RPC needs `extends
@@ -3557,6 +4157,7 @@ function _instance(scope) {
 }
 async function _readyInstance(scope) {
   const inst = _instance(scope);
+  __giveOwner(__weakGet(__stateCells, inst.__celldState));
   await inst.__celldState._ready();
   return inst;
 }
@@ -3573,8 +4174,8 @@ const __currentActorEvent = () => {
 const __currentActorScope = () => __currentActorEvent()?.scope ?? "";
 const __beginActorEvent = (scope) => {
   __rpcSignalRefresh();
-  const event = { scope, context: String(__io_context_id()) };
-  __actorEventStack.push(event);
+  const event = { __proto__: null, scope, context: String(__io_context_id()) };
+  __append(__actorEventStack, event);
   return event;
 };
 const __endActorEvent = (event) => {
@@ -3643,7 +4244,7 @@ __celld.__retireInputGateContext = (context) => {
     for (let i = 0; i < records.length; i++) {
       const record = records[i][1];
       if (record.owner === context || record.reaction === context)
-        retired[retired.length] = records[i];
+        __append(retired, records[i]);
     }
     if (retired.length === 0) continue;
     let holder;
@@ -4103,7 +4704,7 @@ __celld.__makeLoader = () => {
       if (route !== undefined) {
         const marker = { [__loaderServiceMarker]: envRoutes.length };
         seen.set(v, marker);
-        envRoutes.push([
+        __append(envRoutes, [
           route.script,
           route.entrypoint,
           route.propsSc ?? (route.props === undefined
@@ -4417,7 +5018,8 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       return (name) => __makeNode(session, [String(name)], null);
     return __makeNode(session, [prop], null);
   }});
-  __weakSet(__outboundMeta, binding, { script, entrypoint, propsSc });
+  __weakSet(__outboundMeta, binding,
+    { __proto__: null, script, entrypoint, propsSc });
   return binding;
 };
 
@@ -4725,9 +5327,15 @@ const __newEntry = (target) => {
   // stub re-enters it rather than queueing behind it.
   const scope = __currentActorScope() || undefined;
   const entry = {
-    id: __nextStubId++, target, refs: 1, ctx: __ctxNow(), scope,
+    __proto__: null,
+    id: __nextStubId++, target, refs: 1, ctx: __ctxNow(),
     section: __belongsToBlock(scope) ? __mapGet(__cellBlocks, scope).holder : null,
   };
+  // The cell that minted the entry is fixed for its life: the host is told to
+  // let calls on the stub act as that cell, so nothing may change it.
+  __primDefineProperty(entry, "scope", {
+    __proto__: null, value: scope, enumerable: true,
+  });
   __mapSet(__stubEntries, entry.id, entry);
   return entry;
 };
@@ -4756,6 +5364,8 @@ const __actorBreak = (scope, reason) => {
 // Storage is not here -- `stop_cell` closes it host-side -- and sockets
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
+  // The timers this residency left behind never run in the next one.
+  __dropCellTimers(scope, true);
   __cell.instances[scope]?.ctx?.facets?._release();
   // Calls that wait for their place on this residency's object are refused:
   // nothing will run them.
@@ -4949,7 +5559,7 @@ const __rpcSignalReasonIn = (bytes) => {
 const __rpcSignalSubscribe = (receiver) => {
   const signal = receiver.signal.deref();
   if (signal === undefined) return false;
-  const pending = __rpc_signal_wait(receiver.id);
+  const pending = __rpc_signal_wait(receiver.id, receiver.timeout);
   receiver.subscription = pending.__celldRpcSignalSubscription;
   pending.then((reason) => {
     const target = receiver.signal.deref();
@@ -4980,6 +5590,7 @@ const __liftSignal = (signal) => {
     }
   }
   const marker = { "__celld$sig": meta.id, a: signal.aborted };
+  if (__wsetHas(__timeoutSignals, signal)) marker.t = true;
   if (signal.aborted) marker.r = __rpcSignalReasonOut(signal.reason);
   return marker;
 };
@@ -5259,6 +5870,7 @@ const __reviveSignal = (marker, id) => {
   const controller = new AbortController();
   const signal = controller.signal;
   __weakSet(__rpcSignalMeta, signal, { id });
+  if (marker.t) __wsetAdd(__timeoutSignals, signal);
   if (marker.a) {
     controller.abort(__rpcSignalReasonIn(marker.r));
     return controller.signal;
@@ -5268,7 +5880,13 @@ const __reviveSignal = (marker, id) => {
     receivers = new Set();
     __mapSet(__rpcSignalReceivers, id, receivers);
   }
-  const receiver = { id, signal: new WeakRef(signal), subscription: null };
+  const receiver = {
+    id,
+    signal: new WeakRef(signal),
+    subscription: null,
+    // Whether the source is a timeout, which aborts it by itself.
+    timeout: marker.t === true,
+  };
   __setAdd(receivers, receiver);
   __rpcSignalSubscribe(receiver);
   return signal;
@@ -5290,7 +5908,7 @@ const __stubRevive = (value) => {
         ? __foreignStub()
         : __makeStub(entry, v.c);
       const meta = __weakGet(__stubMeta, stub);
-      if (meta) handles.push(meta);
+      if (meta) __append(handles, meta);
       return stub;
     }
     const svcName = v["__celld$svc"];
@@ -5332,7 +5950,7 @@ const __stubRevive = (value) => {
     for (const key of Object.keys(v)) {
       if (key === "__celld$disp") {
         const entry = __mapGet(__stubEntries, v[key]);
-        if (entry) disposers.push(entry);
+        if (entry) __append(disposers, entry);
         delete v[key];
         continue;
       }
@@ -5619,7 +6237,7 @@ const __makeNode = (session, path, ctx) => {
 };
 const __makeStub = (entry, callable) => {
   const meta =
-    { entry, callable, disposed: false, ctx: __ctxNow() };
+    { __proto__: null, entry, callable, disposed: false, ctx: __ctxNow() };
   __ctxRegister(meta);
   const stub = new Proxy(function () {}, {
     getPrototypeOf: () => __cf.RpcStub.prototype,
@@ -5680,8 +6298,9 @@ const __entrypointStub = (name, props) => {
     apply: (_b, _this, args) =>
       __entrypointStub(name, args[0]?.props),
   });
-  __weakSet(__svcMeta, stub, { name, props });
+  __weakSet(__svcMeta, stub, { __proto__: null, name, props });
   __weakSet(__outboundMeta, stub, {
+    __proto__: null,
     script: __cell.script,
     entrypoint: name,
     props,
@@ -6049,9 +6668,7 @@ class DurableObjectNamespace {
         // local cell and collects it only to sign a cross-node frame. A held
         // body -- or a stream with no host id -- crosses as its bytes.
         const bodyStreamId =
-          req._bodyBytes === null && req.body && req.body.__celldStreamId !== undefined
-            ? req.body.__celldStreamId
-            : undefined;
+          req._bodyBytes === null ? __hostStreamId(req.body) : undefined;
         const body_ = bodyStreamId !== undefined
           ? new Uint8Array()
           : req._bodyBytes === null
@@ -6215,6 +6832,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
     const dispatch = (async () => {
       const inst = await _readyInstance(scope);
       return await __ctxRun(undefined, () => {
+        __giveOwner(__weakGet(__stateCells, inst.__celldState));
         const incoming = __makeRequest(
           url,
           method,
@@ -6819,11 +7437,13 @@ __celld.__wsOpen = async (scope, wsId, protocol) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
-    socket.protocol = protocol;
-    socket.readyState = WebSocket.READY_STATE_OPEN;
-    socket.dispatchEvent(new Event("open"));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      if (socket.readyState !== WebSocket.READY_STATE_CONNECTING) return;
+      socket.protocol = protocol;
+      socket.readyState = WebSocket.READY_STATE_OPEN;
+      socket.dispatchEvent(new Event("open"));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -6833,12 +7453,14 @@ __celld.__wsMessage = async (scope, wsId, msg) => {
   actorEvent.frame = true;
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
-      socket._dispatchMessage(msg);
-    else if (typeof inst.webSocketMessage === "function")
-      await __runSocketHandler("webSocketMessage",
-        () => inst.webSocketMessage(socket, msg));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+        socket._dispatchMessage(msg);
+      else if (typeof inst.webSocketMessage === "function")
+        await __runSocketHandler("webSocketMessage",
+          () => inst.webSocketMessage(socket, msg));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -6848,13 +7470,15 @@ __celld.__wsBinary = async (scope, wsId, data) => {
   actorEvent.frame = true;
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-    if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
-      socket._dispatchMessage(bytes);
-    else if (typeof inst.webSocketMessage === "function")
-      await __runSocketHandler("webSocketMessage",
-        () => inst.webSocketMessage(socket, bytes));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      if (!socket._hibernatable && typeof socket._dispatchMessage === "function")
+        socket._dispatchMessage(bytes);
+      else if (typeof inst.webSocketMessage === "function")
+        await __runSocketHandler("webSocketMessage",
+          () => inst.webSocketMessage(socket, bytes));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -6864,20 +7488,22 @@ __celld.__wsClosed = async (scope, wsId, code, reason, wasClean) => {
   actorEvent.frame = true;
   try {
     const inst = await _readyInstance(scope);
-    const socket = inst.__celldState._socket(wsId);
-    if (!socket._hibernatable && typeof socket._dispatchClose === "function")
-      socket._dispatchClose(code, reason, wasClean);
-    else if (!wasClean && typeof inst.webSocketError === "function")
-      // A hibernatable socket reports an abnormal closure through
-      // webSocketError, which celld listed as a handler name and never
-      // called.
-      await __runSocketHandler("webSocketError", () => inst.webSocketError(
-        socket,
-        new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
-      ));
-    else if (typeof inst.webSocketClose === "function")
-      await __runSocketHandler("webSocketClose",
-        () => inst.webSocketClose(socket, code, reason, wasClean));
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      const socket = inst.__celldState._socket(wsId);
+      if (!socket._hibernatable && typeof socket._dispatchClose === "function")
+        socket._dispatchClose(code, reason, wasClean);
+      else if (!wasClean && typeof inst.webSocketError === "function")
+        // A hibernatable socket reports an abnormal closure through
+        // webSocketError, which celld listed as a handler name and never
+        // called.
+        await __runSocketHandler("webSocketError", () => inst.webSocketError(
+          socket,
+          new Error(reason ? `WebSocket closed abnormally: ${reason}` : "WebSocket closed abnormally"),
+        ));
+      else if (typeof inst.webSocketClose === "function")
+        await __runSocketHandler("webSocketClose",
+          () => inst.webSocketClose(socket, code, reason, wasClean));
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -6887,8 +7513,10 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
   const actorEvent = __beginActorEvent(scope);
   try {
     const inst = await _readyInstance(scope);
-    if (typeof inst.alarm !== "function") return;
-    await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+    await __withOwner(__weakGet(__stateCells, inst.__celldState), async () => {
+      if (typeof inst.alarm !== "function") return;
+      await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+    });
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -11146,9 +11774,8 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
-      setTimeout(() => c.abort(new DOMException(
-        "The operation was aborted due to timeout", "TimeoutError",
-      )), ms);
+      __wsetAdd(__timeoutSignals, c.signal);
+      __abortAfter(c, ms);
       return c.signal;
     }
     static any(signals) {
@@ -13001,9 +13628,9 @@ __celld.__readResponse = (r) => {
     }
   }
   const bodyStreamId = r._bodyBytes === null
-    ? typeof r.body?.__celldStreamId === "number" &&
+    ? typeof __hostStreamId(r.body) === "number" &&
         !r.__celldRequestControllers
-      ? r.body.__celldStreamId
+      ? __hostStreamId(r.body)
       : __bridgeResponseStream(
         r.body,
         r.__celldRequestControllers,

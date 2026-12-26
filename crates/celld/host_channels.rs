@@ -81,15 +81,20 @@ pub fn set_gate_tx(tx: tokio::sync::mpsc::UnboundedSender<GateReq>) {
 }
 
 /// Root cells whose SQL latched a critical error, for the actor to restart.
-static BROKEN_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, u64)>> = OnceLock::new();
-pub fn set_broken_tx(tx: tokio::sync::mpsc::UnboundedSender<(String, u64)>) {
+static BROKEN_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, u64, bool)>> =
+    OnceLock::new();
+pub fn set_broken_tx(tx: tokio::sync::mpsc::UnboundedSender<(String, u64, bool)>) {
     let _ = BROKEN_TX.set(tx);
 }
 /// Tell the actor that instance `instance` of `cell` holds a latched SQL error. A process
 /// with no actor (a tool or a test) has nobody to tell.
-pub(crate) fn report_runtime_broken(cell: String, instance: u64) {
+///
+/// `backoff` is whether the restart counts toward the cell's back-off: true
+/// for a cell whose own error it is, false for a cell that restarts because
+/// the isolate it shared was reset for another cell's sake.
+pub(crate) fn report_runtime_broken(cell: String, instance: u64, backoff: bool) {
     if let Some(tx) = BROKEN_TX.get() {
-        let _ = tx.send((cell, instance));
+        let _ = tx.send((cell, instance, backoff));
     }
 }
 

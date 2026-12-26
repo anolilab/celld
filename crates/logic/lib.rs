@@ -796,6 +796,8 @@ pub struct State {
     /// Cells whose capture was refused, until the sweep that resets them finds
     /// them stopped.
     refused_cells: BTreeSet<CellId>,
+    /// The queued reports that do not take part in the back-off.
+    recycle_free: BTreeSet<CellId>,
     /// Cells whose owner-record release is in flight. This index makes both
     /// drain pacing and the 50 ms shell status poll independent of fleet size.
     releasing_cells: BTreeSet<CellId>,
@@ -835,6 +837,10 @@ pub struct State {
     /// overlapping gates admitted its own successor after every handler had
     /// ended, so the cell never reached its swap safe point.
     admitted_gates: BTreeSet<RequestId>,
+    /// The requests of an object's own timer wakes, from their making until their
+    /// activity ends, or they come to nothing. A wake is no use of the object, so
+    /// it does not put off its idle eviction.
+    timer_wakes: BTreeSet<RequestId>,
     admitted_gate_cells: BTreeMap<CellId, usize>,
     /// Local write responses withheld by the output gate until their cell is
     /// proven durable to the written position, keyed by the durability op. An
@@ -1027,6 +1033,7 @@ impl State {
             quiescing_cells: BTreeSet::new(),
             recycle_pending: BTreeSet::new(),
             refused_cells: BTreeSet::new(),
+            recycle_free: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
             current_generation: 0,
@@ -1045,6 +1052,7 @@ impl State {
             active_requests: BTreeMap::new(),
             active_cells: BTreeMap::new(),
             admitted_gates: BTreeSet::new(),
+            timer_wakes: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
             verify_rounds: BTreeMap::new(),
@@ -2132,8 +2140,12 @@ impl State {
         self.cells.get(id).map_or(0, |cell| cell.websockets.len())
     }
 
-    fn record_local_request(cell: &mut Cell, request: RequestId, now_mono_ms: u64) {
-        cell.last_used_mono_ms = now_mono_ms;
+    /// A timer wake (`wake`) is a request, and counts as one, but it is no use of
+    /// the cell: it does not put off the cell's idle eviction.
+    fn record_local_request(cell: &mut Cell, request: RequestId, now_mono_ms: u64, wake: bool) {
+        if !wake {
+            cell.last_used_mono_ms = now_mono_ms;
+        }
         cell.last_used_request = cell.last_used_request.max(request);
         cell.local_request_count = cell
             .local_request_count
@@ -2155,13 +2167,21 @@ impl State {
                 self.activate_request(request, id.to_string());
                 let now = self.now_mono_ms;
                 if let Some(cell) = self.cells.get_mut(id) {
-                    Self::record_local_request(cell, request, now);
+                    Self::record_local_request(
+                        cell,
+                        request,
+                        now,
+                        self.timer_wakes.contains(&request),
+                    );
                 }
             }
             Ok(Route::Remote { .. }) => {
+                self.timer_wakes.remove(&request);
                 self.activity.proxied = self.activity.proxied.saturating_add(1);
             }
-            Err(_) => {}
+            Err(_) => {
+                self.timer_wakes.remove(&request);
+            }
         }
         effects.push(Effect::Complete { request, result });
     }
@@ -2268,7 +2288,12 @@ impl State {
                         effects,
                     );
                 }
-                Self::record_local_request(&mut cell, request, self.now_mono_ms);
+                Self::record_local_request(
+                    &mut cell,
+                    request,
+                    self.now_mono_ms,
+                    self.timer_wakes.contains(&request),
+                );
                 self.cells.insert(route.cell.clone(), cell);
             }
         }
@@ -2285,7 +2310,12 @@ impl State {
         for request in std::mem::take(&mut cell.requests) {
             self.request_cells.remove(&request);
             if result == Ok(Route::Local) {
-                Self::record_local_request(cell, request, self.now_mono_ms);
+                Self::record_local_request(
+                    cell,
+                    request,
+                    self.now_mono_ms,
+                    self.timer_wakes.contains(&request),
+                );
             }
             self.complete_request(id, request, result.clone(), effects);
         }
@@ -4178,11 +4208,44 @@ impl State {
         }
     }
 
+    /// Route the request of a timer the object runs in an event of its own. It
+    /// takes the ordinary route, and is marked first so that neither its start
+    /// nor its end counts as use of the cell. One that does not come to
+    /// activity (it failed at once, or went to another node) leaves no mark.
+    fn timer_wake_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+        // Only a cell that serves runs its timers. A wake is no reason to call an
+        // eviction off, to abandon its stop, or to start the cell again: the shell
+        // asks again while the cell is published here.
+        if !self
+            .cells
+            .get(&id)
+            .is_some_and(|cell| !cell.quiescing && matches!(cell.phase, Phase::Resident { .. }))
+        {
+            effects.push(Effect::Complete {
+                request,
+                result: Err(RequestError::NodeUnavailable),
+            });
+            return;
+        }
+        self.timer_wakes.insert(request);
+        self.request(request, id, false, false, effects);
+        if !self.request_cells.contains_key(&request)
+            && !self.active_requests.contains_key(&request)
+        {
+            self.timer_wakes.remove(&request);
+        }
+    }
+
     fn request_authorized(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
         let mut cell = self.cells.remove(&id).unwrap_or_default();
         match &cell.phase {
             Phase::Resident { .. } if !cell.quiescing => {
-                Self::record_local_request(&mut cell, request, self.now_mono_ms);
+                Self::record_local_request(
+                    &mut cell,
+                    request,
+                    self.now_mono_ms,
+                    self.timer_wakes.contains(&request),
+                );
                 self.complete_request(&id, request, Ok(Route::Local), effects)
             }
             Phase::EnsuringDurability { epoch, .. } if !self.draining => {
@@ -4194,7 +4257,12 @@ impl State {
                 // stands every future eviction down.
                 let epoch = *epoch;
                 self.cancel_eviction(&id, &mut cell, epoch, EvictCancellation::Activity, effects);
-                Self::record_local_request(&mut cell, request, self.now_mono_ms);
+                Self::record_local_request(
+                    &mut cell,
+                    request,
+                    self.now_mono_ms,
+                    self.timer_wakes.contains(&request),
+                );
                 self.complete_request(&id, request, Ok(Route::Local), effects);
             }
             Phase::Remote {
@@ -4375,6 +4443,9 @@ impl State {
         }
         self.capacity_requests.remove(&request);
         self.handoff_requests.remove(&request);
+        // A wake that was cancelled before it began is no wake: nothing is left
+        // of it to end.
+        self.timer_wakes.remove(&request);
         let Some(id) = self.request_cells.remove(&request) else {
             return;
         };
@@ -6090,9 +6161,17 @@ impl State {
     /// The report is queued; `pump_swap` nominates the cell for the swap's
     /// own same-epoch restart, which reopens the database and clears the
     /// latch. No restore happens and no durability proof is skipped.
-    fn runtime_broken(&mut self, id: &str) {
-        if self.cells.contains_key(id) {
-            self.recycle_pending.insert(id.to_string());
+    fn runtime_broken(&mut self, id: &str, backoff: bool) {
+        if !self.cells.contains_key(id) {
+            return;
+        }
+        // A report that counts wins over one that does not.
+        let counting = self.recycle_pending.contains(id) && !self.recycle_free.contains(id);
+        self.recycle_pending.insert(id.to_string());
+        if backoff {
+            self.recycle_free.remove(id);
+        } else if !counting {
+            self.recycle_free.insert(id.to_string());
         }
     }
 
@@ -6108,6 +6187,7 @@ impl State {
         for id in pending {
             let Some(cell) = self.cells.get_mut(&id) else {
                 self.recycle_pending.remove(&id);
+                self.recycle_free.remove(&id);
                 continue;
             };
             match cell.phase {
@@ -6123,21 +6203,27 @@ impl State {
                 Phase::Resident { .. } => {}
                 _ => {
                     self.recycle_pending.remove(&id);
+                    self.recycle_free.remove(&id);
                     continue;
                 }
             }
+            let counts = !self.recycle_free.contains(&id);
             if cell.swapping {
                 cell.recycle = true;
-                cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+                if counts {
+                    cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+                }
                 self.recycle_pending.remove(&id);
+                self.recycle_free.remove(&id);
                 continue;
             }
             if cell.quiescing || cell.releasing.is_some() {
                 continue;
             }
-            let backing_off = cell
-                .last_recycle_mono_ms
-                .is_some_and(|last| self.now_mono_ms.saturating_sub(last) < RECYCLE_BACKOFF_MS);
+            let backing_off = counts
+                && cell
+                    .last_recycle_mono_ms
+                    .is_some_and(|last| self.now_mono_ms.saturating_sub(last) < RECYCLE_BACKOFF_MS);
             if room == 0 || backing_off {
                 continue;
             }
@@ -6145,9 +6231,12 @@ impl State {
             cell.swapping = true;
             cell.quiescing = true;
             cell.recycle = true;
-            cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+            if counts {
+                cell.last_recycle_mono_ms = Some(self.now_mono_ms);
+            }
             self.quiescing_cells.insert(id.clone());
             self.recycle_pending.remove(&id);
+            self.recycle_free.remove(&id);
         }
         room
     }
@@ -7347,10 +7436,15 @@ impl State {
             self.gate_pinned.insert(request);
             return;
         }
+        // Past the barrier above: a wake whose write is still on the gate comes
+        // back here when the gate drains, and ends then.
+        let wake = self.timer_wakes.remove(&request);
         if let Some(id) = self.deactivate_request(request) {
             let now = self.now_mono_ms;
             if let Some(cell) = self.cells.get_mut(&id) {
-                cell.last_used_mono_ms = now;
+                if !wake {
+                    cell.last_used_mono_ms = now;
+                }
                 cell.last_used_request = cell.last_used_request.max(request);
             }
         }
@@ -7399,6 +7493,7 @@ impl State {
             match gate.owner {
                 GateOwner::Output(held) => {
                     self.gate_pinned.remove(&held.request);
+                    self.timer_wakes.remove(&held.request);
                     effects.push(Effect::Release {
                         request: held.request,
                         channel: held.channel,
@@ -7422,6 +7517,7 @@ impl State {
                 }
             }
             for held in gate.followers {
+                self.timer_wakes.remove(&held.request);
                 effects.push(Effect::Release {
                     request: held.request,
                     channel: held.channel,
@@ -7460,6 +7556,7 @@ impl State {
         for request in running {
             self.deactivate_request(request);
             self.gate_pinned.remove(&request);
+            self.timer_wakes.remove(&request);
         }
         let op = self.cell_op(id);
         if let Some(cell) = self.cells.get_mut(id) {
@@ -7628,6 +7725,7 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
+        self.timer_wakes.clear();
         // Every barrier is drained below, so no round has anything left to
         // answer: a late read result finds no round and releases nothing.
         self.verify_rounds.clear();
@@ -7767,6 +7865,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::HandoffRequestAt { now_mono_ms, .. }
         | Event::WebSocketRequestAt { now_mono_ms, .. }
         | Event::GateRequestAt { now_mono_ms, .. }
+        | Event::TimerWakeRequestAt { now_mono_ms, .. }
         | Event::OutputAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
@@ -7864,6 +7963,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.websocket_request(request, cell, websocket, &mut effects),
         Event::GateRequestAt { request, cell, .. } => {
             state.gate_request(request, cell, &mut effects)
+        }
+        Event::TimerWakeRequestAt { request, cell, .. } => {
+            state.timer_wake_request(request, cell, &mut effects)
         }
         Event::WorkerRequest { request } => state.worker_request(request, &mut effects),
         Event::BeginPreserve => state.begin_preserve(&mut effects),
@@ -7965,7 +8067,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             eager_classes,
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
-        Event::RuntimeBroken { cell, .. } => state.runtime_broken(&cell),
+        Event::RuntimeBroken { cell, backoff, .. } => state.runtime_broken(&cell, backoff),
         Event::CaptureRefused { cell, epoch } => state.capture_refused(&cell, epoch, &mut effects),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
@@ -8279,5 +8381,7 @@ mod session_tests;
 mod shed_recut_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod timer_wake_tests;
 #[cfg(test)]
 mod wake_coverage_tests;

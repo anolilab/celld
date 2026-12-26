@@ -993,6 +993,13 @@ pub(super) fn adopt_cell(
     compat: Compat,
 ) -> Result<Option<i64>> {
     let owned = cell_storage.is_some();
+    anyhow::ensure!(
+        !owned || !super::isolate_is_reset(tc),
+        "the isolate of this cell reached its memory limit and was reset"
+    );
+    if owned {
+        super::forget_restart_note(cell);
+    }
     if let Some(cell_storage) = cell_storage {
         storage::open_at_epoch(
             cell,
@@ -1021,6 +1028,10 @@ pub(super) fn adopt_embedded_cell(
     startup: EmbeddedStartup,
     compat: Compat,
 ) -> Result<Option<i64>> {
+    anyhow::ensure!(
+        !super::isolate_is_reset(tc),
+        "the isolate of this cell reached its memory limit and was reset"
+    );
     storage::open_embedded(cell, parent, name, &startup.path, compat.sqlite_vec)
         .context("facet storage open failed")?;
     let alarm = finish_cell_adoption(tc, cell, true)?;
@@ -1057,6 +1068,21 @@ pub(super) fn adopt_embedded_cell(
 }
 
 fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Result<Option<i64>> {
+    // A reset isolate runs no script. A cell it still holds is let go from the
+    // host: the realm and what the script held go with the isolate, and the
+    // connection closes here, as the script's own release would close it.
+    if super::isolate_is_reset(tc) {
+        anyhow::ensure!(
+            !owned,
+            "the isolate of this cell reached its memory limit and was reset"
+        );
+        for facet in storage::embedded_facets(cell) {
+            storage::close(&facet);
+            crate::ws_registry::ws_close_facet(&facet, "the parent Durable Object was released");
+        }
+        storage::close(cell);
+        return Ok(None);
+    }
     // Every cell dispatch goes out through the host and arrives as an ordinary
     // reentrant `CellJob::Fetch`. There is no same-isolate shortcut, and there
     // will not be one.
@@ -1096,6 +1122,13 @@ fn finish_cell_adoption(tc: &mut v8::PinScope, cell: &str, owned: bool) -> Resul
     }
     let name = storage::get_actor_name(cell).context("read actor name")?;
     register_actor_name(tc, cell, name.as_deref())?;
+    // The cell is resident again, a facet as much as a root: what its timers
+    // set from here on is the new residency's.
+    actor_runtime_state(tc)
+        .released_timer_cells
+        .lock()
+        .unwrap()
+        .remove(cell);
     Ok(storage::get_alarm(cell))
 }
 
@@ -1183,6 +1216,7 @@ pub(super) fn begin_job_event(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id,
                 active_request_id: None,
                 reply: Some(answer),
@@ -1192,6 +1226,9 @@ pub(super) fn begin_job_event(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,

@@ -316,7 +316,8 @@ fn is_reserved_peer_control_header(name: &str) -> bool {
 }
 
 /// Decides whether a Worker-set response header reaches the caller. The
-/// `connection` and `transfer-encoding` headers describe the Worker-side hop,
+/// headers of the connection (`connection`, `transfer-encoding`, `keep-alive`,
+/// `te`, `trailer`, `upgrade`) describe the Worker-side hop,
 /// and the host frames every body it sends, so a Worker `content-length` is
 /// stale framing it must not repeat — except on a HEAD response, where the
 /// body the host measures is empty and the Worker's value is the only
@@ -329,10 +330,7 @@ fn forwards_worker_header(
     status: StatusCode,
 ) -> bool {
     !is_reserved_peer_control_header(name)
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "connection" | "transfer-encoding"
-        )
+        && !(celld::js::is_connection_header(name) && !name.eq_ignore_ascii_case("content-length"))
         && (!name.eq_ignore_ascii_case("content-length")
             || (preserve_representation_length
                 && !status.is_informational()
@@ -1353,8 +1351,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .iter()
                             .filter(|(header, _)| {
                                 let header = header.as_str();
-                                header != "upgrade"
-                                    && header != "connection"
+                                !celld::js::is_connection_header(header)
                                     && header != "sec-websocket-accept"
                             })
                             .filter_map(|(header, value)| {
@@ -4772,6 +4769,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         operation_deadline_ms: celld::actor::operation_deadline_ms()?,
         follower: follower.clone(),
     };
+    celld::runtime::set_timer_wake_app(app.clone());
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a
@@ -4968,8 +4966,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     {
         let tx = app.tx.clone();
         tokio::spawn(async move {
-            while let Some((cell, instance)) = broken_rx.recv().await {
-                let _ = tx.send(Message::RuntimeBroken { cell, instance });
+            while let Some((cell, instance, backoff)) = broken_rx.recv().await {
+                let _ = tx.send(Message::RuntimeBroken {
+                    cell,
+                    instance,
+                    backoff,
+                });
             }
         });
     }

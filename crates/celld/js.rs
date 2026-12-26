@@ -118,6 +118,7 @@ pub(crate) use crate::http_streams::HttpStreamClaim;
 pub(crate) use crate::http_streams::HttpStreamService;
 pub(crate) use crate::http_streams::HttpStreamSource;
 pub(crate) use crate::http_streams::HttpTransferredStream;
+pub(crate) use crate::http_streams::IsolateStreams;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
 pub(crate) use crate::http_streams::TeeSkewBudget;
@@ -385,6 +386,61 @@ enum RpcSignalState {
 static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalState>>> =
     OnceLock::new();
 
+/// The isolate that made each signal. Anyone the signal was sent to can watch
+/// it; only the isolate that made it can abort it or let it go.
+static RPC_SIGNAL_OWNERS: OnceLock<std::sync::Mutex<HashMap<RequestId, u64>>> = OnceLock::new();
+
+fn rpc_signal_owners() -> &'static std::sync::Mutex<HashMap<RequestId, u64>> {
+    RPC_SIGNAL_OWNERS.get_or_init(Default::default)
+}
+
+/// Let go of the live signals an isolate made, as it would have itself: the
+/// receivers are told the source is gone. A signal that was aborted keeps its
+/// reason, because a receiver that was not waiting has not seen it yet.
+fn release_signals_of(owner: u64) {
+    let made: Vec<RequestId> = {
+        let mut owners = rpc_signal_owners().lock().unwrap();
+        let made: Vec<RequestId> = owners
+            .iter()
+            .filter(|(_, maker)| **maker == owner)
+            .map(|(signal, _)| *signal)
+            .collect();
+        for signal in &made {
+            owners.remove(signal);
+        }
+        made
+    };
+    for signal in made {
+        let subscribers = {
+            let mut signals = rpc_signals().lock().unwrap();
+            if !matches!(signals.get(&signal), Some(RpcSignalState::Live(_))) {
+                continue;
+            }
+            match signals.remove(&signal) {
+                Some(RpcSignalState::Live(subscribers)) => subscribers,
+                _ => continue,
+            }
+        };
+        for subscriber in subscribers.into_values() {
+            let _ = subscriber.send(None);
+        }
+    }
+}
+
+/// A signal id: 128 random bits. It travels in the marker that sends the
+/// signal, and is the only way to name the signal, so one that was not sent to
+/// a caller cannot be written by it.
+fn new_signal_id() -> RequestId {
+    loop {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).expect("secure random generation");
+        let id = u128::from_le_bytes(bytes);
+        if id != 0 && !rpc_signals().lock().unwrap().contains_key(&id) {
+            return id;
+        }
+    }
+}
+
 fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalState>> {
     RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -452,12 +508,17 @@ impl Drop for DoCallCancelGuard {
     }
 }
 
+/// The cancel table is swept for dead entries when it reaches this many.
+const TIMER_SWEEP_MIN: usize = 256;
+
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 /// The armed timers by id, with the isolate that armed each: an id is a number
 /// the caller writes, and cancels the timer of the isolate that made it only.
 type TimerCancels = std::sync::Mutex<HashMap<u64, (u64, tokio::sync::oneshot::Sender<()>)>>;
 static TIMER_CANCELS: OnceLock<TimerCancels> = OnceLock::new();
 fn timer_cancels() -> &'static TimerCancels {
+    #[cfg(test)]
+    TIMER_CANCEL_LOCKS.with(|count| count.set(count.get() + 1));
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -470,6 +531,15 @@ fn arm_timer(
 ) -> bool {
     let owner = isolate_owner(scope);
     let mut timers = timer_cancels().lock().unwrap();
+    // An op that ended leaves its entry behind: the entry's sender is closed
+    // once the op's receiver is gone, and a sweep of what has grown takes
+    // those out in one pass, so ending an event costs no lock per timer.
+    // The threshold doubles with what is live, so a sweep costs O(1) per op.
+    static SWEEP_AT: AtomicUsize = AtomicUsize::new(TIMER_SWEEP_MIN);
+    if timers.len() >= SWEEP_AT.load(Ordering::Relaxed) {
+        timers.retain(|_, (_, cancel)| !cancel.is_closed());
+        SWEEP_AT.store((timers.len() * 2).max(TIMER_SWEEP_MIN), Ordering::Relaxed);
+    }
     if timers
         .get(&timer_id)
         .is_some_and(|(armed_by, _)| *armed_by != owner)
@@ -480,9 +550,44 @@ fn arm_timer(
     true
 }
 
+/// The HTTP streams of the calling isolate: what it registers belongs to it.
+fn isolate_streams(scope: &mut v8::PinScope) -> IsolateStreams {
+    IsolateStreams::new(http_stream_service(), isolate_owner(scope))
+}
+
+/// Answer a stream op with the rejection that a stream that does not exist
+/// gets.
+fn reject_unknown_stream(
+    scope: &mut v8::PinScope,
+    rv: &mut v8::ReturnValue<v8::Value>,
+    stream_id: u64,
+) {
+    let message = format!("HTTP stream {stream_id} expired or is not registered");
+    let promise = rejected_promise(scope, &message);
+    rv.set(promise);
+}
+
+/// Whether the calling isolate, in the request that is running, may use
+/// `stream_id`. The request counts only when the running code carries a token
+/// that says which request it is: code without one can be a request resumed by
+/// another request's turn, and is held to its isolate alone.
+fn owns_stream(scope: &mut v8::PinScope, stream_id: u64) -> bool {
+    let known = tmp_token_id(scope).is_some() || reaction_continuation_id(scope).is_some();
+    let request = known
+        .then(|| body_owner_context(scope).map(|context| context.owner_id()))
+        .flatten();
+    http_stream_service().owned_by(stream_id, isolate_owner(scope), request)
+}
+
 /// The calling isolate, as the owner of what it registers under an id.
 fn isolate_owner(scope: &mut v8::PinScope) -> u64 {
     scope.get_slot::<LoaderOwner>().map_or(0, |owner| owner.id)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked for the cancel table, for a test.
+    static TIMER_CANCEL_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
@@ -572,6 +677,12 @@ pub enum CellJob {
         /// another event's critical section is not handler time.
         started: Option<tokio::sync::oneshot::Sender<()>>,
     },
+    /// The object runs the timers of its own that came due while no event of
+    /// it was live (see `ActorRuntimeState::schedule_timer_wake`).
+    TimerWake {
+        scope: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+    },
 }
 
 impl CellJob {
@@ -583,7 +694,8 @@ impl CellJob {
             | CellJob::WsOpen { scope, .. }
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
-            | CellJob::Alarm { scope, .. } => scope,
+            | CellJob::Alarm { scope, .. }
+            | CellJob::TimerWake { scope, .. } => scope,
         }
     }
 
@@ -622,6 +734,7 @@ impl CellJob {
             CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
             CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::TimerWake { reply, .. } => drop(reply.send(Err(error))),
         }
     }
 }
@@ -1323,16 +1436,24 @@ fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseRes
 
 /// Resolve or reject op `id`'s promise with its outcome.
 fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, String>) {
+    // However an op's promise ends (delivered, rejected, refused), its record
+    // of a timer armed again goes with it.
+    actor_runtime_state(tc).forget_rehomed_timer_op(id);
     let g = match actor_runtime_state(tc).promises.lock().unwrap().remove(&id) {
         Some(g) => g,
         None => return,
     };
     let r = v8::Local::new(tc, g);
     match res {
-        Ok(asyncrt::OpOut::Str(v)) => {
-            let s = v8::String::new(tc, &v).unwrap();
-            r.resolve(tc, s.into());
-        }
+        Ok(asyncrt::OpOut::Str(v)) => match v8::String::new(tc, &v) {
+            Some(s) => {
+                r.resolve(tc, s.into());
+            }
+            None => {
+                let exception = string_length_error(tc);
+                r.reject(tc, exception);
+            }
+        },
         Ok(asyncrt::OpOut::Bytes(b)) => match bytes_value(tc, b) {
             Ok(v) => {
                 r.resolve(tc, v);
@@ -1346,8 +1467,10 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             }
         },
         Err(e) => {
-            let s = v8::String::new(tc, &e).unwrap();
-            let ex = v8::Exception::error(tc, s);
+            let ex = match v8::String::new(tc, &e) {
+                Some(s) => v8::Exception::error(tc, s),
+                None => string_length_error(tc),
+            };
             r.reject(tc, ex);
         }
     }
@@ -1398,7 +1521,7 @@ fn host_backing_store(
 /// raises for a refused allocation, naming the budget.
 fn host_store_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    refusal: &array_buffer_budget::HostStoreRefusal,
+    refusal: &impl std::fmt::Display,
 ) -> v8::Local<'s, v8::Value> {
     let message = v8::String::new(scope, &refusal.to_string()).unwrap();
     v8::Exception::range_error(scope, message)
@@ -1406,10 +1529,7 @@ fn host_store_error<'s>(
 
 /// Schedule the refusal's `RangeError`; the caller must return without running
 /// further JavaScript.
-fn throw_host_store_refusal(
-    scope: &mut v8::PinScope,
-    refusal: &array_buffer_budget::HostStoreRefusal,
-) {
+fn throw_host_store_refusal(scope: &mut v8::PinScope, refusal: &impl std::fmt::Display) {
     let exception = host_store_error(scope, refusal);
     scope.throw_exception(exception);
 }
@@ -1426,7 +1546,7 @@ fn throw_host_store_refusal(
 /// callback, that transaction rolls them back.
 fn throw_host_store_refusal_after_write(
     scope: &mut v8::PinScope,
-    refusal: &array_buffer_budget::HostStoreRefusal,
+    refusal: &impl std::fmt::Display,
 ) {
     let message = v8::String::new(
         scope,
@@ -1724,7 +1844,14 @@ impl Engine {
             // fails rather than silently narrowing it; the fix would be to
             // re-embed rusty_v8's `third_party/icu/common/icudtl.dat`,
             // 16-byte-aligned.
+            #[cfg(not(test))]
             let platform = v8::new_default_platform(0, false).make_shared();
+            // The default platform guards V8's memory with a protection key that
+            // only threads created after this call can use. The unit test harness
+            // creates its test threads from one that is older, so a later test
+            // would fault; the binary calls this before it creates any thread.
+            #[cfg(test)]
+            let platform = v8::new_unprotected_default_platform(0, false).make_shared();
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
         });
@@ -2303,10 +2430,13 @@ impl WorkerIsolate {
     ///
     /// Removing the callback with the original limit puts back the limit
     /// `near_heap_limit` raised; re-adding it re-arms the guard.
-    fn recover_heap(&self, locker: &mut v8::Locker<'_>) {
-        let Some(state) = locker.get_slot::<Arc<HeapLimitState>>().cloned() else {
-            return;
-        };
+    ///
+    /// Answers why the turn about to begin must be refused, if it must: the
+    /// isolate was reset, or its own script state holds the heap over its line
+    /// and another turn would be given more room each time it overran. The
+    /// caller fails the job with that error instead of running it.
+    fn recover_heap(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
+        let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
         // A host store has no V8 collect-and-retry behind it, so buffers the
         // guest dropped but the collector has not freed would refuse the next
         // request body. Collect before the turn when the budget is past its
@@ -2330,17 +2460,27 @@ impl WorkerIsolate {
         } else if let Ok(mut backoff) = state.external_nudge.lock() {
             backoff.drained();
         }
-        if !state.excessively_exceeded.load(Ordering::Relaxed) {
-            return;
+        if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
+            reset_isolate(&self.runtime_state, &state, None);
         }
+        if state.reset.load(Ordering::Relaxed) {
+            return Some(refusal_error(&state));
+        }
+        if !state.excessively_exceeded.load(Ordering::Relaxed) {
+            return None;
+        }
+        // The callback fired without the script being stopped: the heap was not
+        // what was full, or it was and a collection has freed it. A heap that
+        // still is over its line after one is the script's own state, and the
+        // isolate is reset like any other whose script was stopped.
         if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-            if !state.due_for_gc_nudge() {
-                return;
+            if state.due_for_gc_nudge() {
+                reset_isolate(&self.runtime_state, &state, None);
             }
-            locker.low_memory_notification();
-            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
-                return;
-            }
+            return state
+                .reset
+                .load(Ordering::Relaxed)
+                .then(|| refusal_error(&state));
         }
         state.excessively_exceeded.store(false, Ordering::Relaxed);
         let data = Arc::as_ptr(&state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -2351,6 +2491,20 @@ impl WorkerIsolate {
             limit_bytes = state.limit,
             "isolate heap fell back under its limit, so it serves again"
         );
+        None
+    }
+
+    /// Why this isolate runs no script now, if it does not. A stop that no turn
+    /// has acted on yet is acted on here, so no turn runs after it.
+    fn script_refusal(&self, locker: &mut v8::Locker<'_>) -> Option<anyhow::Error> {
+        let state = locker.get_slot::<Arc<HeapLimitState>>().cloned()?;
+        if state.stopped.load(Ordering::Relaxed) && !state.reset.load(Ordering::Relaxed) {
+            reset_isolate(&self.runtime_state, &state, None);
+        }
+        state
+            .reset
+            .load(Ordering::Relaxed)
+            .then(|| refusal_error(&state))
     }
 
     /// Localise the realm for one turn.
@@ -2429,7 +2583,95 @@ struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// What `near_heap_limit` stops the running script with. Set once, right
+    /// after the isolate's runtime state exists and before any script runs.
+    stop: OnceLock<HeapStop>,
+    /// The interrupt ended a script because the heap was full. Read at the
+    /// next point the isolate is entered, which resets it (`reset_isolate`),
+    /// wherever the stop was taken.
+    stopped: AtomicBool,
+    /// The isolate was reset: it runs no script again, and the pool or the
+    /// loader replaces it while the actor moves what it held. Never cleared.
+    reset: AtomicBool,
+    /// Durable Objects were open in the isolate when it was reset, so what
+    /// the events it ended are told is the objects' text.
+    hosted_cells: AtomicBool,
 }
+
+/// The two things `near_heap_limit` needs to end the script that filled the
+/// heap: where a termination is recorded, and a handle that raises it.
+struct HeapStop {
+    isolate: v8::IsolateHandle,
+    runtime_state: Arc<ActorRuntimeState>,
+}
+
+/// The error a script gets when its isolate's heap reached its limit.
+const HEAP_LIMIT_ERROR: &str = "Worker exceeded memory limit";
+
+/// Whether this isolate was reset for its heap, and so runs no script.
+fn isolate_is_reset(scope: &v8::Isolate) -> bool {
+    scope
+        .get_slot::<Arc<HeapLimitState>>()
+        .is_some_and(|state| state.reset.load(Ordering::Relaxed))
+}
+
+/// The reason a Durable Object was restarted for, until its new instance opens.
+/// The events of the object that the restart ends are told it, in place of the
+/// text of a restart for a storage error: a reset isolate is not one.
+static RESTART_NOTES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+
+fn restart_notes() -> std::sync::MutexGuard<'static, HashMap<String, &'static str>> {
+    RESTART_NOTES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forget the reason when the cell's new instance opens.
+fn forget_restart_note(cell: &str) {
+    restart_notes().remove(cell);
+}
+
+/// What a turn that an isolate refuses is told.
+fn refusal_error(state: &HeapLimitState) -> anyhow::Error {
+    anyhow!(if state.hosted_cells.load(Ordering::Relaxed) {
+        OBJECT_RESET_ERROR
+    } else {
+        HEAP_LIMIT_ERROR
+    })
+}
+
+/// End an event of a reset isolate without entering it: its script runs no
+/// more, so its client is answered and its gates and operations are let go
+/// from the host.
+fn end_event_without_script(entry: &mut InFlight, error: anyhow::Error) {
+    entry.context.force_retire_cross_entry_gates();
+    let _ = abandon_context_input_gates(&entry.context);
+    entry.fail_cancelled(error);
+    entry.abandon();
+}
+
+/// The error of a script that ran past its CPU limit, as a stop.
+fn limit_error(message: String) -> anyhow::Error {
+    anyhow::Error::new(LimitStop(message))
+}
+
+/// The error of the script that was stopped for the heap or CPU limit, kept
+/// apart from the same text given to the events that were ended with it.
+#[derive(Debug)]
+struct LimitStop(String);
+
+impl std::fmt::Display for LimitStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitStop {}
+
+/// What the Durable Objects in an isolate that was reset for its heap are told,
+/// as Workers words it.
+const OBJECT_RESET_ERROR: &str = "Durable Object's isolate exceeded its memory limit and was reset";
 
 impl HeapLimitState {
     /// Whether a condemned isolate can pay for another forced collection.
@@ -2477,6 +2719,37 @@ enum EgressPolicy {
     Broker(OutboundBroker),
 }
 
+/// What a cell's timers that outlived their events ask of its next live event.
+#[derive(Default)]
+struct OrphanedTimers {
+    /// The ops that were lost with their event, for the harness to take back.
+    lost: Vec<u64>,
+    /// When the soonest timer that waits is due.
+    soonest: Option<Instant>,
+}
+
+/// A live event arms again the waiting timers due within this long. The rest
+/// wait for the cell's own wake: arming every one of a thousand timers for
+/// every event costs each of them more than the timers do.
+const REARM_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A timer op armed again for a live event, and what the host needs to hand it
+/// back.
+struct RehomedTimerOp {
+    origin: String,
+    /// Whether the cell is a facet.
+    facet: bool,
+    timer_id: u64,
+    /// Set once the sleep has finished, though its result may not be delivered.
+    done: Arc<AtomicBool>,
+}
+
+/// The sleeper set for a cell's earliest waiting timer. Dropping it ends it.
+struct TimerWake {
+    at: Instant,
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
@@ -2496,6 +2769,27 @@ struct ActorRuntimeState {
     tmp_tokens: AtomicBool,
     /// The stateless requests that hold a `/tmp` token, by that token.
     tmp_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// The cells with a timer whose event ended before its deadline: the timer
+    /// ops that were lost with their event, and when the soonest of the timers
+    /// that wait is due. A live event of the cell arms the lost ones again, and
+    /// the waiting ones that are due soon, for the time they have left.
+    orphaned_timers: std::sync::Mutex<HashMap<String, OrphanedTimers>>,
+    /// The timer ops armed again for a live event, by the op the host runs, with
+    /// the cell and the id the harness knows them by. An event that ends
+    /// without delivering one hands it back, finished or not.
+    rehomed_timer_ops: std::sync::Mutex<HashMap<u64, RehomedTimerOp>>,
+    /// How many entries `rehomed_timer_ops` holds, so the common case of none
+    /// costs no lock when an op ends.
+    rehomed_timer_count: AtomicUsize,
+    /// The sleepers that run a cell's waiting timers at their deadline, one per
+    /// cell, at the earliest. A timer whose event ended belongs to its object,
+    /// and the object runs it though no event of it is live.
+    timer_wakes: std::sync::Mutex<HashMap<String, TimerWake>>,
+    /// The isolate this state belongs to, so a wake can enter it again.
+    slot: OnceLock<std::sync::Weak<crate::pool::Slot>>,
+    /// The cells whose residency in this isolate ended, so a timer op dropped
+    /// afterwards sets no wake for them. Cleared when a cell comes back.
+    released_timer_cells: std::sync::Mutex<std::collections::HashSet<String>>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2566,8 +2860,10 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
         .expect("the isolate clock hook is installed");
     let timestamp = v8::Number::new(scope, timestamp_ms as f64);
     let recv = v8::undefined(scope).into();
-    hook.call(scope, recv, &[timestamp.into()])
-        .expect("the isolate clock hook cannot throw");
+    // The hook itself cannot throw. It returns nothing only when the script is
+    // being stopped (the heap limit, the CPU limit), and the turn's own first
+    // call then fails the same way and reports the stop.
+    let _ = hook.call(scope, recv, &[timestamp.into()]);
     timestamp_ms
 }
 
@@ -2608,6 +2904,140 @@ impl ActorRuntimeState {
             .into_iter()
             .flatten()
             .find_map(|id| self.ended_reason(id))
+    }
+
+    /// Drops the record of a timer op armed again, once its op has ended.
+    fn forget_rehomed_timer_op(&self, id: u64) {
+        if self.rehomed_timer_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if self.rehomed_timer_ops.lock().unwrap().remove(&id).is_some() {
+            self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An event that ends hands back the timers armed again whose ops it
+    /// drops without delivering them, finished or not: the callback is still
+    /// owed. One that had finished sleeping is due now; one that had not
+    /// reports its own deadline when its sleep is dropped (`TimerGuard`).
+    fn hand_back_rehomed_timer_ops(self: &Arc<Self>, ids: impl Iterator<Item = u64>) {
+        if self.rehomed_timer_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut due = Vec::new();
+        {
+            let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
+            let mut lost = self.orphaned_timers.lock().unwrap();
+            for id in ids {
+                if let Some(op) = rehomed.remove(&id) {
+                    self.rehomed_timer_count.fetch_sub(1, Ordering::Relaxed);
+                    if op.done.load(Ordering::Acquire) {
+                        due.push((op.origin.clone(), op.facet));
+                    }
+                    lost.entry(op.origin).or_default().lost.push(op.timer_id);
+                }
+            }
+        }
+        for (origin, facet) in due {
+            self.schedule_timer_wake(&origin, Instant::now(), facet);
+        }
+    }
+
+    /// A cell's timers are gone: its residency ended (`released`), or its
+    /// object was reset and the next one starts with none.
+    fn forget_cell_timers(&self, origin: &str, released: bool) {
+        self.orphaned_timers.lock().unwrap().remove(origin);
+        self.timer_wakes.lock().unwrap().remove(origin);
+        if released {
+            // Bounded: past it a stale wake is possible, and harmless, since
+            // the harness ignores a cell that is not resident.
+            let mut released = self.released_timer_cells.lock().unwrap();
+            if released.len() >= 4096 {
+                released.clear();
+            }
+            released.insert(origin.to_string());
+        }
+        // An object that was only reset has timers that live events hold still,
+        // and they are handed back when those events end.
+        if released {
+            let mut rehomed = self.rehomed_timer_ops.lock().unwrap();
+            let before = rehomed.len();
+            rehomed.retain(|_, op| op.origin != origin);
+            self.rehomed_timer_count
+                .fetch_sub(before - rehomed.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// The timer ops of `origin` that were lost with their events, taken for
+    /// the event that runs what is due.
+    fn take_lost_timers(&self, origin: &str) -> Vec<u64> {
+        self.orphaned_timers
+            .lock()
+            .unwrap()
+            .get_mut(origin)
+            .map(|orphans| std::mem::take(&mut orphans.lost))
+            .unwrap_or_default()
+    }
+
+    /// Remember the isolate the running turn belongs to.
+    fn note_slot(&self) {
+        if self.slot.get().is_none() {
+            if let Some(slot) = crate::pool::current_slot() {
+                let _ = self.slot.set(Arc::downgrade(&slot));
+            }
+        }
+    }
+
+    /// Run `origin`'s waiting timers at `at`, in an event of its own, if no
+    /// earlier wake is already set for it. The sleeper holds no claim on the
+    /// isolate and no admission: it neither keeps the object from being
+    /// evicted nor holds a slot, and it ends with the residency
+    /// (`forget_cell_timers`). A turn that cannot say which isolate it is in
+    /// (a test's) sets no wake.
+    fn schedule_timer_wake(self: &Arc<Self>, origin: &str, at: Instant, facet: bool) {
+        if origin.is_empty() || self.released_timer_cells.lock().unwrap().contains(origin) {
+            return;
+        }
+        let Some(slot) = self.slot.get().cloned() else {
+            return;
+        };
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut wakes = self.timer_wakes.lock().unwrap();
+            if wakes.get(origin).is_some_and(|wake| wake.at <= at) {
+                return;
+            }
+            // Dropping the earlier wake's sender ends its sleeper.
+            wakes.insert(
+                origin.to_string(),
+                TimerWake {
+                    at,
+                    _cancel: cancel,
+                },
+            );
+        }
+        // The sleeper may outlive the isolate by up to the timer's delay, and
+        // must not keep its state alive for it.
+        let state = Arc::downgrade(self);
+        let origin = origin.to_string();
+        crate::asyncrt::spawn(async move {
+            crate::asyncrt::select! {
+                _ = tokio::time::sleep_until(at.into()) => {}
+                _ = &mut cancelled => return,
+            }
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            {
+                let mut wakes = state.timer_wakes.lock().unwrap();
+                if wakes.get(&origin).is_none_or(|wake| wake.at != at) {
+                    return;
+                }
+                wakes.remove(&origin);
+            }
+            crate::runtime::run_timer_wake(slot, origin, facet).await;
+        })
+        .detach();
     }
 
     fn io_context(&self, id: u64) -> Option<Arc<IoContext>> {
@@ -2692,6 +3122,15 @@ struct ExecutionTermination {
     error: String,
     actor_scope: Option<String>,
     context_id: Option<u64>,
+    /// The limit that ended the script, when one did.
+    limit: Option<StopLimit>,
+}
+
+/// Which limit ended a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopLimit {
+    Cpu,
+    Heap,
 }
 
 fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), String> {
@@ -2839,6 +3278,7 @@ fn run_cpu_watchdog_service(shared: &Arc<(Mutex<CpuWatchdogState>, std::sync::Co
                     error: format!("Worker exceeded CPU limit of {} ms", watch.declared_ms),
                     actor_scope: None,
                     context_id: None,
+                    limit: Some(StopLimit::Cpu),
                 });
                 drop(termination);
                 watch.isolate.terminate_execution();
@@ -2934,6 +3374,33 @@ fn take_execution_termination_in_context(
     if termination.is_some() || is_terminating {
         scope.cancel_terminate_execution();
     }
+    let mut termination = termination;
+    let limit = termination
+        .as_ref()
+        .and_then(|termination| termination.limit);
+    if let (Some(state), Some(StopLimit::Cpu)) = (state.as_deref(), limit) {
+        match context {
+            Some(context) => end_cell_after_cpu_stop(scope, context, state),
+            None => end_cell_after_cpu_stop(scope, &current_context(), state),
+        }
+    }
+    if let (Some(state), Some(heap)) = (
+        state.as_deref(),
+        scope.get_slot::<Arc<HeapLimitState>>().cloned(),
+    ) {
+        if heap.stopped.load(Ordering::Relaxed) {
+            let culprit = match context {
+                Some(context) => context.event_cell(),
+                None => current_context().event_cell(),
+            };
+            reset_isolate(state, &heap, culprit);
+        }
+        if heap.hosted_cells.load(Ordering::Relaxed) && limit == Some(StopLimit::Heap) {
+            if let Some(termination) = termination.as_mut() {
+                termination.error = OBJECT_RESET_ERROR.to_string();
+            }
+        }
+    }
     if let Some(termination) = termination {
         if termination.actor_scope.is_some() {
             if let Some(context_id) = termination.context_id {
@@ -2949,9 +3416,143 @@ fn take_execution_termination_in_context(
                 finish_terminated_actor_event(scope, &current_context());
             }
         }
-        return Some(anyhow!(termination.error));
+        return Some(if termination.limit.is_some() {
+            anyhow::Error::new(LimitStop(termination.error))
+        } else {
+            anyhow!(termination.error)
+        });
     }
     is_terminating.then(|| anyhow!("JavaScript execution was terminated"))
+}
+
+/// Retire the input gates of every live event of this isolate and drop the
+/// queued puts of every cell, from the host, for an isolate that is being reset
+/// and will not run its own cleanup.
+fn end_gates_and_puts(runtime_state: &ActorRuntimeState) {
+    runtime_state
+        .pending_puts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let contexts: Vec<Arc<IoContext>> = runtime_state
+        .io_contexts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for context in &contexts {
+        context.force_retire_cross_entry_gates();
+        let _ = abandon_context_input_gates(context);
+    }
+}
+
+/// Ask the harness a question about the object of `cell`, in the isolate that
+/// is running: whether it answers true.
+fn ask_harness_about(scope: &mut v8::PinScope, question: &str, cell: &str) -> bool {
+    internal_function(scope, question)
+        .ok()
+        .and_then(|function| {
+            let cell = v8::String::new(scope, cell)?;
+            let recv = v8::undefined(scope).into();
+            function.call(scope, recv, &[cell.into()])
+        })
+        .is_some_and(|answer| answer.is_true())
+}
+
+/// A script that was stopped for the CPU limit inside a Durable Object, or a
+/// facet, does not run its `catch` and `finally`, so the transaction it held is
+/// still open and the gates it held are still shut. The isolate is healthy, so
+/// the harness ends that one object's storage as `_discard` does for a reset,
+/// and the gates of the event are retired. Nothing else restarts: the neighbours
+/// in the isolate go on, and the caller keeps the error of the limit.
+///
+/// A stop can also leave a transaction that nothing owns: the event may have run
+/// the code of another object, whose promise it resolved, or the stop fell
+/// between the start of a transaction and the harness's record of it. One that
+/// an asynchronous callback still waits in is the callback's, and is left alone.
+/// Any other is rolled back, and its object is restarted.
+///
+/// Should the harness not answer, the host rolls the object's connection back,
+/// latches it and has the actor restart the object.
+fn end_cell_after_cpu_stop(
+    scope: &mut v8::PinScope,
+    context: &IoContext,
+    runtime_state: &ActorRuntimeState,
+) {
+    let stopped = context.event_cell();
+    if let Some(cell) = &stopped {
+        runtime_state
+            .pending_puts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cell);
+        if !ask_harness_about(scope, "__discardAfterStop", cell) {
+            if let Some((root, instance)) = storage::reset_cell(cell) {
+                crate::host_channels::report_runtime_broken(root, instance, true);
+            }
+        }
+    }
+    // The stop can fall between the start of a transaction and the harness's
+    // record of it, and the event can have been running the code of another
+    // object, whose promise it resolved. No script runs now, so a transaction
+    // that no asynchronous callback waits in has lost its owner.
+    for open in storage::scopes_in_a_transaction() {
+        if ask_harness_about(scope, "__transactionWaits", &open) {
+            continue;
+        }
+        if stopped.as_ref() == Some(&open) {
+            storage::roll_back_open_transaction(&open);
+        } else if let Some((root, instance)) = storage::reset_cell(&open) {
+            crate::host_channels::report_runtime_broken(root, instance, true);
+        }
+    }
+    finish_terminated_actor_event(scope, context);
+}
+
+/// Reset an isolate whose script was stopped for the heap limit, or whose heap
+/// stays over its line: it runs no script again, and what it held is moved.
+///
+/// The reset is the host's, inside the turn that found the stop, with the
+/// cells installed, because the script's own cleanup (`finally`, the harness's
+/// `_endStorage`) does not run after a termination and must not run in a full
+/// heap. Every open transaction rolls back and every scope latches, so no write
+/// is acknowledged from a transaction the stop left open; the queued puts are
+/// dropped and the input gates of the live events are retired. The pool is
+/// asked to replace the isolate (placement skips a condemned one), or the
+/// loader builds the Worker again for its next call. The events it still holds
+/// are ended without running the script, and the actor restarts each object on
+/// a fresh isolate, as it does when an object's SQL latches an error. The
+/// object whose event overran keeps the restart back-off; the others do not.
+fn reset_isolate(
+    runtime_state: &ActorRuntimeState,
+    heap: &HeapLimitState,
+    culprit: Option<String>,
+) {
+    if heap.reset.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let roots = storage::reset_open_cells();
+    end_gates_and_puts(runtime_state);
+    heap.hosted_cells
+        .store(!roots.is_empty(), Ordering::Relaxed);
+    tracing::warn!(
+        event = "isolate_reset",
+        limit_bytes = heap.limit,
+        cells = roots.len(),
+        "isolate reached its heap limit and was reset: it is replaced and its objects restart"
+    );
+    if let Some(slot) = crate::pool::current_slot() {
+        slot.condemn("the heap reached its limit");
+        slot.replace_loaded_worker();
+        slot.reset_events();
+    }
+    let culprit = culprit.map(|cell| storage::root_of(&cell));
+    for (cell, instance) in roots {
+        let backoff = culprit.as_deref() == Some(cell.as_str());
+        restart_notes().insert(cell.clone(), OBJECT_RESET_ERROR);
+        crate::host_channels::report_runtime_broken(cell, instance, backoff);
+    }
 }
 
 fn take_execution_termination(scope: &mut v8::PinScope) -> Option<anyhow::Error> {
@@ -2967,6 +3568,16 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // End the script that is filling the heap, the way the CPU limit ends one.
+    // The extension below is the room it has to unwind in. Whether the heap
+    // is what is full is decided by the script's own thread at its next check
+    // (`stop_script_over_heap_limit`): V8 also asks this callback while it
+    // collects after a refused backing store, and that allocation must fail
+    // with the catchable error it always did.
+    if let Some(stop) = state.stop.get() {
+        stop.isolate
+            .request_interrupt(stop_script_over_heap_limit, data);
+    }
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -2980,6 +3591,40 @@ extern "C" fn near_heap_limit(
     current_heap_limit
         .saturating_add(V8_HEAP_EMERGENCY_BYTES)
         .max(state.limit.saturating_mul(2))
+}
+
+/// Run on the isolate's thread, at the next point its script checks for
+/// interrupts, after `near_heap_limit` asked for it. Ends the script if the heap
+/// is still full, recording why the way the CPU limit does.
+///
+/// A termination already recorded (the CPU limit, an abort) is kept, because it
+/// names the first cause.
+unsafe extern "C" fn stop_script_over_heap_limit(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: `data` points into the Arc stored in the isolate slot, which
+    // lives as long as the isolate this interrupt runs in.
+    let state = unsafe { &*(data as *const HeapLimitState) };
+    // SAFETY: V8 runs an interrupt on the thread that owns the isolate.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    if state.reset.load(Ordering::Relaxed)
+        || heap_share(isolate, state.limit) < HEAP_ADMISSION_SHARE
+    {
+        return;
+    }
+    state.stopped.store(true, Ordering::Relaxed);
+    if let Some(stop) = state.stop.get() {
+        if let Ok(mut termination) = stop.runtime_state.termination.lock() {
+            termination.get_or_insert_with(|| ExecutionTermination {
+                error: HEAP_LIMIT_ERROR.to_string(),
+                actor_scope: None,
+                context_id: None,
+                limit: Some(StopLimit::Heap),
+            });
+        }
+    }
+    isolate.terminate_execution();
 }
 
 /// Live heap use, as a share of `limit`.
@@ -3008,6 +3653,7 @@ impl Drop for WorkerIsolate {
         // In-flight child calls hold their own receiver clones and finish
         // normally; this removes only the registry's ownership reference.
         let loaded_children = take_loader_owner(&self.loader_owner);
+        release_signals_of(self.loader_owner.id);
         let limit = self.original_heap_limit;
         {
             let (mut locker, _cells) = self.lock();
@@ -3518,6 +4164,10 @@ pub struct InFlight {
     /// so the output gate sees a write this event made and ignores celld's
     /// own activation writes (the actor name, alarm bookkeeping).
     writes_before: Option<u64>,
+    /// The handler's own script was stopped for the heap or CPU limit. An alarm
+    /// that ended so counts against its retry limit, as one that threw does: it
+    /// is the handler's fault, unlike an event ended from outside.
+    limit_stopped: bool,
     request_id: Option<RequestId>,
     active_request_id: Option<RequestId>,
     reply: Option<Answer>,
@@ -3539,6 +4189,16 @@ pub struct InFlight {
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
     unrefed_ops: std::collections::HashSet<u64>,
+    /// The subset of `unrefed_ops` whose holder subscribes again in a later
+    /// event, so ending this one drops them where it rejects the rest.
+    retained_ops: std::collections::HashSet<u64>,
+    /// The subset of `unrefed_ops` that are timers: a call this event waits on
+    /// is not hung while one is pending, and an event that waits on nothing
+    /// else sleeps until its deadline.
+    timer_ops: std::collections::HashSet<u64>,
+    /// The subset of `timer_ops` the host armed again for this event, which may
+    /// not be what it waits for.
+    rehomed_ops: std::collections::HashSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3772,6 +4432,7 @@ impl InFlight {
     /// it. A write a handler made before it ran out of budget is therefore
     /// still an unproven commit with no barrier of its own.
     fn fail(&mut self, error: anyhow::Error) {
+        self.limit_stopped |= error.downcast_ref::<LimitStop>().is_some();
         if let Some(report) = &mut self.tail_report {
             report.record_failure(format!("{error:#}"));
         }
@@ -3803,6 +4464,8 @@ impl InFlight {
     /// other way still owes that record, and `turn_finish_alarm` samples again
     /// after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
+        // Read before the wrapper below hides the error's own type.
+        self.limit_stopped |= error.downcast_ref::<LimitStop>().is_some();
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
@@ -3850,6 +4513,21 @@ impl InFlight {
     /// Done when the response is sent and no referenced work remains.
     pub fn finished(&self) -> bool {
         self.retired() && !self.has_refed_ops()
+    }
+
+    /// Whether a timer of this event is pending. It cannot keep the event
+    /// alive, but a call waiting on what it settles is not hung.
+    pub(crate) fn has_timer(&self) -> bool {
+        !self.timer_ops.is_empty()
+    }
+
+    /// Whether every operation this event has is a timer of its own. It then
+    /// waits for the soonest one to end, as for a referenced timer. A timer the
+    /// host armed again for it does not count: the event never asked for it,
+    /// and may be waiting for what another event settles, which only a look in
+    /// shows.
+    pub(crate) fn only_timers(&self) -> bool {
+        self.ops == self.timer_ops && self.rehomed_ops.is_empty()
     }
 
     /// Whether an operation can keep this event alive.
@@ -3988,7 +4666,11 @@ impl InFlight {
     pub fn time_out(&mut self, budget: Duration) {
         // The budget has ended it; nothing is left to linger for.
         let bounded = std::mem::take(&mut self.ends_at_budget);
-        self.fail(anyhow!("handler exceeded {}s budget", budget.as_secs()));
+        let reason = format!("handler exceeded {}s budget", budget.as_secs());
+        // The event is over as a hang-up ends it: what a continuation of it
+        // starts later is refused, and the timers it armed belong to the object.
+        self.context.end(&reason);
+        self.fail(anyhow!("{reason}"));
         if bounded {
             self.background = None;
             self.context.seal_wait_until();
@@ -4000,6 +4682,7 @@ impl InFlight {
     /// request could resolve — which the pump concealed, because it settled
     /// every entry on every turn whoever the turn belonged to.
     pub fn stuck(&mut self) {
+        self.context.end("handler is waiting on nothing");
         self.fail(anyhow!("handler is waiting on nothing"));
         self.background = None;
         self.context.seal_wait_until();
@@ -4193,6 +4876,10 @@ impl InFlight {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
+        self.runtime_state
+            .hand_back_rehomed_timer_ops(self.retained_ops.drain());
+        self.timer_ops.clear();
+        self.rehomed_ops.clear();
         // An op a foreign turn handed this event after its driver's last pass
         // never reached `ops`, so the drain below cannot reach its resolver.
         // Closing the mailbox both yields those ops and refuses every later
@@ -4216,16 +4903,43 @@ impl InFlight {
     /// The event ends without driving them, and a promise another event holds
     /// for that work would otherwise stay pending for ever. Rejections nobody
     /// handles are silent, so the ones nobody awaits cost nothing.
+    ///
+    /// Unreferenced operations are dropped instead. They run only while the
+    /// event does, and whoever retains their promise subscribes again in a
+    /// later event, so rejecting one would settle that holder for good (a
+    /// retained exec read errors its stream). Their resolvers are purged, and
+    /// the next event's subscription replaces them.
     fn reject_ops(&mut self, tc: &mut v8::PinScope, message: &str) {
         self.context.end(message);
         let handed = self.context.close_handed_ops();
-        let ids: Vec<u64> = self
-            .ops
-            .drain()
-            .chain(handed.into_iter().map(|(id, _, _)| id))
-            .collect();
-        for id in ids {
+        let mut rejected = Vec::new();
+        let mut dropped = Vec::new();
+        for id in self.ops.drain() {
+            if self.retained_ops.contains(&id) {
+                dropped.push(id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        for (id, _, lifetime) in handed {
+            if lifetime.dropped_with_event() {
+                dropped.push(id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        for id in rejected {
             resolve_res(tc, id, Err(message.to_string()));
+        }
+        if !dropped.is_empty() {
+            // A timer armed again whose sleep finished as its event ended has
+            // told nobody it was lost, and its callback is still owed.
+            self.runtime_state
+                .hand_back_rehomed_timer_ops(dropped.iter().copied());
+            let mut promises = self.runtime_state.promises.lock().unwrap();
+            for id in dropped {
+                promises.remove(&id);
+            }
         }
     }
 
@@ -4266,7 +4980,9 @@ impl InFlight {
         // An unreferenced op dies with its subscribing event by design: its
         // holder subscribes again in a later event, and rejecting it would
         // settle that holder for good.
-        if lifetime == asyncrt::OpLifetime::Unrefed {
+        if lifetime.dropped_with_event() {
+            self.runtime_state
+                .hand_back_rehomed_timer_ops(std::iter::once(id));
             self.runtime_state.promises.lock().unwrap().remove(&id);
             return;
         }
@@ -4289,7 +5005,9 @@ impl InFlight {
         let handed = self.context.close_handed_ops();
         let found = !handed.is_empty();
         for (id, _, lifetime) in handed {
-            if lifetime == asyncrt::OpLifetime::Unrefed {
+            if lifetime.dropped_with_event() {
+                self.runtime_state
+                    .hand_back_rehomed_timer_ops(std::iter::once(id));
                 self.runtime_state.promises.lock().unwrap().remove(&id);
             } else {
                 resolve_res(tc, id, Err(ENDED_EVENT_OP.to_string()));
@@ -4320,8 +5038,20 @@ impl InFlight {
             if lifetime == asyncrt::OpLifetime::IoContext {
                 self.io_context_ops.insert(id);
             }
-            if lifetime == asyncrt::OpLifetime::Unrefed {
+            if lifetime.is_unrefed() {
                 self.unrefed_ops.insert(id);
+            }
+            if lifetime.dropped_with_event() {
+                self.retained_ops.insert(id);
+            }
+            if matches!(
+                lifetime,
+                asyncrt::OpLifetime::UnrefedTimer | asyncrt::OpLifetime::RehomedTimer
+            ) {
+                self.timer_ops.insert(id);
+            }
+            if lifetime == asyncrt::OpLifetime::RehomedTimer {
+                self.rehomed_ops.insert(id);
             }
             ops.push((id, future));
         }
@@ -4526,6 +5256,18 @@ fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::V
 fn current_reaction_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     let id = reaction_continuation_id(scope)?;
     actor_runtime_state(scope).io_context(id)
+}
+
+/// Whether the code running here belongs to an event that is gone: its token
+/// names a context that has ended, or that no longer resolves at all. Code that
+/// carries no token (a stateless request) belongs to none.
+fn running_event_ended(scope: &mut v8::PinScope) -> bool {
+    match reaction_continuation_id(scope) {
+        Some(id) => actor_runtime_state(scope)
+            .io_context(id)
+            .is_none_or(|context| context.ended().is_some()),
+        None => false,
+    }
 }
 
 /// The `IoContext` id of the code running at this exact point, read from CPED.
@@ -4741,7 +5483,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
+        if let Some(error) = inner.recover_heap(&mut locker) {
+            job.fail(error);
+            return (None, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4790,7 +5535,7 @@ impl Worker {
                     tail_report,
                 } = *failure;
                 let error = take_execution_termination(tc)
-                    .or_else(|| cpu_error.map(anyhow::Error::msg))
+                    .or_else(|| cpu_error.map(limit_error))
                     .unwrap_or_else(|| anyhow!("fetch threw: {}", exc!(tc)));
                 if let Some((mut report, context)) = tail_report {
                     report.record_failure(format!("{error:#}"));
@@ -4830,6 +5575,9 @@ impl Worker {
             return (false, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.script_refusal(&mut locker).is_some() {
+            return (false, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4857,6 +5605,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4907,6 +5659,9 @@ impl Worker {
             return;
         };
         let (mut locker, _cells) = inner.lock();
+        if inner.script_refusal(&mut locker).is_some() {
+            return;
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4927,6 +5682,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -4985,6 +5744,12 @@ impl Worker {
 /// turn, and the spawn and its classification drain together. Such an op
 /// does not defer retirement: see `retired`.
 fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
+    // A reset isolate runs no script, so the tail of a turn that found the
+    // reset (the microtask checkpoint, the frames of a socket) does not run
+    // either, and publishes nothing.
+    if isolate_is_reset(tc) {
+        return Vec::new();
+    }
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
             .unwrap_or_else(|| anyhow!(error));
@@ -5034,6 +5799,7 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     //    write rather than the turn owner, because the checkpoint can run a
     //    continuation from another event.
     ws_capture_flush_touched(tc, &entry.runtime_state);
+    rehome_orphaned_timers(tc, entry);
     let ops = adopt(tc, entry);
     // 7. **close the request's sockets** — see above.
     if entry.retired() {
@@ -5081,8 +5847,20 @@ fn adopt(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
         if lifetime == asyncrt::OpLifetime::IoContext {
             entry.io_context_ops.insert(id);
         }
-        if lifetime == asyncrt::OpLifetime::Unrefed {
+        if lifetime.is_unrefed() {
             entry.unrefed_ops.insert(id);
+        }
+        if lifetime.dropped_with_event() {
+            entry.retained_ops.insert(id);
+        }
+        if matches!(
+            lifetime,
+            asyncrt::OpLifetime::UnrefedTimer | asyncrt::OpLifetime::RehomedTimer
+        ) {
+            entry.timer_ops.insert(id);
+        }
+        if lifetime == asyncrt::OpLifetime::RehomedTimer {
+            entry.rehomed_ops.insert(id);
         }
         ops.push((id, future));
     }
@@ -5183,7 +5961,12 @@ fn begin<'s>(
         tail_reporting,
     );
     if let Some(stream_id) = body.stream_id() {
+        // The body reaches this isolate here: it is the isolate's from now on.
+        let service = http_stream_service();
+        service.bind_owner(stream_id, isolate_owner(tc));
         context.own_body_stream(stream_id);
+        // A request's body is the request's: the claim names it.
+        service.bind_request(stream_id, context.owner_id());
     }
     let guard = CurrentGuard::enter(context.clone());
     install_io_context(tc, &context);
@@ -5231,6 +6014,7 @@ fn begin<'s>(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id,
                 active_request_id,
                 reply: Some(Answer::Fetch(reply)),
@@ -5240,6 +6024,9 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5255,7 +6042,7 @@ fn begin<'s>(
             Begun::Running(Box::new(entry))
         }
         Err(error) => {
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5293,15 +6080,15 @@ fn begin_entrypoint_rpc(
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
-        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let entrypoint = string_or_err(tc, entrypoint)?;
         let (path, args) = match operation {
             crate::WorkerRpcOperation::Get { path } => (path, v8::null(tc).into()),
             crate::WorkerRpcOperation::Call { path, args } => (path, bytes_value(tc, args)?),
         };
         let path = path
             .iter()
-            .map(|part| v8::String::new(tc, part).unwrap().into())
-            .collect::<Vec<v8::Local<v8::Value>>>();
+            .map(|part| string_or_err(tc, part).map(Into::into))
+            .collect::<Result<Vec<v8::Local<v8::Value>>>>()?;
         let path = v8::Array::new_with_elements(tc, &path);
         // The caller's props, structured-clone bytes like `args`. `local` stays
         // false: the call crossed an isolate boundary.
@@ -5331,6 +6118,7 @@ fn begin_entrypoint_rpc(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5340,6 +6128,9 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5356,7 +6147,7 @@ fn begin_entrypoint_rpc(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5403,6 +6194,7 @@ fn begin_tail(
                 context,
                 scope: None,
                 writes_before: None,
+                limit_stopped: false,
                 request_id: None,
                 active_request_id: None,
                 reply: Some(Answer::Rpc(reply)),
@@ -5412,6 +6204,9 @@ fn begin_tail(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5428,7 +6223,7 @@ fn begin_tail(
         }
         Err(error) => {
             let _ = end_event_context(tc);
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5581,13 +6376,13 @@ fn queue_batch_value<'s>(
     let mut message_values = Vec::with_capacity(messages.len());
     for message in messages {
         let object = v8::Object::new(scope);
-        let id = v8::String::new(scope, &message.id).unwrap();
+        let id = string_or_err(scope, &message.id)?;
         set_queue_property(scope, object, "id", id.into())?;
         let timestamp = v8::Number::new(scope, message.timestamp_ms as f64);
         set_queue_property(scope, object, "timestamp", timestamp.into())?;
         let body = bytes_value(scope, message.body)?;
         set_queue_property(scope, object, "body", body)?;
-        let content_type = v8::String::new(scope, message.content_type.as_str()).unwrap();
+        let content_type = string_or_err(scope, message.content_type.as_str())?;
         set_queue_property(scope, object, "contentType", content_type.into())?;
         let attempts = v8::Integer::new_from_unsigned(scope, u32::from(message.attempts));
         set_queue_property(scope, object, "attempts", attempts.into())?;
@@ -5606,7 +6401,7 @@ fn queue_batch_value<'s>(
     set_queue_property(scope, metrics_value, "oldestMessageTimestamp", oldest)?;
 
     let value = v8::Object::new(scope);
-    let queue = v8::String::new(scope, &queue).unwrap();
+    let queue = string_or_err(scope, &queue)?;
     set_queue_property(scope, value, "queue", queue.into())?;
     let messages = v8::Array::new_with_elements(scope, &message_values);
     set_queue_property(scope, value, "messages", messages.into())?;
@@ -5658,9 +6453,9 @@ fn begin_queue(
 fn rpc_data_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: RpcData,
-) -> Result<v8::Local<'s, v8::Value>, array_buffer_budget::HostStoreRefusal> {
+) -> Result<v8::Local<'s, v8::Value>> {
     Ok(match data {
-        RpcData::Json(json) => v8::String::new(scope, &json).unwrap().into(),
+        RpcData::Json(json) => string_or_err(scope, &json)?.into(),
         RpcData::V8(bytes) => bytes_value(scope, bytes.into())?,
     })
 }
@@ -5775,6 +6570,7 @@ fn start_cell_event<'s>(
     let runtime_state = actor_runtime_state(tc);
     let context = IoContext::tracked(&runtime_state);
     if let Some(stream_id) = body_stream_id {
+        http_stream_service().bind_owner(stream_id, isolate_owner(tc));
         context.own_body_stream(stream_id);
     }
     let guard = CurrentGuard::enter(context.clone());
@@ -5818,6 +6614,7 @@ fn start_cell_event<'s>(
                 context,
                 scope: Some(scope.to_string()),
                 writes_before,
+                limit_stopped: false,
                 request_id,
                 // A cell's dispatcher registers the incoming request itself,
                 // so there is nothing for the shell to finish; `cancel`
@@ -5830,6 +6627,9 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                retained_ops: std::collections::HashSet::new(),
+                timer_ops: std::collections::HashSet::new(),
+                rehomed_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5849,7 +6649,7 @@ fn start_cell_event<'s>(
             // A V8 termination has a concrete stored cause. The dispatcher
             // wrapper can only report that its call returned no value, so do
             // not replace process.exit or actor-abort with that generic seam.
-            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let cpu_error = context.finish_cpu_turn().err().map(limit_error);
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
@@ -5881,6 +6681,7 @@ fn start_cell_event<'s>(
                     context,
                     scope: Some(scope.to_string()),
                     writes_before,
+                    limit_stopped: false,
                     request_id,
                     active_request_id: None,
                     reply: None,
@@ -5890,6 +6691,9 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    retained_ops: std::collections::HashSet::new(),
+                    timer_ops: std::collections::HashSet::new(),
+                    rehomed_ops: std::collections::HashSet::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5978,13 +6782,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                         ),
                     };
                     let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &url).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
+                        string_or_err(tc, &scope)?.into(),
+                        string_or_err(tc, &url)?.into(),
+                        string_or_err(tc, &method)?.into(),
                         body_value,
-                        v8::String::new(tc, &serde_json::to_string(&headers)?)
-                            .unwrap()
-                            .into(),
+                        string_or_err(tc, &serde_json::to_string(&headers)?)?.into(),
                         match request_id {
                             Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
                             None => v8::null(tc).into(),
@@ -6027,8 +6829,8 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 |tc| {
                     let f = internal_function(tc, "__dispatchRpc")?;
                     let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
+                        string_or_err(tc, &scope)?.into(),
+                        string_or_err(tc, &method)?.into(),
                         rpc_data_value(tc, args)?,
                     ];
                     let recv = v8::undefined(tc).into();
@@ -6083,9 +6885,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 true,
                 |tc| {
                     let (name, data) = match data {
-                        WsIn::Text(text) => {
-                            ("__wsMessage", v8::String::new(tc, &text).unwrap().into())
-                        }
+                        WsIn::Text(text) => ("__wsMessage", string_or_err(tc, &text)?.into()),
                         WsIn::Binary(bytes) => ("__wsBinary", bytes_value(tc, bytes)?),
                     };
                     let f = internal_function(tc, name)?;
@@ -6128,6 +6928,30 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 let recv = v8::undefined(tc).into();
                 f.call(tc, recv, &arguments)
                     .ok_or_else(|| anyhow!("wsClosed threw"))
+            })
+        }
+        CellJob::TimerWake { scope, reply } => {
+            // The event acts as the cell from here on. The name came from a timer
+            // of this isolate, so the cell is one this isolate has open, or it has
+            // left since.
+            if !storage::is_open(&scope) {
+                let _ = reply.send(Err(anyhow!("the cell of a timer is not open here")));
+                return Begun::Nothing;
+            }
+            let lost = actor_runtime_state(tc).take_lost_timers(&scope);
+            start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+                let f = internal_function(tc, "__timerWake")?;
+                let lost: Vec<v8::Local<v8::Value>> = lost
+                    .into_iter()
+                    .map(|op| v8::Number::new(tc, op as f64).into())
+                    .collect();
+                let arguments = [
+                    v8::String::new(tc, &scope).unwrap().into(),
+                    v8::Array::new_with_elements(tc, &lost).into(),
+                ];
+                let recv = v8::undefined(tc).into();
+                f.call(tc, recv, &arguments)
+                    .ok_or_else(|| anyhow!("timerWake threw"))
             })
         }
         CellJob::Alarm {
@@ -6250,6 +7074,9 @@ fn deliver(
     entry.ops.remove(&op);
     entry.io_context_ops.remove(&op);
     entry.unrefed_ops.remove(&op);
+    entry.retained_ops.remove(&op);
+    entry.timer_ops.remove(&op);
+    entry.rehomed_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();
@@ -6273,6 +7100,9 @@ pub enum CancelCause {
     /// Its deployment outlived `CELLD_RETIRE_DEADLINE_S`. Ended as a shutdown
     /// ends it, and the client that still waits is told why.
     Superseded,
+    /// Its isolate reached its heap limit and was reset. Ended without running
+    /// the script, and the client is told its object was reset.
+    MemoryReset,
     /// Its `waitUntil` work ran past its limit after the handler answered:
     /// `CELLD_BACKGROUND_BUDGET_S` for a fetch-style event, the handler budget
     /// for any other. Ended as a shutdown ends it; nobody is left to tell.
@@ -6315,6 +7145,7 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
             "this deployment was superseded and its isolate was retired after {}s",
             crate::generation::retire_deadline().as_secs()
         ),
+        CancelCause::MemoryReset => anyhow!(OBJECT_RESET_ERROR),
         CancelCause::Moved => anyhow!(
             "{} ({})",
             crate::engine_api::CANCEL_MOVED_TEXT,
@@ -6341,7 +7172,8 @@ fn cancel_error(cause: CancelCause) -> anyhow::Error {
 
 /// End a request whose client has hung up, so its handler stops running.
 fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
-    if entry.reply.is_none() || !take_request_cancellation(entry.request_id) {
+    if isolate_is_reset(tc) || entry.reply.is_none() || !take_request_cancellation(entry.request_id)
+    {
         return;
     }
     let cause = take_shutdown_cancellation(entry.request_id).unwrap_or(CancelCause::Client);
@@ -6384,7 +7216,15 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, cause: CancelCause) {
     drop(guard);
     // The reason is set here, inside the turn: the write delta it carries
     // reads the cell's storage, which only a turn installs.
-    let error = cancel_error(cause);
+    let note = (cause == CancelCause::Restarted)
+        .then(|| {
+            entry
+                .scope
+                .as_deref()
+                .and_then(|cell| restart_notes().get(cell).copied())
+        })
+        .flatten();
+    let error = note.map_or_else(|| cancel_error(cause), |text| anyhow!(text));
     let message = error.to_string();
     // The cut is not the answer's outcome: the client got its reply, and a
     // tail consumer is told that. The cut is logged where it is made.
@@ -6601,6 +7441,10 @@ impl Worker {
             tee: Arc::new(TeeSkewBudget::new()),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
+            stop: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
+            hosted_cells: AtomicBool::new(false),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -6616,6 +7460,10 @@ impl Worker {
             script_name: script_name.to_string(),
             declared: scoping::Declared::of(&config),
             ..Default::default()
+        });
+        let _ = heap_limit_state.stop.set(HeapStop {
+            isolate: isolate.thread_safe_handle(),
+            runtime_state: runtime_state.clone(),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
@@ -6965,6 +7813,68 @@ impl Worker {
         }
     }
 
+    /// How many timer ops armed again the host still tracks, for a test.
+    #[cfg(test)]
+    pub(crate) fn rehomed_timer_ops_for_test(&self) -> usize {
+        self.inner.as_ref().map_or(0, |inner| {
+            inner.runtime_state.rehomed_timer_ops.lock().unwrap().len()
+        })
+    }
+
+    /// Call a function of the harness's internals with numbers, for a test.
+    #[cfg(test)]
+    pub(crate) fn call_internal_for_test(&mut self, name: &str, numbers: &[f64]) -> f64 {
+        let Some(inner) = self.inner.as_mut() else {
+            return f64::NAN;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let function = internal_function(tc, name).expect("internal function");
+        let args: Vec<v8::Local<v8::Value>> = numbers
+            .iter()
+            .map(|number| v8::Number::new(tc, *number).into())
+            .collect();
+        let recv = v8::undefined(tc).into();
+        function
+            .call(tc, recv, &args)
+            .and_then(|value| value.number_value(tc))
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Run the timers of `origin` that are due, as the event the host starts
+    /// for the cell does, for a test: the cell is made resident first.
+    #[cfg(test)]
+    pub(crate) fn timer_wake_for_test(&mut self, origin: &str) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        let name = v8::String::new(tc, origin).unwrap();
+        let recv = v8::undefined(tc).into();
+        let resident = internal_function(tc, "__residentForTest").expect("hook");
+        resident.call(tc, recv, &[name.into()]);
+        let lost = inner.runtime_state.take_lost_timers(origin);
+        let lost: Vec<v8::Local<v8::Value>> = lost
+            .into_iter()
+            .map(|op| v8::Number::new(tc, op as f64).into())
+            .collect();
+        let lost = v8::Array::new_with_elements(tc, &lost);
+        let wake = internal_function(tc, "__timerWake").expect("hook");
+        wake.call(tc, recv, &[name.into(), lost.into()]);
+        tc.perform_microtask_checkpoint();
+    }
+
     /// How many collections the backing-store budget has bought, for a test.
     #[cfg(test)]
     pub(crate) fn external_nudges_for_test(&self) -> Option<usize> {
@@ -6994,6 +7904,21 @@ impl Worker {
                 .map(|error| error.to_rust_string_lossy(tc))
                 .unwrap_or_else(|| "the snippet did not compile".to_string()),
         }
+    }
+
+    /// Run `body` in this isolate's context with a scope, for a test that calls a
+    /// host function that takes one.
+    #[cfg(test)]
+    pub(crate) fn with_scope_for_test<R>(
+        &mut self,
+        body: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+    ) -> R {
+        let (mut locker, _cells) = self.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = self.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        body(cs)
     }
 
     /// Collect objects left by cell adoption after an isolate becomes full.
@@ -7096,6 +8021,10 @@ impl Worker {
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
         let (mut locker, _cells) = self.lock();
+        anyhow::ensure!(
+            !isolate_is_reset(&locker),
+            "the isolate of this cell reached its memory limit and was reset"
+        );
         v8::scope!(let hs, &mut *locker);
         let realm = self.realm(hs);
         let context = realm.context;
@@ -7117,7 +8046,10 @@ impl Worker {
             return (None, Vec::new());
         };
         let (mut locker, _cells) = inner.lock();
-        inner.recover_heap(&mut locker);
+        if let Some(error) = inner.recover_heap(&mut locker) {
+            job.fail(error);
+            return (None, Vec::new());
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7150,7 +8082,7 @@ impl Worker {
                 } = *failure;
                 answer.fail(
                     take_execution_termination(tc)
-                        .or_else(|| cpu_error.map(anyhow::Error::msg))
+                        .or_else(|| cpu_error.map(limit_error))
                         .unwrap_or_else(|| anyhow!("cell event threw: {}", exc!(tc))),
                 );
                 (None, Vec::new())
@@ -7173,6 +8105,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7199,6 +8135,10 @@ impl Worker {
             return Vec::new();
         };
         let (mut locker, _cells) = inner.lock();
+        if let Some(error) = inner.script_refusal(&mut locker) {
+            end_event_without_script(entry, error);
+            return Vec::new();
+        }
         v8::scope!(let hs, &mut *locker);
         let realm = inner.realm(hs);
         let context = realm.context;
@@ -7254,7 +8194,7 @@ impl Worker {
             return Ok(None);
         };
         let (_locker, _cells) = inner.lock();
-        entry.settle_alarm(false, false);
+        entry.settle_alarm(false, entry.limit_stopped);
         entry.write_delta()
     }
 }
@@ -7622,6 +8562,11 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__timer_origin" => op_timer_origin,
+        "__timer_now" => op_timer_now,
+        "__timers_orphaned" => op_timers_orphaned,
+        "__timers_forget" => op_timers_forget,
+        "__timers_lost" => op_timers_lost,
         "__op_keep_alive" => op_keep_alive,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
@@ -7711,8 +8656,15 @@ fn op_kv_blob(
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
+///
+/// V8 gives no resolver when it cannot make one, and the script that reached
+/// this op is then past help. The op returns a plain object in the promise's
+/// place and stores nothing: its completion finds no promise to settle, and
+/// whatever is pending reaches the script as it would have anyway.
 fn promise_for<'s>(scope: &mut v8::PinScope<'s, '_>, id: u64) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::Object::new(scope).into();
+    };
     let promise = resolver.get_promise(scope);
     promise_store(scope, id, v8::Global::new(scope, resolver));
     promise.into()
@@ -7722,9 +8674,11 @@ fn rejected_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     message: &str,
 ) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::Object::new(scope).into();
+    };
     let promise = resolver.get_promise(scope);
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::error(scope, message);
     resolver.reject(scope, exception);
     promise.into()
@@ -7979,7 +8933,7 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let ws_owner = websocket::ws_caller(scope).owner;
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
@@ -8049,7 +9003,7 @@ fn loader_props_bytes(value: v8::Local<v8::Value>) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone)]
-enum LoaderState {
+pub(crate) enum LoaderState {
     Loading,
     Ready(Arc<crate::pool::Slot>),
     Failed(Arc<str>),
@@ -8083,6 +9037,60 @@ impl LoaderOwner {
 pub struct LoaderEntry {
     owner: LoaderOwner,
     state: tokio::sync::watch::Receiver<LoaderState>,
+    /// What builds the Worker again when its isolate is reset. The entry owns
+    /// it; the Worker's slot holds it weakly, so the two do not keep each other
+    /// alive.
+    #[allow(dead_code)]
+    rebuild: Arc<LoadedRebuild>,
+}
+
+/// What builds a loaded Worker again.
+///
+/// A loaded Worker whose isolate was reset for its heap is not served any
+/// more: its entry builds it afresh from the config it was loaded with, and
+/// the calls that wait on the entry find the new one. The id the script holds
+/// stays the same, so nothing in the script has to know.
+pub(crate) struct LoadedRebuild {
+    config: OnceLock<Arc<WorkerConfig>>,
+    state: tokio::sync::watch::Sender<LoaderState>,
+}
+
+impl LoadedRebuild {
+    /// An entry that has no Worker to build, for a test that only needs an id.
+    #[cfg(test)]
+    pub(super) fn without_config(state: tokio::sync::watch::Sender<LoaderState>) -> Arc<Self> {
+        Arc::new(Self {
+            config: OnceLock::new(),
+            state,
+        })
+    }
+
+    /// Replace the Worker of this entry. The calls that come while the new one
+    /// builds wait for it, and the old one, which can own a V8 isolate that no
+    /// turn may free, is dropped on a blocking thread.
+    pub(crate) fn replace(self: &Arc<Self>) {
+        let (Ok(handle), Some(config)) = (tokio::runtime::Handle::try_current(), self.config.get())
+        else {
+            return;
+        };
+        let old = self.state.send_replace(LoaderState::Loading);
+        let (me, config) = (self.clone(), config.clone());
+        handle.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            let built = tokio::task::spawn_blocking(move || Worker::load_config(config)).await;
+            let state = match built {
+                Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(
+                    worker,
+                    Arc::downgrade(&me),
+                )),
+                Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
+                Err(error) => LoaderState::Failed(Arc::from(format!(
+                    "worker loader: load task failed: {error}"
+                ))),
+            };
+            me.state.send_replace(state);
+        });
+    }
 }
 
 type LoaderRegistry = HashMap<u64, LoaderEntry>;
@@ -8139,6 +9147,7 @@ const MAX_LOADED_WORKERS_PER_PRINCIPAL: usize = MAX_LOADED_WORKERS - 1;
 fn admit_loaded_worker(
     owner: LoaderOwner,
     state: tokio::sync::watch::Receiver<LoaderState>,
+    rebuild: Arc<LoadedRebuild>,
 ) -> Result<u64, String> {
     let mut registry = loader_registry().lock().unwrap();
     let principal_limit = MAX_LOADED_WORKERS_PER_PRINCIPAL;
@@ -8159,18 +9168,25 @@ fn admit_loaded_worker(
     }
 
     let id = LOADER_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    registry.insert(id, LoaderEntry { owner, state });
+    registry.insert(
+        id,
+        LoaderEntry {
+            owner,
+            state,
+            rebuild,
+        },
+    );
     Ok(id)
 }
 
 fn loader_throw(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
 }
 
 fn throw_range_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::range_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -8463,7 +9479,11 @@ fn op_loader_load(
         Err(error) => return loader_throw(scope, &format!("worker loader: {error}")),
     };
     let (loaded, state) = tokio::sync::watch::channel(LoaderState::Loading);
-    let id = match admit_loaded_worker(owner, state) {
+    let rebuild = Arc::new(LoadedRebuild {
+        config: OnceLock::new(),
+        state: loaded,
+    });
+    let id = match admit_loaded_worker(owner, state, rebuild.clone()) {
         Ok(id) => id,
         Err(error) => return loader_throw(scope, &error),
     };
@@ -8487,15 +9507,17 @@ fn op_loader_load(
         .with_tail_reporting(tail_reporting)
         .with_loader_env(loader_env),
     );
+    let _ = rebuild.config.set(config.clone());
+    let weak = Arc::downgrade(&rebuild);
     handle.spawn(async move {
         let state = match tokio::task::spawn_blocking(move || Worker::load_config(config)).await {
-            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker)),
+            Ok(Ok(worker)) => LoaderState::Ready(crate::pool::Slot::loaded_worker(worker, weak)),
             Ok(Err(error)) => LoaderState::Failed(Arc::from(format!("{error}"))),
             Err(error) => LoaderState::Failed(Arc::from(format!(
                 "worker loader: load task failed: {error}"
             ))),
         };
-        loaded.send_replace(state);
+        rebuild.state.send_replace(state);
     });
     rv.set(v8::Number::new(scope, id as f64).into());
 }
@@ -8597,7 +9619,7 @@ fn op_loader_fetch(
         return loader_throw(scope, "worker loader: unknown worker");
     };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let ws_owner = websocket::ws_caller(scope).owner;
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -9296,7 +10318,7 @@ fn op_facet_fetch(
     };
     let trace = current_trace_context(scope);
     let ws_owner = websocket::ws_caller(scope).owner;
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let async_id = asyncrt::enqueue(async move {
         let facet = prepare_facet(
             host,
@@ -9622,7 +10644,7 @@ fn op_loader_drop(
         // different isolate is entered on the same thread. Hand the final
         // reference to the host scheduler so destruction happens after this
         // turn has left V8.
-        asyncrt::op_handle().spawn(async move { drop(entry.state) });
+        asyncrt::op_handle().spawn(async move { drop(entry) });
     }
 }
 
@@ -9719,7 +10741,7 @@ fn op_do_call_impl(
         operator_ingress: false,
     };
     let ws_owner = websocket::ws_caller(scope).owner;
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
@@ -9758,6 +10780,12 @@ fn op_do_call_cancel(
     }
 }
 
+/// Whether the calling isolate made `signal`.
+fn made_signal(scope: &mut v8::PinScope, signal: RequestId) -> bool {
+    let owner = isolate_owner(scope);
+    rpc_signal_owners().lock().unwrap().get(&signal) == Some(&owner)
+}
+
 /// Allocate a process-wide signal identity. The structured-clone RPC envelope
 /// carries this identity between isolates, and the registry carries the one
 /// state transition that a snapshot cannot represent.
@@ -9766,7 +10794,11 @@ fn op_rpc_signal_new(
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let signal = next_request_id();
+    let signal = new_signal_id();
+    rpc_signal_owners()
+        .lock()
+        .unwrap()
+        .insert(signal, isolate_owner(scope));
     rpc_signals()
         .lock()
         .unwrap()
@@ -9783,6 +10815,9 @@ fn op_rpc_signal_abort(
     let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
         return;
     };
+    if !made_signal(scope, signal) {
+        return;
+    }
     let reason = view_bytes(args.get(1)).unwrap_or_default();
     let subscribers = {
         let mut signals = rpc_signals().lock().unwrap();
@@ -9810,6 +10845,10 @@ fn op_rpc_signal_release(
     let Some(signal) = parse_request_id(&args.get(0).to_rust_string_lossy(scope)) else {
         return;
     };
+    if !made_signal(scope, signal) {
+        return;
+    }
+    rpc_signal_owners().lock().unwrap().remove(&signal);
     let state = rpc_signals().lock().unwrap().remove(&signal);
     if let Some(RpcSignalState::Live(subscribers)) = state {
         for subscriber in subscribers.into_values() {
@@ -9905,7 +10944,14 @@ fn op_rpc_signal_wait(
     // work is live, but a listener alone is not pending application work. An
     // ordinary handler op pins every successful Durable Object event until
     // the source aborts, including events unrelated to the retained signal.
-    let id = asyncrt::enqueue_unrefed(rpc_signal_wait(signal, subscription));
+    // The source of a timeout signal aborts it with no one's action, so a
+    // call that waits for one is not hung.
+    let wait = rpc_signal_wait(signal, subscription);
+    let id = if args.get(1).boolean_value(scope) {
+        asyncrt::enqueue_unrefed_timer(wait)
+    } else {
+        asyncrt::enqueue_unrefed(wait)
+    };
     let promise = promise_for(scope, id);
     if let Some(object) = promise.to_object(scope) {
         let key = v8::String::new(scope, "__celldRpcSignalSubscription").unwrap();
@@ -10023,6 +11069,12 @@ fn op_fetch(
     let cancellable = args.get(6).boolean_value(scope);
     // `encodeResponseBody: "manual"`: the Worker gets the encoded bytes.
     let manual_encoding = args.get(7).boolean_value(scope);
+    // Only the harness passes this, for a request to a container port: the
+    // authority of the URL the Worker gave, which is not the address dialled.
+    let container_host = args
+        .get(8)
+        .is_string()
+        .then(|| args.get(8).to_rust_string_lossy(scope));
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
         Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
             Some(guard) => guard,
@@ -10064,7 +11116,7 @@ fn op_fetch(
             headers,
             reply: tx,
         };
-        let stream_service = http_stream_service();
+        let stream_service = isolate_streams(scope);
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
@@ -10151,7 +11203,7 @@ fn op_fetch(
     } else {
         (None, None, None)
     };
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         // Held, not disarmed: this op has several early returns, and the guard
         // removes its registry entry on every one of them when it drops. The
@@ -10185,19 +11237,35 @@ fn op_fetch(
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
         let mut rb = client.request(m.clone(), &url).timeout(fetch_timeout());
-        // reqwest omits Content-Length for an empty Vec, which collapses the
-        // wire representation of `Some([])` into the representation of
-        // `None`. Install the zero length here unless the Worker supplied a
-        // framing header, so the body distinction survives the HTTP client.
-        let empty_body_needs_length = body
-            .as_ref()
-            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()))
-            && !headers.iter().any(|(name, _)| {
-                name.eq_ignore_ascii_case("content-length")
-                    || name.eq_ignore_ascii_case("transfer-encoding")
-            });
+        // The length of a request with no body, or an empty one, is zero unless
+        // the method says it has no body at all. reqwest leaves it out for an
+        // empty Vec and for some methods, which would collapse the wire
+        // representation of `Some([])` into the representation of `None`.
+        let zero_length = match &body {
+            None => sends_zero_length(&method),
+            Some(RequestBody::Bytes(bytes)) => bytes.is_empty(),
+            Some(RequestBody::Stream(_)) => false,
+        };
+        // The host alone frames the request and names the peer, as workerd does:
+        // a Content-Length or Transfer-Encoding a script sets describes a body
+        // it had somewhere else (a forwarded request's headers, say), and Host,
+        // Connection and the other headers of the connection belong to the
+        // connection. None of them is sent.
+        let streamed_length = match &body {
+            Some(RequestBody::Stream(_)) => declared_length(&headers),
+            _ => None,
+        };
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host") || is_connection_header(&name) {
+                continue;
+            }
             rb = rb.header(name, value);
+        }
+        if let Some(host) = container_host {
+            rb = rb.header(reqwest::header::HOST, host);
+        }
+        if let Some(length) = streamed_length {
+            rb = rb.header(reqwest::header::CONTENT_LENGTH, length);
         }
         if let Some(body) = body {
             rb = match body {
@@ -10211,7 +11279,7 @@ fn op_fetch(
                 },
             };
         }
-        if empty_body_needs_length {
+        if zero_length {
             rb = rb.header(reqwest::header::CONTENT_LENGTH, 0);
         }
         // The cancellable window is the request itself: connect, send, and wait
@@ -10295,6 +11363,44 @@ fn op_fetch(
     rv.set(p);
 }
 
+/// The headers of a message that belong to its connection or frame its body:
+/// the host sets them, and none that a script sets is sent, whether the
+/// message is a request to an origin or to a peer, or a response.
+pub fn is_connection_header(name: &str) -> bool {
+    [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+    ]
+    .iter()
+    .any(|own| name.eq_ignore_ascii_case(own))
+}
+
+/// Whether a request with no body states a length of zero: every method that
+/// can carry a body does, as workerd's requests do.
+pub fn sends_zero_length(method: &str) -> bool {
+    !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD")
+}
+
+/// The length the headers declare for a streamed body, when they declare one.
+/// The HTTP client never writes more than this and closes the connection when
+/// the body is shorter, so it cannot leave bytes for the next request.
+pub fn declared_length(headers: &[(String, String)]) -> Option<u64> {
+    let mut lengths = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value);
+    let length = lengths.next()?;
+    if lengths.next().is_some() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    length.parse().ok()
+}
+
 fn op_asset_fetch(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -10330,7 +11436,7 @@ fn op_asset_fetch(
             })
             .is_ok()
     });
-    let stream_service = http_stream_service();
+    let stream_service = isolate_streams(scope);
     let id = asyncrt::enqueue(async move {
         if !sent {
             return Err("no asset resolver channel".to_string());
@@ -10370,6 +11476,9 @@ fn op_http_stream_read(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
+    if !owns_stream(scope, stream_id) {
+        return reject_unknown_stream(scope, &mut rv, stream_id);
+    }
     let service = http_stream_service();
     let read = http_stream_read(service, stream_id);
     let id = asyncrt::enqueue(async move {
@@ -10388,7 +11497,10 @@ fn op_http_stream_tee(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let service = http_stream_service();
-    let source = service.checkout_transfer(stream_id, None).ok();
+    let claimed_by = service.request_of(stream_id);
+    let source = owns_stream(scope, stream_id)
+        .then(|| service.checkout_transfer(stream_id, None).ok())
+        .flatten();
     let Some(source) = source else {
         let message = v8::String::new(scope, "response stream is no longer available").unwrap();
         let exception = v8::Exception::type_error(scope, message);
@@ -10399,25 +11511,39 @@ fn op_http_stream_tee(
     let ids = match tee_http_stream(&service, budget.clone(), source) {
         Ok(ids) => ids,
         Err(error) => {
-            let message = v8::String::new(scope, error).unwrap();
+            let message = v8_strings::message_string(scope, error);
             let exception = v8::Exception::type_error(scope, message);
             scope.throw_exception(exception);
             return;
         }
     };
+    // The branches belong to the isolate that made them.
+    let owner = isolate_owner(scope);
+    service.bind_owner(ids.0, owner);
+    service.bind_owner(ids.1, owner);
+    // Copies of a request's body are that request's, as the source was.
+    if let Some(request) = claimed_by {
+        service.bind_request(ids.0, request);
+        service.bind_request(ids.1, request);
+    }
     // Copies of a request-owned source are the request's, as the source was.
     // Copies of an unowned source (a fetch response) stay unowned and readable,
     // but the request that teed them is remembered: when it ends they become
     // orphans, which another tee may fail to get room. No request, or a
-    // retired one, makes them orphans at once.
-    if !current_context().replace_body_stream(stream_id, &service, ids) {
-        match body_owner_context(scope) {
+    // retired one, makes them orphans at once. One context decides both: the
+    // one the ownership check above looked at.
+    let context = body_owner_context(scope);
+    let replaced = context
+        .as_ref()
+        .is_some_and(|context| context.replace_body_stream(stream_id, &service, ids));
+    if !replaced {
+        match context {
             Some(context) => context.note_unowned_tee(budget, ids),
             None => budget.orphan(ids),
         }
     }
     let json = serde_json::to_string(&ids).unwrap();
-    rv.set(v8::String::new(scope, &json).unwrap().into());
+    return_string(scope, &mut rv, &json);
 }
 
 fn op_http_stream_cancel(
@@ -10426,7 +11552,9 @@ fn op_http_stream_cancel(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    http_stream_service().cancel_source(stream_id);
+    if owns_stream(scope, stream_id) {
+        http_stream_service().cancel_source(stream_id);
+    }
 }
 
 fn op_response_stream_create(
@@ -10436,14 +11564,16 @@ fn op_response_stream_create(
 ) {
     let (writer, receiver) = tokio::sync::mpsc::channel(1);
     let (finished, _) = tokio::sync::watch::channel(false);
-    let Some(stream_id) = http_stream_service()
-        .register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
+    let service = http_stream_service();
+    let Some(stream_id) =
+        service.register_response_pair(receiver, ResponseStreamWriter::new(writer, finished))
     else {
         let message = v8::String::new(scope, HTTP_STREAM_REGISTRATION_CLOSED).unwrap();
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
         return;
     };
+    service.bind_owner(stream_id, isolate_owner(scope));
     rv.set(v8::Number::new(scope, stream_id as f64).into());
 }
 
@@ -10476,6 +11606,13 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
+    // A stream this isolate does not own answers as one that is gone, which a
+    // write has always answered with its consumer's cancellation.
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
@@ -10494,6 +11631,7 @@ fn op_response_stream_closed(
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let (writer, mut finished) = http_stream_service()
         .writer_close_watch(stream_id)
+        .filter(|_| owns_stream(scope, stream_id))
         .map(|(writer, finished)| (Some(writer), Some(finished)))
         .unwrap_or((None, None));
     let id = asyncrt::enqueue(async move {
@@ -10521,6 +11659,13 @@ fn op_response_stream_close(
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let error = args.get(1).to_rust_string_lossy(scope);
+    // As a write: a stream this isolate does not own is one that is gone, and
+    // closing one that is gone succeeds.
+    let stream_id = if owns_stream(scope, stream_id) {
+        stream_id
+    } else {
+        0
+    };
     let close = response_stream_close(http_stream_service(), stream_id, error);
     let id = asyncrt::enqueue(async move {
         close.await?;
@@ -10535,22 +11680,321 @@ fn op_timer(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    // A continuation of an event that has ended arms a timer nothing will
+    // drive. The timer of a pending wait fires early when its event ends, so
+    // the promises built on it settle; one armed afterwards must not fire too,
+    // or a loop that sleeps on a timer would wake once per turn of the
+    // isolate for as long as it lives. It stays pending, as it always did.
+    // Only a tracked continuation says so: untracked code runs under whichever
+    // entry's turn it is, which may be an ended one, and a live request
+    // resumed there must still get its timer.
+    if running_event_ended(scope) {
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            rv.set(resolver.get_promise(scope).into());
+        }
+        return;
+    }
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let ms = timer_delay_ms(args.get(1).number_value(scope).unwrap_or(0.0));
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     if !arm_timer(scope, timer_id, cancel_tx) {
         return loader_throw(scope, "timer id is in use");
     }
-    let id = asyncrt::enqueue(async move {
+    // A timer of a Durable Object (`origin` names the object) does not die with
+    // its event. However the event ends, the guard says so if the op is
+    // dropped before its deadline, and the object runs the timer at its
+    // deadline, from a live event if one takes it sooner. A stateless Worker's
+    // timer ends with its request.
+    //
+    // An unreferenced timer (the third argument) cannot keep its event alive,
+    // and is dropped with it: an `AbortSignal.timeout`, and a timer armed again
+    // for a live event.
+    let unrefed = args.get(2).boolean_value(scope);
+    // A caller that passes none (the timeout of a critical section) has no cell
+    // to keep the timer for.
+    let origin = if args.get(3).is_string() {
+        args.get(3).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    let rearmed = args.get(4).boolean_value(scope);
+    let tracked = !origin.is_empty();
+    let state = actor_runtime_state(scope);
+    if tracked {
+        state.note_slot();
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let facet = tracked && is_facet_scope(&origin);
+    let guard = TimerGuard {
+        timer_id,
+        deadline: Instant::now() + std::time::Duration::from_millis(ms),
+        rehomed: tracked.then(|| (origin.clone(), state.clone())),
+        facet,
+        done: done.clone(),
+    };
+    let wait = async move {
+        let guard = guard;
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
+        guard.done.store(true, Ordering::Release);
         Ok(String::new())
-    });
+    };
+    let id = if unrefed {
+        let id = if rearmed {
+            asyncrt::enqueue_rehomed_timer(wait)
+        } else {
+            asyncrt::enqueue_unrefed_timer(wait)
+        };
+        if tracked {
+            // An event that ends hands back what it dropped undelivered, even
+            // a timer whose sleep had finished.
+            let op = RehomedTimerOp {
+                origin,
+                facet,
+                timer_id,
+                done,
+            };
+            if state
+                .rehomed_timer_ops
+                .lock()
+                .unwrap()
+                .insert(id, op)
+                .is_none()
+            {
+                state.rehomed_timer_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        id
+    } else {
+        asyncrt::enqueue(wait)
+    };
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// The milliseconds a timer sleeps for the time it has left. The time left is
+/// fractional, and a timer must never fire before its deadline, so it rounds up.
+fn timer_delay_ms(left: f64) -> u64 {
+    left.max(0.0).ceil() as u64
+}
+
+/// What the end of a timer op leaves to do. Its cancel entry is not removed
+/// here, which would take the process-wide table once per timer when an event
+/// ends: the table sweeps closed entries as it grows. A timer an object keeps
+/// also reports, if its op is dropped before it fired, that the op was lost,
+/// and sets the wake that runs it at its deadline.
+struct TimerGuard {
+    timer_id: u64,
+    deadline: Instant,
+    rehomed: Option<(String, Arc<ActorRuntimeState>)>,
+    /// Whether the cell is a facet, which only a turn can tell.
+    facet: bool,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        if let (Some((origin, state)), false) =
+            (self.rehomed.take(), self.done.load(Ordering::Acquire))
+        {
+            state
+                .orphaned_timers
+                .lock()
+                .unwrap()
+                .entry(origin.clone())
+                .or_default()
+                .lost
+                .push(self.timer_id);
+            state.schedule_timer_wake(&origin, self.deadline, self.facet);
+        }
+    }
+}
+
+/// `__timer_now()`: milliseconds on the host's monotonic clock. A timer's
+/// time left is measured on it, since `Date.now` follows the system clock and
+/// a Worker can replace it.
+fn op_timer_now(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    rv.set(v8::Number::new(scope, elapsed.as_secs_f64() * 1000.0).into());
+}
+
+/// Whether `scope` names a facet that is open in this process.
+pub(crate) fn is_facet_scope(scope: &str) -> bool {
+    storage::facet_opening(scope).is_some()
+}
+
+/// The cell an event belongs to, or the empty string for stateless code. A
+/// timer of a cell is kept by it when its event ends first; a stateless
+/// Worker's is not.
+fn timer_origin(context: &IoContext) -> String {
+    #[cfg(test)]
+    if let Some(origin) = TEST_TIMER_ORIGIN.with_borrow(Clone::clone) {
+        return origin;
+    }
+    current_cell_event(context)
+        .map(|frame| frame.storage)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the events of this thread belong to a cell for the timers' sake,
+    /// where a test drives a stateless entry without one.
+    pub(crate) static TEST_TIMER_ORIGIN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `__timer_origin()` names where a timer must be kept if its event ends
+/// first.
+fn op_timer_origin(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = current_reaction_or_untracked_io_context(scope)
+        .map(|context| timer_origin(&context))
+        .unwrap_or_default();
+    let origin = v8::String::new(scope, &origin).unwrap();
+    rv.set(origin.into());
+}
+
+/// `__timers_forget(origin, released)`: a cell's timers are gone, because its
+/// residency ended (`released`) or because its object was reset.
+fn op_timers_forget(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = args.get(0).to_rust_string_lossy(scope);
+    let released = args.get(1).boolean_value(scope);
+    actor_runtime_state(scope).forget_cell_timers(&origin, released);
+}
+
+/// `__timers_lost(origin)`: the timer ops of the cell that were lost with their
+/// events since the harness last asked, for it to count and cap.
+fn op_timers_lost(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = args.get(0).to_rust_string_lossy(scope);
+    let lost: Vec<v8::Local<v8::Value>> = actor_runtime_state(scope)
+        .take_lost_timers(&origin)
+        .into_iter()
+        .map(|op| v8::Number::new(scope, op as f64).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &lost).into());
+}
+
+/// `__timers_orphaned(origin, dropped, waiting, left)`: timers lost their event
+/// before their deadline, `waiting` of the cell's are left, and the earliest of
+/// them is due in `left` milliseconds. A live event of the cell arms them again,
+/// and if none has by then the cell runs them at that time.
+fn op_timers_orphaned(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let origin = args.get(0).to_rust_string_lossy(scope);
+    let dropped = args.get(1).integer_value(scope).unwrap_or(0);
+    if dropped > 0 {
+        tracing::warn!(
+            event = "orphaned_timers_dropped",
+            dropped,
+            "a cell kept more timers from ended events than it may; the oldest were dropped"
+        );
+    }
+    let state = actor_runtime_state(scope);
+    let left = args.get(3).number_value(scope).unwrap_or(-1.0);
+    let waiting = args.get(2).integer_value(scope).unwrap_or(0) > 0 && left >= 0.0;
+    let soonest = Instant::now() + std::time::Duration::from_millis(timer_delay_ms(left));
+    {
+        let mut orphans = state.orphaned_timers.lock().unwrap();
+        // Nothing waits in a cell whose timers were all dropped, so it has no
+        // entry, unless ops are still to be taken back.
+        if waiting {
+            orphans.entry(origin.clone()).or_default().soonest = Some(soonest);
+        } else if let Some(entry) = orphans.get_mut(&origin) {
+            entry.soonest = None;
+            if entry.lost.is_empty() {
+                orphans.remove(&origin);
+            }
+        }
+    }
+    if waiting {
+        state.note_slot();
+        let facet = is_facet_scope(&origin);
+        state.schedule_timer_wake(&origin, soonest, facet);
+    }
+}
+
+/// Arm the timers an ended event left behind, from the first turn of a live
+/// event of the same cell. The callback then runs at its real deadline, and
+/// at once only if that has passed, never early.
+fn rehome_orphaned_timers(tc: &mut v8::PinScope, entry: &InFlight) {
+    if entry.context.ended().is_some() {
+        return;
+    }
+    // An event that has done its work (answered, nothing left to wait for)
+    // would arm the timers only to drop them, up to a cell's whole cap in one
+    // short request. They wait for one that is still running.
+    if entry.retired()
+        && !entry.has_refed_ops()
+        && !asyncrt::spawns_keep_alive(entry.context.continuation_id())
+    {
+        return;
+    }
+    // An event that holds the cell's input gate, or is queued for it, runs
+    // alone: a callback armed for it would join its transaction, and be
+    // rolled back with it. The timers wait for the cell's own wake, which
+    // takes the gate in its turn.
+    if entry.engages_gate() {
+        return;
+    }
+    let origin = timer_origin(&entry.context);
+    let lost = {
+        let mut orphans = entry.runtime_state.orphaned_timers.lock().unwrap();
+        let Some(orphaned) = orphans.get_mut(&origin) else {
+            return;
+        };
+        let soon = Instant::now() + REARM_WINDOW;
+        if orphaned.lost.is_empty() && orphaned.soonest.is_none_or(|due| due > soon) {
+            return;
+        }
+        std::mem::take(&mut orphaned.lost)
+    };
+    let Ok(function) = internal_function(tc, "__rehomeTimers") else {
+        return;
+    };
+    let origin_name = origin;
+    let origin = v8::String::new(tc, &origin_name).unwrap();
+    let lost: Vec<v8::Local<v8::Value>> = lost
+        .into_iter()
+        .map(|op| v8::Number::new(tc, op as f64).into())
+        .collect();
+    let lost = v8::Array::new_with_elements(tc, &lost);
+    let recv = v8::undefined(tc).into();
+    let armed = function
+        .call(tc, recv, &[origin.into(), lost.into()])
+        .is_some_and(|armed| armed.boolean_value(tc));
+    // What this event took runs for it now, and a wake of the cell's own is not
+    // needed for it unless this event ends first, which sets it again. The
+    // timers left are reported, and set the wake anew.
+    if armed {
+        entry
+            .runtime_state
+            .timer_wakes
+            .lock()
+            .unwrap()
+            .remove(&origin_name);
+    }
 }
 
 /// One call waiting for its place, counted on the event whose code made it.
@@ -10645,7 +12089,7 @@ fn op_io_context_id(
         current_reaction_io_context(scope).and_then(|context| context.continuation_id())
     };
     let id = id.map(|id| id.to_string()).unwrap_or_default();
-    rv.set(v8::String::new(scope, &id).unwrap().into());
+    return_string(scope, &mut rv, &id);
 }
 
 fn return_gate_acquisition(
@@ -10912,7 +12356,7 @@ fn op_timer_cancel(
 }
 
 fn throw_durable_object_id_error(scope: &mut v8::PinScope, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
+    let message = v8_strings::message_string(scope, message);
     let exception = v8::Exception::type_error(scope, message);
     scope.throw_exception(exception);
 }
@@ -11091,7 +12535,7 @@ fn release_websocket(response: &mut HttpResponse) {
 fn encode_granted_response(
     owner: u64,
     mut response: HttpResponse,
-    stream_service: &Arc<crate::http_streams::HttpStreamService>,
+    stream_service: &crate::http_streams::IsolateStreams,
 ) -> Result<String, String> {
     // A stateless Worker's socket is parked for the request it is handed to,
     // which names it by a target of its own kind.
@@ -11172,6 +12616,7 @@ fn op_actor_abort(
         error: format!("__CELLD_ACTOR_ABORT__:{reason}"),
         actor_scope: Some(cell),
         context_id: context.continuation_id(),
+        limit: None,
     });
     scope.terminate_execution();
 }
@@ -11210,6 +12655,7 @@ fn op_process_exit(
         error: format!("__CELLD_PROCESS_EXIT__:The Node.js process.exit({code}) API was called."),
         actor_scope,
         context_id: context.continuation_id(),
+        limit: None,
     });
     scope.terminate_execution();
 }
@@ -11347,6 +12793,8 @@ fn op_heap_over_admission_share(
 // of the object record.
 mod ai_ops;
 mod array_buffer_budget;
+#[cfg(test)]
+mod event_settlement_tests;
 pub(crate) mod r2_ops;
 mod storage_ops;
 mod vfs;
@@ -11375,12 +12823,7 @@ fn op_url_parse(
     };
     let u = match parsed {
         Ok(u) => u,
-        Err(e) => {
-            let msg = v8::String::new(scope, &format!("Invalid URL: {e}")).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &format!("Invalid URL: {e}")),
     };
     let o = v8::Object::new(scope);
     // The nine keys are fixed, so they come from the constant table rather
@@ -11403,7 +12846,9 @@ fn op_url_parse(
     ];
     for (k, v) in fields {
         let key = static_key(scope, k);
-        let val = v8::String::new(scope, v).unwrap();
+        let Some(val) = string_or_throw(scope, v) else {
+            return;
+        };
         match o.set(scope, key.into(), val.into()) {
             Some(true) => {}
             // The setter threw. Its exception is already pending, and it names
@@ -11434,9 +12879,46 @@ fn op_url_parse(
 // execution stays in JS `RegExp` (src/js/url_pattern.js). JSON is the
 // boundary — both ops run at construct/match-canonicalize time only.
 
-/// `$$urlPatternParse(inputJson, baseURL?, ignoreCase)` -> json. Input is a
-/// pattern string or an init object of string components. Returns
-/// per-component `{ patternString, regexpString, groupNameList }` plus
+/// The pattern or match input a script gave a URLPattern op: a string, or an
+/// array of the nine init members (`protocol` .. `hash`, `baseURL`), a member
+/// that is not a string counting as absent. Anything else is `None`.
+fn url_pattern_input(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<urlpattern::quirks::StringOrInit> {
+    use urlpattern::quirks;
+    if value.is_string() {
+        return Some(quirks::StringOrInit::String(
+            value.to_rust_string_lossy(scope),
+        ));
+    }
+    let members: v8::Local<v8::Array> = value.try_into().ok()?;
+    let member = |scope: &mut v8::PinScope, index: u32| {
+        let value = members.get_index(scope, index)?;
+        value.is_string().then(|| value.to_rust_string_lossy(scope))
+    };
+    Some(quirks::StringOrInit::Init(quirks::UrlPatternInit {
+        protocol: member(scope, 0),
+        username: member(scope, 1),
+        password: member(scope, 2),
+        hostname: member(scope, 3),
+        port: member(scope, 4),
+        pathname: member(scope, 5),
+        search: member(scope, 6),
+        hash: member(scope, 7),
+        base_url: member(scope, 8),
+    }))
+}
+
+fn throw_type_error(scope: &mut v8::PinScope, text: &str) {
+    let message = v8::String::new(scope, text).unwrap_or_else(|| v8::String::empty(scope));
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// `$$urlPatternParse(input, baseURL?, ignoreCase)` -> json. Input is a
+/// pattern string or the nine init members (see [`url_pattern_input`]).
+/// Returns per-component `{ patternString, regexpString, groupNameList }` plus
 /// `hasRegexpGroups`. Throws TypeError on an invalid pattern.
 fn op_urlpattern_parse(
     scope: &mut v8::PinScope,
@@ -11444,8 +12926,12 @@ fn op_urlpattern_parse(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
-    let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = url_pattern_input(scope, args.get(0)) else {
+        return throw_type_error(
+            scope,
+            "URLPattern: the input is neither a string nor a dictionary",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let options = urlpattern::UrlPatternOptions {
@@ -11455,12 +12941,7 @@ fn op_urlpattern_parse(
         .and_then(|init| quirks::parse_pattern(init, options));
     let p = match pattern {
         Ok(p) => p,
-        Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &e.to_string()),
     };
     let component = |c: &quirks::UrlPatternComponent| {
         serde_json::json!({
@@ -11480,7 +12961,7 @@ fn op_urlpattern_parse(
         "hash": component(&p.hash),
         "hasRegexpGroups": p.has_regexp_groups,
     });
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 
 /// `$$urlPatternMatchInput(inputJson, baseURL?)` -> json `[8 strings]` in
@@ -11492,8 +12973,12 @@ fn op_urlpattern_match_input(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     use urlpattern::quirks;
-    let input = args.get(0).to_rust_string_lossy(scope);
-    let input: quirks::StringOrInit = serde_json::from_str(&input).unwrap();
+    let Some(input) = url_pattern_input(scope, args.get(0)) else {
+        return throw_type_error(
+            scope,
+            "URLPattern: the input is neither a string nor a dictionary",
+        );
+    };
     let base = args.get(1);
     let base = (!base.is_undefined()).then(|| base.to_rust_string_lossy(scope));
     let null = v8::null(scope).into();
@@ -11503,17 +12988,12 @@ fn op_urlpattern_match_input(
             None => return rv.set(null),
         },
         Ok(None) => return rv.set(null),
-        Err(e) => {
-            let msg = v8::String::new(scope, &e.to_string()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-            return;
-        }
+        Err(e) => return throw_type_error(scope, &e.to_string()),
     };
     let out = serde_json::json!([
         m.protocol, m.username, m.password, m.hostname, m.port, m.pathname, m.search, m.hash,
     ]);
-    rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
+    return_string(scope, &mut rv, &out.to_string());
 }
 
 fn op_atob(
@@ -11567,7 +13047,7 @@ fn op_atob(
             }
             // atob returns a binary string (latin1)
             let s: String = bytes.iter().map(|&b| b as char).collect();
-            rv.set(v8::String::new(scope, &s).unwrap().into());
+            return_string(scope, &mut rv, &s);
         }
         Err(_) => {
             let msg = v8::String::new(scope, "Invalid base64").unwrap();
@@ -11957,6 +13437,16 @@ pub struct IoContext {
 type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
 
 impl IoContext {
+    /// The cell this event runs in, or the facet it runs in: the scope its first
+    /// frame stores under. `None` for an event of no cell.
+    fn event_cell(&self) -> Option<String> {
+        self.egress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map(|frame| frame.storage.clone())
+    }
+
     fn record_tail_log(&self, level: &str, body: &str) {
         if !self.tail_reporting {
             return;
@@ -13215,7 +14705,7 @@ fn op_btoa(
             .collect()
     });
     let s = base64::engine::general_purpose::STANDARD.encode(bytes);
-    rv.set(v8::String::new(scope, &s).unwrap().into());
+    return_string(scope, &mut rv, &s);
 }
 
 // ---- WHATWG text decoders (encoding_rs) ----
@@ -13283,7 +14773,7 @@ fn op_text_decoder_label(
     let label = args.get(0).to_rust_string_lossy(scope);
     if let Some(enc) = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()) {
         let name = enc.name().to_ascii_lowercase();
-        rv.set(v8::String::new(scope, &name).unwrap().into());
+        return_string(scope, &mut rv, &name);
     }
 }
 
@@ -13295,7 +14785,10 @@ fn op_text_decoder_new(
 ) {
     let name = args.get(0).to_rust_string_lossy(scope);
     let ignore_bom = args.get(1).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else {
+        throw_invalid_encoding_label(scope, &name);
+        return;
+    };
     let dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
@@ -13326,17 +14819,27 @@ fn op_text_decoder_decode(
         rv.set(v8::String::empty(scope).into());
         return;
     }
-    let mut dec = text_decoders(scope)
-        .remove(&id)
-        .expect("JS holds the only live id");
-    let Ok(out) = run_decoder(&mut dec, &bytes, fatal, last) else {
-        throw_invalid_encoded_data(scope);
+    let Some(mut dec) = text_decoders(scope).remove(&id) else {
+        let message = v8::String::new(scope, "The decoder is no longer open.").unwrap();
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
         return;
+    };
+    let out = match run_decoder(&mut dec, &bytes, fatal, last) {
+        Ok(out) => out,
+        Err(DecodeFailure::Malformed) => {
+            throw_invalid_encoded_data(scope);
+            return;
+        }
+        Err(DecodeFailure::TooLarge) => {
+            throw_range_error(scope, "Invalid string length");
+            return;
+        }
     };
     if !last {
         text_decoders(scope).insert(id, dec);
     }
-    rv.set(v8::String::new(scope, &out).unwrap().into());
+    return_string(scope, &mut rv, &out);
 }
 
 /// `$$textDecoderDecodeOnce(name, view, fatal, ignoreBOM)` -> string, for
@@ -13359,41 +14862,61 @@ fn op_text_decoder_decode_once(
     let bytes = view_bytes(args.get(1)).unwrap_or_default();
     let fatal = args.get(2).boolean_value(scope);
     let ignore_bom = args.get(3).boolean_value(scope);
-    let enc = encoding_rs::Encoding::for_label(name.as_bytes()).expect("JS resolved the label");
+    let Some(enc) = encoding_rs::Encoding::for_label(name.as_bytes()) else {
+        throw_invalid_encoding_label(scope, &name);
+        return;
+    };
     let mut dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
         enc.new_decoder_with_bom_removal()
     };
     match run_decoder(&mut dec, &bytes, fatal, true) {
-        Ok(out) => rv.set(v8::String::new(scope, &out).unwrap().into()),
-        Err(()) => throw_invalid_encoded_data(scope),
+        Ok(out) => return_string(scope, &mut rv, &out),
+        Err(DecodeFailure::Malformed) => throw_invalid_encoded_data(scope),
+        Err(DecodeFailure::TooLarge) => throw_range_error(scope, "Invalid string length"),
     }
 }
 
-/// Feeds `bytes` to `dec` and answers the text. `Err` means `fatal` was
-/// set and the input was malformed.
+/// Why [`run_decoder`] gave no text.
+enum DecodeFailure {
+    /// `fatal` was set and the input was malformed.
+    Malformed,
+    /// The output would not fit in memory.
+    TooLarge,
+}
+
+/// A label the script gave that names no encoding, as `new TextDecoder` throws
+/// it for an unknown one.
+fn throw_invalid_encoding_label(scope: &mut v8::PinScope, label: &str) {
+    let label: String = label.chars().take(64).collect();
+    throw_range_error(scope, &format!("The encoding label '{label}' is invalid."));
+}
+
+/// Feeds `bytes` to `dec` and answers the text.
 fn run_decoder(
     dec: &mut encoding_rs::Decoder,
     bytes: &[u8],
     fatal: bool,
     last: bool,
-) -> Result<String, ()> {
+) -> Result<String, DecodeFailure> {
     let mut out = String::new();
     if fatal {
         let cap = dec
             .max_utf8_buffer_length_without_replacement(bytes.len())
-            .unwrap();
-        out.reserve(cap);
+            .ok_or(DecodeFailure::TooLarge)?;
+        out.try_reserve(cap).map_err(|_| DecodeFailure::TooLarge)?;
         if !matches!(
             dec.decode_to_string_without_replacement(bytes, &mut out, last),
             (encoding_rs::DecoderResult::InputEmpty, _),
         ) {
-            return Err(());
+            return Err(DecodeFailure::Malformed);
         }
     } else {
-        let cap = dec.max_utf8_buffer_length(bytes.len()).unwrap();
-        out.reserve(cap);
+        let cap = dec
+            .max_utf8_buffer_length(bytes.len())
+            .ok_or(DecodeFailure::TooLarge)?;
+        out.try_reserve(cap).map_err(|_| DecodeFailure::TooLarge)?;
         let _ = dec.decode_to_string(bytes, &mut out, last);
     }
     Ok(out)
@@ -13425,6 +14948,8 @@ pub mod modules;
 mod ratelimit_tests;
 #[cfg(test)]
 mod rewriter_thread_tests;
+#[cfg(test)]
+mod stream_ownership_tests;
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
@@ -13440,6 +14965,7 @@ use modules::{
     ModuleRegistry,
 };
 use v8_strings::key as static_key;
+use v8_strings::{return_string, string_length_error, string_or_err, string_or_throw};
 /// Like `make_request`, but marks the request as incoming. Its signal is
 /// registered only if the handler actually suspends, preserving the
 /// synchronous request path.
@@ -13451,13 +14977,12 @@ fn make_incoming_request<'s>(
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeIncomingRequest")?;
-    let url = v8::String::new(tc, url).unwrap();
-    let method = v8::String::new(tc, method).unwrap();
-    let headers = v8::String::new(
+    let url = string_or_err(tc, url)?;
+    let method = string_or_err(tc, method)?;
+    let headers = string_or_err(
         tc,
         &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into()),
-    )
-    .unwrap();
+    )?;
     // A streamed body passes its id, and the harness builds the body
     // stream around that id. A held body passes the bytes.
     let stream_id = body.stream_id();
@@ -13511,11 +15036,11 @@ fn make_request<'s>(
     headers: &[(String, String)],
 ) -> Result<v8::Local<'s, v8::Value>> {
     let f = internal_function(tc, "__makeRequest")?;
-    let u = v8::String::new(tc, url).unwrap();
-    let m = v8::String::new(tc, method).unwrap();
+    let u = string_or_err(tc, url)?;
+    let m = string_or_err(tc, method)?;
     let bytes = body.into_held_bytes().unwrap_or_default();
     let b = bytes_value(tc, bytes)?;
-    let h = v8::String::new(tc, &serde_json::to_string(headers)?).unwrap();
+    let h = string_or_err(tc, &serde_json::to_string(headers)?)?;
     let recv = v8::undefined(tc).into();
     f.call(tc, recv, &[u.into(), m.into(), b, h.into()])
         .ok_or_else(|| anyhow!("makeRequest threw"))
@@ -13565,7 +15090,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .and_then(|value| value.integer_value(scope))
         .unwrap_or(0)
         .max(0) as u64;
-    let stream = if stream_id == 0 {
+    let stream = if stream_id == 0 || !owns_stream(scope, stream_id) {
         None
     } else {
         http_stream_service()
