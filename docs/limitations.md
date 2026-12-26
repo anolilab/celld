@@ -133,6 +133,23 @@ APIs, and Wrangler configuration.
   hold isolates, and the age in milliseconds of the oldest. A cell that has not
   yet moved to the new deployment keeps its isolate until it does.
 
+## Durable Object events
+
+- While an event holds the input gate by a `blockConcurrencyWhile()` block with
+  no transaction open, an event that is already inside the object still resumes
+  from a timer, a call, or a fetch. In workerd it waits for the end of the block.
+- While an event has a transaction open, a write of another event that a shared
+  JavaScript promise resumed is refused with an error, and a read is not. In
+  workerd that write is part of the transaction.
+  So a loop that one event started cannot write for the transaction of another.
+- Other work of the event that opened the transaction is part of it, even when it
+  started outside the callback, and ends with its rollback. In workerd that work
+  waits for the end of the transaction. Await the transaction before you start
+  other writes in the same event.
+- A transaction that awaits a call of a stub which was already running when it
+  began cannot end, since that call waits for it. It fails at the 30-second
+  limit, as in workerd.
+
 ## Storage limits
 
 Each cell and each D1 database has its own SQLite file. Two limits bound it,

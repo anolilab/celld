@@ -24,6 +24,7 @@ mod lazy;
 mod prune_epochs;
 mod restore;
 mod retained;
+mod spilled_rollback;
 mod trim;
 
 const CELL: &str = "cell";

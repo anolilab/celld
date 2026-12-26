@@ -3030,6 +3030,11 @@ class DurableObjectStorage {
           const savepoint = this._transactionStart();
           root._transactionOwner = owner;
           ownsTransaction = true;
+          // No other event of the object resumes until it ends.
+          const block = __mapGet(__cellBlocks, this._scope);
+          const holder = __holderRecord(block);
+          if (holder !== undefined)
+            __transaction_hold(this._scope, block.holder, holder.reaction);
           control = this._newTransactionControl(savepoint);
           return { value: await this._runTransactionWith(f, savepoint, control) };
         } catch (error) {
@@ -4319,9 +4324,14 @@ class DurableObjectState {
       30_000,
     ).then(() => {
       if (!settled) {
+        const held = __transaction_limit(this._scope) ?? 0;
         throw new Error(
           "A call to blockConcurrencyWhile() in a Durable Object waited for " +
-          "too long. The call was canceled and the Durable Object was reset.",
+          "too long. The call was canceled and the Durable Object was reset." +
+          (held === 0 ? "" :
+            " Its transaction held back " + held + " finished operation(s) of " +
+            "other events of the object; a transaction that waits for one of " +
+            "those events cannot end."),
         );
       }
     });
@@ -4400,6 +4410,10 @@ class DurableObjectState {
     // callback a step below lets in. A call that is still running keeps its own.
     __primReflectApply(__primDropTimers, this, []);
     __storage_cancel_pending_puts(cell);
+    __transaction_reset(cell,
+      "the Durable Object was reset while this event waited for the " +
+      "transaction of another event to end" +
+      (cause === undefined ? "" : ": " + __describeFailure(cause)));
     try {
       const root = storage._transactionRoot;
       let control = (root._activeTransaction ?? root._activeSyncTransaction)
@@ -5539,35 +5553,14 @@ const __ctxNow = () => {
 // fn started inside keeps the frame across its awaits. The prior
 // frame is cloned so user AsyncLocalStorage stores still flow into
 // same-isolate callees, as they did before contexts existed.
-const __ctxRun = (id, fn) => {
-  const prior = __als_get();
+const __ctxFrame = (id, prior = __als_get()) => {
   const frame = new Map(prior);
   frame.set(__ctxKey, id ?? __nextCtxId++);
-  __als_set(frame);
-  try {
-    return fn();
-  } finally {
-    __als_set(prior);
-  }
+  return frame;
 };
-// The critical section whose stub is running. A call of the stub carries the
-// token of the section that minted it, as workerd's makeReentryCallback does,
-// and what it starts nests under that section, whichever event runs it. The
-// frame keeps the token across the awaits of the call.
-const __sectionKey = Symbol("celld.section");
-const __sectionNow = () => {
-  const frame = __als_get();
-  return frame == null ? undefined : __mapGet(frame, __sectionKey);
-};
-const __withSection = (section, fn) => {
+const __ctxRun = (id, fn) => {
   const prior = __als_get();
-  const frame = new Map();
-  if (prior != null) {
-    const held = __mapEntries(prior);
-    for (let i = 0; i < held.length; i++) __mapSet(frame, held[i][0], held[i][1]);
-  }
-  __mapSet(frame, __sectionKey, section);
-  __als_set(frame);
+  __als_set(__ctxFrame(id, prior));
   try {
     return fn();
   } finally {
@@ -5580,7 +5573,7 @@ const __withSection = (section, fn) => {
 const __carriesSection = (scope) => {
   const block = __mapGet(__cellBlocks, scope);
   return block !== undefined && block.holder !== null &&
-    __sectionNow() === block.holder;
+    __stub_block() === block.holder;
 };
 const __belongsToBlock = (scope) => {
   const block = __mapGet(__cellBlocks, scope);
@@ -6513,26 +6506,42 @@ const __stubOp = (meta, path, args) => {
     // The target runs inside the caller's event, and its code acts on the
     // cell that minted it. The host is told so for the length of the call:
     // `entry.scope` is the harness's own record, which no script can write.
-    const delegated = entry.scope;
-    if (delegated !== undefined) __cell_delegate(delegated, true);
+    let delegated = false;
     let reply;
     try {
-      const run = () => __ctxRun(entry.ctx,
-        () => __rpcRun(async () => {
-          const decoded =
-            argsSc === null ? null : __rpcDesArgs(argsSc);
-          try {
-            return await __rpcWalk(entry.target, path,
-              decoded === null ? null : decoded.args, false);
-          } finally {
-            if (decoded !== null)
-              for (const handle of decoded.received)
-                __disposeStub(handle);
-          }
-        }, true));
-      reply = await (section === null ? run() : __withSection(section, run));
+      const run = () => __rpcRun(async () => {
+        const decoded =
+          argsSc === null ? null : __rpcDesArgs(argsSc);
+        try {
+          return await __rpcWalk(entry.target, path,
+            decoded === null ? null : decoded.args, false);
+        } finally {
+          if (decoded !== null)
+            for (const handle of decoded.received)
+              __disposeStub(handle);
+        }
+      }, true);
+      if (cell === undefined) reply = await __ctxRun(entry.ctx, run);
+      else {
+        const outside =
+          __stub_call_enter(cell, section, __ctxFrame(entry.ctx));
+        delegated = true;
+        let running;
+        try {
+          running = run();
+        } finally {
+          __stub_call_leave(outside);
+        }
+        reply = await running;
+      }
     } finally {
-      if (delegated !== undefined) __cell_delegate(delegated, false);
+      if (delegated) __cell_delegate(cell, false);
+    }
+    // The call ended in a turn of the stub's cell. The caller goes on in a turn
+    // of its own cell, which waits for a transaction another event has open.
+    if (__mapSize(__cellBlocks) !== 0) {
+      const turn = __transaction_turn();
+      if (turn !== undefined) await turn;
     }
     if (__mapSize(__abortedCtxs) !== 0) {
       const aborted = __mapGet(__abortedCtxs, entry.ctx);
@@ -8018,7 +8027,18 @@ class CelldCronSchedule {
   // cell has no client to wake it. Arming is idempotent -- the same schedule
   // and the same clock give the same answer -- so it does not matter which
   // node wins the cell.
-  async fetch() {
+  async fetch(request) {
+    // A deployment that removes `triggers.crons` removes this class, so the
+    // alarm it last armed has to go while the cell still runs the old script.
+    // The route drops the alarm and any owed retry whatever `__cell.crons`
+    // says: both belong to the schedule being removed.
+    if (request !== undefined &&
+        new URL(request.url).pathname === "/disarm") {
+      this._owed = null;
+      this._retry = 0;
+      await this._state.storage.deleteAlarm();
+      return new Response(null, { status: 204 });
+    }
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
@@ -8026,7 +8046,7 @@ class CelldCronSchedule {
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
     // occurrence once, instead of skipping it by re-arming into the future.
-    if (armed === null || armed > Date.now()) await this._arm(null, [], false);
+    if (armed === null || armed > Date.now()) await this._arm(null, [], false, armed);
     return new Response(null, { status: 204 });
   }
   async alarm(info) {
@@ -8082,7 +8102,7 @@ class CelldCronSchedule {
   // `occurrence` is the tick just handled, or null when the cell is only
   // arming, `failed` holds the expressions of it still owed, and `retried`
   // says the deadline just handled was a backoff rather than an occurrence.
-  async _arm(occurrence, failed, retried) {
+  async _arm(occurrence, failed, retried, armed = null) {
     const crons = __cell.crons || [];
     // The count is failures within one occurrence, so a fresh occurrence
     // starts at one however the last one ended. Carrying it across would
@@ -8101,6 +8121,8 @@ class CelldCronSchedule {
     // No expression matches again and nothing is owed: the deployment dropped
     // its crons, so the cell retires rather than waking forever.
     if (plan.armAt === null) await this._state.storage.deleteAlarm();
+    // Arming what is armed already would write and publish it again.
+    else if (plan.armAt === armed) return;
     else await this._state.storage.setAlarm(plan.armAt);
   }
 }
@@ -12446,7 +12468,7 @@ if (!globalThis.AbortSignal) {
       this.__celldHost = __rpcNoClone;
     }
     throwIfAborted() { if (this.aborted) throw this.reason; }
-    static abort(reason = new DOMException("This operation was aborted", "AbortError")) {
+    static abort(reason = new DOMException("The operation was aborted", "AbortError")) {
       const c = new AbortController(); c.abort(reason); return c.signal;
     }
     static timeout(ms) {
@@ -12480,7 +12502,7 @@ if (!globalThis.AbortSignal) {
   });
   globalThis.AbortController = class AbortController {
     constructor() { this.signal = new AbortSignal(__abortBrand); }
-    abort(reason = new DOMException("This operation was aborted", "AbortError")) {
+    abort(reason = new DOMException("The operation was aborted", "AbortError")) {
       __abortSignal(this.signal, reason);
     }
   };

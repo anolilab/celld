@@ -252,6 +252,7 @@ pub fn validate() -> anyhow::Result<()> {
         // fetch, entrypoint RPC); Durable Object, queue, email, tail,
         // WebSocket message and alarm events keep `CELLD_HANDLER_BUDGET_S`.
         "CELLD_BACKGROUND_BUDGET_S",
+        "CELLD_CRON_REFRESH_S",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_HANDLER_BUDGET_S",
         "CELLD_IDLE_EVICT_S",

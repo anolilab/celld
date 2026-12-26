@@ -1,0 +1,48 @@
+{
+  "closed": {
+    "second": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    },
+    "third": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    }
+  },
+  "closing": {
+    "first": "ok",
+    "second": {
+      "message": "Cannot close a writer that is already being closed",
+      "name": "TypeError"
+    },
+    "third": {
+      "message": "Cannot close a writer that is already being closed",
+      "name": "TypeError"
+    }
+  },
+  "errored": {
+    "close": {
+      "message": "sink",
+      "name": "Error"
+    },
+    "closeAgain": {
+      "message": "sink",
+      "name": "Error"
+    },
+    "write": {
+      "message": "sink",
+      "name": "Error"
+    }
+  },
+  "erroring": {
+    "close": {
+      "message": "boom",
+      "name": "Error"
+    },
+    "write": "ok"
+  },
+  "streamClose": {
+    "message": "This WritableStream has been closed.",
+    "name": "TypeError"
+  }
+}

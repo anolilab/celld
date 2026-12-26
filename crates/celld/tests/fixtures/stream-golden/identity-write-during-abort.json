@@ -1,0 +1,45 @@
+{
+  "idle": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "invalid": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    },
+    "order": [
+      "abort-ok",
+      "valid-rejected",
+      "invalid-rejected",
+      "closed-rejected"
+    ],
+    "ready": "ok",
+    "valid": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    }
+  },
+  "parked": {
+    "abort": "ok",
+    "closed": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "first": {
+      "message": "abort-boom",
+      "name": "Error"
+    },
+    "late": {
+      "message": "This WritableStream has been closed.",
+      "name": "TypeError"
+    },
+    "order": [
+      "first-rejected",
+      "abort-ok",
+      "late-rejected",
+      "closed-rejected"
+    ]
+  }
+}

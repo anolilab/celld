@@ -1,0 +1,68 @@
+{
+  "afterSettle": {
+    "outcome": "ok",
+    "same": false
+  },
+  "closed": {
+    "first": "ok",
+    "same": false,
+    "second": "ok"
+  },
+  "errored": {
+    "abort": "ok",
+    "again": "ok",
+    "closed": {
+      "message": "sink",
+      "name": "Error"
+    },
+    "same": false,
+    "write": {
+      "message": "sink",
+      "name": "Error"
+    }
+  },
+  "erroring": {
+    "abort": {
+      "message": "boom",
+      "name": "Error"
+    },
+    "again": {
+      "message": "boom",
+      "name": "Error"
+    },
+    "same": false,
+    "sinkAbort": "not-run",
+    "write": "ok"
+  },
+  "sinkAbortThrows": {
+    "abort": {
+      "message": "nope",
+      "name": "Error"
+    },
+    "again": {
+      "message": "nope",
+      "name": "Error"
+    },
+    "closed": {
+      "message": "why",
+      "name": "Error"
+    }
+  },
+  "transformCancel": {
+    "abort": "ok",
+    "closed": {
+      "message": "stop",
+      "name": "stop"
+    }
+  },
+  "writable": {
+    "closed": {
+      "message": "why",
+      "name": "Error"
+    },
+    "first": "ok",
+    "same": false,
+    "second": "ok",
+    "third": "ok"
+  }
+}
