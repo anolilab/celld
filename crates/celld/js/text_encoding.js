@@ -169,7 +169,10 @@
             // resolves through the host's encoding_rs label table
             // instead. Both answers are encoding_rs labels, so the
             // decode itself does not care which way the name arrived.
+            // No prototype: a label such as 'constructor' or '__proto__'
+            // must miss this table, not find an inherited member.
             const aliases = {
+                __proto__: null,
                 'utf-8': 'utf-8', 'utf8': 'utf-8',
                 'unicode-1-1-utf-8': 'utf-8',
                 'unicode11utf8': 'utf-8',

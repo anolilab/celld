@@ -905,15 +905,12 @@ pub(crate) async fn outbound_websocket_task(
     };
     let mut handshake = HeaderMap::new();
     for (name, value) in &headers {
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "upgrade"
-                | "connection"
-                | "sec-websocket-key"
-                | "sec-websocket-version"
-                | "sec-websocket-protocol"
-                | "host"
-        ) {
+        if celld::js::is_connection_header(name)
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-protocol" | "host"
+            )
+        {
             continue;
         }
         let (Ok(name), Ok(value)) = (
@@ -956,7 +953,7 @@ pub(crate) async fn outbound_websocket_task(
                     .map(|(name, value)| {
                         (
                             name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
+                            celld::header_bytes::header_value_to_js(value.as_bytes()),
                         )
                     })
                     .collect(),

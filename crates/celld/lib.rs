@@ -51,6 +51,7 @@ pub mod fleet;
 pub(crate) mod fresh_ids;
 pub mod generation;
 pub(crate) mod grant_wait_store;
+pub mod header_bytes;
 pub mod host_channels;
 pub mod host_services;
 pub mod http_streams;
@@ -221,6 +222,21 @@ pub enum WorkerJob {
         message: email::inbound::Inbound,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
+}
+
+impl WorkerJob {
+    /// Fail this job without running it.
+    pub(crate) fn fail(self, error: anyhow::Error) {
+        match self {
+            WorkerJob::Fetch { reply, .. } => drop(reply.send(Err(error))),
+            WorkerJob::Rpc { reply, .. }
+            | WorkerJob::Tail { reply, .. }
+            | WorkerJob::Email { reply, .. } => {
+                drop(reply.send(Err(error)));
+            }
+            WorkerJob::Queue { reply, .. } => drop(reply.send(Err(error))),
+        }
+    }
 }
 
 /// Temporary host seam required by the verbatim JS adapter. The runtime
