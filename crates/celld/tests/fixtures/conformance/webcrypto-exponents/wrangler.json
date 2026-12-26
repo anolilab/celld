@@ -1,0 +1,6 @@
+{
+  "name": "webcrypto-exponents",
+  "main": "worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2024-01-01"
+}
