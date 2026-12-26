@@ -78,6 +78,7 @@ pub use crate::engine_api::{
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
 pub use crate::host_channels::set_broken_tx;
+pub use crate::host_channels::set_capture_refused_tx;
 pub use crate::host_channels::set_facet_tx;
 pub use crate::host_channels::set_gate_tx;
 pub use crate::host_channels::set_kv_blob_store;
