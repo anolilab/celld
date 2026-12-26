@@ -200,7 +200,7 @@
         material,
       };
       _APPLY(_KEY_SLOTS_SET, _KEY_SLOTS, [this, slots]);
-      __host_type(this, _KEY_NOT_CLONED);
+      __host_type(this, _KEY_NOT_CLONED, true);
       __clone_host(this, _refuseKeyClone);
       Object.defineProperties(this, {
         type: { value: slots.type, enumerable: true },

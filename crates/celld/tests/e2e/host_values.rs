@@ -23,6 +23,9 @@ const HOSTS: [&str; 12] = [
     "signal",
 ];
 
+/// The hosts that storage keeps, as workerd does.
+const STORAGE_KEEPS: [&str; 3] = ["request", "headers", "blob"];
+
 fn assert_refused(what: &str, outcome: &Value) {
     assert_eq!(outcome["ok"], false, "{what} must be refused: {outcome}");
     assert_eq!(outcome["name"], "DataCloneError", "{what}: {outcome}");
@@ -38,7 +41,19 @@ fn assert_refused(what: &str, outcome: &Value) {
 async fn storage_refuses_an_object_the_runtime_owns_and_writes_nothing() {
     let server = Server::start("host-values", &[]).await;
     let out: Value = server.get_json("/storage").await;
-    for host in HOSTS {
+    // What workerd stores is stored: headers, a blob, a request with no body.
+    for host in STORAGE_KEEPS {
+        for place in ["single", "nested", "batch"] {
+            assert_eq!(
+                out[host][place]["ok"], true,
+                "storage {host} {place}: {out:#}"
+            );
+        }
+    }
+    for host in HOSTS
+        .into_iter()
+        .filter(|host| !STORAGE_KEEPS.contains(host))
+    {
         for place in ["single", "nested", "batch"] {
             assert_refused(&format!("storage {host} {place}"), &out[host][place]);
         }

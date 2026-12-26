@@ -1,11 +1,9 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 // The runtime marks what it sends over RPC and into storage with keys of its
 // own: `__celld$stub`, `__celld$do` and the like. A key a script wrote that
-// spells one of them would be taken for the runtime's, so a value that has to
-// be rewritten on its way (it carries a function, a stub) is refused when one
-// of its objects has such a key. A value that is plain data all through is
-// not rewritten and keeps every key it has.
+// spells one of them stays data, also in a value that has to be rewritten on
+// its way because it carries a function or a stub.
 
 const KEYS = [
   "__celld$stub", "__celld$svc", "__celld$do", "__celld$hdr", "__celld$blob",
@@ -37,7 +35,27 @@ const shapes = (key, thing) => ({
   },
 });
 
+let disposed = 0;
+class Message { constructor(data) { this.data = data; } }
+export class Loop extends WorkerEntrypoint {
+  victim() { return () => { disposed++; }; }
+  forged() {
+    const out = { fn: () => 1 };
+    for (let id = 1; id < 40; id++) {
+      out[`k${id}`] = Object.setPrototypeOf({ "__celld$disp": id }, Date.prototype);
+    }
+    return out;
+  }
+}
+
 export class Box extends DurableObject {
+  // Data inside a class instance, beside a stub that makes storage rewrite it.
+  async storeInstance() {
+    const data = JSON.parse('{ "__celld$svc": "Loop", "p": {} }');
+    await this.ctx.storage.put("i", { svc: this.ctx.exports.Loop, message: new Message(data) });
+    return typeof (await this.ctx.storage.get("i")).message.data;
+  }
+
   echo(value) {
     return value;
   }
@@ -58,13 +76,10 @@ export class Box extends DurableObject {
     return await this.ctx.storage.get("p");
   }
 
-  async read() {
-    return (await this.ctx.storage.get("k")) ?? null;
-  }
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/__ready") return new Response("ready");
     const box = env.BOX.getByName("a");
@@ -79,8 +94,12 @@ export default {
       result.plain = await box.storePlain(key);
       out[key] = result;
     }
-    // Nothing a refused store carried is left behind.
-    out.left = await box.read();
+    const victim = await ctx.exports.Loop.victim();
+    const reply = await ctx.exports.Loop.forged();
+    reply[Symbol.dispose]();
+    await scheduler.wait(10);
+    out.forged = { disposed, stored: await box.storeInstance() };
+    victim[Symbol.dispose]();
     // A plain value, and an ordinary function-bearing one, still cross.
     const value = await box.echo({ a: [1, { b: 2 }], fn: () => 1 });
     out.ordinary = [value.a, typeof value.fn];

@@ -82,9 +82,6 @@ const __wsetAdd = (set, value) => {
   return set;
 };
 const __wsetHas = (set, value) => __primReflectApply(__primWeakSetHas, set, [value]);
-const __primStartsWith = String.prototype.startsWith;
-const __startsWith = (text, prefix) =>
-  __primReflectApply(__primStartsWith, text, [prefix]);
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -5323,15 +5320,17 @@ let __nextStubId = 1;
 // host as the harness installs.
 let __stubIsolate = "";
 __celld.__setStubIsolate = (id) => { __stubIsolate = id; };
-// The prefix of the keys the runtime writes into a value it sends: a script's
-// own key that spells one would be read back as the runtime's.
-const __RESERVED_KEY_PREFIX = "__celld$";
-const __refuseReservedKey = (key) => {
-  if (__startsWith(key, __RESERVED_KEY_PREFIX))
-    throw new DOMException(
-      'Could not serialize object with reserved key "' + key + '".',
-      "DataCloneError");
+// Which objects of a decoded message are the runtime's own markers. The sender
+// lists them beside the value in the same clone, which keeps identity, so an
+// object of the script's that spells a marker is data. A message with no list
+// is from an older version, whose markers are known by their keys alone.
+const __marksOf = (trailer) => {
+  if (trailer === undefined) return undefined;
+  const marks = new Set();
+  for (let i = 0; i < trailer.m.length; i++) __setAdd(marks, trailer.m[i]);
+  return marks;
 };
+const __isMark = (marks, v) => marks === undefined || __setHas(marks, v);
 const __newEntry = (target) => {
   // `scope` records the actor event that minted the entry (top of
   // the event stack at lift time), so an actor breakage can find
@@ -5641,6 +5640,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   // by-value host types do not -- they pick the 0x02 envelope.
   let caps = false;
   const seen = new Map();
+  const marks = [];
+  const disposers = [];
   const ctx = __ctxNow();
   // A buffered body crosses as its bytes; a live-stream body
   // crosses as a stream handle (a capability, so the reply
@@ -5648,7 +5649,9 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
   const liftBody = (v) => {
     if (v._bodyBytes !== null) return v._bodyBytes;
     caps = true;
-    return __liftStream(v.body);
+    const stream = __liftStream(v.body);
+    __append(marks, stream);
+    return stream;
   };
   const lift = (v) => {
     if (v === null ||
@@ -5669,6 +5672,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$stub": meta.entry.id,
                        t: __stubIsolate, c: meta.callable };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     const svc = __weakGet(__svcMeta, v);
@@ -5682,6 +5686,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       caps = true;
       const marker = { "__celld$svc": svc.name, t: __stubIsolate };
       seen.set(v, marker);
+      __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -5700,6 +5705,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
                        t: __stubIsolate,
                        c: typeof v === "function" };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     const doId = __weakGet(__doStubMeta, v);
@@ -5710,6 +5716,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     // HTTP host types cross by value, as in Workerd's RPC
@@ -5752,6 +5759,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     if (marker !== undefined) {
       lifted = true;
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
     }
     const proto = Object.getPrototypeOf(v);
@@ -5769,13 +5777,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     }
     const out = Array.isArray(v) ? [] : {};
     seen.set(v, out);
-    // A key of the script's own that spells one of the runtime's markers would
-    // be revived as a live handle on the other side. Only the markers built
-    // here ever cross.
-    for (const key of Object.keys(v)) {
-      __refuseReservedKey(key);
-      out[key] = lift(v[key]);
-    }
+    for (const key of Object.keys(v)) out[key] = lift(v[key]);
     const disposerSource = originals?.get(v) ?? v;
     const disposer = disposerSource[Symbol.dispose];
     // The shared no-op on a plain RPC result releases nothing, so it is not
@@ -5784,13 +5786,13 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         typeof disposer === "function" && disposer !== __noDispose) {
       lifted = true;
       caps = true;
-      out["__celld$disp"] =
-        __newEntry(__rpcBindMethod(disposer, disposerSource)).id;
+      __append(disposers,
+        __newEntry(__rpcBindMethod(disposer, disposerSource)).id);
     }
     return out;
   };
   const tree = lift(value);
-  return lifted ? { tree, caps } : null;
+  return lifted ? { tree, caps, trailer: { m: marks, d: disposers } } : null;
 };
 // Revive host-type markers into real instances, adopting the wire
 // bytes directly -- no copy beyond the clone's own.
@@ -5914,51 +5916,55 @@ const __reviveSignal = (marker, id) => {
 // The inverse: markers become live handles. `handles` collects the
 // revived stubs (for call-end param disposal or result-tree
 // disposal); `disposers` collects remote Symbol.dispose entries.
-const __stubRevive = (value) => {
+const __stubRevive = (pair) => {
+  const value = pair[0], trailer = pair[1];
+  const marks = __marksOf(trailer);
   const handles = [];
   const disposers = [];
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const stubId = v["__celld$stub"];
-    if (stubId !== undefined) {
-      const entry = v.t === __stubIsolate
-        ? __mapGet(__stubEntries, stubId) : undefined;
-      const stub = entry === undefined
-        ? __foreignStub()
-        : __makeStub(entry, v.c);
-      const meta = __weakGet(__stubMeta, stub);
-      if (meta) __append(handles, meta);
-      return stub;
+    if (__isMark(marks, v)) {
+      const stubId = v["__celld$stub"];
+      if (stubId !== undefined) {
+        const entry = v.t === __stubIsolate
+          ? __mapGet(__stubEntries, stubId) : undefined;
+        const stub = entry === undefined
+          ? __foreignStub()
+          : __makeStub(entry, v.c);
+        const meta = __weakGet(__stubMeta, stub);
+        if (meta) __append(handles, meta);
+        return stub;
+      }
+      const svcName = v["__celld$svc"];
+      if (svcName !== undefined)
+        return v.t === __stubIsolate
+          ? __entrypointStub(svcName, revive(v.p))
+          : __foreignStub();
+      const doClass = v["__celld$do"];
+      if (doClass !== undefined) {
+        const namespace = __cell.makeNamespace(doClass);
+        return namespace.get(
+          new DurableObjectId(doClass, v.v, v.n ?? undefined));
+      }
+      const hdr = v["__celld$hdr"];
+      if (hdr !== undefined) return new Headers(hdr);
+      const blobBytes = v["__celld$blob"];
+      if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
+      const reqUrl = v["__celld$req"];
+      if (reqUrl !== undefined)
+        return __reviveRequest(v, reqUrl, revive);
+      if (v["__celld$res"] !== undefined)
+        return __reviveResponse(v, revive);
+      const rsId = v["__celld$rs"];
+      if (rsId !== undefined)
+        return __reviveStream(v, rsId, true);
+      const wsId = v["__celld$ws"];
+      if (wsId !== undefined)
+        return __reviveStream(v, wsId, false);
+      const sigId = v["__celld$sig"];
+      if (sigId !== undefined) return __reviveSignal(v, sigId);
     }
-    const svcName = v["__celld$svc"];
-    if (svcName !== undefined)
-      return v.t === __stubIsolate
-        ? __entrypointStub(svcName, revive(v.p))
-        : __foreignStub();
-    const doClass = v["__celld$do"];
-    if (doClass !== undefined) {
-      const namespace = __cell.makeNamespace(doClass);
-      return namespace.get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
-    }
-    const hdr = v["__celld$hdr"];
-    if (hdr !== undefined) return new Headers(hdr);
-    const blobBytes = v["__celld$blob"];
-    if (blobBytes !== undefined) return __reviveBlob(v, blobBytes);
-    const reqUrl = v["__celld$req"];
-    if (reqUrl !== undefined)
-      return __reviveRequest(v, reqUrl, revive);
-    if (v["__celld$res"] !== undefined)
-      return __reviveResponse(v, revive);
-    const rsId = v["__celld$rs"];
-    if (rsId !== undefined)
-      return __reviveStream(v, rsId, true);
-    const wsId = v["__celld$ws"];
-    if (wsId !== undefined)
-      return __reviveStream(v, wsId, false);
-    const sigId = v["__celld$sig"];
-    if (sigId !== undefined) return __reviveSignal(v, sigId);
     if (seen.has(v)) return v;
     seen.add(v);
     if (Array.isArray(v)) {
@@ -5968,7 +5974,7 @@ const __stubRevive = (value) => {
     const proto = Object.getPrototypeOf(v);
     if (proto !== Object.prototype && proto !== null) return v;
     for (const key of Object.keys(v)) {
-      if (key === "__celld$disp") {
+      if (marks === undefined && key === "__celld$disp") {
         const entry = __mapGet(__stubEntries, v[key]);
         if (entry) __append(disposers, entry);
         delete v[key];
@@ -5978,7 +5984,12 @@ const __stubRevive = (value) => {
     }
     return v;
   };
-  return { value: revive(value), handles, disposers };
+  const revived = revive(value);
+  for (let i = 0; i < (trailer?.d.length ?? 0); i++) {
+    const entry = __mapGet(__stubEntries, trailer.d[i]);
+    if (entry) __append(disposers, entry);
+  }
+  return { value: revived, handles, disposers };
 };
 // A marker that crossed an isolate boundary: fail on use, loudly.
 const __foreignStub = () => new Proxy(function () {}, {
@@ -6344,6 +6355,7 @@ const __storedSentinel = {};
 const __storedLift = (value) => {
   let lifted = false;
   const seen = new Map();
+  const marks = [];
   const lift = (v) => {
     if (v === null ||
         (typeof v !== "object" && typeof v !== "function")) return v;
@@ -6365,6 +6377,7 @@ const __storedLift = (value) => {
       lifted = true;
       const marker = { "__celld$svc": svc.name };
       seen.set(v, marker);
+      __append(marks, marker);
       if (svc.props !== undefined) marker.p = lift(svc.props);
       return marker;
     }
@@ -6382,14 +6395,40 @@ const __storedLift = (value) => {
       const marker = { "__celld$do": doId._className,
                        v: doId._value, n: v.name ?? null };
       seen.set(v, marker);
+      __append(marks, marker);
       return marker;
+    }
+    // What workerd stores of its own classes: headers, a blob (a file is not
+    // one), and a request or a response with no body. One with a body is a
+    // stream, which storage cannot keep.
+    let host;
+    if (v instanceof Headers) host = { "__celld$hdr": [...v] };
+    else if (v instanceof Blob && !(v instanceof File))
+      host = { "__celld$blob": v._bytes, y: v.type };
+    else if (v instanceof Request || v instanceof Response) {
+      // A request whose method takes a body carries an empty stream when it
+      // was given none; that is no body.
+      const bodyless = v.body === null ||
+        (v instanceof Request && v._bodyBytes !== null && v._bodyBytes.byteLength === 0);
+      if (!bodyless)
+        throw new DOMException(
+          "ReadableStream can only be serialized for RPC.", "DataCloneError");
+      host = v instanceof Request
+        ? { "__celld$req": v.url, m: v.method, h: [...v.headers],
+            r: v.redirect, c: v.cf, k: v.cache, e: v.encodeResponseBody,
+            b: new Uint8Array() }
+        : { "__celld$res": v.status, t: v.statusText, h: [...v.headers],
+            c: v.cf, e: v.type === "error", b: null };
+    }
+    if (host !== undefined) {
+      lifted = true;
+      seen.set(v, host);
+      __append(marks, host);
+      return host;
     }
     if (Array.isArray(v)) {
       const out = [];
       seen.set(v, out);
-      // The elements are copied below and any other property is dropped, but
-      // a property that spells a marker is refused, not silently left behind.
-      for (const key of Object.keys(v)) __refuseReservedKey(key);
       for (let i = 0; i < v.length; i++) out[i] = lift(v[i]);
       return out;
     }
@@ -6398,34 +6437,40 @@ const __storedLift = (value) => {
       return v; // host/other: leave to the clone
     const out = {};
     seen.set(v, out);
-    for (const key of Object.keys(v)) {
-      __refuseReservedKey(key);
-      out[key] = lift(v[key]);
-    }
+    for (const key of Object.keys(v)) out[key] = lift(v[key]);
     return out;
   };
   const tree = lift(value);
-  return lifted ? tree : null;
+  return lifted ? { tree, trailer: { m: marks } } : null;
 };
 // Encode one stub-bearing value for storage. Rethrows the original
 // clone error when nothing was liftable, so plain uncloneables
 // fail exactly as they always did.
 const __storedBytes = (value, error) => {
-  const tree = __storedLift(value);
-  if (tree === null) throw error;
-  return __tagged(1, __sc_encode(tree));
+  const lifted = __storedLift(value);
+  if (lifted === null) throw error;
+  return __tagged(1, __sc_encode(lifted.tree, lifted.trailer));
 };
-const __storedRevive = (value) => {
+const __storedRevive = (value, trailer) => {
+  const marks = __marksOf(trailer);
   const seen = new Set();
   const revive = (v) => {
     if (v === null || typeof v !== "object") return v;
-    const svcName = v["__celld$svc"];
-    if (svcName !== undefined)
-      return __entrypointStub(svcName, revive(v.p));
-    const doClass = v["__celld$do"];
-    if (doClass !== undefined)
-      return __cell.makeNamespace(doClass).get(
-        new DurableObjectId(doClass, v.v, v.n ?? undefined));
+    if (__isMark(marks, v)) {
+      const svcName = v["__celld$svc"];
+      if (svcName !== undefined)
+        return __entrypointStub(svcName, revive(v.p));
+      const doClass = v["__celld$do"];
+      if (doClass !== undefined)
+        return __cell.makeNamespace(doClass).get(
+          new DurableObjectId(doClass, v.v, v.n ?? undefined));
+      if (v["__celld$hdr"] !== undefined) return new Headers(v["__celld$hdr"]);
+      if (v["__celld$blob"] !== undefined)
+        return __reviveBlob(v, v["__celld$blob"]);
+      if (v["__celld$req"] !== undefined)
+        return __reviveRequest(v, v["__celld$req"], revive);
+      if (v["__celld$res"] !== undefined) return __reviveResponse(v, revive);
+    }
     if (seen.has(v)) return v;
     seen.add(v);
     if (Array.isArray(v)) {
@@ -6441,7 +6486,7 @@ const __storedRevive = (value) => {
 };
 const __unwrapStored = (v) =>
   Array.isArray(v) && v[0] === __storedSentinel
-    ? __storedRevive(v[1]) : v;
+    ? __storedRevive(v[1], v[2]) : v;
 // A map result is wrapped as a whole only when it holds at least
 // one tagged row, so the per-entry walk never runs on plain data.
 const __unwrapStoredMap = (v) => {
@@ -6488,7 +6533,7 @@ const __rpcOut = (value, lift) => {
     if (lifted === null) throw __dataCloneError(error);
     try {
       return __tagged(
-        lifted.caps ? 1 : 2, __sc_encode(lifted.tree));
+        lifted.caps ? 1 : 2, __sc_encode(lifted.tree, lifted.trailer));
     } catch (error_) {
       throw __dataCloneError(error_);
     }
@@ -6521,7 +6566,7 @@ const __rpcRun = async (body, lift) => {
 const __rpcDesArgs = (bytes) => {
   if (bytes[0] === 0xff)
     return { args: __sc_decode(bytes), received: [] };
-  const revived = __stubRevive(__sc_decode(bytes.subarray(1)));
+  const revived = __stubRevive(__sc_decode(bytes.subarray(1), true));
   return { args: revived.value, received: revived.handles };
 };
 // The caller half: decode a reply, rebuilding stubs and rethrowing
@@ -6546,7 +6591,7 @@ const __rpcDes = (bytes) => {
   if (bytes[0] === 0xff) return __markPlainDisposable(__sc_decode(bytes));
   if (bytes[0] === 1 || bytes[0] === 2) {
     const { value, handles, disposers } =
-      __stubRevive(__sc_decode(bytes.subarray(1)));
+      __stubRevive(__sc_decode(bytes.subarray(1), true));
     if (handles.length === 0 && disposers.length === 0) {
       __markPlainDisposable(value);
     } else if (value !== null && typeof value === "object" &&
@@ -7944,6 +7989,16 @@ const __queueCheckEntry = (entry) => {
     throw __queueError(
       `a message size must equal its body byte length, got ${entry.size} for ${size} bytes`,
     );
+  }
+  // The consumer decodes a whole batch before its handler runs, so one body
+  // that cannot be decoded would fail every message beside it.
+  if (contentType === "v8" || contentType === "json") {
+    try {
+      if (contentType === "v8") __sc_decode(body);
+      else JSON.parse(new TextDecoder().decode(body));
+    } catch (error) {
+      throw __queueError(`a ${contentType} message body cannot be decoded`, error);
+    }
   }
   return { body, contentType, size };
 };
@@ -12246,7 +12301,7 @@ __celld.__parseFormData = (bytes, contentType) => {
     constructor() {
       this._entries = [];
       // On the form itself, so one whose prototype was taken away is refused too.
-      __host_type(this, __FORM_DATA_NOT_STORED);
+      __host_type(this, __FORM_DATA_NOT_STORED, true);
     }
     append(name, value, filename) {
       this._entries.push(
@@ -12855,8 +12910,6 @@ if (!globalThis.structuredClone) {
   for (const constructor of [
     URL, URLSearchParams, Headers, FormData, Request, Response,
   ]) __clone_host(constructor.prototype, null);
-  // Where the search stops: no class above this one is a host class.
-  __clone_host(Object.prototype, false);
 
   globalThis.structuredClone = function(value, options) {
     if (arguments.length < 1)
@@ -12912,14 +12965,19 @@ if (!globalThis.structuredClone) {
     [Headers, unsupported("Headers")],
     [FormData, unsupported("FormData")],
     [Blob, unsupported("Blob")],
+    [File, unsupported("File")],
+    [URL, unsupported("URL")],
+    [URLSearchParams, unsupported("URLSearchParams")],
+    [Event, unsupported("Event")],
+    [TextDecoder, unsupported("TextDecoder")],
+    [TextEncoder, unsupported("TextEncoder")],
+    [AbortController, unsupported("AbortController")],
     [AbortSignal, "AbortSignal serialization is not enabled."],
     [ReadableStream, "ReadableStream can only be serialized for RPC."],
     [WritableStream, "WritableStream can only be serialized for RPC."],
     [TransformStream, unsupported("TransformStream")],
   ];
   for (let i = 0; i < marks.length; i++) __host_type(marks[i][0].prototype, marks[i][1]);
-  // Where the search for a marked class stops: no class above this is one.
-  __host_type(Object.prototype, false);
 }
 // Web Crypto is installed after the rest of the harness so it can use
 // DOMException, structuredClone, and Buffer.

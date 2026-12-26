@@ -35,6 +35,8 @@ async fn the_cell_refuses_an_entry_that_does_not_describe_itself() {
         "delay-over-the-limit",
         "entry-is-null",
         "entries-is-not-a-list",
+        "undecodable-v8",
+        "undecodable-json",
     ] {
         let out = send(&server, case).await;
         assert_eq!(out["ok"], false, "{case} must be refused: {out}");
@@ -73,36 +75,12 @@ async fn the_binding_keeps_sending_every_content_type() {
 }
 
 #[tokio::test]
-async fn the_cell_checks_a_dead_letter_transfer_the_same_way() {
+async fn a_worker_cannot_hand_a_dead_letter_transfer_to_the_cell() {
     let server = Server::start("queue-entries", &[]).await;
-    for case in [
-        "unknown-content-type",
-        "size-smaller-than-body",
-        "body-is-text",
-        "body-over-the-limit",
-        "no-id",
-        "entry-is-null",
-        // One bad transfer keeps the whole batch out.
-        "one-bad-in-two",
-    ] {
-        let out: Value = server.get_json(&format!("/transfer?case={case}")).await;
-        assert_eq!(out["ok"], false, "{case} must be refused: {out}");
-        assert!(
-            out["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("QUEUE_ERROR"),
-            "{case} must be a queue error: {out}"
-        );
-    }
+    let out: Value = server.get_json("/transfer?case=valid").await;
+    assert_eq!(out["ok"], false, "{out}");
     assert_eq!(
         backlog(&server).await,
         json!({ "backlogCount": 0, "backlogBytes": 0 })
-    );
-    let out: Value = server.get_json("/transfer?case=valid").await;
-    assert_eq!(out["ok"], true, "{out}");
-    assert_eq!(
-        backlog(&server).await,
-        json!({ "backlogCount": 1, "backlogBytes": 4 })
     );
 }

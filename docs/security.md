@@ -744,27 +744,38 @@ that holds a binding:
   the bounds of a message, a batch and a delay hold. An entry that breaks one is
   refused with a `QUEUE_ERROR`, and so is the whole batch it came in. A
   dead-letter transfer is checked the same way.
-- Storage, a Queue message of content type `v8` and an RPC call to another isolate
-  refuse an object that celld owns (a `CryptoKey`, a
-  stream, a `Request`, a `Response`, `Headers`, `FormData`, a `Blob`, an
-  `AbortSignal`) with a `DataCloneError` that names the type. The object is not
-  written as an empty one, and nothing is stored. workerd stores a `Blob`,
-  `Headers` and a body-less `Request`; celld does not store them yet.
-- A key that spells one of the markers celld writes into a value it sends
-  (any key that begins `__celld$`) is refused with a `DataCloneError` when the
-  value has to be rewritten on its way: it holds a function, a stub, or
-  another object of celld's own. A value that is plain data all through is
-  copied as it is and keeps every key. workerd has no such keys, so this is
-  the one place where celld refuses data that workerd takes.
+- Storage, a Queue message of content type `v8` and an RPC call to another
+  isolate refuse an object that celld owns (a `CryptoKey`, a stream, a `File`, a
+  `Response` or `Request` with a body, `FormData`, a `URL`, an `AbortSignal` and
+  the like) with a `DataCloneError` that names the type, as workerd does. The
+  object is not written as an empty one, and nothing is stored. Storage keeps
+  what workerd keeps: `Headers`, a `Blob`, and a `Request` or a `Response` with
+  no body. A `DOMException` is stored as an `Error`, because V8 writes an error
+  itself.
+- A key that spells one of the markers celld writes into a value it sends (any
+  key that begins `__celld$`) is data, as in workerd. The sender lists beside
+  the value, in the same clone, the objects that are its own markers, and a
+  value revives only the stubs and host objects that its sender put in. A class
+  instance or an object with a borrowed prototype that carries such a key is
+  data too.
 - A stub names the isolate that made it by sixteen random bytes that the node
-  drew from the operating system once, and a count. A script cannot work the name
-  out, so it cannot write a marker for a stub it was not given.
+  drew from the operating system once, and a count. A script cannot work the
+  name out, so it cannot write a marker for a stub it was not given.
+- A Queue's dead-letter hand-off (`__queueDlqAcceptBatch`) is a call between
+  Queues. A Worker that holds a Queue's stub and calls it is answered as if the
+  method did not exist.
 
 ### Upgrading: what a value may carry
 
 The next release (placeholder: the version that ships this note) enforces these
-rules inside each node. A script that stored a `CryptoKey` or a `FormData`
-(it came back as an empty object) or sent one in a Queue message of content type
-`v8` now gets a `DataCloneError`; so does one that sent an object with a
-`__celld$` key together with a function or a stub. Nothing crosses nodes, so a
-rolling upgrade has no mixed-version window for these rules.
+rules inside each node. A script that stored a `CryptoKey` or a `FormData` (it
+came back as an empty object) or sent one in a Queue message of content type
+`v8` now gets a `DataCloneError`. An object with a `__celld$` key that was
+refused in the previous release is data now.
+
+A node reads what an older node wrote, and an older node reads what this one
+writes, with two differences. The list of markers is a second value in the
+clone, which an older reader stops before; it revives every key of that shape as
+before. A row that stores `Headers`, a `Blob`, a `Request` or a `Response` is
+read by an older node as a plain object with the keys of the marker, so finish
+the upgrade of a fleet before a script depends on those rows.

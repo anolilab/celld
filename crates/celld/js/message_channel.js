@@ -108,6 +108,10 @@
 
   // `structuredClone` cannot clone a port; the mark is out of reach of a script.
   __clone_host(MessagePort.prototype, null);
+  __host_type(
+    MessagePort.prototype,
+    'Could not serialize object of type "MessagePort". This type does not support serialization.',
+  );
   globalThis.MessagePort = MessagePort;
   globalThis.MessageChannel = MessageChannel;
 })();

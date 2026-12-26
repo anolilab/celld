@@ -966,8 +966,34 @@ pub(super) fn op_host_type(
         scope.throw_exception(exception);
         return;
     };
+    if args.get(2).is_true() {
+        scope.set_slot(MarkedInstances);
+    }
     let key = host_type_key(scope);
     prototype.set_private(scope, key, mark);
+}
+
+/// Set in an isolate that has marked an object itself (a key, a form) and not
+/// only the prototypes of its classes.
+struct MarkedInstances;
+
+/// What lets the serializer pass over a plain object after one look at its
+/// prototype. Each private symbol read is a call into V8, and a value can hold
+/// thousands of objects. Absent once the isolate marked an object itself: that
+/// one can be given the prototype of a plain object.
+fn plain_prototype<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Value>> {
+    if scope.get_slot::<MarkedInstances>().is_some() {
+        return None;
+    }
+    v8::Object::new(scope).get_prototype(scope)
+}
+
+fn is_plain(
+    scope: &mut v8::PinScope,
+    plain: Option<v8::Local<v8::Value>>,
+    object: v8::Local<v8::Object>,
+) -> bool {
+    plain.is_some_and(|plain| object.get_prototype(scope).is_some_and(|its| its == plain))
 }
 
 /// The refusal that applies to `object`, found by looking at the object and
@@ -1078,6 +1104,7 @@ struct StorageValueDelegate;
 /// looked up once per value, not once per object.
 struct StorageSerializer<'a> {
     key: v8::Local<'a, v8::Private>,
+    plain: Option<v8::Local<'a, v8::Value>>,
 }
 
 impl v8::ValueSerializerImpl for StorageSerializer<'_> {
@@ -1098,6 +1125,9 @@ impl v8::ValueSerializerImpl for StorageSerializer<'_> {
         scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
+        if is_plain(scope, self.plain, object) {
+            return Some(false);
+        }
         match host_type_refusal(scope, self.key, object) {
             Some(message) => {
                 throw_data_clone_error(scope, message);
@@ -1115,6 +1145,7 @@ struct TransientCloneDelegate<'a> {
     wasm_modules: std::rc::Rc<RefCell<Vec<v8::CompiledWasmModule>>>,
     shared_buffers: std::rc::Rc<RefCell<Vec<v8::SharedRef<v8::BackingStore>>>>,
     clone_host_key: v8::Local<'a, v8::Private>,
+    plain: Option<v8::Local<'a, v8::Value>>,
     deserializers: Option<v8::Local<'a, v8::Object>>,
 }
 
@@ -1155,7 +1186,10 @@ impl v8::ValueSerializerImpl for TransientCloneDelegate<'_> {
         scope: &mut v8::PinScope<'s, '_>,
         object: v8::Local<'s, v8::Object>,
     ) -> Option<bool> {
-        Some(clone_host_mark(scope, self.clone_host_key, object).is_some())
+        Some(
+            !is_plain(scope, self.plain, object)
+                && clone_host_mark(scope, self.clone_host_key, object).is_some(),
+        )
     }
 
     fn write_host_object<'s>(
@@ -1229,12 +1263,29 @@ fn serialize_storage_value(
     scope: &mut v8::PinScope,
     value: v8::Local<v8::Value>,
 ) -> Option<Vec<u8>> {
+    serialize_with_trailer(scope, value, None)
+}
+
+/// `trailer`, when there is one, is a second value of the same clone, so it can
+/// name objects of the first by identity. A reader that does not know of it
+/// stops after the first value.
+fn serialize_with_trailer(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+    trailer: Option<v8::Local<v8::Value>>,
+) -> Option<Vec<u8>> {
     let context = scope.get_current_context();
     let key = host_type_key(scope);
-    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageSerializer { key }));
+    let plain = plain_prototype(scope);
+    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageSerializer { key, plain }));
     serializer.write_header();
     if !serializer.write_value(context, value).unwrap_or(false) {
         return None;
+    }
+    if let Some(trailer) = trailer {
+        if !serializer.write_value(context, trailer).unwrap_or(false) {
+            return None;
+        }
     }
     let mut bytes = serializer.release();
     // Workerd pins persisted actor values to V8 wire version 15 so rolling
@@ -1269,6 +1320,27 @@ pub(super) fn deserialize_storage_value<'s>(
     }
 }
 
+/// Decode a value and the trailer behind it as `[value, trailer]`. The trailer
+/// is undefined in what an older version wrote.
+fn deserialize_with_trailer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Option<(v8::Local<'s, v8::Value>, v8::Local<'s, v8::Value>)> {
+    let context = scope.get_current_context();
+    let deserializer = v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), bytes);
+    deserializer.set_supports_legacy_wire_format(true);
+    if !deserializer.read_header(context).unwrap_or(false) {
+        return None;
+    }
+    let value = deserializer.read_value(context)?;
+    // Nothing behind the value is an error of the reader, not of the message.
+    v8::tc_scope!(let tc, scope);
+    let trailer = deserializer.read_value(context);
+    tc.reset();
+    let trailer = trailer.unwrap_or_else(|| v8::undefined(tc).into());
+    Some((value, trailer))
+}
+
 /// First byte of a stored-stub row: a durable stub marker tree follows
 /// as an ordinary V8 clone. Plain rows keep V8's own 0xff prefix, so
 /// the tag branch never runs for them.
@@ -1295,9 +1367,12 @@ fn deserialize_stored<'s>(
 ) -> Option<(v8::Local<'s, v8::Value>, bool)> {
     match value {
         storage::StoredValue::V8(bytes) if bytes.first() == Some(&STORED_STUB_TAG) => {
-            let tree =
-                deserialize_storage_value(scope, storage::StoredValue::V8(bytes[1..].to_vec()))?;
-            Some((wrap_stored(scope, sentinel, tree), true))
+            let (tree, trailer) = deserialize_with_trailer(scope, &bytes[1..])?;
+            let wrapped = wrap_stored(scope, sentinel, tree);
+            v8::Local::<v8::Array>::try_from(wrapped)
+                .ok()?
+                .set_index(scope, 2, trailer);
+            Some((wrapped, true))
         }
         value => deserialize_storage_value(scope, value).map(|value| (value, false)),
     }
@@ -1311,7 +1386,8 @@ pub(super) fn op_sc_encode(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(bytes) = serialize_storage_value(scope, args.get(0)) else {
+    let trailer = Some(args.get(1)).filter(|trailer| !trailer.is_undefined());
+    let Some(bytes) = serialize_with_trailer(scope, args.get(0), trailer) else {
         return;
     };
     // A refused encode throws and answers nothing: the RPC caller must not
@@ -1333,7 +1409,13 @@ pub(super) fn op_sc_decode(
         scope.throw_exception(exception);
         return;
     };
-    match deserialize_storage_value(scope, storage::StoredValue::V8(bytes)) {
+    let value = if args.get(1).is_true() {
+        deserialize_with_trailer(scope, &bytes)
+            .map(|(value, trailer)| wrap_stored(scope, value, trailer))
+    } else {
+        deserialize_storage_value(scope, storage::StoredValue::V8(bytes))
+    };
+    match value {
         Some(value) => rv.set(value),
         None => throw_storage_error(scope, "rpc", "corrupt clone payload"),
     }
@@ -1359,6 +1441,7 @@ pub(super) fn op_structured_clone(
         wasm_modules: Default::default(),
         shared_buffers: Default::default(),
         clone_host_key: clone_host_key(scope),
+        plain: plain_prototype(scope),
         deserializers: None,
     };
     let bytes = {

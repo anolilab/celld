@@ -39,6 +39,8 @@ const CASES = {
   "negative-delay": () => [entry({ delaySeconds: -1 })],
   "delay-over-the-limit": () => [entry({ delaySeconds: 86_401 })],
   "entry-is-null": () => [null],
+  "undecodable-v8": () => [entry({ contentType: "v8" })],
+  "undecodable-json": () => [entry({ contentType: "json" })],
   "entries-is-not-a-list": () => ({ 0: entry(), length: 1 }),
 };
 

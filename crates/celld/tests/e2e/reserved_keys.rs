@@ -1,8 +1,6 @@
 //! The runtime marks what it sends over RPC and into storage with keys of its
-//! own. A key that a script wrote and that spells one of them would be taken
-//! for the runtime's when the value is read back, so a value that has to be
-//! rewritten on its way is refused when one of its objects carries such a key.
-//! A value that is plain data all through is not rewritten and keeps every key.
+//! own. A key that a script wrote and that spells one of them stays data: the
+//! runtime says beside the value which objects are its markers.
 
 use serde_json::{json, Value};
 
@@ -23,7 +21,7 @@ const KEYS: [&str; 11] = [
 ];
 
 #[tokio::test]
-async fn a_value_that_is_rewritten_on_its_way_refuses_a_reserved_key() {
+async fn a_value_that_is_rewritten_on_its_way_keeps_a_reserved_key() {
     let server = Server::start("reserved-keys", &[]).await;
     let out: Value = server.get_json("/").await;
     for key in KEYS {
@@ -39,11 +37,16 @@ async fn a_value_that_is_rewritten_on_its_way_refuses_a_reserved_key() {
             "storage.inArray",
             "storage.onArray",
         ] {
-            assert_eq!(result[place], "DataCloneError", "{key} {place}: {out:#}");
+            assert_eq!(result[place], "ok", "{key} {place}: {out:#}");
         }
     }
-    // A refused store left nothing behind.
-    assert_eq!(out["left"], Value::Null, "{out:#}");
+    // Forged markers that a class instance, an object with a borrowed prototype
+    // or a request carries are data too: none runs a disposer or names a stub.
+    assert_eq!(
+        out["forged"],
+        json!({ "disposed": 0, "stored": "object" }),
+        "{out:#}"
+    );
 }
 
 #[tokio::test]

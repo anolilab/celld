@@ -1306,3 +1306,26 @@ pub(super) fn end_event_context<'s>(
 }
 
 // ---- module compilation + request/response marshalling ----
+
+#[cfg(test)]
+mod stub_isolate_tests {
+    use super::stub_isolate_id;
+
+    /// The name an isolate's stubs carry is random bytes from the operating
+    /// system and a count, not something a script can compute.
+    #[test]
+    fn the_name_is_random_bytes_of_the_process_and_a_count() {
+        let first = stub_isolate_id();
+        let second = stub_isolate_id();
+        let (prefix, count) = first.split_once("-i").expect("a prefix and a count");
+        assert_eq!(prefix.len(), 32, "{first}");
+        assert!(
+            prefix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{first}"
+        );
+        assert!(count.parse::<u64>().is_ok(), "{first}");
+        // One prefix for the process, one count per isolate.
+        assert_eq!(second.split_once("-i").unwrap().0, prefix);
+        assert_ne!(first, second);
+    }
+}

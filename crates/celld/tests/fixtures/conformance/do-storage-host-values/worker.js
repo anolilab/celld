@@ -30,9 +30,45 @@ const hostValues = {
   signal: () => new AbortController().signal,
 };
 
+// What storage keeps of the classes workerd stores, and what it refuses of the
+// others. The record is what a read gives back: the class and its content.
+const more = {
+  blob: [() => new Blob(["hello"], { type: "text/plain" }), async (v) => ({ ctor: v?.constructor?.name, size: v?.size, type: v?.type, text: await v?.text?.() })],
+  headers: [() => new Headers({ a: "1", b: "2" }), (v) => ({ ctor: v?.constructor?.name, entries: [...(v ?? [])] })],
+  requestWithoutBody: [() => new Request("https://example.com/a?b=1", { headers: { "x-a": "1" } }), (v) => ({ ctor: v?.constructor?.name, url: v?.url, method: v?.method, hasBody: v?.body != null, headers: [...(v?.headers ?? [])] })],
+  responseWithoutBody: [() => new Response(null, { status: 201, statusText: "Made", headers: { "x-a": "1" } }), (v) => ({ ctor: v?.constructor?.name, status: v?.status, statusText: v?.statusText, hasBody: v?.body != null, headers: [...(v?.headers ?? [])] })],
+  requestWithBody: [() => new Request("https://example.com/", { method: "POST", body: "x" }), () => null],
+  responseWithBody: [() => new Response("x"), () => null],
+  file: [() => new File(["x"], "x.txt"), () => null],
+  url: [() => new URL("https://example.com/"), () => null],
+  urlSearchParams: [() => new URLSearchParams("a=1"), () => null],
+  event: [() => new Event("x"), () => null],
+  textDecoder: [() => new TextDecoder(), () => null],
+  textEncoder: [() => new TextEncoder(), (v) => ({ ctor: v?.constructor?.name })],
+  messagePort: [() => new MessageChannel().port1, () => null],
+  abortController: [() => new AbortController(), () => null],
+  error: [() => new RangeError("r"), (v) => ({ ctor: v?.constructor?.name, message: v?.message })],
+};
+
 export class Box extends DurableObject {
   echo(value) {
     return value;
+  }
+
+  async keep() {
+    const storage = this.ctx.storage;
+    const out = {};
+    for (const [name, [make, describe]] of Object.entries(more)) {
+      const stored = await attempt(() => storage.put(`more-${name}`, make()));
+      out[name] = { stored };
+      if (stored.ok) {
+        out[name].back = await attempt(async () => {
+          const back = await storage.get(`more-${name}`);
+          out[name].description = await describe(back);
+        });
+      }
+    }
+    return out;
   }
 
   async store() {
@@ -61,6 +97,7 @@ export default {
     if (url.pathname === "/__ready") return new Response("ready");
     const box = env.BOX.getByName("a");
     if (url.pathname === "/storage") return Response.json(await box.store());
+    if (url.pathname === "/keep") return Response.json(await box.keep());
     if (url.pathname === "/rpc") {
       const out = {};
       for (const name of ["key", "formData"]) {
