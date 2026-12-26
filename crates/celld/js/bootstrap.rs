@@ -1266,6 +1266,7 @@ pub(super) fn begin_job_event(
                 ends_at_budget,
                 answered_at: None,
                 background_limit: BackgroundLimit::Handler,
+                answer_stream: None,
                 upgrade_requested: false,
             };
             drop(guard);

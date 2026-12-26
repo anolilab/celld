@@ -121,11 +121,35 @@ struct State {
     /// is.
     delete_errors: std::collections::VecDeque<String>,
     resize_error: Option<String>,
+    /// Fail every exec inspect with this message.
+    exec_inspect_error: Option<String>,
     resizes: Vec<(String, u64, u64)>,
     /// The ports, as `8080/tcp`, that an image inspect reports the image exposes.
     exposed_ports: Vec<String>,
     /// The ports, by image name, of an image that exposes its own.
     image_ports: std::collections::HashMap<String, Vec<String>>,
+    /// The address every container reports on its network, in place of one
+    /// nothing answers on.
+    container_ip: Option<String>,
+}
+
+impl State {
+    /// The bindings of the exposed ports, each under its own number, where a
+    /// server of the test answers for the container: macOS reaches a container
+    /// through these, and Linux through its address.
+    fn published_ports(&self) -> Value {
+        let Some(ip) = &self.container_ip else {
+            return json!({});
+        };
+        self.exposed_ports
+            .iter()
+            .map(|port| {
+                let number = port.split('/').next().unwrap_or_default();
+                (port.clone(), json!([{ "HostIp": ip, "HostPort": number }]))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
 }
 
 pub struct FakeEngine {
@@ -215,6 +239,12 @@ esac
                 (tagged == id).then(|| reference.to_string())
             })
             .unwrap_or_else(|| panic!("no image was tagged for {dockerfile}: {log}"))
+    }
+
+    /// Make every container report this address and publish its exposed ports
+    /// there, so a request to one of them reaches a server of the test.
+    pub fn set_container_ip(&self, ip: &str) {
+        self.state.lock().unwrap().container_ip = Some(ip.to_string());
     }
 
     /// Make every image inspect report these exposed ports, as `8080/tcp`.
@@ -405,6 +435,11 @@ esac
     /// Make every exec resize fail with `message`.
     pub fn fail_resize(&self, message: &str) {
         self.state.lock().unwrap().resize_error = Some(message.to_string());
+    }
+
+    /// Make every exec inspect fail with `message`.
+    pub fn fail_exec_inspect(&self, message: &str) {
+        self.state.lock().unwrap().exec_inspect_error = Some(message.to_string());
     }
 
     /// Whether the process of the exec at `index` (in creation order) is
@@ -741,8 +776,8 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
                         "Config": { "Labels": container.labels },
                         "State": { "Running": container.running },
                         "NetworkSettings": {
-                            "Networks": { "celld": { "IPAddress": "172.30.0.2" } },
-                            "Ports": {},
+                            "Networks": { "celld": { "IPAddress": guard.container_ip.as_deref().unwrap_or("172.30.0.2") } },
+                            "Ports": guard.published_ports(),
                         },
                     }),
                 ),
@@ -878,6 +913,9 @@ fn handle(state: &Arc<Mutex<State>>, request: &Request) -> Action {
                 proc.size = (cols, rows);
             }
             Action::Reply(200, Value::Null)
+        }
+        ("GET", ["exec", _, "json"]) if guard.exec_inspect_error.is_some() => {
+            Action::Reply(500, message(&guard.exec_inspect_error.clone().unwrap()))
         }
         ("GET", ["exec", id, "json"]) => match guard.execs.get(*id) {
             Some(proc) => Action::Reply(
