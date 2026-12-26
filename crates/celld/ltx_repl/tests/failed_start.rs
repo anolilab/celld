@@ -385,7 +385,8 @@ mod damaged_log {
     }
 
     /// A frame committed after the last capture was never acknowledged. Its
-    /// damage costs that row, and nothing that the bucket holds.
+    /// damage costs that row, and nothing that the bucket holds: the proof finds
+    /// a commit it cannot read and fails, and the cell restarts from the bucket.
     #[test]
     fn a_damaged_frame_past_the_last_capture_costs_only_its_own_row() {
         run(async {
@@ -405,10 +406,22 @@ mod damaged_log {
                 .write_all_at(&vec![0; (length - at) as usize], at)
                 .expect("damage the log");
 
-            rig.ltx
-                .stop_after_failed_start(CELL, 1, true)
-                .await
-                .expect("a log that still continues the captured position proves");
+            let puts = rig.store.puts.load(Ordering::SeqCst);
+
+            let proved = rig.ltx.stop_after_failed_start(CELL, 1, true).await;
+
+            assert_eq!(
+                rig.store.puts.load(Ordering::SeqCst),
+                puts,
+                "the proof uploaded what a damaged log makes of the database"
+            );
+            let error = proved.expect_err("the proof passed over a commit it could not read");
+            assert!(
+                error
+                    .downcast_ref::<crate::replication::ProofRefused>()
+                    .is_some(),
+                "{error:#}"
+            );
 
             let next = rig
                 .ltx
